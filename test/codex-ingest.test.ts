@@ -704,7 +704,20 @@ test("the normal CLI ingest path scans the default ~/.codex/sessions root native
   const dbPath = join(dir, "cli.db");
   const main = join(import.meta.dir, "..", "src", "main.ts");
   const proc = Bun.spawnSync({
-    cmd: [process.execPath, "run", main, "ingest", "--db", dbPath, claudeRoot],
+    // `--no-config`, for the reason `test/main.test.ts`'s `cli()` spells out:
+    // without it this subprocess would load the repo's real claude-usage.json
+    // (whose path comes from the source tree, not $HOME) and scan the developer's
+    // actual roots instead of this temp tree.
+    cmd: [
+      process.execPath,
+      "run",
+      main,
+      "ingest",
+      "--no-config",
+      "--db",
+      dbPath,
+      claudeRoot,
+    ],
     cwd: dir,
     env: { HOME: dir, PATH: process.env.PATH ?? "" },
     stdout: "pipe",

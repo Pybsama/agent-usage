@@ -42,7 +42,9 @@
   a minute or two — run it before restarting `serve`). If an old-code ingest
   runs in between and burns the reset cursors without collecting links,
   recover with `ingest --relink`, which clears the main-transcript cursors
-  again and re-reads.
+  again and re-reads. `--relink` needs a config (see "The config floor" below):
+  the re-read rewrites `messages.host` on every row it touches, so it will not
+  run without the `knownHosts` allow-list a config supplies.
 - **Skill & MCP tagging**: every usage row is tagged with the **skill turns**
   it was part of (a `Skill` tool_use or a typed `<command-name>` slash command
   opens a span; the next real user turn closes it — tool-result lines don't)
@@ -195,9 +197,11 @@ still admits only the configured labels on any run that carries a config.
   Claude subagent shares its parent's session id. Consequence: the session list
   shows one row per root, not per opencode session.
 - **`source_file` is the absolute opencode.db path.** `assertStorableKey` demands
-  an absolute key on any store carrying a path base, so a relative marker would
-  make the wiring PR's upsert throw. The db path is both storable and true — it is
-  the file the row came from. It is not a JSONL transcript and nothing can re-read
+  an absolute key on any store carrying a path base, and — since the config
+  floor — a key that sits under one of the directories the run is actually
+  reading. The opencode database contributes its own directory to that set, for
+  exactly this reason. A relative marker would make the wiring PR's upsert throw.
+  The db path is both storable and true — it is the file the row came from. It is not a JSONL transcript and nothing can re-read
   it as one; that is correct, because opencode has no per-session transcript file
   to point at.
 - **Project.** Two classes, split on `path.root === "/"` (opencode's "no project
@@ -357,8 +361,12 @@ transcripts after `cleanupPeriodDays` — are **never** deleted from the DB.
 # Scan ~/.claude/projects and ~/.codex/sessions into data/usage.db
 bun run src/main.ts ingest
 
-# Custom DB path and/or explicit roots
+# Custom DB path and/or explicit roots (the root must be ABSOLUTE — see
+# "The config floor" below)
 bun run src/main.ts ingest --db /path/to/usage.db /path/to/projects
+
+# ...and the same run with no config at all, even though one is on disk
+bun run src/main.ts ingest --no-config --db /path/to/usage.db /path/to/projects
 
 # Per-project and per-day totals straight from the DB
 bun run src/main.ts report
@@ -376,14 +384,133 @@ bun run src/main.ts report --pipeline --since 2026-07-30 --config claude-usage.j
 bun run src/main.ts report --pipeline --no-refresh --config claude-usage.json
 ```
 
-Without `--config`, `report` falls back to `claude-usage.json` **beside this
+Without `--config`, the fallback is `claude-usage.json` **beside this
 checkout** — `DEFAULT_CONFIG_PATH` is resolved from the module's own directory,
 not from the process cwd, so the same command answers the same way from a
 worktree or a subdirectory. It used to be cwd-relative, which meant a run from
 anywhere else silently found no config, no `repoPaths` aliases and a
 cwd-relative `data/usage.db` (creating an empty one, migrations and all, in a
-bare directory). The report's header now echoes the database and config it was
-built from, so the artifact says which numbers it is.
+bare directory). The report's header echoes the database and config it was built
+from, so the artifact says which numbers it is.
+
+**What each verb does with a missing or unusable default config is not the same
+answer**, and the differences are deliberate:
+
+| verb | no default config on disk | default config present but broken | `--no-config` |
+|---|---|---|---|
+| `ingest` | runs configless | **exit 1** | runs configless |
+| `serve` | runs configless | **exit 1** | runs configless |
+| `report` | runs configless | warns on stderr, runs configless | runs configless |
+| `sync` | exit 1 (`Config not found`) | exit 1 | **exit 1** |
+
+`report` shrugs at a broken file because the worst a wrong read does is print
+the wrong window; the write paths cannot afford that (see below). `sync` has no
+configless mode at all — its rsync targets are `remotes[]` and its host
+attribution is the config's labels — so it rejects `--no-config` rather than
+ignoring it. Pairing `--config X` with `--no-config` is an error on every verb
+that reads both: resolving it silently picks the configless path, which is what
+the `--config` was asking to avoid.
+
+#### The config floor, and `--no-config`
+
+`report` has fallen back to the default config since #177. `ingest` and `serve`
+did **not** until PR 1 of the architecture-hardening-2 campaign, and that is
+where ten mislabelled rows came from: a bare `bun run src/main.ts ingest` from
+the repo opened `data/usage.db` (the production database, resolved off the cwd)
+with no `pathBase`, no `knownHosts` and `host = shortHostname()`
+(`example-mini`). Migration 11 relabels those ten rows; the fallback is what
+stops the eleventh. That migration **declines** — leaving `user_version` at 10,
+so it is retried at the next open — rather than throwing, on either of two
+conditions: more than 50 rows carry the stale label (a bulk relabelling is the
+2026-07-07 incident, not a stray CLI run, and rewriting it would destroy the
+evidence), or any `message_text` row it is about to touch is missing from the
+search index. The second one matters on an install whose `make backfill-search`
+never ran: updating such a row fires the FTS mirroring trigger, which asks fts5
+to retract a rowid it never indexed, and fts5 answers with `SQLITE_CORRUPT` out
+of the store's constructor — a KeepAlive restart loop under the serve job. The
+decline message says to run `make backup && make backfill-search`.
+
+What changes for a bare `ingest`/`serve` with the deployed config in place:
+
+| | before | after |
+|---|---|---|
+| database | cwd-relative `data/usage.db` | `cfg.db` |
+| roots | `~/.claude/projects` only | `localRoot` **and** every `remotes[].root` |
+| host label | `shortHostname()` | `cfg.localHost`, guarded by `knownHosts` |
+| stored keys | unguarded | absolute, and under a scanned root |
+
+A positional root still wins (`serve <root>`, `ingest --db x.db /tree`) — only
+the config's *defaults* move. But `pathBase` is not one of those defaults (every
+loaded config carries a `baseDir`), so a **relative** positional root
+(`ingest --db x.db ./tree`) now stops at the first upsert instead of storing
+relative keys. Pass it absolute, or pass `--no-config`.
+
+**The path guard grew a second half.** `assertStorableKey` used to check only
+that a key is absolute; it now also requires it to sit under one of the
+directories this run is reading — the resolved scan roots (a positional root
+included), plus `codexRootDir(cfg)` and the opencode database's directory, which
+are sources rather than roots. Both sides are normalized (repeated separators
+collapsed, trailing ones stripped) and matched on a separator boundary, so a
+config root written `/root/` still matches the `/root//…` keys `walkJsonl`
+concatenates, and `/a/bcd` is not accepted under `/a/b`. It is opt-in: a store
+given no roots keeps the old behaviour.
+
+**What it actually guards is narrower than "a run from a second checkout".** The
+roots come from the run's own `resolveRoots`, and a scanner only ever emits keys
+built from the roots it was handed — so for every CLI invocation containment is
+true by construction, second checkout included: an `ingest` from
+`…/claude-usage-pr1` passes its own tree as the root and is accepted. What the
+containment half refuses is a key that reaches `upsert`/`set` from *outside* the
+roots the run was given: a scanner bug, a source wired in without adding its
+directory to the union, or a caller passing keys it did not scan. The
+second-checkout hazard is still detected the way it always was — after the fact,
+by `warnForeignCheckoutKeys`, at the next open. Swept over the whole deployed
+corpus (as of 2026-09-05): 64,822 keys (31,037 `messages.source_file`, 33,757
+`cursors.file`, 28 `codex_sessions.source_file`), 0 refusals.
+
+`--no-config` is the explicit spelling of "run without one", and it is the only
+way to get the old configless behaviour on a machine that has a
+`claude-usage.json`. `test/main.test.ts` uses it on every CLI ingest it drives,
+so the suite exercises one path rather than the developer's real sync config
+locally and the configless path in CI.
+
+**`CLAUDE_USAGE_CONFIG=<path>` moves the default.** It is consulted only when
+`--config` is absent and `--no-config` was not given — a default, not an
+override. Two uses:
+
+* A checkout with **no** `claude-usage.json` (the file is gitignored, so that is
+  every fresh clone, every worktree, and CI) is configless, labels rows by
+  hostname, and writes to a cwd-relative `data/usage.db`. Pointing this variable
+  at the deployed checkout's config is the supported way to opt such a tree into
+  the deployed configuration without copying the file around.
+* It is what makes the floor testable at all. With the default config gitignored
+  there is nothing for CI to fall back to, so before this existed, reverting
+  `serve` to its pre-floor `config ? requireConfig(config) : undefined` left the
+  whole suite green.
+
+**`serve <root>` from the deployed checkout now ingests into the production
+database.** A positional root still wins over the config's roots — that has not
+changed — but the *database* no longer does: with no `--db`, `resolveDb` takes
+`cfg.db`, so `serve /some/tree` reads that one tree and writes it into the real
+`data/usage.db` under the config's host label. Pass `--db` for a scratch
+database, or `--no-config` for the old cwd-relative one.
+
+**Absent is not invalid.** A missing default config is configless as documented;
+one that is present and will not parse or validate makes `ingest`/`serve` print
+`Invalid config <path>` and exit 1, exactly like a broken `--config`. Swallowing
+it into "no config" would re-open the unguarded path this closes — under the
+serve plist, unattended. `report` still ignores a broken default config, because
+the worst a wrong read does is print the wrong window.
+
+`ingest --relink` refuses outright without a config: it clears every
+main-transcript cursor, and the full re-read that follows re-runs
+`host = excluded.host` over all of history. That is the 2026-07-07 mechanism,
+and there is no configless spelling of it. On a host that has no config at all,
+`--relink` is therefore not available as a recovery: write one (or point
+`CLAUDE_USAGE_CONFIG` at one) naming this machine's label, and run it under
+that. The refusal names the default path only when a default is what failed —
+after `--no-config` it says to drop the flag instead, because the operator did
+not fail to have a config, they said not to use one.
 
 The `serve` loop's ingest tick is **quiet**: it logs only when it actually
 ingested rows, plus one heartbeat line an hour so a silent log still

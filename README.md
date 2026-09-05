@@ -74,10 +74,20 @@ The service targets say so rather than failing on a missing binary.
 ```bash
 bun install                        # dev types only (no runtime deps)
 
-bun run src/main.ts ingest         # scan Claude + Codex trees into data/usage.db
+bun run src/main.ts ingest         # scan every configured root into the configured DB
 bun run src/main.ts report         # per-project and per-day totals
 bun run src/main.ts serve --host 127.0.0.1  # dashboard on http://localhost:8787
 ```
+
+All three fall back to `claude-usage.json` beside the checkout when `--config`
+is absent, so in a **deployed** checkout `ingest` scans every root that file
+names (local *and* each remote mirror) and writes to the `db` it names — not
+`~/.claude/projects` into a cwd-relative `data/usage.db`. In a checkout with no
+`claude-usage.json` (every fresh clone and worktree — the file is gitignored)
+they are configless: `~/.claude/projects` into `data/usage.db`, rows labelled
+with this machine's hostname. `--no-config` asks for that on purpose,
+`CLAUDE_USAGE_CONFIG=<path>` points the fallback somewhere else, and `sync`
+refuses to run without a config at all. See `docs/ingest.md`.
 
 Day to day the Makefile is the interface:
 

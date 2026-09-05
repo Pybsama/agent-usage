@@ -458,7 +458,13 @@ function run(): void {
     argv.filter((a) => a !== "--rebuild"),
   );
 
-  const store = openStore(dbPath, cfg);
+  // NULL ROOTS: the containment half of the path guard stays off for the two
+  // one-shot backfill scripts. They re-read the same trees an ingest already
+  // stored keys from, are run by hand with a human watching, and
+  // `warnForeignCheckoutKeys` still reports a foreign spelling after the fact.
+  // Spelled out rather than omitted — `openStore`'s third argument is required
+  // exactly so this is a decision somebody made.
+  const store = openStore(dbPath, cfg, null);
   try {
     const already = countTargets(store);
     if ((already.events || already.runs) && !args.force) {

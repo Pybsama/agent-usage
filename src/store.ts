@@ -19,7 +19,7 @@
 import { Database } from "bun:sqlite";
 import { hostname } from "node:os";
 import { existsSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import {
   agentIdFromPath,
   type AgentLink,
@@ -90,6 +90,95 @@ export function isPlainRelativePath(p: string): boolean {
     p.length > 0 &&
     !p.split("/").some((seg) => seg === ".." || seg === "." || seg === "")
   );
+}
+
+/**
+ * The raw `hostname -s` of the mini, and the canonical label its rows must
+ * carry. Migration 11 (`migrateMiniHostLabel`) rewrites the first to the
+ * second — the literal pair, never `hostAliases`, which is editable
+ * configuration and would make the migration's effect a function of the day it
+ * first ran.
+ */
+export const STALE_MINI_HOST = "example-mini";
+export const CANONICAL_MINI_HOST = "mini";
+
+/**
+ * How many stale-label rows migration 11 will rewrite before it declines
+ * instead.
+ *
+ * The population it was written for is 10 `messages` rows and 9 `message_text`
+ * rows (measured 2026-09-05 on the deployed DB) — two sessions from bare
+ * `usage ingest` runs. 50 is a few times that: high enough that another stray
+ * run or two does not need a code change, low enough that a bulk relabelling of
+ * history — which is the 2026-07-07 incident, not a stray CLI run — trips it
+ * and stops the migration list rather than quietly erasing the evidence.
+ */
+export const MINI_HOST_RELABEL_CEILING = 50;
+
+/**
+ * The COSMETIC spelling differences between two paths, removed — `.` and `..`
+ * segments resolved lexically, repeated separators collapsed, trailing
+ * separators stripped. Nothing else: no symlink following, no cwd.
+ *
+ * This exists so the root-containment half of the path guard can compare a
+ * configured root against a stored key without either spelling deciding the
+ * answer, and the two sides are built by DIFFERENT code: Codex's `walkJsonl`
+ * assembles keys with `join()`, which already resolves `..`, while Claude's
+ * concatenates, which does not. A root spelled `/a/b/../c` therefore matches its
+ * own keys under one scanner and not the other unless both sides are normalized
+ * the same way, which is what `path.normalize` does here.
+ *
+ * `normalize`, deliberately NOT `resolve`: resolving would consult the process
+ * cwd, which is the very dependency the absolutization migration exists to
+ * remove, and would also turn a relative root (the `--no-config` case) into an
+ * absolute one behind the operator's back. Lexical `..` resolution is safe on
+ * keys because this is only ever used for COMPARISON — nothing normalized here
+ * is ever stored.
+ *
+ * Trailing separators are stripped afterwards because `normalize` keeps them
+ * (`/root/` stays `/root/`), and the containment test appends its own. `/`
+ * normalizes to itself rather than to the empty string; `""` stays `""` rather
+ * than becoming `normalize`'s `"."`, so an empty root stays recognisable as the
+ * absence of one (see `SqliteStoreOptions.roots`).
+ */
+export function normalizePathSpelling(p: string): string {
+  if (p === "") return "";
+  const resolved = normalize(p);
+  const trimmed = resolved.replace(/\/+$/, "");
+  return trimmed === "" ? (resolved.startsWith("/") ? "/" : "") : trimmed;
+}
+
+/**
+ * `SqliteStoreOptions.roots` as the guard holds it: normalized, de-duplicated,
+ * and null when there are none to hold.
+ *
+ * `""` AND `"/"` ARE REFUSED, LOUDLY. Both are roots that contain everything —
+ * the containment test asks whether a key starts with `<root>/`, which is `/`
+ * for either — so one of them anywhere in the set silently turns the whole
+ * guard into a rubber stamp while every other root goes on looking meaningful.
+ * `""` is how that arrives by accident (`dirname` of a bare filename, a config
+ * field left empty, an empty positional argument); `/` is how it arrives on
+ * purpose, and scanning the entire filesystem is not a thing this tool does.
+ * Refusing at construction rather than filtering them out is deliberate: a
+ * filter that emptied the set would turn the guard OFF, which is the same
+ * failure wearing a different hat.
+ */
+function normalizeStorableRoots(
+  roots: readonly string[] | undefined,
+): readonly string[] | null {
+  if (!roots?.length) return null;
+  const normalized = [...new Set(roots.map(normalizePathSpelling))];
+  for (const r of normalized) {
+    if (r === "" || r === "/") {
+      throw new Error(
+        `refusing to open a store with ${JSON.stringify(r)} as a storable ` +
+          `root: it contains every absolute path, so the containment half of ` +
+          `the path guard would accept anything while still looking enabled. ` +
+          `Roots are ${JSON.stringify(roots)}.`,
+      );
+    }
+  }
+  return normalized;
 }
 
 /**
@@ -1470,6 +1559,37 @@ export interface SqliteStoreOptions {
    */
   pathBase?: string;
   /**
+   * The directories this run is entitled to store keys under — the scan roots
+   * plus the Codex rollout root plus the opencode database's directory.
+   *
+   * The second half of the path guard. `pathBase` establishes that a key is
+   * ABSOLUTE; this establishes that it is absolute *somewhere this process was
+   * actually asked to read*.
+   *
+   * WHAT THE GAP IS, precisely — it is narrower than "a run from a second
+   * checkout", which is what this comment used to claim. The roots come from the
+   * run's own `resolveRoots`, and a scanner only emits keys built from the roots
+   * it was handed, so for every CLI invocation containment holds by
+   * construction; an `ingest` from `…/claude-usage-pr1` passes that tree as its
+   * own root and is accepted (built and measured). What this refuses is a key
+   * that reaches `upsert`/`set` from OUTSIDE the roots the run was given — a
+   * scanner bug, a source wired in without its directory joining the union, a
+   * caller storing keys it did not scan. The foreign-checkout spelling is still
+   * caught the way it always was: after the fact, by `warnForeignCheckoutKeys`.
+   *
+   * OPT-IN, exactly like `knownHosts` and `pathBase`: omitted (`report`, the
+   * backfill scripts, and every test store that is not specifically about this
+   * guard) it is not checked at all.
+   *
+   * Both sides are normalized before comparison (`.`/`..` resolved lexically,
+   * repeated separators collapsed, trailing ones stripped — see
+   * `normalizePathSpelling`) and matched on a separator boundary, so a root
+   * written `/root/` or `/a/b/../c` still matches its own keys under either
+   * scanner's spelling, and `/a/bcd` is not accepted under `/a/b`. A root of
+   * `""` or `/` is refused outright: it would accept everything.
+   */
+  roots?: readonly string[];
+  /**
    * Sink for the one line the store emits at open — the per-host row histogram
    * (see `hostHistogram`). Injected rather than `console.log`ged so the CLI gets
    * it and the ~2,000 stores the test suite opens stay silent.
@@ -1502,9 +1622,10 @@ interface Migration {
   phase: MigrationPhase;
   /**
    * Apply it. Returns whether the DB is now AT this version — false means
-   * "declined, ask me again next open" (the only such case is
-   * `migratePathBase` without a base), which pins the stamp below this
-   * migration so it is retried rather than skipped forever.
+   * "declined, ask me again next open", which pins the stamp below this
+   * migration so it is retried rather than skipped forever. Two migrations
+   * decline: `migratePathBase` without a base, and `migrateMiniHostLabel` when
+   * more rows carry the stale label than a one-off drift can explain.
    *
    * Every step is independently idempotent on top of the version stamp: an
    * existing DB opens at `user_version = 0` however many of these it has already
@@ -1560,6 +1681,24 @@ export class SqliteStore
   private readonly knownHosts: ReadonlySet<string> | null;
   /** See `SqliteStoreOptions.pathBase`. */
   private readonly pathBase: string | undefined;
+  /**
+   * See `SqliteStoreOptions.roots`, normalized once at open; null disables the
+   * containment half of the path guard.
+   */
+  private readonly storableRoots: readonly string[] | null;
+  /**
+   * The normalized root set the containment guard is actually running with, or
+   * null when that half is off.
+   *
+   * Exposed READ-ONLY so a caller can pin what it wired in. `openStore` builds
+   * this set out of three sources (`storableRoots` in main.ts) and the guard is
+   * otherwise unobservable from outside: a scanner's keys are under the roots it
+   * was handed by construction, so no CLI run ever trips containment and a
+   * dropped root set would look exactly like a correct one.
+   */
+  get storableRootDirs(): readonly string[] | null {
+    return this.storableRoots;
+  }
   /**
    * See `SqliteStoreOptions.onOpenLog`. Held as a field, not passed down, so a
    * migration deep in the list can say why it declined WITHOUT a bare
@@ -1622,6 +1761,7 @@ export class SqliteStore
     this.host = opts.host ?? shortHostname();
     this.knownHosts = opts.knownHosts ? new Set(opts.knownHosts) : null;
     this.pathBase = opts.pathBase;
+    this.storableRoots = normalizeStorableRoots(opts.roots);
     this.onOpenLog = opts.onOpenLog;
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
@@ -1968,6 +2108,12 @@ export class SqliteStore
       phase: "post-schema",
       run: (s) => s.migrateOpencodeIngestState(),
     },
+    {
+      version: 11,
+      name: "relabel-mini-host",
+      phase: "post-schema",
+      run: (s) => s.migrateMiniHostLabel(),
+    },
   ];
 
   /**
@@ -2048,18 +2194,28 @@ export class SqliteStore
     // 2026-07-07 incident, and it was previously discoverable only by an
     // operator remembering to run the query the comment asked for.
     //
-    // "attempting" is literal: a migration may DECLINE (see `migratePathBase`),
-    // so the target named here is the one being tried, not one that has been
-    // reached. The achieved version is logged below, after the fact.
-    if (this.onOpenLog && pending.length) {
+    // AT EVERY OPEN, not only when a migration is pending. Ten rows drifted to
+    // `example-mini` and nobody saw them for weeks, because the migration list
+    // had been at head the whole time and this line — the only place the labels
+    // are ever said out loud — had nothing to attach itself to. The cost is one
+    // indexed GROUP BY, measured 12-16 ms on the 449k-row 2026-09-05 snapshot,
+    // once per process start.
+    //
+    // "attempting" is literal: a migration may DECLINE (see `migratePathBase`
+    // and `migrateMiniHostLabel`), so the target named there is the one being
+    // tried, not one that has been reached. The achieved version is logged
+    // below, after the fact.
+    if (this.onOpenLog) {
       const hist = this.hostHistogram();
+      const hosts = hist.length
+        ? hist.map((h) => `${h.host}=${h.messages}`).join(" ")
+        : "(empty)";
       this.onOpenLog(
-        `[store] attempting migration ${from} -> ` +
-          `${SqliteStore.MIGRATIONS.at(-1)!.version} ` +
-          `(${pending.map((m) => m.name).join(", ")}); hosts: ` +
-          (hist.length
-            ? hist.map((h) => `${h.host}=${h.messages}`).join(" ")
-            : "(empty)"),
+        pending.length
+          ? `[store] attempting migration ${from} -> ` +
+              `${SqliteStore.MIGRATIONS.at(-1)!.version} ` +
+              `(${pending.map((m) => m.name).join(", ")}); hosts: ${hosts}`
+          : `[store] at user_version ${from}; hosts: ${hosts}`,
       );
     }
 
@@ -2427,6 +2583,188 @@ export class SqliteStore
     return true;
   }
 
+  /**
+   * Eleventh upgrade — relabel the ten rows that carry the raw hostname.
+   *
+   * `messages.host` is `mini` or `macpro` and nothing else; `example-mini` is
+   * this machine's `hostname -s`, i.e. what `shortHostname()` returns when a
+   * store is opened with no config behind it. Ten `messages` rows and nine
+   * `message_text` rows arrived that way — two sessions' worth, from bare
+   * `usage ingest` runs in the repo before the config floor in this same PR
+   * closed that door. They are invisible in every total (the label moves rows
+   * between Prometheus series without changing a single sum) and visible in
+   * exactly one place: `/metrics`, as a third host that does not exist.
+   *
+   * BY THE LITERAL LABEL, not `hostAliases`. The alias map is configuration —
+   * it can be edited, and a migration that reads it would relabel whatever it
+   * happens to say on the day it first runs. This is a one-off correction of one
+   * known string, and the string is the evidence.
+   *
+   * IT DECLINES RATHER THAN THROWS ON THE CONDITIONS IT CHECKS, and it declines
+   * BEFORE it writes. Migrations run in the constructor of every store,
+   * `serve`'s included, and a throw there is a KeepAlive crash loop with no
+   * dashboard. Two conditions decline:
+   *
+   *   * A count over `MINI_HOST_RELABEL_CEILING`. That means the story above is
+   *     wrong — something is relabelling history in bulk, which is the
+   *     2026-07-07 incident and not a stray CLI run.
+   *   * A `message_text` row carrying the stale label that the FTS index does
+   *     not hold. `message_text_au` issues an FTS `'delete'` for `old.id`, and
+   *     fts5 answers a delete for a rowid an external-content index never
+   *     indexed with SQLITE_CORRUPT ("database disk image is malformed") — out
+   *     of the constructor, which is the crash loop. The deployed database is
+   *     fully indexed (318,717 = 318,717, measured 2026-09-05), but an install
+   *     whose `make backfill-search` never ran is not, and that install is
+   *     exactly the one that would meet this migration for the first time.
+   *
+   * Neither is a promise that nothing can throw: a failed UPDATE still rolls
+   * back and rethrows, the same as every other migration here. What is bounded
+   * is the set of conditions this migration can SEE coming.
+   *
+   * Declining pins `user_version` at 10, which blocks every later migration
+   * until a human looks (see the advance loop in `migrate`); that stickiness is
+   * the point, and it is why nothing is written before the checks: relabelling
+   * and then declining would leave nothing for the retry at the next open to
+   * find.
+   *
+   * COUNTED AND DECIDED UNDER THE WRITE LOCK, inside the same `BEGIN IMMEDIATE`
+   * that does the writing. `scripts/ensure-serve.sh` rests its
+   * concurrent-spawn safety on exactly that property of every migration in this
+   * file, and the two things it buys here are a ceiling decision that cannot be
+   * taken from a count another opener has already invalidated, and a log line
+   * that reports `changes()` — what these UPDATEs actually wrote — rather than a
+   * pre-count. A second opener claiming "relabelled 10 / 9" for rows the first
+   * one moved is a false entry in the only record this migration leaves.
+   *
+   * `message_text` carries `AFTER UPDATE` FTS triggers, so those nine rows are
+   * re-indexed as a delete+insert of the same text at the same rowid. Rowids are
+   * untouched, so this is not the `backfill-search` ordering hazard.
+   *
+   * `pipeline_event` and `review_run` also carry a `host` column and held ZERO
+   * such rows when this was written (measured 2026-09-05 against the deployed
+   * DB) — they are named here so the next reader does not have to re-derive that
+   * they were considered.
+   */
+  private migrateMiniHostLabel(): boolean {
+    type Outcome =
+      | { kind: "clean" }
+      | { kind: "declined"; line: string }
+      | { kind: "relabelled"; messages: number; texts: number };
+    let outcome: Outcome;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const count = (table: string): number =>
+        (
+          this.db
+            .query(`SELECT COUNT(*) AS n FROM ${table} WHERE host = ?`)
+            .get(STALE_MINI_HOST) as { n: number }
+        ).n;
+      const messages = count("messages");
+      const texts = count("message_text");
+      const unindexed = this.staleTextRowsOutsideFtsIndex();
+      if (messages === 0 && texts === 0) {
+        outcome = { kind: "clean" };
+      } else if (
+        messages > MINI_HOST_RELABEL_CEILING ||
+        texts > MINI_HOST_RELABEL_CEILING
+      ) {
+        outcome = {
+          kind: "declined",
+          line:
+            `[store] declining to relabel host ${STALE_MINI_HOST} -> ${CANONICAL_MINI_HOST}: ` +
+            `${messages} messages and ${texts} message_text rows carry it, over the ` +
+            `ceiling of ${MINI_HOST_RELABEL_CEILING}. That is not the handful of ` +
+            `configless CLI runs this migration was written for — something has ` +
+            `relabelled history in bulk (the 2026-07-07 mechanism), and rewriting ` +
+            `it here would destroy the evidence. This pins user_version below ` +
+            `${SqliteStore.MIGRATIONS.at(-1)!.version} and blocks every later ` +
+            `migration until a human clears it.`,
+        };
+      } else if (unindexed !== 0) {
+        outcome = {
+          kind: "declined",
+          line:
+            `[store] declining to relabel host ${STALE_MINI_HOST} -> ${CANONICAL_MINI_HOST}: ` +
+            (unindexed === null
+              ? `the search index (message_text_fts) could not be read`
+              : `${unindexed} of the ${texts} message_text rows carrying it are ` +
+                `not in the search index`) +
+            `. Updating one of those fires the message_text_au trigger, which ` +
+            `asks fts5 to delete a rowid it never indexed, and fts5 answers that ` +
+            `with SQLITE_CORRUPT out of this constructor — a crash loop under ` +
+            `the serve job, not a bad migration. Run \`make backup && make ` +
+            `backfill-search\` and open again; this pins user_version below ` +
+            `${SqliteStore.MIGRATIONS.at(-1)!.version} until then.`,
+        };
+      } else {
+        // `changes()` per statement, not the counts above: see the doc comment.
+        //
+        // THE SQL FUNCTION, not bun's `run().changes`, and they are not the same
+        // number: measured on this schema, one `UPDATE message_text` touching 10
+        // rows reports `changes: 54` from `run()` and 10 from `SELECT changes()`
+        // — the former includes the rows the FTS mirroring triggers wrote into
+        // the index's shadow tables. `sqlite3_changes()` (which is what the SQL
+        // function exposes) excludes trigger-written rows, which is the number
+        // this line is claiming to report.
+        const changed = (sql: string): number => {
+          this.db.run(sql, [CANONICAL_MINI_HOST, STALE_MINI_HOST]);
+          return (this.db.query("SELECT changes() AS n").get() as { n: number }).n;
+        };
+        outcome = {
+          kind: "relabelled",
+          messages: changed("UPDATE messages SET host = ? WHERE host = ?"),
+          texts: changed("UPDATE message_text SET host = ? WHERE host = ?"),
+        };
+      }
+      this.db.exec(outcome.kind === "relabelled" ? "COMMIT" : "ROLLBACK");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    if (outcome.kind === "declined") {
+      this.onOpenLog?.(outcome.line);
+      return false;
+    }
+    if (outcome.kind === "relabelled") {
+      this.onOpenLog?.(
+        `[store] relabelled host ${STALE_MINI_HOST} -> ${CANONICAL_MINI_HOST}: ` +
+          `${outcome.messages} messages, ${outcome.texts} message_text rows`,
+      );
+    }
+    return true;
+  }
+
+  /**
+   * How many `message_text` rows carrying the stale mini label the FTS index
+   * does not hold — `null` when the index cannot be read at all.
+   *
+   * Scoped to the rows migration 11 is about to UPDATE, not to the whole table:
+   * the trigger only fires for those, and a database that is half-backfilled but
+   * fully covers these ten rows can be relabelled safely. `_docsize` is the
+   * index's own shadow table for the same reason `ftsIndexesEveryTextRow` uses
+   * it — `COUNT(*)` on an external-content FTS table resolves through
+   * `content=message_text` and reports the CONTENT table's count whatever the
+   * index actually holds.
+   *
+   * A read that throws answers `null` rather than 0: "I could not check" must
+   * not be indistinguishable from "there is nothing to worry about" on the one
+   * path whose failure mode is a corrupt-index exception in a constructor.
+   */
+  private staleTextRowsOutsideFtsIndex(): number | null {
+    try {
+      return (
+        this.db
+          .query(
+            `SELECT COUNT(*) AS n FROM message_text
+              WHERE host = ? AND id NOT IN (SELECT id FROM message_text_fts_docsize)`,
+          )
+          .get(STALE_MINI_HOST) as { n: number }
+      ).n;
+    } catch {
+      return null;
+    }
+  }
+
   /** Whether `table` exists at all. */
   private tableExists(table: string): boolean {
     return (
@@ -2773,8 +3111,9 @@ export class SqliteStore
 
   /**
    * Rows per host label — the one query the `migrateSessionMeta` comment has
-   * asked an operator to run by hand since 2026-07-07, now emitted at open (see
-   * `SqliteStoreOptions.onOpenLog`) whenever a migration is pending.
+   * asked an operator to run by hand since 2026-07-07, now emitted at EVERY open
+   * (see `SqliteStoreOptions.onOpenLog`), pending migration or not: the drift
+   * this exists to catch happened on a database that was already at head.
    *
    * Ordered by label so two runs are diffable. NOT cheap at the call site that
    * matters: `migrate` runs it before `SCHEMA`, so on the first open after this
@@ -2845,22 +3184,105 @@ export class SqliteStore
    * An unreadable transcript panel and a silently missed cursor are worse than
    * an ingest that stops with the offending path in the message.
    *
-   * ABSOLUTENESS is all it checks. It deliberately does not demand a normalized
-   * spelling: `walkJsonl` builds paths by string concatenation, so a config root
-   * written with a trailing slash yields `//` in every key under it, and failing
-   * an ingest over a cosmetic double slash would be a guard doing harm. Absolute
-   * is the property the migration establishes and the property every reader
-   * needs.
+   * ABSOLUTENESS IS NOT ALL IT CHECKS, since PR 1 of the hardening-2 campaign.
+   * A key must also sit under one of the directories this run was asked to read
+   * (`SqliteStoreOptions.roots` — the resolved scan roots, the Codex rollout
+   * root, the opencode database's directory), which is where the class of key
+   * that is absolute and still wrong gets refused. See that option's comment for
+   * what that class is and, just as importantly, what it is NOT: a CLI run's
+   * keys are under its own roots by construction, foreign checkout included.
+   * Roots are opt-in, so a store given none behaves exactly as before.
+   *
+   * It still does not demand a normalized SPELLING of the caller. Both sides go
+   * through `normalizePathSpelling` before they are compared, and the side that
+   * needs it is the ROOT: a root written `/a/b/../c` or `/root//sub` is a
+   * perfectly good directory that no key concatenated under it would ever start
+   * with, and failing an ingest over that would be a guard doing harm. The key
+   * side matters less than it looks — `/root//p`.startsWith(`/root/`) is already
+   * true, so a doubled separator INSIDE a key is not what the normalization
+   * saves; what it saves is a key whose own spelling carries the root's `..` or
+   * `//`, which is exactly the pair that must keep matching.
    */
   private assertStorableKey(column: string, key: string): void {
-    if (!this.pathBase || isAbsolute(key)) return;
+    const relative = !isAbsolute(key);
+    if (this.pathBase && relative) throw new Error(this.relativeKeyMessage(column, key));
+    const roots = this.storableRoots;
+    if (!roots) return;
+    const norm = normalizePathSpelling(key);
+    for (const root of roots) {
+      // THE CWD ROOT HAS NO PREFIX TO MATCH ON. `.` and `./` both normalize to
+      // `.`, and `normalize` strips exactly that leading `./` off the key the
+      // walker built (`./p/s.jsonl` -> `p/s.jsonl`), so neither `norm === "."`
+      // nor `norm.startsWith("./")` can ever hold and a prefix test refuses the
+      // walker's own keys. `ingest --no-config .` died here on every key it
+      // scanned. What "under the cwd" actually means, once both sides are
+      // lexically normalized, is: relative, and not climbing out of it.
+      if (root === ".") {
+        if (!isAbsolute(norm) && norm !== ".." && !norm.startsWith("../")) return;
+        continue;
+      }
+      // Separator boundary, not `startsWith(root)`: `/a/bcd` is not under
+      // `/a/b`. The equality arm is for a root that names a single FILE — the
+      // opencode database is passed as its directory, but a root spelled as the
+      // key itself must not be refused by the guard that was handed it.
+      //
+      // `/` cannot be a root (`normalizeStorableRoots` refuses it), so there is
+      // no root whose own separator is its whole spelling to special-case.
+      if (norm === root || norm.startsWith(`${root}/`)) return;
+    }
+    // RELATIVITY IS DIAGNOSED FIRST, even though it is checked second. A
+    // relative key under absolute roots fails containment for a reason that has
+    // nothing to do with which trees this run is reading, and a message naming
+    // root membership sends the reader after the wrong thing entirely. (A
+    // relative key under a relative root — `ingest --no-config ./tree` — is
+    // CONTAINED and returned above, which is why this is not a check that
+    // relative keys are refused.)
+    if (relative) throw new Error(this.relativeKeyMessage(column, key, roots));
     throw new Error(
-      `refusing to store ${column} ${JSON.stringify(key)}: this store has a ` +
-        `path base (${this.pathBase}), so every stored key must be absolute. A ` +
-        `relative root resolves against the process cwd, which is exactly what ` +
-        `the absolutize-paths migration exists to remove, and nothing revisits ` +
-        `these keys once that migration has stamped. Pass the root as an ` +
-        `absolute path (or via the config, which absolutizes it for you).`,
+      `refusing to store ${column} ${JSON.stringify(key)}: it is not under any ` +
+        `root this run is reading (${roots.join(", ")}). Every scanner builds ` +
+        `its keys out of the roots it was given, so a key outside them is a ` +
+        `source that was wired in without its directory joining that set, or a ` +
+        `caller storing keys it never scanned — and storing it rewrites history ` +
+        `to a spelling nothing here can resolve. Add the tree to the config, or ` +
+        `pass it as a root.`,
+    );
+  }
+
+  /**
+   * The refusal a RELATIVE key gets, from either of the two places that reach
+   * that conclusion — a store with a `pathBase`, and a store with roots the key
+   * cannot be under because it is not absolute.
+   *
+   * TWO MESSAGES, because the two are not the same finding. Under a `pathBase`
+   * a relative key is wrong FOR BEING RELATIVE, and "pass the root absolute" is
+   * the fix. Without one it is not: a configless run stores relative keys by
+   * design, has no base to resolve them against and nothing to say about
+   * absoluteness — the key is merely outside every root this run was handed,
+   * and telling that operator their keys must be absolute sends them after a
+   * rule that does not apply to the command they ran.
+   */
+  private relativeKeyMessage(
+    column: string,
+    key: string,
+    roots?: readonly string[],
+  ): string {
+    if (!this.pathBase) {
+      return (
+        `refusing to store ${column} ${JSON.stringify(key)}: it is relative, ` +
+        `and none of the roots this run is reading ` +
+        `(${(roots ?? []).join(", ")}) contains it. A configless run stores ` +
+        `keys exactly as its walker built them, so a relative key is storable ` +
+        `only under the relative root it was built from.`
+      );
+    }
+    return (
+      `refusing to store ${column} ${JSON.stringify(key)}: every stored key ` +
+      `must be absolute on a store with a path base (${this.pathBase}). ` +
+      `A relative root resolves against the process cwd, which is exactly ` +
+      `what the absolutize-paths migration exists to remove, and nothing ` +
+      `revisits these keys once that migration has stamped. Pass the root as ` +
+      `an absolute path (or via the config, which absolutizes it for you).`
     );
   }
 

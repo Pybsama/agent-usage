@@ -1,10 +1,15 @@
 // CLI entrypoint:
 //
-//   bun run src/main.ts ingest [--db <path>] [--config <path>] [--relink] [roots...]
+//   bun run src/main.ts ingest [--db <path>] [--config <path> | --no-config]
+//                              [--relink] [roots...]
 //   bun run src/main.ts report [--db <path>]
-//   bun run src/main.ts serve  [--db <path>] [--config <path>] [--port N]
-//                              [--host H[,H...]] [--interval M] [roots...]
+//   bun run src/main.ts serve  [--db <path>] [--config <path> | --no-config]
+//                              [--port N] [--host H[,H...]] [--interval M]
+//                              [roots...]
 //   bun run src/main.ts sync   [--config <path>] [--db <path>]
+//
+// `$CLAUDE_USAGE_CONFIG` overrides the path the default config is read from,
+// for every verb that falls back to one (`defaultConfigPath`).
 //
 // `ingest` scans the given Claude roots (default ~/.claude/projects), the local
 // Codex rollout root (default ~/.codex/sessions) and — only where `opencodeDb`
@@ -12,6 +17,12 @@
 // messages plus native Codex session/turn facts into a SQLite DB (default
 // data/usage.db). With `--config` it also
 // ingests each configured remote Claude tree, attributing rows per host.
+// `ingest` and `serve` fall back to the default config (`claude-usage.json`
+// beside this repo, or `$CLAUDE_USAGE_CONFIG`) when `--config` is absent;
+// `--no-config` is how to run without one on purpose. `--no-config` is honoured
+// per verb: `ingest`/`serve`/`report` run configless, `sync` refuses (it has
+// nothing to pull or attribute without one), and pairing it with `--config` is
+// an error rather than a silent winner.
 // `report` prints per-project and per-day totals straight from the DB. `serve`
 // starts the web dashboard, running an incremental ingest on startup and every
 // --interval minutes so it stays current. `sync` rsync-pulls each configured
@@ -20,12 +31,13 @@
 
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import type { RootConfig } from "./scan";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import {
   DEFAULT_PROVIDER,
   MAIN_SESSION_AGENT,
+  normalizePathSpelling,
   shortHostname,
   SqliteStore,
 } from "./store";
@@ -46,8 +58,9 @@ import {
 } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import {
-  DEFAULT_CONFIG_PATH,
+  CONFIG_PATH_ENV,
   codexRootDir,
+  defaultConfigPath,
   knownHostsFromConfig,
   opencodeDbPath,
   loadConfig,
@@ -66,8 +79,9 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 const num = (n: number) => n.toLocaleString("en-US");
 
 /**
- * Pull `--db <path>` and `--config <path>` out of argv; the rest are positional
- * args (roots). `--config` with no value means "use the default config path".
+ * Pull `--db <path>`, `--config <path>` and `--no-config` out of argv; the rest
+ * are positional args (roots). `--config` with no value means "use the default
+ * config path".
  */
 export function parseArgs(argv: string[]): {
   db: string;
@@ -78,6 +92,16 @@ export function parseArgs(argv: string[]): {
    */
   dbExplicit: boolean;
   config: string | undefined;
+  /**
+   * `--no-config`: run with NO config at all, even though the default one is on
+   * disk. See `configForWrites` — since `ingest`/`serve` fall back to the
+   * default config, "configless" needs a spelling of its own, and this is it.
+   * The test suite is the reason it exists as a flag rather than an unwritten
+   * convention: `test/main.test.ts` drives the CLI over a temp tree, and without
+   * this it would exercise the developer's real `claude-usage.json` on a machine
+   * that has one and the configless path in CI, which does not.
+   */
+  noConfig: boolean;
   /**
    * `report --pipeline`: emit the shipping-pipeline ledger INSTEAD of the usage
    * report. A flag rather than a subcommand because `report` has no subcommand
@@ -98,6 +122,7 @@ export function parseArgs(argv: string[]): {
   let db = DEFAULT_DB;
   let dbExplicit = false;
   let config: string | undefined;
+  let noConfig = false;
   let pipeline = false;
   let since: string | undefined;
   let noRefresh = false;
@@ -115,8 +140,12 @@ export function parseArgs(argv: string[]): {
         config = next;
         i++;
       } else {
-        config = DEFAULT_CONFIG_PATH;
+        // A bare `--config` means "the default path", which is what
+        // `defaultConfigPath()` resolves — `CLAUDE_USAGE_CONFIG` included.
+        config = defaultConfigPath();
       }
+    } else if (argv[i] === "--no-config") {
+      noConfig = true;
     } else if (argv[i] === "--pipeline") {
       pipeline = true;
     } else if (argv[i] === "--no-refresh") {
@@ -131,7 +160,7 @@ export function parseArgs(argv: string[]): {
       rest.push(argv[i]!);
     }
   }
-  return { db, dbExplicit, config, pipeline, since, noRefresh, rest };
+  return { db, dbExplicit, config, noConfig, pipeline, since, noRefresh, rest };
 }
 
 /**
@@ -156,22 +185,74 @@ export function parseArgs(argv: string[]): {
  *     `serve --config X --root <dir>`, both of which take the positional-root
  *     path where nothing else stamps a host.
  *
- * The histogram line goes to stdout for the same reason: it is the pre-flight
- * before a migration touches history, and until now the only place it existed
- * was as an instruction in a code comment.
+ * `roots` is the fourth, and unlike the other three it does NOT come from the
+ * config: it is `resolveRoots`' answer, so a positional root the operator typed
+ * is as legitimate a place to store a key as a configured one. See
+ * `storableRoots` for the union it becomes and `SqliteStoreOptions.roots` for
+ * what the store does with it.
+ *
+ * IT IS REQUIRED, and `null` is the spelling of "this command scans nothing"
+ * (`report`, and the two one-shot backfill scripts) — which leaves the
+ * containment half of the path guard off. An OPTIONAL parameter is how the
+ * guard could be un-wired by deletion: `openStore(dbPath, cfg)` at either write
+ * call site compiles, runs, ingests, and silently drops the second half of the
+ * guard, and no test in this repo can see the difference (a scanner's keys are
+ * under the roots it was given by construction, so nothing a CLI run produces
+ * ever trips containment). Required, that same deletion is a type error, which
+ * `make test` catches.
+ *
+ * The histogram line goes to `log`, which defaults to stdout: it is the
+ * pre-flight before a migration touches history, and until now the only place it
+ * existed was as an instruction in a code comment. `report` passes a stderr sink
+ * instead, because its stdout is an artifact (`--pipeline` emits markdown).
  */
-export function openStore(db: string, cfg?: SyncConfig | null): SqliteStore {
+export function openStore(
+  db: string,
+  cfg: SyncConfig | null | undefined,
+  roots: Array<string | RootConfig> | null,
+  log: (line: string) => void = (line) => console.log(line),
+): SqliteStore {
   mkdirSync(dirname(db), { recursive: true });
   return new SqliteStore(db, {
     ...(cfg?.baseDir ? { pathBase: cfg.baseDir } : {}),
+    ...(roots ? { roots: storableRoots(cfg, roots) } : {}),
     ...(cfg
       ? {
           knownHosts: knownHostsFromConfig(cfg),
           host: cfg.localHost ?? shortHostname(),
         }
       : {}),
-    onOpenLog: (line) => console.log(line),
+    onOpenLog: log,
   });
+}
+
+/**
+ * Every directory this run may store a path key under: the scan roots, plus the
+ * two sources that are NOT roots.
+ *
+ * Codex is one of them because `codexRootDir(cfg)` is a DEFAULT, not a config
+ * field — the live config sets no `codexRoot`, so a union built from `cfg`'s
+ * literal keys would refuse all 28 `~/.codex/sessions` cursor keys. The
+ * opencode database is the other, and it contributes its DIRECTORY: its rows'
+ * `source_file` is the database file itself, so the directory is the smallest
+ * root that contains it.
+ *
+ * EMPTY STRINGS ARE DROPPED. An empty root is not a narrow root, it is the
+ * absence of one: the store's containment test asks whether the key starts with
+ * `<root>/`, and for `""` that is `/`, which every absolute key on this machine
+ * satisfies. One such entry would turn the whole guard into a rubber stamp
+ * without failing anything, so it is removed here and refused outright by the
+ * store (see `SqliteStoreOptions.roots`) if one ever reaches it another way.
+ */
+export function storableRoots(
+  cfg: SyncConfig | null | undefined,
+  roots: Array<string | RootConfig>,
+): string[] {
+  const dirs = roots.map((r) => (typeof r === "string" ? r : r.dir));
+  dirs.push(codexRootDir(cfg));
+  const opencode = opencodeDbPath(cfg);
+  if (opencode) dirs.push(dirname(opencode));
+  return dirs.filter((d) => d !== "");
 }
 
 /**
@@ -207,7 +288,7 @@ function requireConfig(path: string): SyncConfig {
   if (!cfg) {
     console.error(`Config not found: ${path}`);
     console.error(
-      `Copy claude-usage.example.json to ${DEFAULT_CONFIG_PATH} and edit it.`,
+      `Copy claude-usage.example.json to ${defaultConfigPath()} and edit it.`,
     );
     process.exit(1);
   }
@@ -229,15 +310,186 @@ function requireConfig(path: string): SyncConfig {
  * `/Users/rune/source/work/acme-platform-e2e` in another split acme-platform-e2e#313 into a
  * phantom merged row plus a phantom composed-unconfirmed one. The same run also
  * read `data/usage.db` relative to the cwd rather than the configured database.
- * An INVALID default config is still loud: it is reported and then ignored,
- * rather than silently producing a report about a different window.
+ *
+ * READ-ONLY IS THE WHOLE CONDITION. An invalid default config here is reported
+ * and then ignored, because the worst a wrong `report` can do is print the wrong
+ * window at somebody. The write paths cannot afford that — see
+ * `configForWrites`, which is this function with the ignore replaced by an exit.
  */
 function defaultConfigIfPresent(): SyncConfig | null {
+  const path = defaultConfigPath();
   try {
-    return loadConfig(DEFAULT_CONFIG_PATH);
+    return loadConfig(path);
   } catch (e) {
-    console.error(`Ignoring invalid config ${DEFAULT_CONFIG_PATH}: ${(e as Error).message}`);
+    console.error(`Ignoring invalid config ${path}: ${(e as Error).message}`);
     return null;
+  }
+}
+
+/**
+ * `--config X --no-config` is a CONTRADICTION, and it exits rather than picking.
+ *
+ * Both flags are parsed by both parsers, and `configForWrites` reads `noConfig`
+ * first — so the pair used to resolve, silently, to configless: the exact
+ * unguarded path (cwd-relative DB, no `pathBase`, no `knownHosts`,
+ * `host = shortHostname()`) that the flag the operator ALSO typed was asking to
+ * close. A wrapper script that grew a `--no-config` while a plist kept its
+ * `--config` would have looked like it was running under the config it names.
+ */
+function assertConfigFlagsAgree(config: string | undefined, noConfig: boolean): void {
+  if (!config || !noConfig) return;
+  console.error(
+    `--config ${config} and --no-config contradict each other: one names a ` +
+      `config to run under, the other says to run with none. Drop whichever ` +
+      `one is not meant — resolving it here would silently pick the configless ` +
+      `path, which is what --config was asking to avoid.`,
+  );
+  process.exit(1);
+}
+
+/**
+ * The config a READ-ONLY command runs under: `--no-config` means none, a typed
+ * `--config` must load, and an untyped one falls back to the default path if it
+ * is there (see `defaultConfigIfPresent` for why a broken one is only a warning
+ * on this side).
+ *
+ * `report` is the only caller. It honours `--no-config` for the same reason the
+ * write paths do — the flag is parsed for every verb, and a verb that parses it
+ * and then loads the config anyway is worse than one that rejects it, because
+ * the operator's evidence that it was honoured is a report that looks right
+ * either way.
+ */
+function configForReads(
+  config: string | undefined,
+  noConfig: boolean,
+): SyncConfig | null {
+  assertConfigFlagsAgree(config, noConfig);
+  if (noConfig) return null;
+  return config ? requireConfig(config) : defaultConfigIfPresent();
+}
+
+/**
+ * The config `ingest` and `serve` run under: `--no-config` means none, a typed
+ * `--config` is required to load, and an untyped one falls back to the default
+ * path — present or not, but never broken.
+ *
+ * THE FLOOR THIS PR IS NAMED FOR. `ingest` and `serve` used to treat an absent
+ * `--config` as "run configless", and a bare `usage ingest` from the repo
+ * therefore opened the production database (`data/usage.db` resolves off the
+ * cwd) with no `pathBase`, no `knownHosts` and `host = shortHostname()`. Ten
+ * rows landed under `example-mini` that way; migration 11 is cleaning them up.
+ * The documented bare command was the one mislabelling history, so the default
+ * config is now the floor rather than an option.
+ *
+ * ABSENT IS NOT INVALID, and the distinction is the point. `loadConfig` returns
+ * null for a file that is not there and THROWS for one that will not parse or
+ * validate. Swallowing the throw into a null — which is what
+ * `defaultConfigIfPresent` does, correctly, for `report` — would re-open the
+ * exact door this closes: a typo in `claude-usage.json` would drop `serve` back
+ * onto the cwd-relative DB with no host guard, unattended, under launchd. So a
+ * broken default config exits 1 with the same message a broken `--config` gets.
+ *
+ * A POSITIONAL ROOT STILL WINS (`serve <root>`, `ingest --db x.db /tree`): only
+ * the config's DEFAULTS change here. `pathBase` is not one of those defaults,
+ * though — every loaded config carries a `baseDir` — so a RELATIVE positional
+ * root, which used to work and store relative keys, is now refused at the first
+ * upsert. That is intended: relative keys are what the absolutize-paths
+ * migration exists to remove, and `--no-config` is the spelling for anyone who
+ * really wants the old behaviour.
+ */
+function configForWrites(
+  config: string | undefined,
+  noConfig: boolean,
+): SyncConfig | null {
+  assertConfigFlagsAgree(config, noConfig);
+  if (noConfig) return null;
+  if (config) return requireConfig(config);
+  // ONE load, and its two failure modes kept apart: null is "no file", the throw
+  // is "a file that does not work".
+  const path = defaultConfigPath();
+  try {
+    return loadConfig(path);
+  } catch (e) {
+    console.error(`Invalid config ${path}: ${(e as Error).message}`);
+    console.error(
+      `Fix it, pass a working --config, point ${CONFIG_PATH_ENV} at a working ` +
+        `one, or pass --no-config to run without one.`,
+    );
+    process.exit(1);
+  }
+}
+
+/**
+ * Refuse a RELATIVE scan root before anything opens a database.
+ *
+ * A relative positional root under a config is refused anyway — the store has a
+ * `pathBase`, so the first upsert throws (see `assertStorableKey`) — but it
+ * threw from inside the scan, which meant an unhandled stack trace, exit 1, and
+ * a freshly created, freshly migrated `<db>` plus its `-wal` and `-shm` left on
+ * disk for a command that stored nothing. Rejecting at argument-resolution time
+ * is the same refusal with none of the debris and a diagnostic instead of a
+ * trace.
+ *
+ * SCOPED TO A CONFIGURED RUN, because that is the only case that is refused
+ * downstream: `--no-config` has no `pathBase`, relative keys are what it stores,
+ * and `ingest --no-config ./tree` is a documented (if legacy) way to run. Roots
+ * that came from a config are already absolute (`absolutizeConfig`), so in
+ * practice this only ever sees a positional one.
+ */
+function assertAbsoluteRoots(
+  cfg: SyncConfig | null,
+  roots: Array<string | RootConfig>,
+): void {
+  if (!cfg?.baseDir) return;
+  for (const r of roots) {
+    const dir = typeof r === "string" ? r : r.dir;
+    if (isAbsolute(dir)) continue;
+    console.error(
+      `refusing to scan the relative root ${JSON.stringify(dir)}: under a ` +
+        `config every stored key must be absolute, so this run could not store ` +
+        `a single row. A relative root resolves against the process cwd, which ` +
+        `is exactly what the absolutize-paths migration exists to remove. Pass ` +
+        `it absolute, or pass --no-config to run the old way.`,
+    );
+    process.exit(1);
+  }
+}
+
+/**
+ * Refuse an EVERYTHING-ROOT — `/`, or a spelling that normalizes to it —
+ * before anything opens a database.
+ *
+ * The store refuses these too (`SqliteStoreOptions.roots`: a root that contains
+ * every absolute path turns the containment half into a rubber stamp), but it
+ * refuses them from its CONSTRUCTOR, and a constructor throw is the wrong shape
+ * for something the CLI can reach: unhandled stack trace, exit 1, and under the
+ * serve LaunchAgent a KeepAlive loop — the failure mode this PR exists to
+ * remove, re-entering through the guard that was meant to close it. So the same
+ * refusal is made here, where it is a one-line diagnostic, and the constructor
+ * keeps its own as the last resort for a caller that is not the CLI.
+ *
+ * MEASURED AGAINST `storableRoots`, not the scan roots: neither way in is a
+ * root the operator typed. `dirname` of an `opencodeDb` at the filesystem root
+ * is `/`, and the Codex rollout root joins the same set. (`""` is dropped by
+ * `storableRoots` itself; it is checked anyway, because a root that only
+ * normalizes to nothing would otherwise reach the constructor.)
+ */
+function assertNarrowRoots(
+  cfg: SyncConfig | null,
+  roots: Array<string | RootConfig>,
+): void {
+  for (const dir of storableRoots(cfg, roots)) {
+    const norm = normalizePathSpelling(dir);
+    if (norm !== "" && norm !== "/") continue;
+    console.error(
+      `refusing to scan ${JSON.stringify(dir)} as a root: it contains every ` +
+        `absolute path on this machine, so the containment half of the path ` +
+        `guard would accept anything while still looking enabled — and ` +
+        `scanning the whole filesystem is not a thing this tool does. It is a ` +
+        `scan root, a config \`opencodeDb\` whose directory is the filesystem ` +
+        `root, or a config \`codexRoot\`; name a real directory.`,
+    );
+    process.exit(1);
   }
 }
 
@@ -274,15 +526,41 @@ function ingest(argv: string[]): void {
   // old-code ingest consumed the migration's one-time cursor reset (see
   // SqliteStore.resetNonSubagentCursors).
   const relink = argv.includes("--relink");
-  const { db, dbExplicit, config, rest } = parseArgs(argv.filter((a) => a !== "--relink"));
+  const { db, dbExplicit, config, noConfig, rest } = parseArgs(
+    argv.filter((a) => a !== "--relink"),
+  );
   // ONE load, so the roots, the host allow-list and the migration base all come
   // from the same file — two loads could not disagree today, but the base is the
   // sort of thing that must be provably the same one.
-  const cfg = config ? requireConfig(config) : null;
+  const cfg = configForWrites(config, noConfig);
   const roots = resolveRoots(cfg, rest);
 
+  // `--relink` clears every main-transcript cursor, and the re-read that follows
+  // re-runs `host = excluded.host` over all of history. That is the 2026-07-07
+  // mechanism with the safety off, so it refuses to run without the host
+  // allow-list a config supplies: there is no configless spelling of a recovery
+  // path whose whole risk is relabelling.
+  if (relink && !cfg) {
+    console.error(
+      `--relink needs a config: it re-reads every main transcript, and that ` +
+        `re-read rewrites messages.host on every row it touches. Without ` +
+        `knownHosts nothing would stop it relabelling history (2026-07-07). ` +
+        // NOT "fix <default path>" when `--no-config` is what got us here: the
+        // operator did not fail to have a config, they said not to use one, and
+        // pointing them at a file they deliberately opted out of is advice for a
+        // different problem. Same reason the message names the resolved default
+        // rather than the compiled-in one — `CLAUDE_USAGE_CONFIG` may have moved it.
+        (noConfig
+          ? `Drop --no-config and pass --config.`
+          : `Pass --config, or fix ${defaultConfigPath()}.`),
+    );
+    process.exit(1);
+  }
+
+  assertAbsoluteRoots(cfg, roots);
+  assertNarrowRoots(cfg, roots);
   const dbPath = resolveDb(db, cfg, dbExplicit);
-  const store = openStore(dbPath, cfg);
+  const store = openStore(dbPath, cfg, roots);
   if (relink) {
     const cleared = store.resetNonSubagentCursors();
     console.log(`--relink: cleared ${num(cleared)} main-transcript cursors`);
@@ -448,16 +726,22 @@ async function pipelineReport(
 }
 
 async function report(argv: string[]): Promise<void> {
-  const { db, dbExplicit, config, pipeline, since, noRefresh } = parseArgs(argv);
+  const { db, dbExplicit, config, noConfig, pipeline, since, noRefresh } = parseArgs(argv);
   // A named config is required; an unnamed one falls back to the default path if
   // it exists — see `defaultConfigIfPresent` for the ledger this silently broke.
-  const cfg = config ? requireConfig(config) : defaultConfigIfPresent();
+  // `--no-config` is honoured here too: see `configForReads`.
+  const cfg = configForReads(config, noConfig);
   const dbPath = resolveDb(db, cfg, dbExplicit);
-  const store = openStore(dbPath, cfg);
+  // NO ROOTS: `report` scans nothing, so the containment half of the path guard
+  // has nothing to be measured against. STDERR for the store's open line, and
+  // that is not tidiness — `report --pipeline`'s stdout is a markdown artifact
+  // people paste, and the histogram-at-every-open change put a `[store] …` line
+  // at the top of it.
+  const store = openStore(dbPath, cfg, null, (line) => console.error(line));
   // The path that was actually LOADED, which is what the report echoes: `config`
   // when one was typed, the resolved default when that is what answered, and
   // null when neither did.
-  const configPath = cfg ? (config ?? DEFAULT_CONFIG_PATH) : null;
+  const configPath = cfg ? (config ?? defaultConfigPath()) : null;
 
   if (pipeline) {
     try {
@@ -649,10 +933,13 @@ export function parseServeArgs(argv: string[]): {
   host: string;
   interval: number;
   roots: string[];
+  /** `--no-config`: run with no config even when the default one exists. */
+  noConfig: boolean;
 } {
   let db = DEFAULT_DB;
   let dbExplicit = false;
   let config: string | undefined;
+  let noConfig = false;
   let port = DEFAULT_PORT;
   let host = DEFAULT_HOST;
   let interval = DEFAULT_INTERVAL;
@@ -668,19 +955,20 @@ export function parseServeArgs(argv: string[]): {
     } else if (a === "--config") {
       const next = argv[i + 1];
       if (next && !next.startsWith("--")) config = argv[++i];
-      else config = DEFAULT_CONFIG_PATH;
-    } else if (a === "--port") port = Number(argv[++i]);
+      else config = defaultConfigPath();
+    } else if (a === "--no-config") noConfig = true;
+    else if (a === "--port") port = Number(argv[++i]);
     else if (a === "--host") host = argv[++i] ?? DEFAULT_HOST;
     else if (a === "--interval") interval = Number(argv[++i]);
     else roots.push(a!);
   }
   if (!Number.isFinite(port) || port < 0) port = DEFAULT_PORT;
   if (!Number.isFinite(interval) || interval < 0) interval = DEFAULT_INTERVAL;
-  return { db, dbExplicit, config, port, host, interval, roots };
+  return { db, dbExplicit, config, noConfig, port, host, interval, roots };
 }
 
 async function serve(argv: string[]): Promise<void> {
-  const { db, dbExplicit, config, port, host, interval, roots: rootArgs } =
+  const { db, dbExplicit, config, noConfig, port, host, interval, roots: rootArgs } =
     parseServeArgs(argv);
   // Loaded FIRST: the store needs the config's baseDir before it migrates, and
   // the server needs it before it resolves a single stored source_file.
@@ -694,13 +982,19 @@ async function serve(argv: string[]): Promise<void> {
   // 2026-07-07 incident, re-armed and unattended. Exiting 1 with a directed
   // message also ends the stack-trace-per-KeepAlive-restart loop.
   //
-  // NO `--config` at all still works configless (`serve <root>` for a local
-  // one-off), exactly as on main: the flag's absence is a choice, its failure
-  // is not.
-  const cfg = config ? requireConfig(config) : undefined;
-  const roots = resolveRoots(cfg ?? null, rootArgs);
+  // NO `--config` FALLS BACK TO THE DEFAULT ONE, and that reverses what this
+  // comment said through #190 ("the flag's absence is a choice"). It is not a
+  // choice anyone was making deliberately: the documented bare invocations are
+  // the ones that ran with no `pathBase`, no `knownHosts` and
+  // `host = shortHostname()`, and ten rows in the deployed database are the
+  // receipt. `--no-config` is now the way to say it on purpose. See
+  // `configForWrites` for the absent-vs-invalid split.
+  const cfg = configForWrites(config, noConfig);
+  const roots = resolveRoots(cfg, rootArgs);
+  assertAbsoluteRoots(cfg, roots);
+  assertNarrowRoots(cfg, roots);
   const dbPath = resolveDb(db, cfg, dbExplicit);
-  const store = openStore(dbPath, cfg);
+  const store = openStore(dbPath, cfg, roots);
   const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;
@@ -803,8 +1097,27 @@ async function serve(argv: string[]): Promise<void> {
  * temp+rename, which the scanner's offset-invalidation rule already tolerates.
  */
 function sync(argv: string[]): void {
-  const { db, dbExplicit, config } = parseArgs(argv);
-  const cfg = requireConfig(config ?? DEFAULT_CONFIG_PATH);
+  const { db, dbExplicit, config, noConfig } = parseArgs(argv);
+  // `--no-config` is REJECTED here rather than honoured, and rejected rather
+  // than ignored. `sync` reads `remotes[]` for its rsync targets and
+  // `rootsFromConfig` for what it then ingests: with no config there is nothing
+  // to pull and nothing to attribute, so the flag cannot mean anything except a
+  // mistake — and the parser accepts it on every verb, so `sync --no-config`
+  // used to run a full configured sync while looking like it had opted out.
+  if (noConfig) {
+    console.error(
+      `sync cannot run without a config: its rsync targets are the config's ` +
+        `remotes[] and its host attribution is the config's labels. Drop ` +
+        `--no-config, or run ingest, which does have a configless mode.`,
+    );
+    process.exit(1);
+  }
+  const cfg = requireConfig(config ?? defaultConfigPath());
+  // Before the rsync, not before the store: `sync` pulls gigabytes and THEN
+  // opens the database, so a root it was never going to accept should cost
+  // nothing. (Its roots are the config's, already absolute — this is the
+  // `opencodeDb`/`codexRoot` way in, not a typed one.)
+  assertNarrowRoots(cfg, rootsFromConfig(cfg));
 
   if (!cfg.remotes.length) {
     console.log("No remotes configured — nothing to pull. Running local ingest.");
@@ -829,7 +1142,7 @@ function sync(argv: string[]): void {
 
   // Ingest local + every remote tree into the one DB, attributing per host.
   const roots = rootsFromConfig(cfg);
-  const store = openStore(resolveDb(db, cfg, dbExplicit), cfg);
+  const store = openStore(resolveDb(db, cfg, dbExplicit), cfg, roots);
   const counts = runIngest(store, ingestSources(cfg, roots));
   const codex = store.codexCounts();
   const claudeTotal = store.countByProvider(DEFAULT_PROVIDER);

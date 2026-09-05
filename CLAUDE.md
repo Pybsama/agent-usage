@@ -67,6 +67,17 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   table-absence triggers) — append, never renumber.
 - **`messages.host` must stay `mini` / `macpro`.** Migrations that rewrite paths have
   rewritten host labels too and corrupted the per-host counters (2026-07-07).
+  Migration 11 (`relabel-mini-host`) is the one MIGRATION allowed to rewrite
+  `host`: it relabels the ten `example-mini` rows a configless `ingest` left
+  behind, declines past 50 rows (or an un-backfilled FTS index) rather than
+  erasing evidence or crashing the serve job, and is the only such migration —
+  do not rewrite `host` from a migration anywhere else. Ingest's own upserts
+  write `host` on every row and must keep doing so; the rule is about
+  RE-writing history, not about the column being read-only. `ingest`/`serve`
+  now fall back to `claude-usage.json` when `--config` is absent (`--no-config`
+  opts out, `CLAUDE_USAGE_CONFIG` moves the default path), which is what stops
+  the next one; the per-host histogram prints at every store open, not only
+  when a migration is pending.
 - **`make backfill-search` order matters:** `make backup && make backfill-search`,
   immediately after deploying the code that creates the table. Rows written by the
   serve job first take the low rowids and the backfill refuses rather than misorder.

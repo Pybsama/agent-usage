@@ -2584,9 +2584,12 @@ describe("schema versioning and migrations", () => {
     expect(
       (b.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
     ).toBe(v);
-    // Nothing pending => nothing said. The histogram line is a pre-flight, not
-    // a banner.
-    expect(logs2).toEqual([]);
+    // Nothing pending => the histogram STILL speaks, and says so as a
+    // version-and-hosts line rather than an "attempting migration" one. That is
+    // the point of the change: the ten `example-mini` rows migration 11 cleans
+    // up drifted in while this database sat at head, where a pending-only
+    // pre-flight had nothing to attach itself to.
+    expect(logs2).toEqual([`[store] at user_version ${v}; hosts: (empty)`]);
     b.close();
   });
 
@@ -2636,6 +2639,264 @@ describe("schema versioning and migrations", () => {
     expect(logs.some((l) => l.includes("no absolute pathBase was supplied"))).toBe(true);
     expect(logs.at(-1)).toContain("migration finished at user_version 4");
     expect(logs.at(-1)).toContain("declined");
+    s.close();
+  });
+
+  /**
+   * A DB holding `n` `example-mini` rows in each host-bearing table, rewound to
+   * user_version 10 so migration 11 is the only pending step.
+   */
+  const staleHostDb = (
+    name: string,
+    n: number,
+    opts: { texts?: number; unindexed?: number } = {},
+  ): string => {
+    const texts = opts.texts ?? n;
+    const p = join(dir, name);
+    const s = new SqliteStore(p, { host: "h" });
+    const text = (i: number, body = `stale row ${i} about hardening`) =>
+      s.upsertText({
+        sessionId: "s1",
+        uuid: `u${i}`,
+        kind: "user",
+        project: "/p",
+        host: "example-mini",
+        timestamp: "2026-07-03T10:00:00.000Z",
+        text: body,
+      });
+    for (let i = 0; i < n; i++) s.upsert(row({ messageId: `s${i}`, host: "example-mini" }));
+    for (let i = 0; i < texts; i++) text(i);
+    // Rows the FTS index never saw — the shape of an install whose
+    // `make backfill-search` never ran. Dropping the mirroring trigger is how
+    // `planPathRows`' pre-backfill test builds the same state.
+    //
+    // LONGER THAN EVERYTHING THE INDEX HOLDS, and that is load-bearing. Measured
+    // on this schema: fts5 raises SQLITE_CORRUPT on the retraction exactly when
+    // it would take the index's running token total below zero — 1 indexed token
+    // and a 21-token retraction throws, 25 indexed tokens and the same
+    // retraction does not, it just leaves the index wrong. Both states are what
+    // the coverage check refuses; this is the one that reproduces the crash, so
+    // it is the one the fixture builds.
+    if (opts.unindexed) {
+      s.db.exec("DROP TRIGGER message_text_ai");
+      for (let i = 0; i < opts.unindexed; i++) {
+        text(1000 + i, `zzunindexed${i} aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt`);
+      }
+      s.db.exec(
+        `CREATE TRIGGER message_text_ai AFTER INSERT ON message_text BEGIN
+           INSERT INTO message_text_fts(rowid, text) VALUES (new.id, new.text);
+         END`,
+      );
+    }
+    // Plus a row that must NOT move: the relabel is scoped to one literal label.
+    s.upsert(row({ messageId: "keep", host: "macpro" }));
+    s.db.exec("PRAGMA user_version = 10");
+    s.close();
+    return p;
+  };
+
+  const hostCount = (s: SqliteStore, table: string, host: string): number =>
+    (
+      s.db.query(`SELECT COUNT(*) AS n FROM ${table} WHERE host = ?`).get(host) as {
+        n: number;
+      }
+    ).n;
+
+  test("migration 11 relabels example-mini to mini in both host-bearing tables", () => {
+    const p = staleHostDb("relabel.db", 10);
+    const logs: string[] = [];
+    const s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SqliteStore.latestVersion());
+    expect(hostCount(s, "messages", "example-mini")).toBe(0);
+    expect(hostCount(s, "message_text", "example-mini")).toBe(0);
+    expect(hostCount(s, "messages", "mini")).toBe(10);
+    expect(hostCount(s, "message_text", "mini")).toBe(10);
+    // Scoped: the macpro row is untouched.
+    expect(hostCount(s, "messages", "macpro")).toBe(1);
+    expect(logs.some((l) => l.includes("relabelled host example-mini -> mini"))).toBe(true);
+    // The FTS triggers fired on those UPDATEs — a delete+insert of the same text
+    // at the same rowid — so the index still answers over a relabelled row.
+    const hits = s.db
+      .query(
+        `SELECT t.uuid AS uuid FROM message_text_fts f
+           JOIN message_text t ON t.id = f.rowid
+         WHERE message_text_fts MATCH 'hardening' ORDER BY t.id`,
+      )
+      .all() as { uuid: string }[];
+    expect(hits.length).toBe(10);
+    s.close();
+  });
+
+  test("…and a second run relabels nothing, saying nothing", () => {
+    const p = staleHostDb("relabel-idem.db", 3);
+    new SqliteStore(p, { host: "h" }).close();
+    const logs: string[] = [];
+    const s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    expect(hostCount(s, "messages", "mini")).toBe(3);
+    expect(logs.some((l) => l.includes("relabelled host"))).toBe(false);
+    s.close();
+    // Rewinding the stamp re-runs the migration over an already-clean DB: it
+    // finds zero rows and returns satisfied, rather than declining forever.
+    const t0 = new SqliteStore(p, { host: "h" });
+    t0.db.exec("PRAGMA user_version = 10");
+    t0.close();
+    const logs2: string[] = [];
+    const t = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs2.push(l) });
+    expect(
+      (t.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SqliteStore.latestVersion());
+    expect(logs2.some((l) => l.includes("relabelled host"))).toBe(false);
+    t.close();
+  });
+
+  test("migration 11 DECLINES past the ceiling instead of throwing", () => {
+    // 51 > the ceiling of 50. A throw here would be a launchd KeepAlive crash
+    // loop, because migrations run in the constructor of `serve`'s own store —
+    // so the signal is a decline, which pins user_version at 10 and blocks every
+    // later migration until a human looks. The rows are left ALONE: relabelling
+    // and then declining would destroy the evidence the decline exists to
+    // preserve, and the retry at the next open would find nothing.
+    const p = staleHostDb("relabel-ceiling.db", 51);
+    const logs: string[] = [];
+    let s!: SqliteStore;
+    expect(() => {
+      s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    }).not.toThrow();
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(10);
+    expect(hostCount(s, "messages", "example-mini")).toBe(51);
+    expect(hostCount(s, "message_text", "example-mini")).toBe(51);
+    expect(hostCount(s, "messages", "mini")).toBe(0);
+    expect(
+      logs.some((l) => l.includes("declining to relabel host example-mini -> mini")),
+    ).toBe(true);
+    expect(logs.at(-1)).toContain("migration finished at user_version 10");
+    expect(logs.at(-1)).toContain("declined");
+    s.close();
+  });
+
+  test("…and 50 exactly is still relabelled — the ceiling is a ceiling", () => {
+    const p = staleHostDb("relabel-at-ceiling.db", 50);
+    const s = new SqliteStore(p, { host: "h" });
+    expect(hostCount(s, "messages", "mini")).toBe(50);
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SqliteStore.latestVersion());
+    s.close();
+  });
+
+  test("…and message_text ALONE over the ceiling declines, with messages under it", () => {
+    // The `texts > CEILING` half of the clause, which the two tests above cannot
+    // see: they move both tables together, so either half alone would pass them.
+    // The tables are not written in lockstep — `message_text` holds only user
+    // and assistant prose, so a corpus can be far past the ceiling in one and
+    // under it in the other.
+    const p = staleHostDb("relabel-texts-only.db", 1, { texts: 51 });
+    const logs: string[] = [];
+    const s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(10);
+    expect(hostCount(s, "messages", "example-mini")).toBe(1);
+    expect(hostCount(s, "message_text", "example-mini")).toBe(51);
+    expect(hostCount(s, "messages", "mini")).toBe(0);
+    expect(logs.some((l) => l.includes("1 messages and 51 message_text rows"))).toBe(true);
+    s.close();
+  });
+
+  test("migration 11 DECLINES on an un-backfilled search index instead of corrupting", () => {
+    // THE CRASH LOOP THIS AVOIDS. `message_text_au` asks fts5 to delete
+    // `old.id` from the index, and an external-content index that never got its
+    // `make backfill-search` does not hold that rowid — fts5 answers with
+    // SQLITE_CORRUPT ("database disk image is malformed"), thrown out of the
+    // SqliteStore constructor, which under the serve LaunchAgent is a KeepAlive
+    // restart loop with no dashboard. The deployed database is fully indexed;
+    // an install that never ran the backfill is exactly the one meeting this
+    // migration for the first time.
+    //
+    // WHETHER IT THROWS DEPENDS ON THE ROW, measured (see `staleHostDb`): a
+    // retraction big enough to take the index's token total negative throws, a
+    // smaller one relabels, stamps user_version 11 and leaves the index quietly
+    // holding a retraction for a row it never had. So the check is "is every row
+    // this is about to UPDATE in the index", not "did the UPDATE throw" — the
+    // silent shape is the worse of the two, and neither is acceptable.
+    const p = staleHostDb("relabel-unindexed.db", 2, { texts: 1, unindexed: 1 });
+    const logs: string[] = [];
+    let s!: SqliteStore;
+    expect(() => {
+      s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    }).not.toThrow();
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(10);
+    // Nothing was relabelled: a decline that had already written would have
+    // erased what the retry at the next open is supposed to find.
+    expect(hostCount(s, "messages", "example-mini")).toBe(2);
+    expect(hostCount(s, "message_text", "example-mini")).toBe(2);
+    expect(hostCount(s, "messages", "mini")).toBe(0);
+    const declined = logs.find((l) => l.includes("declining to relabel host"));
+    expect(declined).toContain(
+      "1 of the 2 message_text rows carrying it are not in the search index",
+    );
+    // The message names the fix, because the operator's next move is a command.
+    expect(declined).toContain("backfill-search");
+    s.close();
+
+    // ...and once the index covers them, the same database migrates.
+    const t0 = new SqliteStore(p, { host: "h" });
+    t0.db.exec(
+      `INSERT INTO message_text_fts(rowid, text)
+         SELECT id, text FROM message_text
+          WHERE id NOT IN (SELECT id FROM message_text_fts_docsize)`,
+    );
+    t0.db.exec("PRAGMA user_version = 10");
+    t0.close();
+    const t = new SqliteStore(p, { host: "h" });
+    expect(
+      (t.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SqliteStore.latestVersion());
+    expect(hostCount(t, "message_text", "mini")).toBe(2);
+    t.close();
+  });
+
+  test("the relabel line reports what the UPDATEs wrote, not a pre-count", () => {
+    // WHY THE DIFFERENCE MATTERS: the counts and the writes used to sit either
+    // side of `BEGIN IMMEDIATE`, so a second opener that lost the race logged
+    // "relabelled 10 messages" for rows the winner had already moved — a false
+    // entry in the only record this migration leaves. Both halves are now inside
+    // the write lock and the line is built from `changes()`.
+    //
+    // A concurrent opener is not something a single process can stage
+    // deterministically (the race window is between two autocommit statements),
+    // so the two numbers are forced apart another way: a BEFORE UPDATE trigger
+    // that RAISE(IGNORE)s some rows makes the UPDATE skip them, which is the one
+    // shape where `changes()` and a count of matching rows disagree.
+    const p = staleHostDb("relabel-changes.db", 10);
+    // A RAW connection, not a `SqliteStore`: opening one runs the migrations,
+    // and this fixture has to still be at user_version 10 afterwards.
+    const seed = new Database(p);
+    seed.exec(
+      `UPDATE messages SET session_id = 'skip'
+        WHERE message_id IN ('s0', 's1', 's2', 's3')`,
+    );
+    seed.exec(
+      `CREATE TRIGGER skip_four BEFORE UPDATE ON messages WHEN old.session_id = 'skip'
+       BEGIN SELECT RAISE(IGNORE); END`,
+    );
+    seed.close();
+
+    const logs: string[] = [];
+    const s = new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) });
+    expect(hostCount(s, "messages", "example-mini")).toBe(4);
+    expect(hostCount(s, "messages", "mini")).toBe(6);
+    expect(
+      logs.some((l) =>
+        l.includes("relabelled host example-mini -> mini: 6 messages, 10 message_text rows"),
+      ),
+    ).toBe(true);
     s.close();
   });
 
@@ -3143,6 +3404,211 @@ describe("write-time path guard", () => {
     const store = new SqliteStore(join(dir, "pg4.db"), { host: "h", pathBase: dir });
     store.upsert(row({ messageId: "dbl", sourceFile: "/root//p/s.jsonl" }));
     expect(store.count()).toBe(1);
+    store.close();
+  });
+
+  test("an absolute key OUTSIDE every scanned root is refused", () => {
+    // The gap absoluteness alone cannot see: an ingest run from a SECOND
+    // checkout writes `…/claude-usage-pr1/data/remote/macpro/…`, which is
+    // absolute, passes the base check, and rewrites history to a spelling that
+    // stops resolving the day that worktree is deleted.
+    const store = new SqliteStore(join(dir, "pg5.db"), {
+      host: "h",
+      pathBase: "/Users/rune/source/private/claude-usage",
+      roots: ["/Users/rune/source/private/claude-usage/data/remote/macpro"],
+    });
+    expect(() =>
+      store.upsert(
+        row({
+          messageId: "foreign",
+          sourceFile:
+            "/Users/rune/source/private/claude-usage-pr1/data/remote/macpro/p/s.jsonl",
+        }),
+      ),
+    ).toThrow(/not under any root this run is reading/);
+    expect(store.count()).toBe(0);
+    // Cursors go through the same guard — the half that costs a re-read.
+    expect(() =>
+      store.set("/Users/rune/source/private/claude-usage-pr1/p/s.jsonl", {
+        offset: 1,
+        size: 1,
+        mtimeMs: 1,
+      }),
+    ).toThrow(/cursors\.file/);
+    // And the sibling-prefix case, which a bare `startsWith` would wave through:
+    // `…/macpro-old` is not under `…/macpro`.
+    expect(() =>
+      store.upsert(
+        row({
+          messageId: "sibling",
+          sourceFile:
+            "/Users/rune/source/private/claude-usage/data/remote/macpro-old/p/s.jsonl",
+        }),
+      ),
+    ).toThrow(/not under any root this run is reading/);
+    expect(store.count()).toBe(0);
+    store.close();
+  });
+
+  test("a root spelled with a trailing slash still matches its own keys", () => {
+    // BOTH sides are normalized, and this is why: the root arrives from a config
+    // as `/root/` and `walkJsonl` concatenates it into `/root//p/s.jsonl`. A
+    // literal comparison would refuse an ingest over two cosmetic characters.
+    const store = new SqliteStore(join(dir, "pg6.db"), {
+      host: "h",
+      pathBase: dir,
+      roots: ["/root/", "/other//tree/"],
+    });
+    // Each row isolates one side of the normalization:
+    //   slash — trailing-slash root, doubled separator in the key (the shape a
+    //           config root of `/root/` actually produces);
+    //   tidy  — trailing-slash root, tidy key (only the ROOT needs cleaning);
+    //   inner — a root whose own spelling carries `//`, with a key that carries
+    //           it too, which is the only row the KEY-side normalization saves;
+    //   other — the same root against a tidy key.
+    store.upsert(row({ messageId: "slash", sourceFile: "/root//p/s.jsonl" }));
+    store.upsert(row({ messageId: "tidy", sourceFile: "/root/p/s2.jsonl" }));
+    store.upsert(row({ messageId: "inner", sourceFile: "/other//tree/p/s3.jsonl" }));
+    store.upsert(row({ messageId: "other", sourceFile: "/other/tree/p/s4.jsonl" }));
+    store.set("/root//p/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    expect(store.count()).toBe(4);
+    store.close();
+  });
+
+  test("no roots, no opinion — the containment half stays opt-in", () => {
+    // A store given a base but no roots keeps exactly the behaviour it had
+    // before this guard existed: absolute is enough.
+    const store = new SqliteStore(join(dir, "pg7.db"), { host: "h", pathBase: dir });
+    store.upsert(row({ messageId: "anywhere", sourceFile: "/somewhere/else/s.jsonl" }));
+    expect(store.count()).toBe(1);
+    store.close();
+  });
+
+  test("a root that contains everything is refused rather than obeyed", () => {
+    // `""` and `/` are not narrow roots, they are the absence of one: the
+    // containment test asks whether a key starts with `<root>/`, which is `/`
+    // for either, so a single such entry accepts every absolute key on the
+    // machine while the rest of the set goes on looking meaningful. `""` arrives
+    // by accident (a `dirname` of a bare filename, an empty positional
+    // argument); `/` arrives on purpose, and scanning the whole filesystem is
+    // not a thing this tool does.
+    //
+    // REFUSED, not filtered: dropping them would empty the set on a store whose
+    // only root was one of these, and an empty set turns the guard OFF — the
+    // same failure wearing a different hat.
+    for (const bad of ["", "/", "//", "/tmp/../"]) {
+      expect(
+        () => new SqliteStore(join(dir, "pg8.db"), { host: "h", roots: [bad, "/real/tree"] }),
+      ).toThrow(/storable root/);
+    }
+    // ...and the set that survives is the one the guard is running with, which
+    // is otherwise unobservable: no scanner ever produces a key outside the
+    // roots it was handed.
+    const store = new SqliteStore(join(dir, "pg8b.db"), {
+      host: "h",
+      roots: ["/real/tree/", "/real/tree", "/other//tree"],
+    });
+    expect(store.storableRootDirs).toEqual(["/real/tree", "/other/tree"]);
+    store.close();
+  });
+
+  test("a root spelled with .. matches the keys BOTH walkers build", () => {
+    // The two scanners do not agree on spelling: Codex's `walkJsonl` assembles
+    // keys with `join()`, which resolves `..`, and Claude's concatenates, which
+    // does not. So the same configured root produces `/a/b/../c/x.jsonl` under
+    // one and `/a/c/x.jsonl` under the other, and a guard that normalized
+    // neither would refuse whichever half it did not happen to be written for.
+    const store = new SqliteStore(join(dir, "pg9.db"), {
+      host: "h",
+      pathBase: dir,
+      roots: ["/a/b/../c"],
+    });
+    store.upsert(row({ messageId: "joined", sourceFile: "/a/c/x.jsonl" }));
+    store.upsert(row({ messageId: "concat", sourceFile: "/a/b/../c/y.jsonl" }));
+    store.set("/a/c/x.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    expect(store.count()).toBe(2);
+    // Still a root and not a prefix: `/a/cd` is not under `/a/c`.
+    expect(() =>
+      store.upsert(row({ messageId: "sibling", sourceFile: "/a/cd/x.jsonl" })),
+    ).toThrow(/not under any root/);
+    store.close();
+  });
+
+  test("a relative key is diagnosed as relative, not as a stranger to the roots", () => {
+    // `--no-config` with an absolute positional root: roots set, no `pathBase`.
+    // A relative key there failed the containment branch and got a message about
+    // which trees this run is reading — which sends the reader after the wrong
+    // thing entirely, since no root of any spelling could contain it.
+    //
+    // What it must NOT say, with no base, is "every stored key must be
+    // absolute": that rule belongs to a store with a `pathBase`, and a
+    // configless run stores relative keys by design. Round 1 said it anyway,
+    // which is advice for a different command than the one that was run.
+    const store = new SqliteStore(join(dir, "pg10.db"), {
+      host: "h",
+      roots: ["/abs/tree"],
+    });
+    expect(() =>
+      store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
+    ).toThrow(/it is relative, and none of the roots/);
+    expect(() =>
+      store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
+    ).not.toThrow(/must be absolute/);
+    // The base branch still says it, because there it is true.
+    const based = new SqliteStore(join(dir, "pg10b.db"), {
+      host: "h",
+      pathBase: dir,
+      roots: ["/abs/tree"],
+    });
+    expect(() =>
+      based.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
+    ).toThrow(/must be absolute on a store with a path base/);
+    based.close();
+    expect(() =>
+      store.upsert(row({ messageId: "rel2", sourceFile: "data/remote/macpro/s.jsonl" })),
+    ).not.toThrow(/not under any root/);
+    // With no base there is no base to name, and the message does not invent one.
+    expect(() =>
+      store.set("data/remote/macpro/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 }),
+    ).toThrow(/cursors\.file/);
+    expect(() => store.set("data/x.jsonl", { offset: 1, size: 1, mtimeMs: 1 })).not.toThrow(
+      /path base/,
+    );
+    expect(store.count()).toBe(0);
+    // A RELATIVE root still takes its own relative keys — `ingest --no-config
+    // ./tree` is a documented way to run, and this is not a rule that every key
+    // must be absolute.
+    const legacy = new SqliteStore(join(dir, "pg11.db"), { host: "h", roots: ["./tree"] });
+    legacy.upsert(row({ messageId: "legacy", sourceFile: "./tree/p/s.jsonl" }));
+    expect(legacy.count()).toBe(1);
+    legacy.close();
+    store.close();
+  });
+
+  test("the cwd root takes the keys a cwd walk builds", () => {
+    // `.` and `./` — the two spellings of "here" — both normalize to `.`, while
+    // `normalize` strips the `./` the walker put on the front of every key it
+    // built. There is therefore no prefix left for a `startsWith` to match, and
+    // round 1's containment half refused every key `ingest --no-config .`
+    // produced: an unhandled throw out of the scan with a `-wal` left behind.
+    const store = new SqliteStore(join(dir, "pg12.db"), { host: "h", roots: ["."] });
+    store.upsert(row({ messageId: "dot", sourceFile: "./p/s.jsonl" }));
+    // The `./` root's own spelling, doubled separator and all.
+    store.upsert(row({ messageId: "slash", sourceFile: ".//p/s2.jsonl" }));
+    // A bare relative key (no `./` at all) is under the cwd too.
+    store.upsert(row({ messageId: "bare", sourceFile: "p/s3.jsonl" }));
+    store.set("./p/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    expect(store.count()).toBe(3);
+    // "Under the cwd" is still a containment test, not an off switch: a key
+    // that climbs out of it is refused…
+    expect(() =>
+      store.upsert(row({ messageId: "up", sourceFile: "../elsewhere/s.jsonl" })),
+    ).toThrow(/it is relative, and none of the roots/);
+    // …and so is an absolute key, which no cwd-relative walk could have built.
+    expect(() =>
+      store.upsert(row({ messageId: "abs", sourceFile: "/elsewhere/s.jsonl" })),
+    ).toThrow(/not under any root this run is reading/);
+    expect(store.count()).toBe(3);
     store.close();
   });
 });

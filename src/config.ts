@@ -33,6 +33,38 @@ import { shortHostname } from "./store";
  */
 export const DEFAULT_CONFIG_PATH = join(dirname(import.meta.dir), "claude-usage.json");
 
+/** The environment variable that overrides `DEFAULT_CONFIG_PATH`. */
+export const CONFIG_PATH_ENV = "CLAUDE_USAGE_CONFIG";
+
+/**
+ * The config path a verb falls back to when no `--config` was typed:
+ * `$CLAUDE_USAGE_CONFIG` when it names one, otherwise `DEFAULT_CONFIG_PATH`.
+ *
+ * TWO REASONS, and the second is the one that pays for the first. `claude-usage.json`
+ * is gitignored, so the checkout CI runs against — and every worktree or clone —
+ * has no default config at all; that made the whole config floor untestable from
+ * the outside (reverting `serve` to its pre-floor `config ? requireConfig(config)
+ * : undefined` left the suite green) and left `--no-config` pinned only on a
+ * machine that happens to have one. An env var gives a test a default config path
+ * it controls. It also gives a worktree a supported way to opt INTO the deployed
+ * config (`CLAUDE_USAGE_CONFIG=<deployed>/claude-usage.json bun run src/main.ts
+ * report`) instead of copying the file around.
+ *
+ * IT IS A DEFAULT, NOT AN OVERRIDE: `--config` still wins, and `--no-config`
+ * still means none — both are read before this is consulted (see
+ * `configForWrites`). Same shape as `scripts/ensure-serve.sh`'s
+ * `CLAUDE_USAGE_PORT`/`CLAUDE_USAGE_HOST`.
+ *
+ * `env` is a parameter so the rule can be tested without mutating the process's
+ * own environment.
+ */
+export function defaultConfigPath(
+  env: Record<string, string | undefined> = process.env,
+): string {
+  const named = env[CONFIG_PATH_ENV];
+  return named ? named : DEFAULT_CONFIG_PATH;
+}
+
 /** One remote machine to pull transcripts from. */
 export interface RemoteConfig {
   /** Host label attributed to this machine's rows (e.g. "macpro"). */

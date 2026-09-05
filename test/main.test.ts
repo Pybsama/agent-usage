@@ -15,6 +15,7 @@
 
 import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import {
+  cpSync,
   mkdirSync,
   mkdtempSync,
   existsSync,
@@ -23,7 +24,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { shortHostname, SqliteStore } from "../src/store";
@@ -46,9 +47,11 @@ import {
   parseServeArgs,
   resolveDb,
   serveIngestLogger,
+  storableRoots,
 } from "../src/main";
 import {
   dumpSqlite,
+  FIXTURE_AGENT_ID,
   FIXTURE_CWD,
   writeIngestFixture,
   FIXTURE_ROW_COUNT,
@@ -78,16 +81,38 @@ afterEach(() => {
  * capture/reap suites apply with `/bin/bash`, and here it also guarantees the
  * child is the interpreter running this test rather than whichever bun a CI
  * PATH happens to offer. The env is minimal and explicit for the same reason —
- * ingest reads no configuration, so anything inherited could only introduce
- * machine-dependence.
+ * anything inherited could only introduce machine-dependence.
+ *
+ * `--no-config` ON EVERY CONFIGLESS `ingest` BELOW, and it is not cosmetic.
+ * `ingest`/`serve` fall back to the repo's own `claude-usage.json`, whose path
+ * is derived from the source tree and not from `$HOME` — so without the flag
+ * these subprocesses would load the developer's real sync config (production
+ * DB path, `mini`/`macpro` host labels, the macpro mirror as a second root) on
+ * a machine that has one and take the configless path in CI, which does not.
+ * Two different code paths behind one green suite. The flag is the explicit
+ * spelling of "no config", and it makes the two identical again.
  */
 function cli(...args: string[]): { code: number; out: string; err: string } {
+  return runCli({}, ...args);
+}
+
+/**
+ * `cli` with the three knobs the config-floor cases need: a different `main.ts`
+ * (see `checkoutWithConfig`), extra environment (`CLAUDE_USAGE_CONFIG`), and a
+ * different cwd — which the relative-root cases need because a relative root IS
+ * a statement about the cwd, and `..` cannot be exercised from the top of the
+ * fixture tree.
+ */
+function runCli(
+  opts: { main?: string; env?: Record<string, string>; cwd?: string },
+  ...args: string[]
+): { code: number; out: string; err: string } {
   const proc = Bun.spawnSync({
-    cmd: [process.execPath, "run", MAIN, ...args],
-    cwd: dir,
+    cmd: [process.execPath, "run", opts.main ?? MAIN, ...args],
+    cwd: opts.cwd ?? dir,
     stdout: "pipe",
     stderr: "pipe",
-    env: { PATH: process.env.PATH ?? "", HOME: dir },
+    env: { PATH: process.env.PATH ?? "", HOME: dir, ...(opts.env ?? {}) },
     timeout: CLI_TIMEOUT_MS,
   });
   return {
@@ -95,6 +120,78 @@ function cli(...args: string[]): { code: number; out: string; err: string } {
     out: proc.stdout.toString(),
     err: proc.stderr.toString(),
   };
+}
+
+/**
+ * A second checkout of `src/` inside the temp tree, with `claude-usage.json`
+ * beside it — the only way to drive the UNTYPED default-config path without
+ * `CLAUDE_USAGE_CONFIG`, because `DEFAULT_CONFIG_PATH` is derived from the
+ * source tree rather than from `$HOME`. (The copy is cheap and
+ * dependency-free — this repo has no runtime dependencies.)
+ *
+ * `null` means "no config beside it", which is the CI checkout's own shape:
+ * `claude-usage.json` is gitignored.
+ *
+ * Returns the `src/main.ts` to run.
+ */
+function checkoutWithConfig(json: string | null): string {
+  const repo = join(dir, "repo");
+  mkdirSync(repo, { recursive: true });
+  cpSync(join(import.meta.dir, "..", "src"), join(repo, "src"), { recursive: true });
+  const cfg = join(repo, "claude-usage.json");
+  if (json === null) rmSync(cfg, { force: true });
+  else writeFileSync(cfg, json);
+  return join(repo, "src", "main.ts");
+}
+
+/**
+ * Start `serve`, wait for the line it prints once it is bound and its first
+ * ingest is done, then kill it.
+ *
+ * The success path of `serve` is the half no test could reach — the suite only
+ * ever drove the invocations that exit — and it is the verb that runs
+ * unattended, so "which database and which roots did it actually pick" is worth
+ * one subprocess. `--port 0` takes an ephemeral port (never the deployed 8787),
+ * `--host 127.0.0.1` keeps it off every other interface, and `--interval 0`
+ * runs the ingest once instead of looping.
+ *
+ * The sentinel is the LAST startup line, not the banner: the banner is printed
+ * before the roots and the two source lines, so stopping at it truncates the
+ * output this is here to read.
+ */
+async function serveUntilBound(
+  env: Record<string, string>,
+  ...args: string[]
+): Promise<{ out: string; err: string }> {
+  const proc = Bun.spawn({
+    cmd: [
+      process.execPath, "run", MAIN, "serve",
+      "--port", "0", "--host", "127.0.0.1", "--interval", "0", ...args,
+    ],
+    cwd: dir,
+    stdout: "pipe",
+    stderr: "pipe",
+    env: { PATH: process.env.PATH ?? "", HOME: dir, ...env },
+  });
+  // A backstop kill, so a serve that never binds cannot hang the suite: the
+  // read below ends when the stream closes, and nothing else closes it.
+  const killer = setTimeout(() => proc.kill(), CLI_TIMEOUT_MS);
+  const decoder = new TextDecoder();
+  let out = "";
+  const reader = proc.stdout.getReader();
+  try {
+    while (!/ingesting opencode usage/i.test(out)) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      out += decoder.decode(value);
+    }
+  } finally {
+    clearTimeout(killer);
+    void reader.cancel();
+    proc.kill();
+    await proc.exited;
+  }
+  return { out, err: await new Response(proc.stderr).text() };
 }
 
 /**
@@ -111,7 +208,7 @@ function expectNoErrors(err: string): void {
 describe("usage ingest", () => {
   test("persists the harvested session title (the sessionMeta omission)", () => {
     const db = join(dir, "cli.db");
-    const r = cli("ingest", "--db", db, root);
+    const r = cli("ingest", "--no-config", "--db", db, root);
     expectNoErrors(r.err);
     expect(r.code).toBe(0);
 
@@ -124,7 +221,7 @@ describe("usage ingest", () => {
 
   test("writes exactly what the serve-path ingest writes", () => {
     const cliDb = join(dir, "cli.db");
-    expect(cli("ingest", "--db", cliDb, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", cliDb, root).code).toBe(0);
 
     const serveDb = join(dir, "serve.db");
     // No explicit host on EITHER side: the CLI opens its store with the default
@@ -142,12 +239,12 @@ describe("usage ingest", () => {
 
   test("reports row counts and is idempotent on a second run", () => {
     const db = join(dir, "cli.db");
-    const first = cli("ingest", "--db", db, root);
+    const first = cli("ingest", "--no-config", "--db", db, root);
     expect(first.out).toContain(
       `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
     );
 
-    const second = cli("ingest", "--db", db, root);
+    const second = cli("ingest", "--no-config", "--db", db, root);
     expect(second.code).toBe(0);
     expect(second.out).toContain(`Claude message rows: ${FIXTURE_ROW_COUNT} total, 0 new`);
 
@@ -167,7 +264,7 @@ describe("usage ingest", () => {
 
   test("never touches the default DB when --db is given", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
     expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
     expect(existsSync(db)).toBe(true);
   });
@@ -363,7 +460,7 @@ describe("config + positional roots", () => {
       parseConfig(JSON.stringify({ localHost: "mini", remotes: [] })),
       dir,
     );
-    const store = openStore(join(dir, "os.db"), cfg);
+    const store = openStore(join(dir, "os.db"), cfg, null);
     expect(store.host).toBe("mini");
     // And the pair is consistent: the store's own default host passes its own
     // guard, which is the invariant that was broken.
@@ -389,7 +486,7 @@ describe("config + positional roots", () => {
   });
 
   test("no config, no opinion: the store keeps its hostname default", () => {
-    const store = openStore(join(dir, "os2.db"), null);
+    const store = openStore(join(dir, "os2.db"), null, null);
     expect(store.host).toBe(new SqliteStore(join(dir, "os3.db")).host);
     store.close();
   });
@@ -441,12 +538,431 @@ describe("usage serve --config", () => {
   });
 });
 
+/**
+ * The config FLOOR: `ingest`/`serve` fall back to the default config, and
+ * `--no-config` is the only way to opt out.
+ *
+ * What this closes: a bare `usage ingest` from the repo used to open
+ * `data/usage.db` (cwd-relative — the production DB) with no `pathBase`, no
+ * `knownHosts` and `host = shortHostname()`. Ten rows landed under
+ * `example-mini` that way, and migration 11 is cleaning them up.
+ */
+describe("the config floor", () => {
+  test("an invalid config is an EXIT on the write paths, not a shrug", () => {
+    // `report` swallows this (see `defaultConfigIfPresent`): the worst a wrong
+    // read does is print the wrong window. `ingest` would write.
+    const bad = join(dir, "broken.json");
+    writeFileSync(bad, "{ not json");
+    const db = join(dir, "never.db");
+    const r = cli("ingest", "--db", db, "--config", bad, root);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("Invalid config");
+    // Nothing was opened, so nothing was created.
+    expect(existsSync(db)).toBe(false);
+    expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
+  });
+
+  test("a BROKEN default config exits 1 — absent is not the same as invalid", () => {
+    // The one leg `--config <broken>` cannot reach: `DEFAULT_CONFIG_PATH` is
+    // derived from the source tree, so exercising the untyped path means running
+    // a copy of `src/` with a broken `claude-usage.json` beside it. (The copy is
+    // cheap and dependency-free — this repo has no runtime dependencies.)
+    //
+    // Why it must exit rather than shrug: swallowing the parse failure into a
+    // null config is precisely the unguarded path this PR closes — cwd-relative
+    // DB, no `pathBase`, no `knownHosts`, `host = shortHostname()`. Under the
+    // serve plist that is the live database, unattended.
+    const main = checkoutWithConfig("{ not json");
+    const db = join(dir, "never2.db");
+    const proc = runCli({ main }, "ingest", "--db", db, root);
+    expect(proc.code).toBe(1);
+    expect(proc.err).toContain("Invalid config");
+    expect(proc.err).toContain("--no-config");
+    expect(existsSync(db)).toBe(false);
+
+    // ABSENT, same tree: the config is removed and the very same command runs.
+    checkoutWithConfig(null);
+    const ok = runCli({ main }, "ingest", "--db", db, root);
+    expect(ok.code).toBe(0);
+    expect(existsSync(db)).toBe(true);
+  });
+
+  test("--relink refuses without a config", () => {
+    // `--relink` clears every main-transcript cursor and the re-read that
+    // follows re-runs `host = excluded.host` over all of history — the
+    // 2026-07-07 mechanism. There is no configless spelling of that.
+    const db = join(dir, "relink.db");
+    const r = cli("ingest", "--no-config", "--relink", "--db", db, root);
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("--relink needs a config");
+    expect(existsSync(db)).toBe(false);
+  });
+
+  test("both parsers understand --no-config", () => {
+    expect(parseArgs(["--no-config", "root"])).toMatchObject({
+      noConfig: true,
+      config: undefined,
+      rest: ["root"],
+    });
+    expect(parseArgs(["root"])).toMatchObject({ noConfig: false });
+    expect(parseServeArgs(["--no-config"])).toMatchObject({ noConfig: true });
+    expect(parseServeArgs([])).toMatchObject({ noConfig: false });
+  });
+
+  test("storableRoots unions the scan roots with the sources that are not roots", () => {
+    // `codexRootDir` is a DEFAULT, not a config field — the deployed config sets
+    // no `codexRoot` — so a union built from the config's literal keys would
+    // refuse all 28 `~/.codex/sessions` cursor keys. The opencode database
+    // contributes its DIRECTORY, because its rows' `source_file` IS the database
+    // file.
+    const cfg = absolutizeConfig(
+      parseConfig(
+        JSON.stringify({ localRoot: "/tree", opencodeDb: "/state/opencode.db" }),
+      ),
+      dir,
+    );
+    expect(storableRoots(cfg, [{ dir: "/tree", host: "mini" }])).toEqual([
+      "/tree",
+      `${homedir()}/.codex/sessions`,
+      "/state",
+    ]);
+    // No config at all still names the Codex default, and nothing for opencode.
+    expect(storableRoots(null, ["/tmp/tree"])).toEqual([
+      "/tmp/tree",
+      `${homedir()}/.codex/sessions`,
+    ]);
+  });
+
+  test("an EMPTY root is dropped rather than passed on as a root", () => {
+    // `""` is not a narrow root, it is the absence of one: the store's
+    // containment test asks whether a key starts with `<root>/`, and for `""`
+    // that is `/` — every absolute key on the machine. One entry like that turns
+    // the whole guard into a rubber stamp while every other root goes on looking
+    // meaningful, and nothing fails. It can arrive from a `dirname` of a bare
+    // filename or an empty positional argument.
+    expect(storableRoots(null, ["", "/tmp/tree"])).toEqual([
+      "/tmp/tree",
+      `${homedir()}/.codex/sessions`,
+    ]);
+  });
+
+  test("openStore hands the store exactly the roots the guard measures against", () => {
+    // THE CLI-TO-GUARD WIRING, and it is pinned here because it cannot be
+    // pinned anywhere else: a scanner's keys are under the roots it was handed
+    // by construction, so no CLI run ever trips containment and a call site that
+    // dropped its roots would behave identically on every input this repo has.
+    // (`openStore`'s third argument is REQUIRED for the same reason — dropping
+    // it at either write call site is a type error, which `make test` catches.)
+    const cfg = absolutizeConfig(
+      parseConfig(
+        JSON.stringify({ localRoot: "/tree", opencodeDb: "/state/opencode.db" }),
+      ),
+      dir,
+    );
+    const wired = openStore(join(dir, "wire.db"), cfg, [{ dir: "/tree", host: "mini" }]);
+    expect(wired.storableRootDirs).toEqual([
+      "/tree",
+      `${homedir()}/.codex/sessions`,
+      "/state",
+    ]);
+    wired.close();
+    // ...and `null` is the spelling that leaves the containment half off.
+    const unscanned = openStore(join(dir, "wire2.db"), cfg, null);
+    expect(unscanned.storableRootDirs).toBeNull();
+    unscanned.close();
+  });
+
+  test("--config and --no-config together is an error, not a silent winner", () => {
+    // They used to resolve, silently, to CONFIGLESS — the exact unguarded path
+    // the `--config` the operator also typed was asking to close.
+    const cfg = writeConfig();
+    const db = join(dir, "conflict.db");
+    const i = cli("ingest", "--config", cfg, "--no-config", "--db", db, root);
+    expect(i.code).toBe(1);
+    expect(i.err).toContain("contradict each other");
+    expect(existsSync(db)).toBe(false);
+    const s = cli("serve", "--port", "0", "--config", cfg, "--no-config", "--db", db);
+    expect(s.code).toBe(1);
+    expect(s.err).toContain("contradict each other");
+    expect(existsSync(db)).toBe(false);
+  });
+
+  test("a relative positional root is refused before any database exists", () => {
+    // It was refused anyway — the store has a `pathBase`, so the first upsert
+    // threw — but it threw from inside the scan: an unhandled stack trace, and a
+    // freshly created, freshly migrated database plus its -wal left behind by a
+    // command that stored nothing.
+    const cfg = writeConfig();
+    const db = join(dir, "rel.db");
+    const r = cli("ingest", "--config", cfg, "--db", db, "./tree");
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("refusing to scan the relative root");
+    // A diagnostic, not a trace.
+    expect(r.err).not.toContain("at <anonymous>");
+    expect(existsSync(db)).toBe(false);
+    expect(existsSync(`${db}-wal`)).toBe(false);
+    // `serve` takes the same gate, and there it is a KeepAlive crash loop.
+    const s = cli("serve", "--port", "0", "--config", cfg, "--db", db, "./tree");
+    expect(s.code).toBe(1);
+    expect(s.err).toContain("refusing to scan the relative root");
+    expect(existsSync(db)).toBe(false);
+  });
+});
+
+/**
+ * THE CONFIGLESS RELATIVE ROOT, in every spelling an operator can type.
+ *
+ * `--no-config` has no `pathBase`, so relative keys are what it stores BY
+ * DESIGN, and its roots are handed to the containment guard the same as any
+ * other. The two sides are then built by different code: the walker
+ * concatenates the root onto each path it finds, while the guard runs both
+ * sides through `normalizePathSpelling`. For `.` and `./` those disagree —
+ * `normalize("./p/s.jsonl")` is `p/s.jsonl`, which starts with neither `./` nor
+ * the normalized root `.` plus a separator — so the guard refused the walker's
+ * own keys, out of the scan, as an unhandled throw with a `<db>-wal` left
+ * behind. `./tree`, `..` and `../tree` all survive that (their normalized root
+ * keeps a real prefix), which is why the round-1 pin on `./tree` missed it.
+ *
+ * So the pin is the whole spelling family, not one member of it — and the `.`
+ * case additionally pins the STORED spelling, because these keys are what
+ * `cursors.file` is keyed by: a key that normalized on the way in would miss
+ * its own cursor on the next run of the same command.
+ */
+describe("configless relative roots", () => {
+  /** Each spelling, with the cwd it has to be typed from to mean the tree. */
+  const spellings: Array<{ root: string; from?: string }> = [
+    { root: "." },
+    { root: "./" },
+    { root: "./projects" },
+    { root: "..", from: "projects" },
+    { root: "../projects", from: "projects" },
+  ];
+
+  test("every spelling ingests the tree instead of refusing its own keys", () => {
+    const seen = spellings.map((s, i) => {
+      const db = join(dir, `rel-${i}.db`);
+      const r = runCli(
+        { cwd: s.from ? join(dir, s.from) : dir },
+        "ingest", "--no-config", "--db", db, s.root,
+      );
+      const store = existsSync(db) ? new SqliteStore(db) : null;
+      const rows = store
+        ? (store.db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
+        : -1;
+      store?.close();
+      return {
+        root: s.root,
+        code: r.code,
+        rows,
+        // Empty on success; on a refusal it carries the refusal's own words, so
+        // a red run says which guard fired rather than only that one did.
+        refusal: r.err.match(/refusing to [^:]*/)?.[0] ?? "",
+      };
+    });
+    expect(seen).toEqual(
+      spellings.map((s) => ({
+        root: s.root,
+        code: 0,
+        rows: FIXTURE_ROW_COUNT,
+        refusal: "",
+      })),
+    );
+  });
+
+  test("a `.` root stores the keys its walker built, byte for byte", () => {
+    // The exact spelling 2984148 (this PR's first commit, before the
+    // containment half existed) wrote for this tree. Nothing normalizes a key
+    // on the way in and nothing may start: `cursors.file` is these strings.
+    const db = join(dir, "dot.db");
+    expect(runCli({ cwd: dir }, "ingest", "--no-config", "--db", db, ".").code).toBe(0);
+    const store = new SqliteStore(db);
+    const keys = (
+      store.db
+        .query("SELECT DISTINCT source_file AS f FROM messages ORDER BY 1")
+        .all() as { f: string }[]
+    ).map((r) => r.f);
+    const project = "-Users-rune-source-private-torrent-manager";
+    store.close();
+    expect(keys).toEqual([
+      `./projects/${project}/${FIXTURE_SESSION}.jsonl`,
+      `./projects/${project}/${FIXTURE_SESSION}/subagents/agent-${FIXTURE_AGENT_ID}.jsonl`,
+    ]);
+  });
+});
+
+/**
+ * THE EVERYTHING-ROOT, refused where a refusal is a diagnostic.
+ *
+ * `/` as a storable root turns the containment half into a rubber stamp, and
+ * the store refuses it — from its CONSTRUCTOR, which is the wrong place for a
+ * refusal the CLI can reach: under launchd that is an unhandled throw on every
+ * start, i.e. the KeepAlive loop this PR set out to remove. Two ways in, and
+ * neither needs an operator to type `/` as a root: `dirname` of an
+ * `opencodeDb` at the filesystem root is `/`, and `usage ingest /` is one
+ * character. The constructor guard stays as the last resort (pinned in
+ * test/store.test.ts) — these pin that nothing routine reaches it.
+ */
+describe("a root that contains everything is refused before the store opens", () => {
+  /**
+   * Every fact one refused run has to show, in ONE object: the exit, the
+   * diagnostic, the absence of a trace, the absence of the CONSTRUCTOR's
+   * refusal (which is what "before the store opens" means), and the absence of
+   * the database a constructor throw leaves behind.
+   *
+   * One `expect` rather than five, because as five only the first to fail would
+   * ever be reached — and an assertion that is never reached is an assertion
+   * never shown to be able to fail.
+   */
+  function refusal(db: string, r: { code: number; err: string }) {
+    return {
+      code: r.code,
+      diagnosed: r.err.includes("refusing to scan"),
+      trace: /\n\s+at /.test(r.err),
+      fromConstructor: r.err.includes("refusing to open a store"),
+      db: existsSync(db),
+    };
+  }
+  const REFUSED = {
+    code: 1,
+    diagnosed: true,
+    trace: false,
+    fromConstructor: false,
+    db: false,
+  };
+
+  test("`ingest /` is a diagnostic, not a constructor throw", () => {
+    const db = join(dir, "slash.db");
+    expect(refusal(db, cli("ingest", "--no-config", "--db", db, "/"))).toEqual(REFUSED);
+  });
+
+  test("an opencodeDb at the filesystem root is refused on every verb that opens a store", () => {
+    const cfg = writeConfig({ opencodeDb: "/opencode.db" });
+    const db = join(dir, "opencode-root.db");
+    // `sync` is in here because its store is opened past an rsync of every
+    // configured remote: a root it was never going to accept has to cost
+    // nothing, so its gate is before the pull, not before the open.
+    const verbs = [
+      ["ingest", "--config", cfg, "--db", db, root],
+      ["serve", "--port", "0", "--config", cfg, "--db", db],
+      ["sync", "--config", cfg, "--db", db],
+    ];
+    expect(
+      verbs.map((argv) => ({ verb: argv[0], ...refusal(db, cli(...argv)) })),
+    ).toEqual(verbs.map((argv) => ({ verb: argv[0], ...REFUSED })));
+  });
+});
+
+/**
+ * `$CLAUDE_USAGE_CONFIG`: the default config path, overridable.
+ *
+ * Without it the config floor is untestable from the outside. `claude-usage.json`
+ * is gitignored, so CI's checkout has no default config at all — reverting
+ * `serve` to its pre-floor `config ? requireConfig(config) : undefined` left the
+ * whole suite green, and `--no-config` was pinned only on a machine that happens
+ * to have one.
+ */
+describe("CLAUDE_USAGE_CONFIG", () => {
+  test("serve with no --config takes its database, roots and host from it", async () => {
+    const cfgDb = join(dir, "env-serve.db");
+    const cfg = writeConfig({ db: cfgDb, remotes: [] });
+    const { out } = await serveUntilBound({ CLAUDE_USAGE_CONFIG: cfg });
+    expect(out).toContain(`(db: ${cfgDb})`);
+    expect(out).toContain(`Ingesting ${root} [mini]`);
+    expect(existsSync(cfgDb)).toBe(true);
+    // The host label came from the same file — not `shortHostname()`, which is
+    // the label the whole floor exists to stop.
+    const store = new SqliteStore(cfgDb);
+    expect(store.hostHistogram()).toEqual([{ host: "mini", messages: FIXTURE_ROW_COUNT }]);
+    store.close();
+  });
+
+  test("a BROKEN file at that path exits 1 on both write verbs", () => {
+    const broken = join(dir, "broken-env.json");
+    writeFileSync(broken, "{ not json");
+    const db = join(dir, "env-never.db");
+    const i = runCli({ env: { CLAUDE_USAGE_CONFIG: broken } }, "ingest", "--db", db, root);
+    expect(i.code).toBe(1);
+    expect(i.err).toContain(`Invalid config ${broken}`);
+    expect(existsSync(db)).toBe(false);
+    const s = runCli(
+      { env: { CLAUDE_USAGE_CONFIG: broken } },
+      "serve", "--port", "0", "--db", db,
+    );
+    expect(s.code).toBe(1);
+    expect(s.err).toContain(`Invalid config ${broken}`);
+    expect(existsSync(db)).toBe(false);
+  });
+
+  test("--no-config ignores it — the flag outranks the environment", () => {
+    // The pin that goes red in CI if `noConfig` ever stops being honoured, which
+    // is the check the gitignored default config could not carry.
+    const cfgDb = join(dir, "env-unused.db");
+    const cfg = writeConfig({ db: cfgDb });
+    const db = join(dir, "env-nc.db");
+    const r = runCli(
+      { env: { CLAUDE_USAGE_CONFIG: cfg } },
+      "ingest", "--no-config", "--db", db, root,
+    );
+    expect(r.code).toBe(0);
+    expect(r.out).toContain(`default host: ${shortHostname()}`);
+    expect(existsSync(cfgDb)).toBe(false);
+  });
+});
+
+/**
+ * `--no-config` is parsed for every verb; what each verb DOES with it is not the
+ * same answer, and two of them used to ignore it outright.
+ */
+describe("--no-config, per verb", () => {
+  test("report honours it instead of loading the default config anyway", () => {
+    // `report` fell back to the default config unconditionally, so the flag was
+    // parsed and dropped: the operator's evidence that it was honoured is a
+    // report that looks right either way.
+    const configured = join(dir, "configured.db");
+    const main = checkoutWithConfig(
+      JSON.stringify({ localRoot: root, localHost: "mini", remotes: [], db: configured }),
+    );
+    const withConfig = runCli({ main }, "report");
+    expect(withConfig.code).toBe(0);
+    expect(withConfig.out).toContain(`Report from ${configured}`);
+
+    const without = runCli({ main }, "report", "--no-config");
+    expect(without.code).toBe(0);
+    expect(without.out).toContain("Report from data/usage.db");
+    expect(without.out).not.toContain(configured);
+  });
+
+  test("sync REFUSES it — there is nothing to pull or attribute without a config", () => {
+    // The other half of the same defect: `sync --no-config` ran a full
+    // configured sync while looking like it had opted out.
+    const synced = join(dir, "synced.db");
+    const main = checkoutWithConfig(
+      JSON.stringify({ localRoot: root, localHost: "mini", remotes: [], db: synced }),
+    );
+    const r = runCli({ main }, "sync", "--no-config");
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("sync cannot run without a config");
+    expect(existsSync(synced)).toBe(false);
+  });
+
+  test("report's store-open line goes to stderr, not into the artifact", () => {
+    // `report --pipeline` emits markdown on stdout that people paste; the
+    // histogram-at-every-open change put a `[store] …` line at the top of it.
+    const db = join(dir, "cli.db");
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--no-config", "--db", db);
+    expect(r.code).toBe(0);
+    expect(r.out).not.toContain("[store]");
+    expect(r.err).toContain("[store] at user_version");
+  });
+});
+
 describe("usage report", () => {
   test("prints the totals of an ingested DB", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
 
-    const r = cli("report", "--db", db);
+    const r = cli("report", "--no-config", "--db", db);
     expectNoErrors(r.err);
     expect(r.code).toBe(0);
     expect(r.out).toContain("Per-project totals:");
@@ -514,7 +1030,7 @@ describe("usage report --pipeline", () => {
 
   test("emits the audit tables instead of the usage report", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
     // The fixture composes a squash message for #43 and never merges it — the
     // "composed, unconfirmed" state — so confirming it in git is what proves the
     // refresh step is wired into the report rather than merely printed. The
@@ -563,7 +1079,7 @@ describe("usage report --pipeline", () => {
 
   test("a repo the config cannot resolve is reported, and its merge stays unconfirmed", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
     // No `repoPaths`, and the fixture's project is not a checkout under this
     // test's HOME — so the scrape has nowhere to look and must say so rather
     // than leave the reader unable to tell "unconfirmed" from "unchecked".
@@ -590,8 +1106,8 @@ describe("usage report --pipeline", () => {
 
   test("a --since that is not a date fails loudly rather than reporting a guess", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--pipeline", "--since", "last tuesday", "--db", db);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--no-config", "--pipeline", "--since", "last tuesday", "--db", db);
     expect(r.code).not.toBe(0);
     expect(r.err).toContain("since last tuesday is not a date");
   });
@@ -601,8 +1117,8 @@ describe("usage report --pipeline", () => {
     // print a confident report about that window and exit 0, while the route
     // 400'd the same string — the drift the shared parser exists to close.
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--pipeline", "--since", "2026-99-99", "--db", db);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--no-config", "--pipeline", "--since", "2026-99-99", "--db", db);
     expect(r.code).not.toBe(0);
     expect(r.err).toContain("is not a real date");
     expect(r.out).not.toContain("Shipping-pipeline ledger");
@@ -610,8 +1126,8 @@ describe("usage report --pipeline", () => {
 
   test("a bare --since is an error, not a silent default window", () => {
     const db = join(dir, "cli.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--pipeline", "--since", "--db", db);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
+    const r = cli("report", "--no-config", "--pipeline", "--since", "--db", db);
     expect(r.code).not.toBe(0);
     expect(r.err).toContain("since is empty");
   });
@@ -621,7 +1137,7 @@ describe("usage report --pipeline", () => {
     // the one that scrapes git and upserts `merge_confirm`. It says so, and it
     // can be told not to.
     const db = join(dir, "norefresh.db");
-    expect(cli("ingest", "--db", db, root).code).toBe(0);
+    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
     const repo = writeConfirmRepo("Hold the fixture tree to nine sinks (#43)");
     const cfgPath = join(dir, "norefresh.json");
     writeFileSync(cfgPath, JSON.stringify({ repoPaths: { [FIXTURE_CWD]: repo } }));
