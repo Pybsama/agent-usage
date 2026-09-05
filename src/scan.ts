@@ -13,7 +13,9 @@ import {
   openSync,
   readSync,
   closeSync,
+  type Stats,
 } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import {
   agentCompletionFromEntry,
   agentLinksFromEntry,
@@ -62,8 +64,9 @@ export interface RootConfig {
    * When true this is a rsync'd copy of ANOTHER machine's tree: its `cwd`s
    * reference the remote filesystem, so the `.git` project-root check can't
    * resolve them. Project roots are instead derived from the data itself — see
-   * `remoteProjectRoot` — via a cheap pre-pass that collects each transcript
-   * file's session start cwd.
+   * `remoteProjectRoot` — via a pre-pass that collects each transcript file's
+   * session start cwd. That pre-pass is ~10 s cold and ~0.07 s warm; see
+   * `collectStartCwds`.
    */
   remote?: boolean;
 }
@@ -195,6 +198,21 @@ export interface ReviewRunStore {
 export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
+  /**
+   * Run a `remote: true` root's cwd pre-pass even when the cursor gate is shut,
+   * once per root per PROCESS, because the memo behind it is cold — see the
+   * gate in `scan`. Defaults to FALSE, and only the serve tick turns it on.
+   *
+   * A LONG-LIVED-PROCESS option. The point of paying the ~10 s cold read on a
+   * tick nothing needs it for is that every LATER tick of the same process then
+   * finds the memo warm; a one-shot `ingest`/`sync` has no later tick, so
+   * priming there is pure cost. Measured end to end on `usage ingest` with
+   * every cursor current, against a copy of the production database
+   * (2026-09-05): 0.86–0.87 s with the flag off (3 runs), 10.43–10.76 s with
+   * priming unconditional as it briefly was (2 runs) — ~10 s bought for a memo
+   * that dies with the process.
+   */
+  primeStartCwds?: boolean;
   /** Cursor backend; defaults to in-memory (does not survive restarts). */
   cursors?: CursorStore;
   /** Row backend; defaults to in-memory. */
@@ -437,9 +455,11 @@ export class UsageScanner {
   private readonly pipelineEventStore: PipelineEventStore;
   private readonly reviewRunStore: ReviewRunStore;
   private readonly isProjectRoot: IsProjectRoot;
+  private readonly primeStartCwds: boolean;
 
   constructor(opts: ScannerOptions = {}) {
     this.isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
+    this.primeStartCwds = opts.primeStartCwds ?? false;
     this.cursorStore = opts.cursors ?? new MapCursorStore(this.cursors);
     this.rowStore = opts.rows ?? new MapRowStore(this.rows);
     this.linkStore = opts.links ?? new MapLinkStore(this.agentLinks);
@@ -466,11 +486,30 @@ export class UsageScanner {
       const files = [...walkJsonl(cfg.dir)];
       let isProjectRoot = this.isProjectRoot;
       if (cfg.remote) {
-        // The cwd pre-pass reads the whole tree, so skip it (and the root
-        // entirely — no file can yield rows) when every cursor is current.
-        if (!files.some((f) => this.needsRead(f))) continue;
+        // COLD the cwd pre-pass reads every file in the tree (~10 s on the
+        // macpro mirror); WARM it only walks and stats them (~0.1 s) and
+        // re-reads the handful rsync touched. So the cursor gate skips it —
+        // and the root entirely, since no file can yield rows — when every
+        // cursor is current.
+        //
+        // OPT-IN priming lifts the gate for the cold read, and only the serve
+        // tick asks for it (`IngestSources.primeStartCwds`). The cold read has
+        // to land on SOME tick of a long-lived process, and `phase="boot"` is
+        // the one already understood to be slow; leaving it behind the gate
+        // would defer it onto whichever later tick the mirror first moves on,
+        // which is a `phase="steady"` tick and censors that scrape (the very
+        // thing this PR claims to have stopped). A one-shot `ingest`/`sync` has
+        // no later tick to spend the primed memo on, so it keeps the pre-fix
+        // behaviour and stays gated — see `ScannerOptions.primeStartCwds`.
+        //
+        // Per ROOT, not per process: two remote roots are two mirrors, and the
+        // second one's first pass is as cold as the first one's.
+        const cold = this.primeStartCwds && !primedRoots.has(cfg.dir);
+        if (!cold && !files.some((f) => this.needsRead(f))) continue;
         const prepassStart = performance.now();
-        isProjectRoot = remoteProjectRoot(collectStartCwds(cfg.dir));
+        // The walk is ~90-120 ms of the warm pre-pass, more than its stat pass:
+        // hand it the list `scan` already materialised instead of walking twice.
+        isProjectRoot = remoteProjectRoot(collectStartCwds(cfg.dir, files));
         this.prepassMs += performance.now() - prepassStart;
       }
       for (const file of files) {
@@ -733,17 +772,25 @@ export type IngestStore = CursorStore &
  *
  * The `Required<…>` annotation on the literal below is the guard against a
  * repeat: add a sink to `ScannerOptions` and this stops compiling until it is
- * wired here too.
+ * wired here too. The two BEHAVIOUR options are omitted from it by name —
+ * `isProjectRoot` and `primeStartCwds` are not sinks, and their defaults are
+ * the whole point of them being optional.
  *
  * `UsageScanner`'s own optional-opts constructor is deliberately left alone —
  * its `Map*Store` defaults are the reference implementation that
  * test/ingest-differential.test.ts checks the SQLite sinks against.
+ *
+ * @param primeStartCwds see `ScannerOptions.primeStartCwds` — serve passes
+ *   true, the one-shot CLI verbs leave it off.
  */
 export function makeScanner(
   store: IngestStore,
   isProjectRoot?: IsProjectRoot,
+  primeStartCwds?: boolean,
 ): UsageScanner {
-  const sinks: Required<Omit<ScannerOptions, "isProjectRoot">> = {
+  const sinks: Required<
+    Omit<ScannerOptions, "isProjectRoot" | "primeStartCwds">
+  > = {
     cursors: store,
     rows: store,
     links: store,
@@ -755,8 +802,9 @@ export function makeScanner(
     reviewRuns: store,
   };
   // `isProjectRoot: undefined` is what the constructor's `?? gitProjectRoot`
-  // already expects, so the default needs no branch here.
-  return new UsageScanner({ ...sinks, isProjectRoot });
+  // already expects, so the default needs no branch here; `primeStartCwds:
+  // undefined` reads the same way against its `?? false`.
+  return new UsageScanner({ ...sinks, isProjectRoot, primeStartCwds });
 }
 
 /** Yield every `*.jsonl` path under `dir`, recursively. */
@@ -778,49 +826,186 @@ export function* walkJsonl(dir: string): Generator<string> {
 }
 
 /**
- * Cheap pre-pass over a REMOTE tree: collect each transcript file's session
- * START `cwd` — the first entry that carries one, worktree-stripped — so
- * `remoteProjectRoot` can treat exactly those as project roots. Only the head
- * of each file is read (chunked, stopping at the first cwd), so the pre-pass
- * is cheap even on multi-GB trees. Runs once per remote root per scan, before
- * the row-collecting pass.
+ * `firstCwd` results, keyed on the file's identity AND version:
+ * path -> (size, mtimeMs, cwd), the cwd already worktree-STRIPPED so a hit is
+ * the same value a miss produces (and so a warm pass skips 30k `stripWorktree`
+ * calls as well as 30k reads). Module level, NOT a scanner field, because
+ * `runIngest` builds a fresh `makeScanner(store)` every tick — a scanner-held
+ * memo would start empty on every tick and never hit.
+ *
+ * Small, and unbounded: one entry per distinct path the PROCESS has ever seen,
+ * ~359 B of it — 10.4 MB at the mirror's 30,286 files (2026-09-05). Method:
+ * walk the real tree, `Bun.gc(true)`, take the baseline RSS with the path list
+ * still alive, build the map from those paths, drop the list, gc again — so the
+ * walk's own residue sits in the BASELINE rather than in the reading. 10.36,
+ * 10.38 and 10.41 MB over three runs, against a control that built no map and
+ * moved 0.00-0.02 MB. An earlier reading of 12.7 MB / ~420 B took its baseline
+ * before the walk and so charged the memo for walk residue its control was
+ * separately holding.
+ *
+ * Most of that is the key string, which the memo is the only holder of once a
+ * tick's `files` list goes out of scope — which is why the control arm matters:
+ * measure only the map arm and the strings are already in the baseline, giving
+ * ~230 B. A whole-pass RSS differential measures neither: that one is allocator
+ * noise of ±200 MB.
+ *
+ * It is NOT bounded by the transcript count, because the mirror is
+ * `rsync --delete`d: a file deleted upstream is simply never walked again and
+ * its entry survives until the process restarts. Only a file that vanishes
+ * BETWEEN the walk and the stat is evicted.
+ *
+ * STALENESS, accepted: a rewrite that preserves byte length within one
+ * `mtimeMs` reads as unchanged and keeps the memoised cwd. The cursor path
+ * already accepts exactly this (`needsRead`/`scanFile` compare the same pair).
+ * On the only tree this actually runs over the window is a whole SECOND, not a
+ * millisecond: rsync stamps whole-second mtimes on the mirror. `size` still
+ * discriminates, and transcripts grow rather than being rewritten in place.
+ */
+const startCwdMemo = new Map<
+  string,
+  { size: number; mtimeMs: number; cwd: string | undefined }
+>();
+
+/**
+ * Remote roots `collectStartCwds` has completed a pass over in this process.
+ * `scan` reads it to tell a COLD pre-pass (which lifts the cursor gate when the
+ * scanner was built with `primeStartCwds` — see the comment there) from a warm
+ * one. Keyed on the ROOT, not a process-wide flag: two `remote: true` roots are
+ * two mirrors, and priming one says nothing about the other.
+ */
+const primedRoots = new Set<string>();
+
+/**
+ * Forget every memoised `firstCwd`, and that any root was primed. For tests,
+ * which need a cold memo to observe the read that a warm one skips; the serve
+ * process never calls it.
+ */
+export function resetStartCwdMemo(): void {
+  startCwdMemo.clear();
+  primedRoots.clear();
+}
+
+/**
+ * Pre-pass over a REMOTE tree: collect each transcript file's session START
+ * `cwd` — the first entry that carries one, worktree-stripped — so
+ * `remoteProjectRoot` can treat exactly those as project roots. Runs once per
+ * remote root per scan, before the row-collecting pass.
+ *
+ * NOT cheap COLD: only the head of each file is read, but the cost is per FILE,
+ * not per byte — about 0.3 ms of open/read/close each, which over the macpro
+ * mirror's 30,286 files (walked 2026-09-05) is 9.6–13.5 s in-process under
+ * quiet load (48–90 s when something else is hammering the disk) and was
+ * 11.5–14.9 s (p95 12.9) on the live serve job, long enough to time out every
+ * Prometheus scrape it overlapped. Hence the memo above.
+ *
+ * WARM, in the TWO-ARG form `scan` uses, it is 60–70 ms over that same mirror
+ * (5 runs, 2026-09-05), and 0.068 s as `stage="prepass"` on a scratch serve
+ * whose gate was re-opened by removing one mirror cursor. That is a stat per
+ * file plus a real read for the handful rsync touched. Walking the tree costs
+ * more than stat'ing it (~90-120 ms over six runs, 2026-09-06), which is why `scan` hands its
+ * already-materialised `files` list in and the walk disappears from the warm
+ * pre-pass entirely.
+ *
+ * WARM in the ONE-ARG form, which walks, it is 0.17–0.18 s — the shape only
+ * `scripts/backfill-search.ts` uses, and the shape the 0.12–0.29 s range quoted
+ * elsewhere in this PR was measured in.
+ *
+ * The stat pass is NEW work: the pre-pass never stat'd before, and `scanFile`'s
+ * own stat later in the tick is a separate call, not one this reuses. Tens of
+ * ms against the ~10 s it replaces.
  *
  * Exported for the standalone search backfill (scripts/backfill-search.ts),
  * which walks the same trees outside the scanner and must resolve remote
  * projects the SAME way or its rows would disagree with live ingest's about
- * which project a macpro session belongs to.
+ * which project a macpro session belongs to. That process is one-shot, so it
+ * sees a cold memo and the same cost it always had, and it passes no `files`.
+ *
+ * @param files transcript paths to read, when the caller has already walked the
+ *   tree. Defaults to walking `root`.
  */
-export function collectStartCwds(root: string): Set<string> {
+export function collectStartCwds(
+  root: string,
+  files?: Iterable<string>,
+): Set<string> {
   const cwds = new Set<string>();
-  for (const file of walkJsonl(root)) {
-    const cwd = firstCwd(file);
-    if (cwd) cwds.add(stripWorktree(cwd));
+  for (const file of files ?? walkJsonl(root)) {
+    let st: Stats;
+    try {
+      st = statSync(file);
+    } catch {
+      startCwdMemo.delete(file); // vanished between walk and stat
+      continue;
+    }
+    const memo = startCwdMemo.get(file);
+    let cwd: string | undefined;
+    if (memo && memo.size === st.size && memo.mtimeMs === st.mtimeMs) {
+      cwd = memo.cwd;
+    } else {
+      const read = firstCwd(file);
+      // Could not OPEN it — EACCES, EMFILE, EIO. That is a property of the
+      // moment, not of (size, mtimeMs), and `chmod` moves neither of them, so
+      // memoising the miss would pin "no cwd" for the life of the process and
+      // no later tick would ever retry. Evict instead and re-read next tick.
+      // "Opened it and found no cwd" IS memoised: that one is a property of
+      // the bytes, and the bytes are what the key tracks.
+      if (!read.ok) {
+        startCwdMemo.delete(file);
+        continue;
+      }
+      cwd = read.cwd === undefined ? undefined : stripWorktree(read.cwd);
+      startCwdMemo.set(file, { size: st.size, mtimeMs: st.mtimeMs, cwd });
+    }
+    // Tested on the STRIPPED value, where the pre-memo code tested the raw one
+    // (`if (cwd) cwds.add(stripWorktree(cwd))`). Only all-slash cwds move (`//`,
+    // `///`, …): truthy, but they strip to `""`. It used to add `""` as a
+    // project root — matching nothing, since `normalizeProject` never asks
+    // about the empty path, but sitting in the set regardless. It is now
+    // dropped. Unreachable in practice: a `"cwd":"//` sweep over both live
+    // trees (the 6.5 GB macpro mirror and the 1.9 GB local root, 2026-09-05)
+    // matched no file. The change is a consequence of stripping before the
+    // memo, kept because dropping is the right answer.
+    if (cwd) cwds.add(cwd);
   }
+  primedRoots.add(root);
   return cwds;
 }
 
 /**
- * The first `cwd` recorded in a transcript file, reading the file in chunks
- * and stopping as soon as one complete line yields a cwd. Returns undefined
- * for files with no cwd at all (e.g. pure summary files).
+ * `firstCwd`'s outcome. `ok: false` means the file could not be opened at all,
+ * which `collectStartCwds` must NOT memoise; `ok: true` with `cwd: undefined`
+ * means it was read and carries no cwd, which it must.
  */
-function firstCwd(file: string): string | undefined {
+type FirstCwdRead = { ok: true; cwd: string | undefined } | { ok: false };
+
+/**
+ * The first `cwd` recorded in a transcript file, reading the file in chunks
+ * and stopping as soon as one complete line yields a cwd. `{ ok: true, cwd:
+ * undefined }` for a file with no cwd at all (e.g. pure summary files);
+ * `{ ok: false }` when it could not be opened, which the caller must not
+ * memoise.
+ */
+function firstCwd(file: string): FirstCwdRead {
   const CHUNK = 64 * 1024;
   let fd: number;
   try {
     fd = openSync(file, "r");
   } catch {
-    return undefined;
+    return { ok: false };
   }
   try {
     const buf = Buffer.alloc(CHUNK);
+    // A multi-byte character can straddle a chunk boundary, and decoding each
+    // chunk on its own turns it into two U+FFFD — silently corrupting any cwd
+    // with a non-ASCII character in it. The decoder holds the split bytes back
+    // until the next chunk completes them.
+    const decoder = new StringDecoder("utf8");
     let pending = "";
     let pos = 0;
     while (true) {
       const n = readSync(fd, buf, 0, CHUNK, pos);
       if (n <= 0) break;
       pos += n;
-      pending += buf.subarray(0, n).toString("utf8");
+      pending += decoder.write(buf.subarray(0, n));
       const lines = pending.split("\n");
       pending = lines.pop()!; // last piece may be incomplete
       for (const line of lines) {
@@ -831,19 +1016,21 @@ function firstCwd(file: string): string | undefined {
         } catch {
           continue;
         }
-        if (typeof cwd === "string" && cwd) return cwd;
+        if (typeof cwd === "string" && cwd) return { ok: true, cwd };
       }
     }
-    // Trailing newline-less final line.
+    // Trailing newline-less final line, plus whatever bytes the decoder is
+    // still holding (a truncated character at EOF becomes U+FFFD here).
+    pending += decoder.end();
     if (pending) {
       try {
         const cwd = JSON.parse(pending)?.cwd;
-        if (typeof cwd === "string" && cwd) return cwd;
+        if (typeof cwd === "string" && cwd) return { ok: true, cwd };
       } catch {
         // fall through
       }
     }
-    return undefined;
+    return { ok: true, cwd: undefined };
   } finally {
     closeSync(fd);
   }

@@ -385,6 +385,21 @@ export interface IngestSources {
    * `claudeusage_tick_stage_seconds{stage="prepass"}`.
    */
   onPrepassMs?: (ms: number) => void;
+  /**
+   * Run each `remote: true` root's cwd pre-pass once per PROCESS even when its
+   * cursor gate is shut, so the memo behind it is warm for every later pass.
+   * See `ScannerOptions.primeStartCwds`.
+   *
+   * SERVE ONLY, and default off. Priming is a long-lived-process concern: it
+   * spends ~10 s of cold reads on one tick to make every later tick of the same
+   * process cheap, and pins that spend on `phase="boot"` rather than letting it
+   * fall on a `phase="steady"` tick. `ingest` and `sync` are a fresh process per
+   * invocation with no later pass to spend it on, so they leave it off and keep
+   * the gated behaviour: 0.86-0.87 s per `usage ingest` with every cursor
+   * current (3 runs), against 10.43-10.76 s if they primed (2 runs) — measured
+   * 2026-09-05 against the same copy of the production database.
+   */
+  primeStartCwds?: boolean;
 }
 
 /**
@@ -426,7 +441,9 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
   let prepassMs = 0;
   try {
     if (sources.roots.length) {
-      const scanner = makeScanner(store);
+      // No `isProjectRoot` override — production always wants the `.git` check
+      // (or, for a remote root, the data-derived one `scan` swaps in).
+      const scanner = makeScanner(store, undefined, sources.primeStartCwds);
       try {
         scanner.scan(sources.roots);
       } finally {
@@ -1038,16 +1055,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // tick it is holding, and the deployed tick (60 s) and a Prometheus scrape
   // (60 s) alias: a scrape that happened to land on the boot tick would show
   // the cold build as the steady state until it wandered off it. `bootMs` is
-  // written by the first tick of the process and then never again; `steadyMs`
-  // by every tick, boot included, so the two are comparable rather than
-  // disjoint samples.
+  // written by the FIRST tick of the process and then never again; `steadyMs`
+  // by every tick AFTER it, boot excluded — so `steadyMs` is null, and its
+  // series absent, for the first interval. Boot's cold pre-pass must never be
+  // published as a steady reading; see the write at the bottom of `tick`.
   //
   // The stage breakdown beside them attributes that whole number. It is a
   // partition of the tick with two deliberate gaps, both at the BOTTOM of the
   // tick, after `plansMs` has been taken: `logPlanTick` and the weekly-gauge
   // sample, the first sub-millisecond and the second a no-op on all but ~100
-  // ticks a week. So the stages sum to slightly less than `steadyMs` rather
-  // than to it. There used to be a third one — `opts.onIngest`, a `COUNT(*)`
+  // ticks a week. So the stages sum to slightly less than the tick's own
+  // gauge — `bootMs` on the first tick, `steadyMs` after — rather than to it. There used to be a third one — `opts.onIngest`, a `COUNT(*)`
   // over every message row on every tick that ingested anything — and it is now
   // the first term of `warmMs`; a gap that size is a hole in the attribution,
   // not a rounding remainder.
@@ -1271,10 +1289,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           // `finally`, so a pass that throws later has still paid whatever the
           // pre-pass cost and the number arrives anyway — which is worth more
           // than the tidiness of only recording it on success, since the
-          // pre-pass is the term that makes a slow tick slow.
+          // pre-pass is what makes the BOOT tick slow — ~10 s of cold reads
+          // over the macpro mirror. Warm it is ~0.2 s and no longer the
+          // dominant term of a steady tick.
           onPrepassMs: (ms) => {
             tickStats.stages.prepassMs = ms;
           },
+          // THE SERVE TICK IS THE ONE CALLER THAT ASKS FOR PRIMING, because it
+          // is the one caller with later ticks to spend the primed memo on. It
+          // buys two things: the cold read lands on `phase="boot"`, the tick
+          // already understood to be slow, and no later `phase="steady"` tick
+          // inherits it. The one-shot `ingest`/`sync` verbs leave it off — see
+          // `IngestSources.primeStartCwds`.
+          primeStartCwds: true,
           ...(opencodeHost ? { opencodeHost } : {}),
           // Only when there IS a tick logger to carry the reason instead; with
           // no `onIngest` the default `console.warn` is the only channel there
@@ -1430,8 +1457,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // of a 13.2 s tick on the production corpus, 2026-09-05).
     // Taken here and not after the plan refresh so the number cannot quietly
     // stop covering whatever lands at the bottom of this function next.
-    tickStats.steadyMs = Date.now() - tickStartedMs;
-    tickStats.bootMs ??= tickStats.steadyMs;
+    const elapsedMs = Date.now() - tickStartedMs;
+    // ONE TICK WRITES ONE PHASE. The first tick of the process is `boot` and
+    // nothing else; `steady` is written from the second tick on and stays
+    // unpublished until then (the phase with no reading is omitted from
+    // `/metrics`, see `tickDurations` in routes.ts).
+    //
+    // It used to alias — `steadyMs = elapsed; bootMs ??= steadyMs` — so for the
+    // first interval a scrape read `phase="steady"` holding the boot tick's ~10
+    // s cold pre-pass. That is exactly the reading `docs/otel-grafana.md` says a
+    // restart can no longer produce, and a steady-tick alert would have fired on
+    // it. The cost of the split is that `boot` and `steady` are two different
+    // ticks rather than the same one measured twice, which is what a reader
+    // comparing them wants anyway.
+    if (tickStats.bootMs === null) tickStats.bootMs = elapsedMs;
+    else tickStats.steadyMs = elapsedMs;
   };
   tick();
   if (intervalMinutes > 0) {

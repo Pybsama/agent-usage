@@ -13,7 +13,7 @@ import { join, relative } from "node:path";
 // Parsed, not string-matched: see the stylesheet test at the foot of this file.
 import { Window } from "happy-dom";
 import { SENTENCE_MAX_CHARS } from "../src/agent-prose";
-import { UsageScanner } from "../src/scan";
+import { resetStartCwdMemo, UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
   bucketPromptCosts,
@@ -1034,18 +1034,20 @@ describe("GET /metrics", () => {
   // stage vocabulary it is documented to carry. The VALUES are pinned by "the
   // ingest tick's own timing series" below, whose fixture gives each stage work
   // of a known size; asserting them here could only ever compare 0 with 0.
-  test("both phases and all four stages are exported even by a tick with nothing to do", async () => {
+  test("the boot tick publishes `boot` alone, and all four stages", async () => {
     const text = await (await fetch(base + "/metrics")).text();
     const phases = Object.fromEntries(
       [...text.matchAll(/^claudeusage_tick_duration_seconds\{phase="(\w+)"\} (\S+)$/gm)].map(
         (m) => [m[1], Number(m[2])],
       ),
     );
-    expect(Object.keys(phases).sort()).toEqual(["boot", "steady"]);
-    // The boot tick IS the first steady tick on a server that has ticked once,
-    // so the two are the same reading rather than two independent samples —
-    // which is the property that makes them comparable later.
-    expect(phases.boot).toBe(phases.steady!);
+    // This server runs the 5-minute default interval, so exactly one tick — the
+    // boot one — has happened, and it writes `boot` and NOTHING ELSE. The first
+    // tick used to be published under both labels, so a scrape anywhere in the
+    // first interval read `phase="steady"` holding the boot tick's cost — on the
+    // deployed mirror ~10 s of cold cwd pre-pass. Keeping that off the steady
+    // series is what the phase label is for.
+    expect(Object.keys(phases)).toEqual(["boot"]);
     const stages = [
       ...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} \S+$/gm),
     ].map((m) => m[1]);
@@ -1192,7 +1194,9 @@ describe("the ingest tick's own timing series", () => {
       expect([stage, ms > 0]).toEqual([stage, true]);
     }
     const summed = Object.values(stages).reduce((a, b) => a + b, 0);
-    const tick = phaseMs(tick1, "steady")!;
+    // `boot`, because tick 1 IS the boot tick and no longer publishes a
+    // `steady` sample at all.
+    const tick = phaseMs(tick1, "boot")!;
     // Under, never over: over would mean a stage is being counted outside the
     // window the whole-tick gauge measures. (The epsilon is the fractional
     // pre-pass against three whole-ms clocks, not slack in the property.)
@@ -1214,8 +1218,9 @@ describe("the ingest tick's own timing series", () => {
     expect(stages.warm).toBeGreaterThanOrEqual(INGEST_BURN_MS);
     // What is left over is the two steps at the bottom of the tick that sit
     // outside every stage — `logPlanTick` and the weekly-gauge sample, neither
-    // of which does anything here. An epsilon, not a callback.
-    expect(phaseMs(tick1, "steady")! - summed).toBeLessThan(50);
+    // of which does anything here. An epsilon, not a callback. (`boot`: tick 1
+    // is the boot tick and publishes no `steady` sample.)
+    expect(phaseMs(tick1, "boot")! - summed).toBeLessThan(50);
   });
 
   test("each stage label is bound to the stage it names", () => {
@@ -1242,6 +1247,23 @@ describe("the ingest tick's own timing series", () => {
     expect(Math.abs(stages.prepass! + stages.scan! - ingest)).toBeLessThanOrEqual(1);
   });
 
+  test("`steady` is ABSENT for the whole first interval, then appears", () => {
+    // The boot tick writes `boot` and only `boot`. Under the aliasing this
+    // replaced (`steadyMs = elapsed; bootMs ??= steadyMs`), every scrape between
+    // the boot tick and the second tick — a full 60 s on the deployed server —
+    // read a `phase="steady"` sample holding the boot tick's whole cost, which
+    // on the mirror is ~10 s of cold cwd pre-pass. `docs/otel-grafana.md` claims
+    // a restart cannot pollute that series; this is the claim.
+    expect(phaseMs(tick1, "steady")).toBeNull();
+    expect(phaseMs(tick1, "boot")).not.toBeNull();
+    // And the series does appear once a second tick has run — absent means "not
+    // measured yet", not "never published".
+    expect(phaseMs(tick2, "steady")).not.toBeNull();
+    // It is that tick's OWN reading, not boot's carried across under a second
+    // label: tick 2 pays neither the 400 ms burn nor the cold scan.
+    expect(phaseMs(tick2, "steady")!).toBeLessThan(phaseMs(tick1, "boot")!);
+  });
+
   test("`boot` is written once per process; `steady` moves with every tick", () => {
     const boot1 = phaseMs(tick1, "boot")!;
     const boot2 = phaseMs(tick2, "boot")!;
@@ -1260,6 +1282,112 @@ describe("the ingest tick's own timing series", () => {
     // "whatever it was last time".
     expect(stagesOf(tick1).prepass).toBeGreaterThan(0);
     expect(stagesOf(tick2).prepass).toBe(0);
+  });
+});
+
+/**
+ * THE SERVE TICK IS THE CALLER THAT ASKS FOR PRIMING — the half of the opt-in
+ * that lives in `startServer` rather than in the scanner.
+ *
+ * `test/prepass-memo.test.ts` pins what the flag DOES; nothing there says the
+ * deployed tick passes it, and dropping `primeStartCwds: true` from the tick's
+ * `runIngest` call is invisible on every other fixture, because their first tick
+ * has no cursors and the gate is open anyway. A restart over persisted cursors
+ * is the one shape that can tell the two apart.
+ */
+describe("a serve RESTART over current cursors still pays the cold pre-pass", () => {
+  let rdir: string;
+  let rstore: SqliteStore;
+  let rroot = "";
+  let bootA = "";
+  let bootB = "";
+
+  beforeAll(async () => {
+    rdir = mkdtempSync(join(tmpdir(), "claude-usage-reboot-"));
+    rstore = new SqliteStore(join(rdir, "reboot.db"), { host: "test-host" });
+    const remoteRoot = (rroot = join(rdir, "remote", "macpro"));
+    // Enough files that the pre-pass is comfortably above the fractional-ms
+    // floor — `prepassMs` is `performance.now()`-based, so "ran" and "took no
+    // measurable time" are distinguishable, but not at three files.
+    for (let i = 0; i < 200; i++) {
+      const f = join(remoteRoot, `p${i}`, "a.jsonl");
+      mkdirSync(join(f, ".."), { recursive: true });
+      writeFileSync(
+        f,
+        JSON.stringify({
+          type: "assistant",
+          timestamp: "2026-09-01T10:00:00.000Z",
+          cwd: "/Users/pro/app",
+          sessionId: `reboot-sess-${i}`,
+          requestId: `req_R${i}`,
+          message: {
+            id: `R${i}`,
+            model: "claude-opus-4-8",
+            usage: { input_tokens: 10, output_tokens: 2 },
+          },
+        }) + "\n",
+      );
+    }
+    const start = async () =>
+      await startServer({
+        store: rstore,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
+        rateLimitsDir: join(rdir, "no-ratelimits"),
+        heartbeatPath: null,
+        // Ingest once, no loop: the boot tick is the only tick either server
+        // runs, which is the whole point — this is about what a restart pays.
+        intervalMinutes: 0,
+      });
+
+    // Process A. Its boot tick primes the memo and persists a cursor per file.
+    resetStartCwdMemo();
+    const a = await start();
+    bootA = await (await fetch(`http://127.0.0.1:${a.port}/metrics`)).text();
+    a.stop();
+
+    // Process B, same store, same tree, NOTHING MOVED. The cursors are all
+    // current (they are in SQLite and survived); the memo is not (it is module
+    // state and did not).
+    resetStartCwdMemo();
+    const b = await start();
+    bootB = await (await fetch(`http://127.0.0.1:${b.port}/metrics`)).text();
+    b.stop();
+  });
+
+  afterAll(() => {
+    rstore.close();
+    rmSync(rdir, { recursive: true, force: true });
+    resetStartCwdMemo();
+  });
+
+  const prepassMs = (text: string) =>
+    Number(
+      /^claudeusage_tick_stage_seconds\{stage="prepass"\} (\S+)$/m.exec(text)![1],
+    ) * 1000;
+
+  test("the FIRST boot pays it, with the gate open anyway", () => {
+    // The premise, not the property: server A has no cursors, so its pre-pass
+    // would run whether or not the tick asked for priming. Pinned so that B's
+    // reading below is a comparison rather than a lone number.
+    expect(prepassMs(bootA)).toBeGreaterThan(0);
+    expect(rstore.count()).toBeGreaterThan(0);
+  });
+
+  test("the SECOND boot pays it too, with every cursor current", () => {
+    // The premise, proven rather than assumed: the gate really IS shut for
+    // server B's tick. Same root, same persisted cursors, a scanner that does
+    // not prime — and it reaches no pre-pass at all. (A row count would not
+    // show this: dedup makes a re-read of the whole tree write nothing either.)
+    const gated = new UsageScanner({ cursors: rstore, primeStartCwds: false });
+    gated.scan([{ dir: rroot, host: "macpro", remote: true }]);
+    expect(gated.prepassMs).toBe(0);
+    // The property. With the gate shut, the ONLY thing that can have run
+    // server B's pre-pass is the tick's `primeStartCwds: true`. Drop that from
+    // `startServer` and this reads 0, and the mirror's ~10 s cold read is
+    // deferred onto whichever later `phase="steady"` tick it first moves on.
+    expect(prepassMs(bootB)).toBeGreaterThan(0);
   });
 });
 

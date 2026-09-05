@@ -95,12 +95,16 @@ export interface OpsMetricsInput {
    * LABELLED BY PHASE because a last-value gauge cannot say which tick it is
    * holding: the deployed tick and a Prometheus scrape are both 60 s, so a
    * scrape that lands on the boot tick would report the cold build as the steady
-   * state until the two drifted apart. `boot` is written once per process,
-   * `steady` every tick — so the pair is a comparison, not two samples that may
-   * or may not be the same tick.
+   * state until the two drifted apart. `boot` is the FIRST tick of the process
+   * and only it; `steady` is every tick after that one.
    *
-   * Empty until the first tick has finished, on the same rule as the timestamps
-   * above: no sample beats a placeholder that reads as a real measurement.
+   * DISJOINT, not one tick under two names. The first tick used to be published
+   * under both, which put boot's ~10 s cold pre-pass on the `steady` series for
+   * a whole interval — the very reading the phase split exists to prevent.
+   *
+   * Empty until the first tick has finished, and `steady` alone stays empty
+   * until the second, on the same rule as the timestamps above: no sample beats
+   * a placeholder that reads as a real measurement.
    */
   tickDurations: Array<{ phase: string; sec: number }>;
   /**
@@ -261,7 +265,7 @@ export function renderMetrics(
     // it: the two disagreeing by ~12 s is the finding, and a rename would have
     // silently re-pointed whatever already reads `ingest_duration_seconds`.
     out.push(
-      "# HELP claudeusage_tick_duration_seconds Wall-clock seconds a whole ingest tick took, warm stages and plan refresh included.",
+      '# HELP claudeusage_tick_duration_seconds Wall-clock seconds a whole ingest tick took, warm stages and plan refresh included. phase="boot" is the first tick of the process and only it; phase="steady" is every tick after it, and is absent until the second tick has run.',
       "# TYPE claudeusage_tick_duration_seconds gauge",
     );
     for (const d of ops.tickDurations) {

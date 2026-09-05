@@ -3636,7 +3636,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // Milliseconds in the accounting, seconds on the wire — the same
         // boundary conversion `ingest.lastDurationSec` above makes. A phase with
         // no sample yet is dropped rather than sent as 0, because 0 s is a
-        // legitimate reading for a tick with nothing to do.
+        // legitimate reading for a tick with nothing to do — and `steady` HAS no
+        // sample for the first interval of a process, since the boot tick writes
+        // `bootMs` alone. Dropping it there is the point: a `steady` series
+        // holding boot's cold pre-pass is the misreading the phase label exists
+        // to prevent.
         tickDurations: [
           ...(tickStats.bootMs === null
             ? []

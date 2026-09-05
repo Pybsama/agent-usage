@@ -315,8 +315,8 @@ Project attribution normally uses each entry's `cwd` mapped up to the nearest
 `cwd`s point at the *remote* machine's filesystem, which doesn't exist on the
 dashboard host, so the `.git` check would answer "no root" for every path and
 each subdirectory cwd would become a bogus separate project. For `remote: true`
-roots we therefore derive project roots **from the data**: a cheap pre-pass
-reads the head of each transcript file and collects its session **start** `cwd`
+roots we therefore derive project roots **from the data**: a pre-pass reads the
+head of each transcript file and collects its session **start** `cwd`
 (worktree-stripped) — the same identity Claude Code itself groups transcripts
 by. Every start cwd is a project root; mid-session `cd` cwds fold up onto the
 *nearest* enclosing start cwd. A stray session launched from a shallow
@@ -324,6 +324,55 @@ directory (say, the home dir) therefore claims only its own entries instead of
 swallowing every project beneath it, and a session deliberately started in a
 repo subdirectory stays its own bucket, mirroring Claude Code's transcript
 layout.
+
+That pre-pass is **not cheap the first time**. Its cost is per FILE, not per
+byte — about 0.3 ms of open/read/close each, or **9.6–13.5 s** over the macpro
+mirror's 30,286 files under quiet load (48–90 s when something else is hammering
+the disk; walked and measured 2026-09-05). So it sits behind a cursor gate and
+runs only on ticks where a mirror actually moved. On those ticks a module-level
+memo in `src/scan.ts`, keyed `(path, size, mtimeMs)`, answers for every file
+rsync left alone: a warm pre-pass over the same mirror is **60–70 ms** in the
+two-argument form the scanner calls (5 runs; 0.068 s as `stage="prepass"` on a
+scratch serve whose gate was re-opened by removing one mirror cursor), being a
+stat per file plus a real read for the handful that
+changed. Walking the tree costs *more* than stat'ing it (~90–120 ms), so the
+scanner hands the pre-pass the file list it has already materialised and the
+walk drops out of the warm cost entirely — the one-argument form that walks,
+which only `scripts/backfill-search.ts` uses, is **0.17–0.18 s** warm.
+
+The **boot** tick pays the full cold read, visible as
+`claudeusage_tick_duration_seconds{phase="boot"}`. That is deliberate, and it is
+forced rather than left to chance: the cursor gate is persisted in SQLite while
+the memo is not, so a serve restart while the mirror is idle would otherwise
+reach a tick with every cursor current and a cold memo, and defer the ~10 s onto
+whichever later tick the mirror first moved on — a `phase="steady"` tick, whose
+scrape it would then censor. So the serve tick asks for **priming**: for a
+`remote: true` root it has not read yet in this process, the pre-pass runs
+regardless of the gate. Per root, and once — every later tick is gated as before.
+
+Priming is **opt-in, and only `serve` opts in** (`IngestSources.primeStartCwds`,
+default false). It buys a long-lived process cheap later ticks; a one-shot
+`usage ingest` / `usage sync` is a fresh process with no later tick to spend a
+warm memo on, so priming there would be the full cold read on every invocation —
+10.43–10.76 s a run against 0.86–0.87 s, measured end to end with every cursor
+current over a copy of the production database (2026-09-05). Those verbs keep
+the gated behaviour.
+
+The memo holds one entry per distinct path the **process** has ever seen, at
+~359 B each — **10.4 MB** at the mirror's 30,286 files (2026-09-05). Measured as
+the RSS a process retains after building the map from the real path list and
+releasing that list, against a **post-walk** baseline so the walk's own residue
+is not charged to the memo: 10.36 / 10.38 / 10.41 MB over three runs, against a
+control that built no map and moved 0.00–0.02 MB. Most of it is the key string,
+which the memo is the only holder of once a
+tick's file list goes out of scope. Small, but genuinely unbounded: the mirror is
+`rsync --delete`d, so a file deleted upstream is simply never walked again and
+its entry survives until the process restarts. And it accepts one staleness the
+cursor path already accepts: a rewrite that preserves byte length within one
+`mtimeMs` keeps the old start cwd. On the mirror that window is a whole
+**second**, not a millisecond, because rsync stamps whole-second mtimes; `size`
+still discriminates, since transcripts grow rather than being rewritten in
+place.
 
 ## Same project on two machines / no double counting
 
