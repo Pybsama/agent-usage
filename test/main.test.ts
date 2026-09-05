@@ -1063,7 +1063,22 @@ describe("usage report --pipeline", () => {
     expect(r.out).toMatch(/\| Merges in window \| 2 \|/);
     // Counted over LANDED merges — a composition that was never confirmed is
     // not a reviewed-or-not merge. Both of these landed (#43 via the scrape).
-    expect(r.out).toMatch(/\| Review floor stated[^|]*\| 2 \| 2 landed \| 100% \|/);
+    //
+    // A COUNT, not "100%", and the `--since` above is why: this window opens on
+    // 2026-07-01, weeks before the floor phrase was standardized, so its
+    // denominator is partly merges that could not have obeyed the rule. The row
+    // read 100% until PR5 while the split-check row beside it — same window, same
+    // boundary — already degraded to a count.
+    expect(r.out).toMatch(/\| Review floor stated[^|]*\| 2 \| 2 landed \| 2\/2 \|/);
+    expect(r.out).toMatch(/\| Split check stated[^|]*\| 1 \| 1 sessions \| 1\/1 \|/);
+    // ...and the report says WHY those rows are counts, which the tiles have
+    // always said under theirs and this artifact did not.
+    expect(r.out).toContain("**No data, not 0%**");
+    expect(r.out).toContain(
+      "reaches back past 2026-07-30, the day those gate phrases were standardized — " +
+        "a count rather than a share on the review-floor row, the stated-triviality row " +
+        "and the split-check row",
+    );
     expect(r.out).toMatch(/\*\*Silently unreviewed\*\*.*\| \*\*0\*\* \|/);
     expect(r.out).toContain("CI paused");
     // ...and the composition, promoted to `merged` by the git scrape that ran

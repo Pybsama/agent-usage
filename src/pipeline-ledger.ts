@@ -240,8 +240,8 @@ export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
 
 /**
  * THE CANONICAL ACCOUNT OF THE PERCENTAGE RULE. Every other surface that gates a
- * percentage — `PIPELINE_PRECISION_BAR_MET` above, `coverageBig` and the tiles in
- * `pipelineview.ts`, `docs/api.md`, `docs/dashboard.md` — points here instead of
+ * percentage — `PIPELINE_PRECISION_BAR_MET` above, `coverageBig` below and the
+ * tiles in `pipelineview.ts`, `docs/api.md`, `docs/dashboard.md` — points here instead of
  * restating it. Five copies of this rationale is how the arithmetic below drifted
  * out of agreement with the list beside it in the first place.
  *
@@ -286,13 +286,14 @@ export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
  * kinds — a COUNT. Do not add them on the strength of an unclassified sample;
  * the population now exists, so the way in is to classify it.
  *
- * THE READER is the dashboard's compliance TILES (`coverageBig` in
- * `pipelineview.ts`), which is where a percentage gets a bar to be measured
- * against. Each tile names the gate kind its numerator is counted over and
- * `coverageBig` checks that kind against this list, so a tile can only render a
- * percentage over a population the precision run actually covered — the tiles
- * read this list rather than re-deriving one, which is the point of a list that
- * ships with its measurement.
+ * THE READERS are the dashboard's compliance TILES (`renderTiles` in
+ * `pipelineview.ts`) and the CLI report's compliance table
+ * (`renderPipelineMarkdown` below), both through `coverageBig` — which is where a
+ * percentage gets a bar to be measured against. Each measure names the gate kind
+ * its numerator is counted over and `coverageBig` checks that kind against this
+ * list, so neither surface can render a percentage over a population the
+ * precision run never covered — they read this list rather than re-deriving one,
+ * which is the point of a list that ships with its measurement.
  */
 export const PRECISION_BEARING_GATE_KINDS = [
   "gate-review-floor",
@@ -310,9 +311,79 @@ export type PrecisionBearingGateKind = (typeof PRECISION_BEARING_GATE_KINDS)[num
 /**
  * Whether a percentage may be rendered over this gate kind — the membership check
  * as a type guard, so the caller's `kind` narrows instead of being asserted.
+ * MODULE-PRIVATE since `coverageBig` moved in beside it: it was exported for the
+ * tiles, and the tiles now ask the question through `coverageBig` instead.
  */
-export function isPrecisionBearing(kind: AssociableGateKind): kind is PrecisionBearingGateKind {
+function isPrecisionBearing(kind: AssociableGateKind): kind is PrecisionBearingGateKind {
   return (PRECISION_BEARING_GATE_KINDS as readonly AssociableGateKind[]).includes(kind);
+}
+
+/**
+ * The BIG number of a coverage tile — AND the Share cell of the same measure in
+ * `renderPipelineMarkdown`: a percentage only when the precision bar has been met
+ * FOR THE GATE KIND THIS MEASURE COUNTS, a bare `n/of` count until then, and
+ * `n/a` over an empty population. `kind` is a parameter and not a comment because
+ * that second condition is per-kind; `PRECISION_BEARING_GATE_KINDS` above is the
+ * one account of it, and this is only where the check is made. FLOORED, never
+ * rounded — `Math.round` prints "100%" at 199/200.
+ *
+ * IT LIVES HERE, not beside the tiles that were its first caller, because the CLI
+ * report renders the same compliance measures and used to divide them by hand.
+ * One helper, two readers.
+ */
+export function coverageBig(
+  n: number,
+  of: number,
+  precisionBarMet: boolean,
+  kind: AssociableGateKind,
+): string {
+  if (of <= 0) return "n/a";
+  if (!precisionBarMet || !isPrecisionBearing(kind)) return `${n}/${of}`;
+  return `${Math.floor((n / of) * 100)}%`;
+}
+
+/**
+ * A measure that is a COUNT on every surface, whatever the precision bar says —
+ * `n/of`, or `n/a` over an empty population.
+ *
+ * Two measures read it, for two different reasons. The R7-4 `gatedMerges` verdict
+ * folds three shapes, two of which rest on gate kinds `PRECISION_BEARING_GATE_KINDS`
+ * leaves out, so `coverageBig` would refuse it whatever the window; dividing it by
+ * hand is that same refusal with the check taken out. The SILENTLY UNREVIEWED
+ * alarm is a count because it is the alarm: one is a finding, "3%" is not.
+ */
+export function coverageCount(n: number, of: number): string {
+  return of > 0 ? `${n}/${of}` : "n/a";
+}
+
+/**
+ * THE WINDOW HALF of the percentage gate, for both surfaces at once. A window
+ * reaching back past the day a gate phrase was standardized has a denominator
+ * partly made of merges that could not have obeyed the rule: that is NO DATA
+ * rather than a violation, so the measure renders as a count.
+ *
+ * TWO booleans because there are two standardization dates — `rules` for the
+ * review-floor and split-check phrasings, `campaignPhrase` for the compressed
+ * campaign line a week later. One function so `renderTiles` in `pipelineview.ts`
+ * and `renderPipelineMarkdown` below cannot answer it differently: the report
+ * grew its own copy, and a copy whose only caller is a kind no percentage is
+ * allowed for anyway is a copy nothing can observe going wrong.
+ *
+ * PRECONDITION: `sinceIso` is full `Date.prototype.toISOString()` output, which is
+ * what both callers pass. The comparisons are LEXICOGRAPHIC on the string, not on
+ * a parsed instant, so they are only an ordering over that one spelling — a bare
+ * `2026-08-01`, a `+00:00` offset or a year outside 0000-9999 (`toISOString` then
+ * emits the expanded `+275760-…` form, the trap `docs/api.md` documents) sorts by
+ * its first differing character rather than by time.
+ */
+export function coverageWindowGates(sinceIso: string): {
+  rules: boolean;
+  campaignPhrase: boolean;
+} {
+  return {
+    rules: sinceIso >= PIPELINE_RULES_STANDARDIZED,
+    campaignPhrase: sinceIso >= PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
+  };
 }
 
 /** One row of `pipeline_merge_event` / `pipeline_gate_event`, as read. */
@@ -519,13 +590,22 @@ export interface PipelineMerge {
    *   merges and one closing gate cannot say WHICH merge it covers, and an
    *   ad-hoc session's closing gate is not the sanctioned combined line at all.
    *
-   *   IT IS FORWARD-LOOKING AND CHANGES NOTHING TODAY, which is worth stating
-   *   because it is the only value here that widens what suppresses the alarm.
-   *   All four corpus merges that reach `closing` (muninn #426, #467, #468,
-   *   #469) are `reviewed: true` and so were never `silentUnreviewed`; the
+   *   IT CLEARS NO ALARM, which is worth stating because it is the only value
+   *   here that widens what suppresses one. All SEVEN corpus merges that reach
+   *   `closing` (muninn #426, #428, #467, #468, #469, #470, #476 — measured
+   *   2026-09-05 over the ledger's 90-day ceiling; four when this note was
+   *   written) are `reviewed: true` and so were never `silentUnreviewed`; the
    *   window's one cleared alarm comes from the PR-scoped rescue, not from this.
-   *   What it buys is that the shape cannot raise a false alarm as the practice
-   *   keeps moving toward it — not a row it fixes.
+   *   What it buys against the alarm is that the shape cannot raise a false one
+   *   as the practice keeps moving toward it — not a row it fixes.
+   *
+   *   It does MOVE A DISPLAYED NUMBER, since the shared `reviewFloorStated`
+   *   predicate: the campaign cards count it now instead of keeping their own
+   *   copy that dropped it, and five of the live dashboard's cards went from
+   *   "Floor stated 0/1" to "1/1" — measured 2026-09-05 on the default 14-day
+   *   window, seven on the 90-day ceiling. A PR-per-session campaign was
+   *   reporting the mandated combined line as an unstated floor while the
+   *   window's own tile counted it.
    */
   floorStatedBy: "floor" | "campaign" | "skip" | "closing" | null;
   /**
@@ -599,6 +679,38 @@ export interface PipelineMerge {
   indexInSession: number;
 }
 
+/**
+ * WHETHER THE REVIEW FLOOR WAS STATED FOR THIS MERGE — the one predicate behind
+ * every "floor stated" number, on every surface.
+ *
+ * It exists because there were two copies of it. The compliance tile counted
+ * `floor`, `campaign` and `closing`; the campaign CARD counted `floor` and
+ * `campaign` and silently omitted the third, so a PR-per-session campaign whose
+ * combined closing gate the ledger accepted read "Floor stated 0/1" on its card
+ * while the same merge sat inside the window's numerator. Two numbers, one
+ * question, and the card's was the one an auditor reads per campaign.
+ *
+ * STATED-OR-NOT, and `skip` is deliberately not stated: a triviality line is the
+ * floor's own EXEMPTION, a decision not to review rather than the floor being
+ * met. Folding it in here would make "floor stated" unable to distinguish a
+ * reviewed merge from a merge someone decided not to review. The window-level
+ * surfaces give it a bucket of its own (`PipelineCompliance.reviewFloorSkipped`,
+ * the tile and the report row beside the floor's); the CARD has no exemption
+ * field at all, so a session whose one merge was exempted renders "Floor stated
+ * 0/1" with nothing beside it saying why — a follow-up, not this predicate's to
+ * fix.
+ *
+ * The three forms and why each one counts are on `PipelineMerge.floorStatedBy`.
+ * Not every `floorStatedBy` comparison in this codebase is this question:
+ * `renderPipelineMarkdown`'s floor CELL and `pipelineview.ts`'s `byCampaign` both
+ * ask which FORM was used, which is a different question with a different answer.
+ */
+export function reviewFloorStated(m: Pick<PipelineMerge, "floorStatedBy">): boolean {
+  return (
+    m.floorStatedBy === "floor" || m.floorStatedBy === "campaign" || m.floorStatedBy === "closing"
+  );
+}
+
 /** One campaign's card: the merges of one fable-orchestrate session. */
 export interface CampaignCard {
   sessionId: string;
@@ -610,6 +722,12 @@ export interface CampaignCard {
   /** The highest "PR N/M" index and its stated total, when one was stated. */
   campaignIndex: number | null;
   campaignTotal: number | null;
+  /**
+   * This campaign's merges that stated the floor — counted with the SAME
+   * predicate as the window-level number beside it (`reviewFloorStated`), which
+   * is the point: the card omitted the `closing` form until PR5 and read 0/1 on
+   * exactly the PR-per-session campaigns the compliance tile counted as stated.
+   */
   reviewFloorStated: number;
   splitCheckStated: number;
   reviewed: number;
@@ -648,7 +766,7 @@ export interface PipelineCompliance {
   merged: number;
   mergeUnconfirmed: number;
   composedUnconfirmed: number;
-  /** The floor stated in either of its forms — long, or the compressed campaign line. */
+  /** The floor stated in any of its forms — see `reviewFloorStated`, the predicate. */
   reviewFloorStated: number;
   /** ...and the floor's stated EXEMPTION ("review skipped: docs-only"), separately. */
   reviewFloorSkipped: number;
@@ -2088,11 +2206,10 @@ function campaignCards(
         null,
       ),
       campaignTotal: totalBySession.get(sessionId) ?? null,
-      // Both forms count, exactly as they do per merge — inside a campaign the
-      // compressed line IS the floor statement.
-      reviewFloorStated: sorted.filter(
-        (m) => m.floorStatedBy === "floor" || m.floorStatedBy === "campaign",
-      ).length,
+      // THE SHARED PREDICATE, not a copy of it: this card and the window's
+      // compliance tile answer the same question and drifted apart on `closing`
+      // — see `reviewFloorStated`.
+      reviewFloorStated: sorted.filter(reviewFloorStated).length,
       splitCheckStated: sorted.filter((m) => m.gates["gate-split-check"]).length,
       reviewed: sorted.filter((m) => m.reviewed).length,
       silentUnreviewed: sorted.filter((m) => m.silentUnreviewed).length,
@@ -2148,13 +2265,9 @@ function complianceOf(
     // The floor STATED, in each of the forms that states a mechanism rather than
     // an exemption — `closing` among them since R7-4, for the reason on
     // `PipelineMerge.floorStatedBy`. `skip` is counted separately below because
-    // it is the floor's exemption, not the floor being met.
-    reviewFloorStated: landedRows.filter(
-      (m) =>
-        m.floorStatedBy === "floor" ||
-        m.floorStatedBy === "campaign" ||
-        m.floorStatedBy === "closing",
-    ).length,
+    // it is the floor's exemption, not the floor being met. THE SAME PREDICATE
+    // the campaign cards count with; see `reviewFloorStated`.
+    reviewFloorStated: landedRows.filter(reviewFloorStated).length,
     reviewFloorSkipped: landedRows.filter((m) => m.floorStatedBy === "skip").length,
     splitCheckStated: merges.filter((m) => m.gates["gate-split-check"]).length,
     reviewed: landedRows.filter((m) => m.reviewed).length,
@@ -2212,7 +2325,19 @@ export function renderPipelineMarkdown(
   // clean while a member of it is not. Every row here carries its own count
   // beside the share, so flooring can only ever understate a number the reader
   // can already check.
+  //
+  // FOR THE STATE ROWS ONLY — how many of the window's merges landed, and how
+  // they split. Those are not coverage over a gate kind, so no precision bar
+  // applies to them: the denominator is the ledger's own account of what it saw.
+  // Every GATE row below divides through `coverageBig`/`coverageCount` instead,
+  // with the same arguments the tile passes.
   const pct = (n: number, d: number) => (d ? `${Math.floor((n / d) * 100)}%` : "n/a");
+  // THE TILES' OWN GATE, on the report's window — the same call `renderTiles` in
+  // `pipelineview.ts` makes, because the CLI report is the artifact an audit round
+  // is written from and a percentage the page refuses is one an auditor would
+  // quote without knowing the page disagreed.
+  const met = PIPELINE_PRECISION_BAR_MET;
+  const win = coverageWindowGates(opts.sinceIso);
   const out: string[] = [];
   out.push(`# Shipping-pipeline ledger — since ${opts.sinceIso}`);
   out.push("");
@@ -2246,9 +2371,14 @@ export function renderPipelineMarkdown(
   out.push("");
   out.push("| Measure | Count | Of | Share |");
   out.push("|---|---:|---:|---:|");
-  /** One compliance row: measure, count, and the population it is counted over. */
-  const row = (label: string, n: number | string, of: number, ofLabel = "") =>
-    out.push(`| ${label} | ${n} | ${of}${ofLabel} | ${pct(Number(n) || 0, of)} |`);
+  /**
+   * One compliance row: measure, count, the population it is counted over, and
+   * its Share cell. `share` is passed for every GATE row, from the same helper
+   * and with the same arguments the matching tile passes; the default is for the
+   * state rows, which no precision bar applies to.
+   */
+  const row = (label: string, n: number | string, of: number, ofLabel = "", share?: string) =>
+    out.push(`| ${label} | ${n} | ${of}${ofLabel} | ${share ?? pct(Number(n) || 0, of)} |`);
   out.push(`| Merges in window | ${c.merges} | | |`);
   row("...landed (merge-ok or git-confirmed)", c.landed, c.merges);
   row("...merged, result unconfirmed", c.mergeUnconfirmed, c.merges);
@@ -2259,43 +2389,104 @@ export function renderPipelineMarkdown(
   // campaign line" while `complianceOf` had begun adding the closing form, and
   // this report is the artifact the audit rounds are written from: a numerator
   // whose label omits one of its shapes is a number an auditor cannot check.
+  // The floor's own kind bears the precision measurement, so this share MAY be a
+  // percentage — but only inside the window its phrase was standardized in, the
+  // same `win.rules` term the split-check row below takes. Without it `--since
+  // 2026-06-07` printed "18%" over 746 landed merges most of which predate the
+  // rule, beside a split-check row that degraded to a count on the same window.
+  // (The numerator does fold a `closing` minority whose kind is unmeasured; left
+  // as it stands rather than widened here — the page has no floor tile for it to
+  // disagree with, and this row's series runs back through five audit rounds.)
   row(
     "Review floor stated (long form, campaign line, or single-PR closing gate)",
     c.reviewFloorStated,
     c.landed,
     " landed",
+    coverageBig(c.reviewFloorStated, c.landed, met && win.rules, "gate-review-floor"),
   );
-  row("...or exempted (stated triviality)", c.reviewFloorSkipped, c.landed, " landed");
+  row(
+    "...or exempted (stated triviality)",
+    c.reviewFloorSkipped,
+    c.landed,
+    " landed",
+    coverageBig(c.reviewFloorSkipped, c.landed, met && win.rules, "triviality"),
+  );
   row(
     "Split check stated by the 2nd PR",
     c.sessionsWithSplitCheck,
     c.sessionsPast2ndPR,
     " sessions",
+    coverageBig(c.sessionsWithSplitCheck, c.sessionsPast2ndPR, met && win.rules, "gate-split-check"),
   );
   // Campaign-mode merges only — the compressed line is a rule about them, and an
-  // ad-hoc merge with no campaign line is compliant.
+  // ad-hoc merge with no campaign line is compliant. A COUNT whatever the window:
+  // `gate-campaign` has no measured precision population, so the tile refuses this
+  // division. Measured 2026-09-05 on the default 14-day window, this row printed
+  // "9%" beside a tile reading "3/33" — the tile's denominator is `campaignLanded`,
+  // never `landed`.
+  //
+  // `win.campaignPhrase` is therefore INERT here (`coverageBig` returns the count
+  // for every value of its third argument once `isPrecisionBearing(kind)` is
+  // false) and rides along only for symmetry with the tile, which must already
+  // have it in place on the day that kind is measured.
   row(
     "Campaign gate line stated (campaign merges)",
     c.campaignGateStated,
     c.campaignLanded,
     " campaign",
+    coverageBig(
+      c.campaignGateStated,
+      c.campaignLanded,
+      met && win.campaignPhrase,
+      "gate-campaign",
+    ),
   );
   // ...and the R7-4 verdict BESIDE the two per-merge counters above, never
   // instead of them: those are the series rounds 5..7 are compared on. See
-  // `PipelineMerge.gated` for the three shapes this folds.
+  // `PipelineMerge.gated` for the three shapes this folds, and `coverageCount`
+  // for why folding them makes it a count on every surface.
   row(
     "Gated (per-merge line, single-PR campaign closing gate, or triviality)",
     c.gatedMerges,
     c.landed,
     " landed",
+    coverageCount(c.gatedMerges, c.landed),
   );
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
+  // THE ALARM, never a percentage under any flag, for the reason it is never one
+  // on the page: one silently unreviewed merge is a finding and "3%" is not. The
+  // shape differs — the tile has one number slot and prints the bare integer,
+  // this table has a Share column and prints `n/of` in it — but neither surface
+  // can divide it, which is the agreement that matters.
   out.push(
     `| **Silently unreviewed** (unreviewed AND no review floor stated) | ` +
-      `**${c.silentUnreviewed}** | ${c.landed} landed | ${pct(c.silentUnreviewed, c.landed)} |`,
+      `**${c.silentUnreviewed}** | ${c.landed} landed | ` +
+      `${coverageCount(c.silentUnreviewed, c.landed)} |`,
   );
   out.push("");
+  // The tiles print `· no data before <date>` under a number the WINDOW degraded;
+  // the report printed the bare count with no reason, which is the same number
+  // without the sentence that makes it readable.
+  //
+  // `win.rules` ALONE gates this line, and the campaign-phrase boundary is
+  // deliberately not a second branch: the three rows this names are the only ones
+  // on the table a WINDOW can degrade. The campaign-gate row is a count on every
+  // window — `gate-campaign` is not in `PRECISION_BEARING_GATE_KINDS`, so
+  // `coverageBig` refuses the division whatever `win.campaignPhrase` says — and
+  // naming it here promised a later window would turn it into a share, which is a
+  // promise this code cannot keep and the sentence's own last clause denied.
+  if (!win.rules) {
+    out.push(
+      `**No data, not 0%**: this window reaches back past ` +
+        `${PIPELINE_RULES_STANDARDIZED_DATE}, the day those gate phrases were ` +
+        `standardized — a count rather than a share on the review-floor row, the ` +
+        `stated-triviality row and the split-check row. That is the caveat the page ` +
+        `prints under the same tiles. Rows counted for the other reason (an unmeasured ` +
+        `gate KIND) are counts on every window.`,
+    );
+    out.push("");
+  }
   out.push(
     "A reviewer LAUNCH with no verdict (crashed, 529'd, still running) counts as " +
       "NOT reviewed — its presence must never suppress the alarm. The review rows " +

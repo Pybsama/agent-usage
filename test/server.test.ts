@@ -8743,6 +8743,14 @@ describe("GET /api/pipeline", () => {
     // before — beside the local date the client prints.
     expect(body.rulesStandardized).toBe("2026-07-29T22:00:00.000Z");
     expect(body.rulesStandardizedDate).toBe("2026-07-30");
+    // ...and the campaign line's own, LATER boundary beside it, pinned the same
+    // way and for the same reason: the bundle's window gate reads the constant
+    // while an API consumer reads this field, so an unpinned one is a boundary
+    // two readers can disagree about. LITERALS, not the imported constants —
+    // asserting a served value against the very constant that fills it is a
+    // tautology that survives any change to the boundary.
+    expect(body.campaignPhraseStandardized).toBe("2026-08-06T22:00:00.000Z");
+    expect(body.campaignPhraseStandardizedDate).toBe("2026-08-07");
     expect(typeof body.preStandardization).toBe("boolean");
 
     const old = await get("/api/pipeline?since=2026-01-01");

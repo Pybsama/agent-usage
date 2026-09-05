@@ -16,6 +16,8 @@ import { makeScanner } from "../src/scan";
 import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import {
   buildPipelineLedger,
+  coverageCount,
+  coverageWindowGates,
   type LedgerConfirm,
   type LedgerEvent,
   type LedgerInput,
@@ -24,7 +26,10 @@ import {
   parsePipelineSince,
   PIPELINE_AFTER_PENALTY,
   PIPELINE_ASSOC_WINDOW_SEC,
+  PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
+  PIPELINE_RULES_STANDARDIZED,
+  PIPELINE_RULES_STANDARDIZED_DATE,
   renderPipelineMarkdown,
   repoAliasMap,
   soleNamedPr,
@@ -2207,5 +2212,300 @@ describe("the #119 incident, scanned", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("one predicate for the floor, one gate for the percentages", () => {
+  /**
+   * A campaign session per `floorStatedBy` value, so the two counters that
+   * answer "was the floor stated for this merge" are exercised on all five.
+   *
+   * WHAT THE AGREEMENT BELOW PINS IS THE NUMERATOR PREDICATE, not the population.
+   * Every session here is a campaign session and every merge landed, so the two
+   * surfaces are handed one identical population by construction and cannot
+   * disagree about it — that half is true of the fixture, not of the code. On the
+   * real corpus they do NOT share a population: `campaignCardsOf` counts every
+   * merge of a campaign session including `merge-unconfirmed`, `complianceOf`
+   * counts landed rows only, and on 2026-09-05 the 90-day window summed 37 across
+   * the cards against 36 landed (8 of 124 cards hold a non-landed merge). That
+   * split is pre-existing card semantics and out of this slice; what this fixture
+   * isolates is the question both surfaces ask of a merge they DO share.
+   */
+  const everyFloorForm = () =>
+    ledger({
+      campaignSessions: new Set(["sFloor", "sCampaign", "sClosing", "sSkip", "sNull", "sPair"]),
+      merges: [
+        merged(0, 1, { sessionId: "sFloor" }),
+        merged(100, 2, { sessionId: "sCampaign" }),
+        merged(200, 3, { sessionId: "sClosing" }),
+        merged(300, 4, { sessionId: "sSkip" }),
+        merged(400, 5, { sessionId: "sNull" }),
+        // TWO merges, so this session cannot reach `closing` (one closing gate
+        // cannot say which merge it covers) and its card is not n/n either —
+        // the shape the multi-merge campaign cards on the live dashboard have.
+        merged(500, 6, { sessionId: "sPair" }),
+        merged(600, 7, { sessionId: "sPair" }),
+      ],
+      gates: [
+        ev("gate-review-floor", -30, { sessionId: "sFloor", quote: "Review floor: reviewed" }),
+        ev("gate-campaign", 70, {
+          sessionId: "sCampaign",
+          prNumber: 2,
+          quote: "campaign gate PR 2/5: reviewed by an opus-finder fan-out",
+        }),
+        ev("gate-closing", 170, {
+          sessionId: "sClosing",
+          quote:
+            "Closing gate (campaign session): PR 2/4 — muninn #468 — reviewed by a fan-out.",
+        }),
+        ev("triviality", 270, { sessionId: "sSkip", quote: "review skipped: docs-only" }),
+        ev("gate-review-floor", 470, { sessionId: "sPair", quote: "Review floor: reviewed" }),
+      ],
+    });
+
+  test("the campaign card and the compliance count read the SAME floor predicate", () => {
+    // THE DEFECT: the card counted `floor` and `campaign` and dropped `closing`,
+    // while the window's numerator counted all three. A PR-per-session campaign —
+    // the shape claude-skills now mandates — therefore read "Floor stated 0/1" on
+    // its own card while the same merge sat inside the window's numerator. Two
+    // numbers, one question. Measured 2026-09-05 on the default 14-day window: of
+    // the 9 cards with a closing gate, 5 moved 0/1 -> 1/1, one is a stated
+    // triviality (still 0/1, correctly) and three are multi-merge sessions that
+    // stay 0/N because one closing gate cannot say which merge it covers.
+    const l = everyFloorForm();
+    // The fixture really does exercise every form; without this the agreement
+    // below could hold over three values and nobody would know.
+    expect([...l.merges].sort((a, b) => a.prNumber! - b.prNumber!).map((m) => m.floorStatedBy)).toEqual([
+      "floor",
+      "campaign",
+      "closing",
+      "skip",
+      null,
+      "floor",
+      null,
+    ]);
+    const byId = new Map(l.campaigns.map((c) => [c.sessionId, c]));
+    expect(byId.get("sFloor")!.reviewFloorStated).toBe(1);
+    expect(byId.get("sCampaign")!.reviewFloorStated).toBe(1);
+    // The one the copies disagreed about.
+    expect(byId.get("sClosing")!.reviewFloorStated).toBe(1);
+    // ...and `skip` is still its OWN bucket on both surfaces: a stated triviality
+    // is the floor's exemption, not the floor being met, so folding it in would
+    // make "floor stated" unable to tell a reviewed merge from one somebody
+    // decided not to review.
+    expect(byId.get("sSkip")!.reviewFloorStated).toBe(0);
+    expect(byId.get("sNull")!.reviewFloorStated).toBe(0);
+    expect(byId.get("sPair")!.reviewFloorStated).toBe(1);
+    expect(byId.get("sPair")!.merges).toBe(2);
+    // The absolute number, not only the agreement: two copies that BOTH dropped
+    // `closing` would agree at 3 and this test would pass on a ledger that had
+    // stopped counting the mandated PR-per-session form.
+    expect(l.compliance.landed).toBe(7);
+    expect(l.compliance.reviewFloorStated).toBe(4);
+    expect(l.compliance.reviewFloorSkipped).toBe(1);
+    // ...and THE AGREEMENT, over the same population.
+    expect(l.campaigns.reduce((n, c) => n + c.reviewFloorStated, 0)).toBe(
+      l.compliance.reviewFloorStated,
+    );
+    expect(l.campaigns.reduce((n, c) => n + c.merges, 0)).toBe(l.compliance.landed);
+  });
+
+  test("the CLI report prints no percentage the page's tiles refuse to divide", () => {
+    // The markdown divided every compliance row by hand while `coverageBig`
+    // refused two of those divisions on the page — so the report an audit round is
+    // WRITTEN FROM said "campaign gate line 9%" and "Gated 59%" beside tiles
+    // reading "3/33" and "56/94" (measured 2026-09-05, default 14-day window; the
+    // campaign row's denominator is `campaignLanded`, never `landed`). Same
+    // measure, same window, two answers.
+    const l = everyFloorForm();
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    const rowOf = (label: string) =>
+      md.split("\n").find((line) => line.startsWith(`| ${label}`))!;
+
+    // (1) `gate-campaign` has NO measured precision population, so neither
+    // surface may render it as a percentage, whatever the window is.
+    const campaignRow = rowOf("Campaign gate line stated");
+    expect(campaignRow).toContain("| 1 | 7 campaign | 1/7 |");
+    expect(campaignRow).not.toContain("%");
+    // (2) The R7-4 verdict folds two shapes resting on that same unmeasured kind.
+    const gatedRow = rowOf("Gated (per-merge line");
+    expect(gatedRow).toContain("| 5 | 7 landed | 5/7 |");
+    expect(gatedRow).not.toContain("%");
+    // (3) THE ALARM is a count on every surface: one silently unreviewed merge is
+    // a finding and "28%" is not.
+    const alarmRow = rowOf("**Silently unreviewed**");
+    expect(alarmRow).toContain("| **2** | 7 landed | 2/7 |");
+    expect(alarmRow).not.toContain("%");
+
+    // ...and the gate is a GATE, not a blanket removal: the two kinds a precision
+    // run was actually taken over still divide, on this surface as on the page.
+    expect(rowOf("Review floor stated")).toContain("| 4 | 7 landed | 57% |");
+    expect(rowOf("...or exempted")).toContain("| 1 | 7 landed | 14% |");
+    // The state rows are not coverage over a gate kind at all and keep dividing.
+    expect(rowOf("...landed (merge-ok")).toContain("| 7 | 7 | 100% |");
+  });
+
+  test("...and a window reaching past a phrase's standardization is a count too", () => {
+    // The tiles' second condition, which the markdown never had: a denominator
+    // partly made of merges that could not have obeyed the rule is not a
+    // percentage. `renderTiles` computes exactly these two booleans from
+    // `since`; the report now computes them from `sinceIso`.
+    const l = everyFloorForm();
+    const early = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: "2026-07-01T00:00:00.000Z",
+    });
+    const splitRow = early.split("\n").find((x) => x.startsWith("| Split check stated"))!;
+    expect(splitRow).toContain("| 0 | 1 sessions | 0/1 |");
+    expect(splitRow).not.toContain("%");
+    // ...and inside the window it divides again, so the count above is the
+    // boundary talking and not a permanently disabled row.
+    const late = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: "2026-08-20T00:00:00.000Z",
+    });
+    expect(late.split("\n").find((x) => x.startsWith("| Split check stated"))!).toContain(
+      "| 0 | 1 sessions | 0% |",
+    );
+  });
+
+  test("the FLOOR rows honour the boundary the rows beside them honour", () => {
+    // They passed `met` alone and no window term, so a `--since` reaching back past
+    // the standardization day divided them anyway, over a denominator mostly made of
+    // merges that could not have obeyed the rule — beside a split-check row that
+    // degraded to a count on the very same window. One window, two rules about it.
+    // (Measured 2026-09-05 on a COPY of the local corpus: at `--since 2026-06-07`
+    // the floor row read "18%" and the exempted row "1%". Live numbers move with the
+    // corpus, so the assertions below are on a fixture and not on them.)
+    const l = everyFloorForm();
+    const rowOf = (md: string, label: string) =>
+      md.split("\n").find((line) => line.startsWith(`| ${label}`))!;
+
+    const early = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: "2026-07-01T00:00:00.000Z",
+    });
+    expect(rowOf(early, "Review floor stated")).toContain("| 4 | 7 landed | 4/7 |");
+    expect(rowOf(early, "Review floor stated")).not.toContain("%");
+    expect(rowOf(early, "...or exempted")).toContain("| 1 | 7 landed | 1/7 |");
+    expect(rowOf(early, "...or exempted")).not.toContain("%");
+
+    // ...and it is the WINDOW talking, not a permanently disabled row: inside the
+    // boundary both divide again, over the same numbers.
+    const inside = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    expect(rowOf(inside, "Review floor stated")).toContain("| 4 | 7 landed | 57% |");
+    expect(rowOf(inside, "...or exempted")).toContain("| 1 | 7 landed | 14% |");
+
+    // The boundary is the INSTANT, to the millisecond, and it is the floor's own
+    // (`rules`) and not the campaign line's week-later one.
+    const atInstant = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: PIPELINE_RULES_STANDARDIZED,
+    });
+    expect(rowOf(atInstant, "Review floor stated")).toContain("| 4 | 7 landed | 57% |");
+    const oneMsBefore = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: new Date(Date.parse(PIPELINE_RULES_STANDARDIZED) - 1).toISOString(),
+    });
+    expect(rowOf(oneMsBefore, "Review floor stated")).toContain("| 4 | 7 landed | 4/7 |");
+  });
+
+  test("a window that degraded a row SAYS SO, as the tiles do under theirs", () => {
+    // The tiles print "· no data before <date>" under a number the window
+    // degraded. The report printed the bare count with no reason, which is the
+    // same number without the sentence that makes it readable.
+    const l = everyFloorForm();
+    const rowOf = (md: string, label: string) =>
+      md.split("\n").find((line) => line.startsWith(`| ${label}`))!;
+    const early = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: "2026-07-01T00:00:00.000Z",
+    });
+    // THE WHOLE SENTENCE, and ALL THREE ROWS `win.rules` gates — floor, its
+    // exemption, and the split check. It named "the floor and split-check rows",
+    // which is two of the three: `...or exempted (stated triviality)` degrades on
+    // the same term and the reader was left to guess why.
+    expect(early).toContain(
+      `**No data, not 0%**: this window reaches back past ` +
+        `${PIPELINE_RULES_STANDARDIZED_DATE}, the day those gate phrases were ` +
+        `standardized — a count rather than a share on the review-floor row, the ` +
+        `stated-triviality row and the split-check row.`,
+    );
+
+    // BETWEEN the two standardization boundaries there is NOTHING to caveat: the
+    // three rows above divide again, and the campaign-gate row is a count for a
+    // reason no window can lift (`gate-campaign` has no measured precision
+    // population). Naming it here read as a promise that a later window would turn
+    // it into a share.
+    const between = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    expect(between).not.toContain("**No data, not 0%**");
+    // ...on a window that IS past the campaign-phrase boundary, so the dropped
+    // branch's own condition is live and the absence is not vacuous.
+    expect(coverageWindowGates(at(-3600))).toEqual({ rules: true, campaignPhrase: false });
+    // ...and the row it used to name is still a count there, which is the fact the
+    // caveat was wrong about rather than a fact that went away.
+    expect(rowOf(between, "Campaign gate line stated")).not.toContain("%");
+
+    // ...and inside both there is nothing to caveat either.
+    const late = renderPipelineMarkdown(l, {
+      generatedAt: at(0),
+      sinceIso: "2026-08-20T00:00:00.000Z",
+    });
+    expect(late).not.toContain("**No data, not 0%**");
+  });
+
+  test("an EMPTY population prints n/a on every count row, never 0/0", () => {
+    // `0/0` is not a small number, it is a division nobody may make — and the
+    // branch had no test at all: `coverageCount`'s `of > 0` could be widened to
+    // `of >= 0` and the whole suite stayed green.
+    expect(coverageCount(0, 0)).toBe("n/a");
+    expect(coverageCount(0, 3)).toBe("0/3");
+    expect(coverageCount(2, 7)).toBe("2/7");
+
+    // ...and through the surface, since a helper can be right while its caller
+    // never reaches it: a window with no merges at all.
+    const md = renderPipelineMarkdown(ledger(), { generatedAt: at(0), sinceIso: at(-3600) });
+    const rowOf = (label: string) => md.split("\n").find((line) => line.startsWith(`| ${label}`))!;
+    expect(rowOf("Gated (per-merge line")).toContain("| 0 | 0 landed | n/a |");
+    expect(rowOf("Gated (per-merge line")).not.toContain("0/0");
+    expect(rowOf("**Silently unreviewed**")).toContain("| **0** | 0 landed | n/a |");
+    expect(rowOf("**Silently unreviewed**")).not.toContain("0/0");
+  });
+
+  test("the two window boundaries open at their own instant, and separately", () => {
+    // The report grew a private copy of the tiles' two booleans, and one of them
+    // was UNOBSERVABLE through either surface: `campaignLineMeasurable` only ever
+    // reaches `coverageBig` for `gate-campaign`, a kind no percentage is allowed
+    // for anyway, so dropping the term or inverting the `>=` changed no rendered
+    // byte. One shared helper, pinned directly, kills both mutations.
+    const oneMsBefore = (iso: string) => new Date(Date.parse(iso) - 1).toISOString();
+
+    // At the instant, not the day: Oslo midnight is 22:00Z the day before, and a
+    // bare-date comparison drew this line two hours late once already (#118).
+    expect(coverageWindowGates(PIPELINE_RULES_STANDARDIZED).rules).toBe(true);
+    expect(coverageWindowGates(oneMsBefore(PIPELINE_RULES_STANDARDIZED)).rules).toBe(false);
+    expect(coverageWindowGates(PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED).campaignPhrase).toBe(true);
+    expect(
+      coverageWindowGates(oneMsBefore(PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED)).campaignPhrase,
+    ).toBe(false);
+
+    // TWO boundaries a week apart, each read by its own rows — the whole object,
+    // so a copy that answered one question twice cannot pass.
+    expect(coverageWindowGates(PIPELINE_RULES_STANDARDIZED)).toEqual({
+      rules: true,
+      campaignPhrase: false,
+    });
+    expect(coverageWindowGates(oneMsBefore(PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED))).toEqual({
+      rules: true,
+      campaignPhrase: false,
+    });
+    expect(coverageWindowGates(PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED)).toEqual({
+      rules: true,
+      campaignPhrase: true,
+    });
+    expect(coverageWindowGates(oneMsBefore(PIPELINE_RULES_STANDARDIZED))).toEqual({
+      rules: false,
+      campaignPhrase: false,
+    });
   });
 });

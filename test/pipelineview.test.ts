@@ -320,6 +320,26 @@ describe("the precision gate on coverage tiles", () => {
     expect(text).toContain("no data before 2026-07-30");
     expect(text).not.toContain("%");
   });
+
+  test("...and BETWEEN the two boundaries only the later tile degrades", async () => {
+    // The two dates are a WEEK apart and each tile reads its own. Every other
+    // case here sits before both or after both, so the pair could be swapped —
+    // split check reading the campaign line's boundary and vice versa — with the
+    // whole suite green. A window opened between them is the only input that
+    // tells the two booleans apart.
+    const { mount } = await mountPage(
+      payload({ precisionBarMet: true, since: "2026-08-01T00:00:00.000Z" }),
+    );
+    const text = mount.textContent ?? "";
+    // The split check's phrase was standardized before this window opened, so it
+    // divides...
+    expect(text).toContain("50%");
+    expect(text).not.toContain("no data before 2026-07-30");
+    // ...while the compressed campaign line's was not, so that one is a count
+    // and says why.
+    expect(text).toContain("3/4");
+    expect(text).toContain("no data before 2026-08-07");
+  });
 });
 
 describe("the payload facts the ledger learned after this page", () => {
@@ -407,6 +427,29 @@ describe("the page", () => {
       expect(byLabel("Silently unreviewed")).toBeDefined();
       document.body.replaceChildren();
     }
+  });
+
+  test("...and reads n/a over an empty window, never 0/0", () => {
+    // The gated tile's count comes from `coverageCount`, shared with the CLI
+    // report's row for the same measure — and its empty-population branch had no
+    // test on either surface: widening `of > 0` to `of >= 0` printed "0/0" here
+    // and the whole suite stayed green. `0/0` is not a small number, it is a
+    // division nobody may make.
+    const empty = { ...payload().compliance };
+    for (const k of Object.keys(empty) as (keyof typeof empty)[]) empty[k] = 0;
+    return mountPage(payload({ compliance: empty, merges: [], campaigns: [] })).then(
+      ({ mount }) => {
+        const byLabel = (label: string) =>
+          [...mount.querySelectorAll(".card")].find(
+            (c) => c.querySelector(".label")?.textContent === label,
+          );
+        expect(byLabel("Gated merges")!.querySelector(".big")!.textContent).toBe("n/a");
+        // The campaign tile's own empty branch, which `coverageBig` owns — asserted
+        // beside it so a reader can see the two helpers agree on the empty case.
+        expect(byLabel("Campaign gate line")!.querySelector(".big")!.textContent).toBe("n/a");
+        document.body.replaceChildren();
+      },
+    );
   });
 
   test("the note under the tiles states BOTH association passes", async () => {

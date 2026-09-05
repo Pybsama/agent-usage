@@ -230,20 +230,46 @@ opposite reason — **no measured population**, which is not the same as no popu
 zero events corpus-wide when this was written, 12 and 18 on 2026-08-25, and nobody has
 hand-classified them, so "100% of nothing" has only become "100% of something nobody
 counted". That keeps the **campaign-gate tile — and the gated tile — a count**
-until a future PR samples a real population — and on today's corpus that tile reads
-`0/96`, which is a measurement of the **extractor**, not of the pipeline: 96 campaign
-merges landed and the compressed-phrase anchor matched none of them, because almost all
-of them predate the phrase (hence the `no data before 2026-08-07` caveat beside the
-number). Whether the marker should also recognise the phrase's earlier wordings, and how
+until a future PR samples a real population — and when this was written (2026-08-25)
+that tile read `0/96`, which was a measurement of the **extractor**, not of the
+pipeline: 96 campaign merges had landed and the compressed-phrase anchor matched none of
+them, because almost all of them predated the phrase (on 2026-09-05 the default window
+reads `2/32`). Whether the marker should also recognise the phrase's earlier wordings, and how
 long a stated gate line should persist across a campaign's merges, is open and
 deliberately **out of scope here** — widening the anchor to every shape a gate line has
 ever had cannot tell a compliant campaign from a narrated one. (3) The **window**: a tile whose rule has a
 standardization date shows a count while the window reaches back past it (campaign gate
 → `campaignPhraseStandardized`, split check → `rulesStandardized`), with a
-`no data before …` caveat under the number — on the default 14-day window both do. The
+`no data before …` caveat under the number — neither does on a default 14-day window
+that opens after both dates. The campaign tile's phrase caveat is the one place the two
+surfaces still differ: the report drops it (below) because that row is a count on every
+window, the tile still prints it — a follow-up, not a PR5 change. The
 constant's own header in `pipeline-ledger.ts` is the one canonical account of all of
 this; every other surface points at it. Percentages are **floored, never rounded**
 (`Math.round` prints 100% at 199/200), and the alarm is a **count under every flag**.
+All three conditions bind `usage report --pipeline` as well: the Share cells of its
+compliance table's **gate rows** come from the same `coverageBig` / `coverageCount`
+helpers as the tiles, over the same kinds and — through the shared
+`coverageWindowGates` — the same window boundaries. The campaign-gate row and the gated
+row therefore print `n/of` exactly as their tiles do. The table's other rows are not in
+that agreement and are not meant to be: the state rows (`...landed` and the two
+unconfirmed ones) and `Reviewed` / `Unreviewed` divide through a local `pct`, no
+precision bar applying to any of them, and the `Merges landed` tile beside them is a
+bare count with no Share cell of its own.
+The **alarm** matches in the only way that matters and not in shape: neither surface may
+divide it, but the tile has one number slot and prints the bare integer while the table
+has a Share column and prints `n/of` in it. The report divided every row by hand until
+PR5 and printed `9%` and `59%` beside tiles reading `3/33` and `56/94` (measured
+2026-09-05 on the default 14-day window) — one measure, one window, two answers, in the
+artifact an audit round is written from; on `--since 2026-06-07` its floor row read `18%`
+over 746 landed merges most of which predate the rule, beside a split-check row that
+degraded to a count on the same window. Where the window is what degraded a row, the
+report now prints a **`No data, not 0%`** line under the table, naming `2026-07-30` and
+the three rows that boundary degrades (review floor, its stated-triviality exemption,
+split check) — the tiles' `no data before …` caveat in the artifact's own shape. Only
+that one boundary is named: the campaign-gate row is a count on every window because its
+gate KIND has no measured precision population, so a caveat naming it would promise a
+later window that turns it into a share.
 
 *The table* is one row per merge, newest first, with the gate cells carrying the
 **signed distance** that won each association (`yes (-30s)` — negative means the line
@@ -506,7 +532,15 @@ compressed campaign line was standardized (`preStandardPhrase` on the card,
 `campaignPhraseStandardizedDate` on the payload) reads its closing gate as **`no data`**
 rather than "not stated" in danger ink, and says on the card why — those campaigns wrote
 `**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent *channel*, not an
-absent statement. The long-form floor count is still printed. A card carries **no
+absent statement. The long-form floor count is still printed. **Floor stated** on a card
+counts the same three forms the window's own number does — long form, compressed
+campaign line, or a single-merge campaign session's combined closing gate — from one
+shared predicate (`reviewFloorStated` in `src/pipeline-ledger.ts`). Until PR5 the card
+kept its own copy that dropped the third, so five PR-per-session campaigns read
+`Floor stated 0/1` while the compliance tile counted those same merges as stated. A
+multi-merge session still reads `0/N` on that form: one closing gate cannot say which of
+its merges it covers, and a stated triviality is counted as the floor's *exemption*
+instead. A card carries **no
 "whole-session numbers" note at all** any more: that sentence existed for the Pipeline
 page's host/repo/mode filters, which narrowed the table under a card without narrowing
 the card, and that page draws no cards now. Here a card sits under the plan row whose

@@ -37,8 +37,10 @@ import { el } from "./liveview";
 // three states. `pipeline-ledger.ts` has no imports at all — no `bun:sqlite`,
 // no `node:*` — so it is safe in the browser bundle.
 import {
+  coverageBig,
+  coverageCount,
+  coverageWindowGates,
   GATE_MARKS,
-  isPrecisionBearing,
   PIPELINE_DEFAULT_DAYS,
   PIPELINE_MAX_DAYS,
   type AssociableGateKind,
@@ -139,33 +141,13 @@ export function filterMerges(merges: PipelineMerge[], f: MergeFilters): Pipeline
 }
 
 /**
- * The BIG number of a coverage tile: a percentage only when the precision bar
- * has been met FOR THE GATE KIND THIS TILE COUNTS, a bare `n/of` count until
- * then, and `n/a` when the population is empty (`0%` of nothing is a claim about
- * nothing).
- *
- * TWO conditions, not one, and the second is why `kind` is a parameter rather
- * than a comment: `precisionBarMet` says a precision run cleared the ≥95% bar,
- * and that run was taken over `PRECISION_BEARING_GATE_KINDS` and over nothing
- * else. A tile counted over any other kind would be borrowing a bar never
- * measured against its own population. The rule, what was measured and what was
- * deliberately left out are documented once, on `PRECISION_BEARING_GATE_KINDS`
- * in `pipeline-ledger.ts`; this is only where the check is made.
- *
- * FLOORED, never rounded. `Math.round` prints "100%" at 199/200, and a coverage
- * tile that says a population is fully compliant when one member of it is not is
- * the one error this whole gate exists to prevent. Flooring can only understate.
+ * RE-EXPORTED, not defined here. `coverageBig` moved to `pipeline-ledger.ts` so
+ * the CLI report's compliance table can divide through the same gate these tiles
+ * do — it divided by hand and printed two percentages the page refuses. Its
+ * header there is the account of the rule; the name is kept on this module
+ * because the page's own tests and readers already know it from here.
  */
-export function coverageBig(
-  n: number,
-  of: number,
-  precisionBarMet: boolean,
-  kind: AssociableGateKind,
-): string {
-  if (of <= 0) return "n/a";
-  if (!precisionBarMet || !isPrecisionBearing(kind)) return `${n}/${of}`;
-  return `${Math.floor((n / of) * 100)}%`;
-}
+export { coverageBig };
 
 /** `-30s` / `+157s` — the signed distance that won a gate its row. */
 function signed(sec: number): string {
@@ -204,20 +186,20 @@ function renderTiles(p: PipelinePayload): HTMLElement {
   const met = p.precisionBarMet;
   // A WINDOW-LEVEL condition on top of the kind check, and both coverage tiles
   // need their own: a percentage over a window that reaches back past the day its
-  // rule was written is a claim about merges that could not have obeyed it.
+  // rule was written is a claim about merges that could not have obeyed it. TWO
+  // booleans and not one, because the campaign line has its own, LATER boundary —
+  // 2026-08-07 against the floor and split-check phrasings' 2026-07-30 — so a
+  // window can cross one and not the other and a single flag would degrade a row
+  // whose rule the window never reached back past. Both come from
+  // `coverageWindowGates` in `pipeline-ledger.ts`, shared with the CLI report
+  // rather than spelled out once per surface.
   //
-  // The campaign line has its own, LATER boundary. A window reaching past it has
-  // a campaign-gate DENOMINATOR that is partly unmeasurable: those merges were
-  // made when the compressed phrase did not exist, so their absence is NO DATA
-  // rather than a violation — the same fact a pre-phrase card renders as "no
-  // data" instead of 0-of-N. Measured on the real corpus, a default 14-day window
-  // puts 85 of its 96 landed campaign merges before that boundary.
-  const campaignLineMeasurable = p.since >= p.campaignPhraseStandardized;
-  // The split check's boundary is the EARLIER, general one: the phrase was
-  // standardized on `rulesStandardized`, and a session that ran before it is NO
-  // DATA about a rule that did not exist. On today's default 14-day window this
-  // is false, which is why that tile reads as a count.
-  const splitCheckMeasurable = p.since >= p.rulesStandardized;
+  // FROM THE CONSTANTS, not from `p.rulesStandardized` / `p.campaignPhraseStandardized`:
+  // `routes.ts` fills those payload fields from the very constants this bundle
+  // compiles in. They stay in the payload for API consumers and for the DATES
+  // printed beside a tile the window degraded, which are what a reader needs.
+  const { rules: splitCheckMeasurable, campaignPhrase: campaignLineMeasurable } =
+    coverageWindowGates(p.since);
   const cards = el("div", { class: "cards" });
   cards.append(
     tile(
@@ -252,12 +234,14 @@ function renderTiles(p: PipelinePayload): HTMLElement {
     // window is. Two of the three shapes behind `gated` rest on `gate-campaign`
     // and `gate-closing`, the two associable kinds with no measured precision
     // population, so `coverageBig` would refuse it anyway; writing the division
-    // out by hand here would be the same borrowed bar with the check removed.
+    // out by hand here would be the same borrowed bar with the check removed —
+    // which is why the count reads from `coverageCount`, shared with the CLI
+    // report's row for this measure rather than spelled twice.
     // `PRECISION_BEARING_GATE_KINDS` in `pipeline-ledger.ts` is the one account
     // of that rule, and `PipelineMerge.gated` of what the numerator counts.
     tile(
       "Gated merges",
-      c.landed ? `${c.gatedMerges}/${c.landed}` : "n/a",
+      coverageCount(c.gatedMerges, c.landed),
       c.landed
         ? "per-merge gate line, a single-PR campaign session's closing gate, " +
           "or a stated triviality"
