@@ -13,6 +13,7 @@ import {
   openSync,
   readSync,
   closeSync,
+  type Dirent,
   type Stats,
 } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
@@ -43,12 +44,11 @@ import {
   type PipelineEvent,
   type ReviewRun,
 } from "./pipeline-markers";
-import {
-  gitProjectRoot,
-  remoteProjectRoot,
-  stripWorktree,
-  type IsProjectRoot,
-} from "./project";
+import { remoteProjectRoot, stripWorktree, type IsProjectRoot } from "./project";
+// The filesystem half of the same vocabulary, split off so `project.ts` can stay
+// a browser-safe leaf — see `projectroot.ts`.
+import { gitProjectRoot } from "./projectroot";
+import { jsonlEntryTest } from "./walk";
 
 /**
  * A transcript root to scan, with the machine it belongs to. Plain strings are
@@ -807,8 +807,24 @@ export function makeScanner(
   return new UsageScanner({ ...sinks, isProjectRoot, primeStartCwds });
 }
 
-/** Yield every `*.jsonl` path under `dir`, recursively. */
+/**
+ * Yield every `*.jsonl` path under `dir`, recursively.
+ *
+ * The entry predicate is built ONCE, here, and threaded down the recursion
+ * rather than rebuilt per level: it refuses a symlink that resolves OUTSIDE the
+ * tree the walk started at — an rsync'd mirror carries the other machine's
+ * links verbatim, and one resolving here would file that machine's rows under
+ * this root's host — and building it is what resolves the root's realpath, so
+ * one build per walk is also one `realpath` per walk. See `walk.ts`.
+ */
 export function* walkJsonl(dir: string): Generator<string> {
+  yield* walkFrom(dir, jsonlEntryTest(dir));
+}
+
+function* walkFrom(
+  dir: string,
+  isEntry: (entry: Dirent, fullPath: string) => boolean,
+): Generator<string> {
   let entries;
   try {
     entries = readdirSync(dir, { withFileTypes: true });
@@ -818,8 +834,8 @@ export function* walkJsonl(dir: string): Generator<string> {
   for (const entry of entries) {
     const full = `${dir}/${entry.name}`;
     if (entry.isDirectory()) {
-      yield* walkJsonl(full);
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      yield* walkFrom(full, isEntry);
+    } else if (isEntry(entry, full)) {
       yield full;
     }
   }

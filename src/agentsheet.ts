@@ -75,9 +75,11 @@ import {
   errorText,
   getJSON,
   gutterAgentType,
+  lockBodyScroll,
   LONE_HIGH_SURROGATE_END,
   MAIN_AGENT,
   MAIN_LOOP_LABEL,
+  unlockBodyScroll,
 } from "./webshared";
 
 // --- The payload -------------------------------------------------------------
@@ -2643,7 +2645,16 @@ let sheetResizeHandler: (() => void) | null = null;
 const RIBBON_RESIZE_MS = 150;
 let ribbonResizeTimer: ReturnType<typeof setTimeout> | undefined;
 let sheetInerted: Element[] = [];
-let savedBodyOverflow: string | null = null;
+/**
+ * Whether THIS sheet is one of the holders of the shared scroll lock.
+ *
+ * A boolean, not the saved overflow string it used to be: the page's own value
+ * belongs to whichever dialog locked FIRST, and is `webshared.ts`'s to keep.
+ * All this needs to know is whether it owes a release — which makes the open
+ * path idempotent, where the old unconditional capture would have stamped
+ * `"hidden"` over the outer value on a re-open without a close.
+ */
+let sheetHoldsScrollLock = false;
 /**
  * THE LIVE REGION, and it is a node of its own rather than the body.
  *
@@ -2856,8 +2867,10 @@ function mountSheet(): void {
 
   mount.append(sheetScrim, sheetRoot);
 
-  savedBodyOverflow = document.body.style.overflow;
-  document.body.style.overflow = "hidden";
+  if (!sheetHoldsScrollLock) {
+    lockBodyScroll();
+    sheetHoldsScrollLock = true;
+  }
 
   sheetKeyHandler = (e: KeyboardEvent) => {
     // A sheet whose NODE left the document without going through
@@ -3590,9 +3603,9 @@ export function closeAgentSheet(opts: { restoreFocus?: boolean } = {}): void {
   clearTimeout(ribbonResizeTimer);
   ribbonResizeTimer = undefined;
   clearInert();
-  if (savedBodyOverflow !== null) {
-    document.body.style.overflow = savedBodyOverflow;
-    savedBodyOverflow = null;
+  if (sheetHoldsScrollLock) {
+    unlockBodyScroll();
+    sheetHoldsScrollLock = false;
   }
   sheetScrim?.remove();
   sheetRoot?.remove();

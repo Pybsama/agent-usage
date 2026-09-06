@@ -35,7 +35,12 @@
 //      the events that CLEAR state; shedding one leaks an arm that then suspends
 //      the decay on a quiet session for its full age bound.
 
-import { num, parseIdentity, sanitizeOneLine, SESSION_ID_RE, str } from "./heartbeat";
+// From `hbshared.ts`, not from `heartbeat.ts` where these used to live, and the
+// path is the point: this module is in the browser bundle, and importing them
+// from `heartbeat.ts` pulled `HeartbeatStore`, a stubbed `node:fs` and an
+// inlined `node:path` into `/app.js` behind five string helpers. Same
+// definitions either way — `heartbeat.ts` re-exports them.
+import { num, parseIdentity, sanitizeOneLine, SESSION_ID_RE, str } from "./hbshared";
 
 /**
  * Hard body cap for `POST /api/event`, enforced on `Content-Length` BEFORE the

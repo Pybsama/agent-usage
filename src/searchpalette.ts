@@ -53,7 +53,12 @@ import {
   type SearchKind,
   type SearchSort,
 } from "./searchshared";
-import { getJSON, LONE_HIGH_SURROGATE_END } from "./webshared";
+import {
+  getJSON,
+  lockBodyScroll,
+  LONE_HIGH_SURROGATE_END,
+  unlockBodyScroll,
+} from "./webshared";
 
 /** The `/api/search` envelope: `SearchResult` plus what the route adds. */
 export interface SearchResponse extends SearchResult {
@@ -220,7 +225,8 @@ let paletteInput: HTMLInputElement | null = null;
 let resultsNode: HTMLElement | null = null;
 let statusNode: HTMLElement | null = null;
 let facetsNode: HTMLElement | null = null;
-let savedBodyOverflow: string | null = null;
+/** Whether THIS palette holds one of the shared scroll lock's counts. */
+let paletteHoldsScrollLock = false;
 let restoreFocusTo: HTMLElement | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -1143,8 +1149,10 @@ export function openSearchPalette(): void {
   );
   document.body.append(paletteScrim, paletteRoot);
 
-  savedBodyOverflow = document.body.style.overflow;
-  document.body.style.overflow = "hidden";
+  if (!paletteHoldsScrollLock) {
+    lockBodyScroll();
+    paletteHoldsScrollLock = true;
+  }
 
   document.addEventListener("keydown", paletteKeydown, true);
 
@@ -1283,9 +1291,9 @@ export function closeSearchPalette(opts: { restoreFocus?: boolean } = {}): void 
   document.removeEventListener("keydown", paletteKeydown, true);
   clearTimeout(debounceTimer);
   debounceTimer = undefined;
-  if (savedBodyOverflow !== null) {
-    document.body.style.overflow = savedBodyOverflow;
-    savedBodyOverflow = null;
+  if (paletteHoldsScrollLock) {
+    unlockBodyScroll();
+    paletteHoldsScrollLock = false;
   }
   paletteScrim?.remove();
   paletteRoot?.remove();

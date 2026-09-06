@@ -6716,49 +6716,102 @@ describe("the client's entry seam", () => {
   test("closing the picker does not stamp over a dialog that outranks it", async () => {
     // THE SCROLL LOCK IS RE-ENTRANT and this picker is closed by things that are
     // not a reader dismissing it — every `setWindowBar`, i.e. every route change
-    // and every rotation. So: open the sheet (it locks the body), press ⌘K over
-    // it (the palette locks the body too, and saves what it found — "hidden"),
-    // then rotate. The rotation's `setWindowBar` closes the picker OUT OF ORDER,
-    // and restoring its own saved "" there unlocks the page behind an open
-    // dialog's scrim. The field is nullable now — the search palette's own
-    // pattern — and the restore is skipped while that palette is up.
+    // and every rotation. So: open the picker (it locks the body), press ⌘K over
+    // it (the palette wants the page still too), then rotate. The rotation's
+    // `setWindowBar` closes the picker OUT OF ORDER, and unlocking the page
+    // there leaves it scrolling behind an open dialog's scrim.
+    //
+    // AND THE OTHER END OF THE SAME SEQUENCE, which is the half this PR closed:
+    // the two dialogs used to keep a saved overflow string EACH, so the palette
+    // captured the picker's own "hidden" on the way in and wrote it back on the
+    // way out — a page stuck unscrollable with no dialog on screen until a
+    // reload. Only the FIRST locker knows the page's own value, which is why
+    // there is now one depth counter in `webshared.ts` and not three strings.
     const setViewport = (width: number): void =>
       // eslint-disable-next-line @typescript-eslint/no-explicit-any -- happy-dom's own control surface
       (window as unknown as { happyDOM: { setViewport: (v: { width: number }) => void } })
         .happyDOM.setViewport({ width });
     const palette = await import("../src/searchpalette");
+    const shared = await import("../src/webshared");
     await mounted();
     const bar = document.getElementById("hwindow")!;
+    // The precondition the whole sequence is measured against: nobody holds the
+    // lock, and the page's own overflow is "" — which is the value that must
+    // come back at the end.
+    expect(shared.bodyScrollLockDepth()).toBe(0);
+    expect(document.body.style.overflow).toBe("");
     try {
       setViewport(393);
       await settle(() => false);
       click(bar.querySelector<HTMLElement>(".window-chip")!);
       expect(document.querySelector(".wpick")).not.toBeNull();
       expect(document.body.style.overflow).toBe("hidden");
+      expect(shared.bodyScrollLockDepth()).toBe(1);
 
       palette.openSearchPalette();
       expect(palette.isSearchPaletteOpen()).toBe(true);
       expect(document.body.style.overflow).toBe("hidden");
+      // TWO holders, not two saved copies of "hidden".
+      expect(shared.bodyScrollLockDepth()).toBe(2);
 
       setViewport(1024); // the rotation, which rebuilds the bar and closes us
       expect(document.querySelector(".wpick")).toBeNull();
-      // THE ASSERTION: the palette is still up, so the page behind it is still
-      // locked. Before the fix this read "".
+      // The palette is still up, so the page behind it is still locked.
       expect(palette.isSearchPaletteOpen()).toBe(true);
       expect(document.body.style.overflow).toBe("hidden");
+      expect(shared.bodyScrollLockDepth()).toBe(1);
+
+      // ...and the last holder leaving restores the page's OWN value. Before
+      // the counter this read "hidden" — the picker's lock, captured by the
+      // palette and handed back to a page with no dialog on it.
+      palette.closeSearchPalette({ restoreFocus: false });
+      expect(shared.bodyScrollLockDepth()).toBe(0);
+      expect(document.body.style.overflow).toBe("");
     } finally {
       palette.closeSearchPalette({ restoreFocus: false });
-      // AND THE RESIDUE THIS TEST DELIBERATELY CREATES IS SWEPT UP HERE, which
-      // is also the honest record of what is NOT fixed: the palette saved
-      // "hidden" when it opened over the picker, so its own close puts "hidden"
-      // back and the body stays locked with no dialog on screen. That is the
-      // palette's saved value and pre-dates this PR; the real answer is one
-      // shared owner registry for all three dialogs (picker, palette, agent
-      // sheet), which is a refactor of three modules. Left as a `document.body`
-      // reset here rather than left for the next describe to trip over.
-      document.body.style.overflow = "";
       setViewport(1024);
     }
+  });
+
+  // TWO CASES, IN ORDER, AND THE FIRST ONE LEAKS ON PURPOSE. The counter is
+  // module state and `bun test` runs every file in one process, so a hold that
+  // outlives its case outlives its FILE — and the fixtures that write
+  // `document.body.style.overflow` directly (`searchpalette.test.ts`'s
+  // `shell()`) put the DOM back without the counter knowing. The pair below is
+  // that sequence: hold leaked, property cleared behind it, and then the next
+  // dialog to open finds `lockBodyScroll` doing nothing at all.
+  describe("a leaked hold cannot disable the lock for the next caller", () => {
+    // IN `afterAll`, NOT AT THE END OF CASE TWO. A failing assertion there
+    // skips the rest of its body, so a reset written inline is exactly the
+    // cleanup that does not run on the day it matters — and the leak this pair
+    // creates on purpose would then travel into the sheet cases below.
+    afterAll(async () => {
+      const shared = await import("../src/webshared");
+      shared.resetBodyScrollLockForTest();
+      document.body.style.overflow = "";
+    });
+
+    test("case one leaks a hold", async () => {
+      const shared = await import("../src/webshared");
+      shared.resetBodyScrollLockForTest();
+      document.body.style.overflow = "";
+      shared.lockBodyScroll();
+      // ...and no `unlockBodyScroll`. A dialog whose close path throws, or a
+      // case that fails an assertion between open and close, ends exactly here.
+      expect(shared.bodyScrollLockDepth()).toBe(1);
+    });
+
+    test("case two still locks the page", async () => {
+      const shared = await import("../src/webshared");
+      // The fixture write, verbatim from `searchpalette.test.ts`'s `shell()`.
+      // The counter cannot see it, so the depth is still 1 while the page
+      // scrolls.
+      document.body.style.overflow = "";
+      shared.lockBodyScroll();
+      // THE ASSERTION: with the assignment inside `if (depth === 0)` this reads
+      // "" — the page scrolls behind an open dialog for the rest of the run.
+      expect(document.body.style.overflow).toBe("hidden");
+    });
   });
 
   test("a pick leaves focus on the chip that replaced the one it went through", async () => {
@@ -7638,9 +7691,6 @@ describe("the Codex · weekly card can be switched off", () => {
   const NOW = Date.parse("2026-08-15T12:00:00.000Z");
   const DAY = 86_400_000;
   const RESET = NOW + 2 * DAY;
-  /** See its one use below: a fresh module instance, past `tsc`'s resolver. */
-  const FRESH_WEBCLIENT = "../src/webclient.ts?codexPrefRead=1";
-
   /** A snapshot with a weekly window and no series — the flat-bar path. */
   function limitsWith(codex: Limits["codex"]): Limits {
     return {
@@ -7880,42 +7930,13 @@ describe("the Codex · weekly card can be switched off", () => {
     }
   });
 
-  test("the stored value is READ at load, not merely written", async () => {
-    // The write is a prop; the read at import is the wiring. A review mutated
-    // `readPref(...) !== "0"` to a bare `true` — the switch stops being a
-    // preference and the card is back on every reload — and the suite stayed
-    // green, because every case above imports the module once, before storage
-    // exists. So this one seeds storage FIRST and takes a fresh instance.
-    stored[client.CODEX_CARD_PREF] = "0";
-    // A second instance of the entry point evaluates its boot guard again, and
-    // that guard calls `mount()` when there is an `#app` — timers, fetches and
-    // all. The file-level `beforeEach` empties the body, so there is none; this
-    // pins the precondition rather than trusting it to stay true.
-    expect(document.getElementById("app")).toBeNull();
-    // Through a variable, not a literal: the query string is what makes this a
-    // SECOND instance rather than the cached one, and `tsc` tries to resolve a
-    // literal specifier as a file path and cannot find `webclient.ts?…`. Bun
-    // resolves it at runtime, relative to this file, exactly as intended.
-    //
-    // The guard announces itself on the way past, which is noise in this file's
-    // output rather than a finding — captured the way the entry-seam block
-    // captures the same warning, and asserted so the capture cannot hide a
-    // DIFFERENT complaint.
-    const realWarn = console.warn;
-    const warned: string[] = [];
-    console.warn = (...args: unknown[]) => void warned.push(args.join(" "));
-    let fresh: typeof client;
-    try {
-      fresh = (await import(FRESH_WEBCLIENT)) as typeof client;
-    } finally {
-      console.warn = realWarn;
-    }
-    expect(warned.join(" ")).toContain("no #app element");
-    expect(fresh.codexCardShown()).toBe(false);
-    expect(labels(fresh.renderLimits(limitsWith(CODEX), null) as HTMLElement)).not.toContain(
-      "Codex · weekly",
-    );
-  });
+  // "the stored value is READ at load, not merely written" LIVES IN
+  // `test/webclient-fresh.test.ts`, and its absence from this block is
+  // deliberate. It takes a second instance of `webclient.ts` through an
+  // `import("…?codexPrefRead=1")`, and Bun's coverage files that instance as a
+  // second module under the same path without merging the two: an instance that
+  // only evaluates its top level dragged `src/webclient.ts` to 6.12% lines for
+  // this whole suite. In its own file it costs its own process instead.
 
   test("the weekly card is the one that starts open, Codex or no Codex", () => {
     // BY NAME, not by position. `openable.at(-1)` made this the CODEX card

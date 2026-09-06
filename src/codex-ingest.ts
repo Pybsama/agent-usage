@@ -7,8 +7,9 @@
 // epoch. On that transition only the decreased components restart from zero;
 // the others still contribute their ordinary non-negative delta.
 
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, type Dirent } from "node:fs";
 import { join } from "node:path";
+import { jsonlEntryTest } from "./walk";
 import type { SqliteStore } from "./store";
 import type {
   CodexRolloutRecord,
@@ -336,20 +337,32 @@ export function parseCodexRollout(content: string, sourceFile: string): CodexRol
   return { session, turns: records, orphan };
 }
 
+/**
+ * Every `*.jsonl` path under `root`, sorted. The entry predicate is built once
+ * per walk — that build is where the root's realpath is taken — and threaded
+ * down the recursion; see `walk.ts`.
+ */
 function walkJsonl(root: string): string[] {
+  // Sorted ONCE, at the top: the old spelling sorted at every level too, which
+  // this outermost sort of the complete list makes redundant rather than
+  // different.
+  return walkFrom(root, jsonlEntryTest(root)).sort();
+}
+
+function walkFrom(dir: string, isEntry: (entry: Dirent, fullPath: string) => boolean): string[] {
   let entries;
   try {
-    entries = readdirSync(root, { withFileTypes: true });
+    entries = readdirSync(dir, { withFileTypes: true });
   } catch {
     return [];
   }
   const files: string[] = [];
   for (const entry of entries) {
-    const path = join(root, entry.name);
-    if (entry.isDirectory()) files.push(...walkJsonl(path));
-    else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(path);
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) files.push(...walkFrom(path, isEntry));
+    else if (isEntry(entry, path)) files.push(path);
   }
-  return files.sort();
+  return files;
 }
 
 /**

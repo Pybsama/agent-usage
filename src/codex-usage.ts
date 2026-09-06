@@ -5,6 +5,7 @@
 
 import { existsSync, openSync, closeSync, readSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { jsonlEntryTest } from "./walk";
 
 /** Only the tail is needed: token_count is emitted repeatedly as a turn runs. */
 const FILE_TAIL_BYTES = 4 * 1024 * 1024;
@@ -69,6 +70,9 @@ function jsonLinesFromTail(file: string): unknown[] {
 
 function recentRollouts(root: string): string[] {
   if (!existsSync(root)) return [];
+  // Built once, before the first entry: this is where the root's realpath is
+  // taken, and a link is contained against THIS walk's answer (see `walk.ts`).
+  const isEntry = jsonlEntryTest(root);
   const files: { file: string; mtimeMs: number }[] = [];
   const walk = (dir: string): void => {
     let entries;
@@ -80,7 +84,7 @@ function recentRollouts(root: string): string[] {
     for (const entry of entries) {
       const file = join(dir, entry.name);
       if (entry.isDirectory()) walk(file);
-      else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      else if (isEntry(entry, file)) {
         try {
           files.push({ file, mtimeMs: statSync(file).mtimeMs });
         } catch {

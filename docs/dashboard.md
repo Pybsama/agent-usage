@@ -839,6 +839,15 @@ reaches the window binding that re-focuses the field. Only a **navigation**
 closes the palette — background rerenders (the 60 s refresh, a window toggle)
 leave it alone.
 
+The three dialogs that stop the page scrolling behind them — the window picker,
+this palette and the agent sheet — share **one depth counter** in
+`src/webshared.ts`, because **only the first locker knows the page's own
+`overflow`**. Each used to save and restore its own copy of it, so the palette
+opened over the picker captured the picker's `"hidden"` and wrote it back on its
+own close: picker → ⌘K → rotate → Esc left the page unscrollable with no dialog
+on screen until a reload. The first `lockBodyScroll()` saves the outer value, the
+last `unlockBodyScroll()` puts it back, and the ones in between only count.
+
 ### The refresh keeps the reader's place
 
 The 60 s overview tick ends in `renderRoute`, which rebuilds every panel — so

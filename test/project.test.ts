@@ -4,6 +4,17 @@ import {
   remoteProjectRoot,
   stripWorktree,
 } from "../src/project";
+import * as barrel from "../src/index";
+
+test("the package barrel still offers gitProjectRoot", () => {
+  // It moved from `project.ts` to `projectroot.ts` so the browser bundle would
+  // stop taking `node:fs` with it, and `src/index.ts` re-exports `./project` by
+  // name — so the move silently took one symbol off the package's surface (94
+  // exports to 93). Nothing in this repo imports the barrel, which is precisely
+  // why the loss was invisible: an external consumer's `import { gitProjectRoot
+  // } from "claude-usage"` is the only thing that would have noticed.
+  expect(typeof (barrel as { gitProjectRoot?: unknown }).gitProjectRoot).toBe("function");
+});
 
 const ROOTS = new Set([
   "/Users/rune/source/private/torrent-manager",

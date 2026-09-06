@@ -65,7 +65,10 @@ import {
   type Totals,
 } from "./aggregate";
 import { costForTokens, priceForModel, type TokenCounts } from "./pricing";
-import { sanitizeOneLine } from "./heartbeat";
+// From the LEAF that defines it, not from `heartbeat.ts`, which only re-exports
+// it: this file is the store, and taking a string helper from the module that
+// owns the live layer's disk mirror is an edge nothing here needs.
+import { sanitizeOneLine } from "./hbshared";
 import type { CodexRolloutRecord } from "./codex-types";
 
 /** This machine's short hostname (domain stripped) — the default `host`. */
@@ -3490,11 +3493,13 @@ export class SqliteStore
       $agent_type: link.agentType ?? null,
       $skill: link.skill ?? null,
       // CAPPED HERE, at the single write point into the DB, rather than in the
-      // parser: `sanitizeOneLine` lives in `heartbeat.ts`, and importing it from
-      // `parse.ts` would close a `parse -> heartbeat -> livestate -> parse`
-      // cycle for a field that only ever exists to be stored. This is also the
-      // one place every ingest path funnels through, so the column's invariant
-      // — one harmless, bounded line — cannot be bypassed by a future caller.
+      // parser. That used to be a cycle argument — `sanitizeOneLine` lived in
+      // `heartbeat.ts`, and `parse.ts` importing it would have closed
+      // `parse -> heartbeat -> livestate -> parse` — and it is not one any
+      // more: the helper is in the leaf `hbshared.ts`, which imports nothing.
+      // What is left is the reason that outlived it: this is the one place
+      // every ingest path funnels through, so the column's invariant — one
+      // harmless, bounded line — cannot be bypassed by a future caller.
       $description: sanitizeOneLine(link.description, AGENT_DESCRIPTION_MAX_CHARS),
     });
   }

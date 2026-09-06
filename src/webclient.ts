@@ -200,15 +200,26 @@ import type {
   TimelineSpan,
 } from "./store";
 import { promptBucketBounds, promptBucketForSpan, spanOverlapsBucket } from "./timeline-util";
-// The four helpers this file and `agentsheet.ts` BOTH need. They live in a
-// module of their own rather than moving with the sheet because every one of
-// them has live callers on the parts of the page that stay put — see that file.
+// Fourteen bindings from the browser-side helper module. THIRTEEN of them are
+// genuinely shared, and not only with the modules lifted out of this file: the
+// other importers are `agentsheet.ts`, `chartpaint.ts`, `chartwidth.ts`,
+// `format.ts`, `limitspanel.ts`, `liveview.ts`, `pipelineview.ts`,
+// `plansview.ts`, `searchpalette.ts`, and `transcripts.ts` (which re-exports
+// `MAIN_AGENT`). They live in a module of their own rather than moving with any
+// one of them because every one of them has live callers on the parts of the
+// page that stay put — see that file's header.
+//
+// `PHONE_MEDIA` is the fourteenth and the exception: this file is its only
+// importer anywhere. It sits over there beside `phoneViewport`, the reader of
+// it that IS shared, and `styles.ts` spells the same breakpoint as a literal
+// because a stylesheet cannot import.
 import {
   captureFocus,
   errorText,
   EVEN_BURN_LABEL,
   getJSON,
   gutterAgentType,
+  lockBodyScroll,
   LONE_HIGH_SURROGATE_END,
   MAIN_AGENT,
   MAIN_LOOP_LABEL,
@@ -223,6 +234,7 @@ import {
   // for `restoreFocus` finds all four, so: this is the function.
   restoreFocus,
   svgEl,
+  unlockBodyScroll,
   type RecentModelSeries,
 } from "./webshared";
 
@@ -4928,40 +4940,25 @@ export function isWindowPickerOpen(): boolean {
   return windowPicker !== null;
 }
 /**
- * `document.body`'s own overflow while THIS picker holds the scroll lock, or
- * null when it does not.
+ * Whether THIS picker holds one of the shared scroll lock's counts.
  *
- * NULLABLE, WHICH IS THE SEARCH PALETTE'S PATTERN AND NOT THE ONE THIS SHIPPED
- * WITH (`savedBodyOverflow` in searchpalette.ts; `agentsheet.ts` has the same
- * shape). The string version restored unconditionally, and `closeWindowPicker`
- * is called from places that have nothing to do with a reader dismissing a
- * sheet — every `setWindowBar`, i.e. every route change and every rotation. So:
- * open the picker, press ⌘K over it, rotate. The rotation's `setWindowBar` closes
- * the picker out of order and stamps the saved "" over the lock the PALETTE now
- * holds, and the page scrolls behind an open dialog's scrim.
+ * A boolean over `webshared.ts`'s depth counter, and it CLOSED the residue the
+ * string version documented. The old shape kept the page's own overflow here,
+ * and `closeWindowPicker` is called from places that have nothing to do with a
+ * reader dismissing a sheet — every `setWindowBar`, i.e. every route change and
+ * every rotation. The measured sequence: open picker → ⌘K → resize across 560px
+ * (the rotation's `setWindowBar` closes the picker) → Escape closes the palette,
+ * which writes back the `"hidden"` it captured off this picker's own lock, and
+ * the page is stuck unscrollable until a reload. Two dialogs each holding a
+ * string cannot fix that; only the FIRST locker knows the outer value, which is
+ * exactly what the shared counter keeps.
  *
- * TWO CHANGES, ONE STORY — "only restore a lock you still hold". The restore is
- * skipped outright while the palette is up, because the lock on the body is then
- * the palette's and it will restore the outer value itself; and null says this
- * picker holds no lock, so a second close cannot restore anything twice.
- * ONLY THE FIRST OF THOSE IS BEHAVIOUR TODAY, said plainly because the mutation
- * matrix says so: `closeWindowPicker` early-returns on `!windowPicker`, so the
- * double-restore the null prevents is unreachable, and a mutation back to a
- * plain string leaves the suite green. It is kept as the OWNERSHIP the guard
- * above is reasoning about — the palette's own field has the same shape, and
- * there the early return does not exist.
- * KNOWN RESIDUE, stated rather than papered over: the palette captured "hidden"
- * (this picker's own lock) when it opened over us, so ITS restore puts "hidden"
- * back. The full reachable sequence, measured: open picker → ⌘K → resize across
- * 560px (the rotation's `setWindowBar` closes the picker, restore correctly
- * skipped) → Escape closes the palette, which writes back the "hidden" it
- * captured — and the page is stuck unscrollable until a reload. That end state
- * is the palette's saved value and pre-dates this PR — the real fix is one
- * shared owner registry for all three dialogs, which is a refactor of three
- * modules and not this fix round's. What this line owns is not making it worse
- * from our side.
+ * So the `isSearchPaletteOpen()` special case that used to guard the restore is
+ * gone with it — it was one hard-coded pair out of the three dialogs that nest,
+ * and the counter covers all three. What remains here is ownership: this picker
+ * releases a count only if it took one.
  */
-let savedPickerOverflow: string | null = null;
+let pickerHoldsScrollLock = false;
 /**
  * Everything this picker marked `inert`, to be un-marked on the way out.
  *
@@ -5089,10 +5086,12 @@ function openWindowPicker(chip: HTMLElement): void {
     );
   }
   document.body.append(scrim, sheet);
-  // See `savedPickerOverflow`: claimed only if this picker does not already hold
-  // it (`closeWindowPicker` above should have released it, and null says so).
-  if (savedPickerOverflow === null) savedPickerOverflow = document.body.style.overflow;
-  document.body.style.overflow = "hidden";
+  // See `pickerHoldsScrollLock`: one count, claimed only if this picker does not
+  // already hold one (`closeWindowPicker` above should have released it).
+  if (!pickerHoldsScrollLock) {
+    lockBodyScroll();
+    pickerHoldsScrollLock = true;
+  }
   applyPickerInert(sheet, scrim);
   document.addEventListener("keydown", windowPickerKeydown);
   chip.setAttribute("aria-expanded", "true");
@@ -5121,10 +5120,11 @@ function closeWindowPicker({ refocus = true }: { refocus?: boolean } = {}): void
   // this is the only teardown; `setWindowBar` calls it, and every one of those
   // paths calls `setWindowBar` or this directly.
   clearPickerInert();
-  if (savedPickerOverflow !== null) {
-    // Not while a dialog ABOVE this one holds the lock — see the field's note.
-    if (!isSearchPaletteOpen()) document.body.style.overflow = savedPickerOverflow;
-    savedPickerOverflow = null;
+  if (pickerHoldsScrollLock) {
+    // No `isSearchPaletteOpen()` test any more: the shared counter keeps the
+    // page locked while ANY dialog is still up, this one included.
+    unlockBodyScroll();
+    pickerHoldsScrollLock = false;
   }
   chip.setAttribute("aria-expanded", "false");
   if (refocus && chip.isConnected) chip.focus();

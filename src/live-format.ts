@@ -11,7 +11,9 @@
 // counterpart rather than an addition to it, because these helpers are only
 // meaningful next to `livestate.ts`'s vocabulary (state ages, quiet sessions).
 
-import { REAPER_FRESH_MS } from "./heartbeat";
+// `hbshared.ts`, not `heartbeat.ts`: this module is in the browser bundle and
+// that import is what dragged the whole store into it. See `hbshared.ts`.
+import { REAPER_FRESH_MS } from "./hbshared";
 import { IDLE_FOLD_MS } from "./livestate";
 
 /**

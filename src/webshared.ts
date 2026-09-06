@@ -22,6 +22,16 @@
 // overlay, now painted by `chartpaint.ts`. Leaving any of them in `webclient.ts`
 // and importing it back into `limitspanel.ts` would have been the one cycle this
 // file exists to prevent.
+//
+// THE BODY SCROLL LOCK is the fourth group, and it landed here for a different
+// reason from the other three: not "two modules need one copy" but "three
+// modules need one COUNTER". The window picker (`webclient.ts`), the search
+// palette and the agent sheet can nest, each used to save and restore the page's
+// own `overflow` for itself, and the inner one restored the OUTER one's
+// `"hidden"` to a page with no dialog left on it. Only whoever locked first
+// knows the page's own value, so the state has to live somewhere all three
+// import — and this is the module all three already import, with no cycle in
+// either direction.
 
 // `import type` only, and it has to stay that way: a VALUE import from store.ts
 // drags `bun:sqlite` into the browser bundle. `verbatimModuleSyntax` makes the
@@ -335,4 +345,84 @@ export function restoreFocus(spot: FocusSpot | null): void {
   const positional = peers.length === spot.total ? peers[spot.nth] : undefined;
   const target = named.length === 1 ? named[0] : positional;
   (target as HTMLElement | undefined)?.focus?.({ preventScroll: true });
+}
+
+// --- the body scroll lock ----------------------------------------------------
+
+/**
+ * How many dialogs currently hold the page's scroll lock.
+ *
+ * ONE OWNER FOR ALL THREE, which is the fix `webclient.ts` named and deferred at
+ * `savedPickerOverflow` ("the real fix is one shared owner registry for all
+ * three dialogs, which is a refactor of three modules"). Each of the window
+ * picker, the search palette and the agent sheet used to keep its own
+ * `savedBodyOverflow` string, and they stack: the palette opens over the picker,
+ * captures the picker's `"hidden"` as the value to restore, and puts it back on
+ * its own close — leaving the page unscrollable with no dialog on screen until a
+ * reload. That was a measured, reachable sequence (picker -> Cmd-K -> rotate ->
+ * Escape), and it is what a per-dialog string cannot fix: the outer value is
+ * only knowable to whoever locked FIRST.
+ *
+ * A depth counter knows. The first locker saves the page's own overflow and the
+ * last unlocker restores it; the ones in between change nothing, which is
+ * exactly what "a dialog above me also wants the page still" means. The
+ * `isSearchPaletteOpen()` special case the picker used to carry is gone with it
+ * — it was one hard-coded pair out of the three that can nest.
+ *
+ * Callers must be IDEMPOTENT about their own hold (`if (!holding) { lock();
+ * holding = true; }`), which is how each of the three is written: a re-open
+ * without a close would otherwise take a second count that nothing ever
+ * releases.
+ */
+let scrollLockDepth = 0;
+/** The page's own `overflow` from before the FIRST lock, or null when free. */
+let scrollLockSaved: string | null = null;
+
+/**
+ * Take a hold on the page's scroll lock. Pairs with `unlockBodyScroll`.
+ *
+ * THE ASSIGNMENT IS OUTSIDE THE DEPTH TEST on purpose: the counter is this
+ * module's belief about the DOM, and anything else may write
+ * `document.body.style.overflow` behind it. Re-asserting is idempotent at
+ * depth > 0 — the value being written is the value already there — and it is
+ * what stops one desync from disabling the lock for every later caller. The
+ * SAVED value is still taken only at depth 0, which is the whole point of the
+ * counter: the outer value is only knowable to whoever locked first.
+ */
+export function lockBodyScroll(): void {
+  if (scrollLockDepth === 0) scrollLockSaved = document.body.style.overflow;
+  document.body.style.overflow = "hidden";
+  scrollLockDepth++;
+}
+
+/** Release one hold; the page scrolls again when the last one goes. */
+export function unlockBodyScroll(): void {
+  // Never below zero: an unmatched release would otherwise let the NEXT lock
+  // read a negative depth and never restore anything.
+  if (scrollLockDepth === 0) return;
+  scrollLockDepth--;
+  if (scrollLockDepth === 0) {
+    document.body.style.overflow = scrollLockSaved ?? "";
+    scrollLockSaved = null;
+  }
+}
+
+/** How many dialogs hold the lock — for tests, which have no other view of it. */
+export function bodyScrollLockDepth(): number {
+  return scrollLockDepth;
+}
+
+/**
+ * Drop every hold and forget the saved value. TESTS ONLY.
+ *
+ * `bun test` runs every file in one process, so this counter outlives a test
+ * file the way a real page's would not: a case that opens a dialog and throws
+ * before its close leaks a hold into whatever file runs next, and the fixtures
+ * that write `document.body.style.overflow = ""` directly cannot clear it. The
+ * re-assert in `lockBodyScroll` makes a leak survivable; this makes it visible,
+ * by letting a `beforeEach` start from a known depth.
+ */
+export function resetBodyScrollLockForTest(): void {
+  scrollLockDepth = 0;
+  scrollLockSaved = null;
 }

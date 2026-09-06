@@ -76,7 +76,8 @@ import {
   type ParseContext,
 } from "../src/parse";
 import { collectStartCwds, projectDirName, walkJsonl, type RootConfig } from "../src/scan";
-import { gitProjectRoot, remoteProjectRoot, type IsProjectRoot } from "../src/project";
+import { remoteProjectRoot, type IsProjectRoot } from "../src/project";
+import { gitProjectRoot } from "../src/projectroot";
 import { loadConfig, type SyncConfig } from "../src/config";
 import { openStore, resolveDb, resolveRoots } from "../src/main";
 import { SqliteStore } from "../src/store";

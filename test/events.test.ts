@@ -929,22 +929,31 @@ describe("the main-loop tool ring", () => {
 
   test("a POISONED watermark cannot strand the anchor across a turn boundary", () => {
     // Round four. `toldWatermarkMs` is raw — unlike ring entries it is never
-    // clamped to `now + skew` — so one event carrying a jumped clock (a forward
-    // NTP step between two hooks) parks it in the future and marks every later
-    // event out of order, including the turn's real `Stop` and the next turn's
-    // prompt. Gating the turn-end on `!outOfOrder` alone therefore left the
-    // anchor on the PREVIOUS turn and the ring counted straight across the
-    // boundary: measured 4 for a turn of 2, saturating at `64+`.
+    // clamped to `now + skew` — so one event carrying a clock ahead of its
+    // siblings parks it past them and marks every later event out of order,
+    // including the turn's real `Stop` and the next turn's prompt. Gating the
+    // turn-end on `!outOfOrder` alone therefore left the anchor on the PREVIOUS
+    // turn and the ring counted straight across the boundary: measured 4 for a
+    // turn of 2, saturating at `64+`.
     //
     // The fix asks the question the ordering rule was approximating — does this
     // `Stop` belong to the turn currently anchored? — which is answerable
     // exactly, by comparing its stamp against the anchor.
+    //
+    // THE SKEW HERE IS 25 s, INSIDE `MAX_SIGNAL_SKEW_MS`, and that is what this
+    // case is now about. A stamp FURTHER out than the allowance no longer
+    // strands anything — `boundApplies` refuses it as ordering evidence at the
+    // source, which the two tests below pin — so the stranding that is left to
+    // compensate for is the ordinary within-allowance kind: a host a few seconds
+    // fast, a re-delivery, a straggler. This clause is still the only answer to
+    // those, and the assertions below are unchanged from when the stamp was
+    // `T0 + 9_000_000`.
     const s = run(warmRing(), [
       [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
       [pre("tu-1", T0 + 100), T0],
       [pre("tu-2", T0 + 150), T0],
-      // The jump: a real event stamped hours ahead, which poisons the watermark.
-      [post("tu-2", T0 + 9_000_000), T0 + 160],
+      // The jump: a real event stamped 25 s ahead, which poisons the watermark.
+      [post("tu-2", T0 + 25_000), T0 + 160],
       // Everything after this is `outOfOrder`, the real `Stop` included.
       [ev({ event: "Stop", capturedAtMs: T0 + 200 }), T0 + 200],
       [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 300 }), T0 + 300],
@@ -958,6 +967,336 @@ describe("the main-loop tool ring", () => {
     const n = toolsThisTurn(s, NOW);
     expect(n).toBeNull();
     expect(n).not.toBe(4);
+  });
+
+  // --- a watermark past the horizon is not ordering evidence -----------------
+  //
+  // The state space these four cases divide, and what each cell must do. A
+  // "jumped" sender is one event out of a truthful stream; a "fast" sender is a
+  // whole stream past `now + MAX_SIGNAL_SKEW_MS` (a container with a wrong
+  // date). The rule is one line — a REMEMBERED bound past the horizon may not
+  // refuse a stamp inside it — and every cell falls out of it:
+  //
+  //   sender      | later event      | bound past horizon? | behaviour
+  //   ------------|------------------|---------------------|------------------
+  //   jumped      | honest, in-order | yes                 | applied (case 1)
+  //   jumped      | restored mirror  | yes                 | applied (case 4)
+  //   jumped      | straggler        | yes                 | applied, and so is
+  //                                                          EVERY re-delivery
+  //                                                          until an honest
+  //                                                          event heals it
+  //                                                          (case 5)
+  //   fast        | in-order         | no (stamp past too) | applied (case 3)
+  //   fast        | straggler        | no (stamp past too) | stale   (case 2)
+  //   fast        | same-ms pair     | no (stamp past too) | raw order (case 3)
+  //   honest      | anything         | no                  | unchanged, and it
+  //                                                          is every other
+  //                                                          case in this file
+  //
+  // CASE 5 IS THE CELL THE RULE COSTS SOMETHING IN, and it is stated rather
+  // than hidden. While the remembered bound is past the horizon it is not
+  // consulted AT ALL, so a stamp that really is older than the pre-jump stream
+  // — a re-delivered `PreToolUse`, the capture hook's `curl` retried — is not
+  // refused either.
+  //
+  // AND IT IS NOT A ONE-EVENT WINDOW, which is what this paragraph claimed
+  // until it was measured. The straggler that applies writes its OWN stamp as
+  // the watermark, and the primary rule accepts an EQUAL watermark (`wm <
+  // base.toldWatermarkMs`, so a re-delivery of the stamp already applied is not
+  // younger than the bound and is not refused) — five consecutive
+  // re-deliveries with no honest event between them all applied. What closes
+  // the window is the next HONEST event, whose in-allowance stamp becomes the
+  // watermark; the straggler loses the ordinary way from then on. The test
+  // below pins both halves.
+  //
+  // The rejected alternative was clamping `wm` itself to `now + skew`. It buys
+  // case 1 back at 30 s instead of at once, and it loses the whole `fast` row:
+  // every stamp collapses to one value, so ordering degrades to arrival order
+  // (case 2 flips a finished turn back to working) and events received in the
+  // same millisecond become ties the terminal `<=` clause then refuses
+  // (case 3). Bounding the COMPARISON instead leaves the sender's own stamps
+  // alone, which is the only clock they can honestly be compared against.
+
+  test("a forward-skewed sender cannot pin the told state across the events after it", () => {
+    // Case 1. The other half of the round-four story above, fixed at the source
+    // rather than compensated for at one reader. The anchor comparison rescued
+    // `endTurn`; nothing rescued the told state, the next turn's anchor, or the
+    // count — so ONE hook carrying a jumped clock (a forward NTP step between
+    // two hooks, a container whose date is minutes out) parked
+    // `toldWatermarkMs` ten minutes in the future and every honest event until
+    // the real clock caught up was out of order.
+    //
+    // Measured against `const wm = ev.capturedAtMs` with no bound test: `idle`
+    // through all five events below, `turnStartMs` null, `toolsThisTurn` null
+    // — a session actively making tool calls, drawn as stopped, for ten
+    // minutes.
+    const skewed = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0 + 100],
+      // The jump: this turn's `Stop`, stamped ten minutes ahead, received now.
+      [ev({ event: "Stop", capturedAtMs: T0 + 600_000 }), T0 + 200],
+    ]);
+    // THE STAMP IS REMEMBERED RAW. Clamping it here would be the only
+    // cross-clock write in the field, and it is what manufactures the ties the
+    // two cases below are about. What the ten minutes buys the sender is
+    // nothing: the bound is simply not consulted against honest events.
+    expect(skewed.toldWatermarkMs).toBe(T0 + 600_000);
+    expect(skewed.toldTerminalWmMs).toBe(T0 + 600_000);
+
+    // ...and five honest events after it, each stamped and received truthfully,
+    // three seconds later — WELL INSIDE the skew allowance, which is the point.
+    // A clamp recovers here only once the receive clock passes the clamped
+    // bound, i.e. 30 s in; refusing the bound recovers on the next event.
+    const s = run(skewed, [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 3_000 }), T0 + 3_000],
+      [pre("tu-2", T0 + 3_100), T0 + 3_100],
+      [pre("tu-3", T0 + 3_200), T0 + 3_200],
+      [post("tu-2", T0 + 3_300), T0 + 3_300],
+      [post("tu-3", T0 + 3_400), T0 + 3_400],
+    ]);
+    // The honest turn after it lands in full.
+    expect(s.toldState).toBe("working");
+    expect(s.turnStartMs).toBe(T0 + 3_000);
+    expect(toolsThisTurn(s, NOW)).toBe(2);
+  });
+
+  test("a jumped TERMINAL stamp does not refuse the tool calls after it", () => {
+    // Case 1's other reader, and the one the terminal clause owns. A `Stop`
+    // sets `toldTerminalWmMs`, which is compared with `<=` and — unlike the
+    // plain watermark — has no opener exemption to fall through: so when the
+    // jumped event is the `Stop` itself and the session goes on WITHOUT a new
+    // prompt (a background task waking it, a `Stop` that raced the tools after
+    // it), every tool call it makes is refused by the terminal bound rather
+    // than the plain one. Both clauses therefore ask `boundApplies`; dropping
+    // it from either leaves half the row parked.
+    const stopped = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0 + 100],
+      [ev({ event: "Stop", capturedAtMs: T0 + 600_000 }), T0 + 200],
+    ]);
+    expect(stopped.toldTerminalWmMs).toBe(T0 + 600_000);
+    const resumed = applyHookEvent(stopped, pre("tu-2", T0 + 3_000), T0 + 3_000);
+    expect({ outcome: resumed.outcome, told: resumed.next.toldState }).toEqual({
+      outcome: "applied",
+      told: "working",
+    });
+  });
+
+  test("a persistently fast sender still refuses its own straggler", () => {
+    // Case 2, and the regression a clamp on `wm` causes. This host's clock is
+    // ten minutes fast for its whole life — every stamp it sends is past the
+    // horizon — so a clamp maps ALL of them to `now + skew` and the only order
+    // left is the order they happened to arrive in. A re-delivered
+    // `PreToolUse` (the capture hook's `curl` retried, or the same POST
+    // arriving twice) then reads as newer than the `Stop` before it and flips a
+    // finished turn back to `working`.
+    //
+    // Comparing raw stamps, the bound and the stamp are in the same clock and
+    // the straggler loses, which is what this file's other ordering cases
+    // already expect of an honest sender.
+    const FAST = 600_000;
+    const fast = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + FAST }), T0],
+      [pre("tu-1", T0 + FAST + 100), T0 + 100],
+      [ev({ event: "Stop", capturedAtMs: T0 + FAST + 200 }), T0 + 200],
+    ]);
+    expect(fast.toldState).toBe("idle");
+    const late = applyHookEvent(fast, pre("tu-1", T0 + FAST + 100), T0 + 300);
+    expect({ outcome: late.outcome, told: late.next.toldState }).toEqual({
+      outcome: "stale",
+      told: "idle",
+    });
+  });
+
+  test("a fast sender's two events in one received millisecond keep their own order", () => {
+    // Case 3. `toldTerminalWmMs` is compared with `<=` on purpose — a
+    // `PostToolUse` stamped the same millisecond as its `Stop` must not reopen
+    // the turn — so a clamp that maps two DIFFERENT stamps onto one value does
+    // not merely lose ordering, it actively refuses the newer event. Two hooks
+    // from one fast host, received in the same millisecond (the reaper POSTs
+    // and the tool POST landing together is the measured shape), is enough.
+    const FAST = 600_000;
+    const fast = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + FAST }), T0],
+      [pre("tu-1", T0 + FAST + 100), T0 + 100],
+      [ev({ event: "Stop", capturedAtMs: T0 + FAST + 200 }), T0 + 400],
+    ]);
+    // Genuinely 100 ms newer than the `Stop`, received in the same ms as it.
+    const next = applyHookEvent(fast, pre("tu-2", T0 + FAST + 300), T0 + 400);
+    expect({ outcome: next.outcome, told: next.next.toldState }).toEqual({
+      outcome: "applied",
+      told: "working",
+    });
+  });
+
+  test("a watermark restored from the mirror cannot park the row either", () => {
+    // Case 4, and the reason `parseDerived` does NOT clamp what it restores.
+    // `heartbeat.ts` writes these two fields to disk and reads them back on
+    // every restart, so a watermark poisoned before a deploy comes back after
+    // it. Clamping at load would hit the fast sender of cases 2 and 3 — the
+    // mirror cannot tell the two apart, and it has no later event to tell them
+    // apart WITH. Refusing the bound at comparison time needs no such guess: a
+    // restored value past the horizon is inert for exactly as long as it is
+    // past the horizon, wherever it came from.
+    const restored: LiveSessionState = {
+      ...emptyLiveState(T0),
+      toldState: "idle",
+      toldAtMs: T0,
+      toldWatermarkMs: T0 + 600_000,
+    };
+    const first = applyHookEvent(
+      restored,
+      ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 1_000 }),
+      T0 + 1_000,
+    );
+    expect({ outcome: first.outcome, told: first.next.toldState }).toEqual({
+      outcome: "applied",
+      told: "working",
+    });
+  });
+
+  test("a jumped bound lets EVERY re-delivery through, until an honest event heals it", () => {
+    // Case 5, pinned as it BEHAVES rather than as anyone would like it to.
+    // Cases 1 and 2 are the two senders in isolation; this is the cell where
+    // they cross — a jumped sender's straggler — and the bound that rescues
+    // case 1 is the same bound that cannot refuse this one, because at the
+    // moment it arrives the only remembered evidence is the poisoned stamp.
+    //
+    // And it does not cost ONE event: the applied straggler leaves its own
+    // stamp as the watermark, which does not refuse a re-delivery of ITSELF
+    // (`wm < base.toldWatermarkMs` is false for equal stamps, deliberately —
+    // two `PreToolUse` at the identical millisecond were measured). So every
+    // re-delivery applies until an honest event lands. Measured: five in a row,
+    // all `applied`.
+    //
+    // Closing it needs a SECOND remembered watermark (the last stamp applied
+    // from inside the allowance), which is a new persisted field on
+    // `LiveSessionState`, a new field in the heartbeat mirror, and a fallback
+    // whose strictness differs from the rule it stands in for — `<=`, because
+    // this is a RE-delivery of a stamp already applied. Not taken; see the PR
+    // body's follow-ups.
+    const jumped = run(warmRing(), [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0],
+      [pre("tu-1", T0 + 100), T0 + 100],
+      // The jump: this turn's `Stop`, stamped ten minutes ahead.
+      [ev({ event: "Stop", capturedAtMs: T0 + 600_000 }), T0 + 200],
+    ]);
+    // Precondition, not the finding: the turn really did end.
+    expect(jumped.toldState).toBe("idle");
+
+    // Turn one's `PreToolUse`, re-delivered — and applied, which reopens a
+    // finished turn. This is the cost. Then the SAME event again, against the
+    // state the first one left: no honest event has healed anything, and the
+    // watermark it is now compared against is its own stamp.
+    const first = applyHookEvent(jumped, pre("tu-1", T0 + 100), T0 + 3_000);
+    const second = applyHookEvent(first.next, pre("tu-1", T0 + 100), T0 + 3_001);
+    expect({
+      first: { outcome: first.outcome, told: first.next.toldState },
+      second: { outcome: second.outcome, told: second.next.toldState },
+    }).toEqual({
+      first: { outcome: "applied", told: "working" },
+      second: { outcome: "applied", told: "working" },
+    });
+
+    // ...and what closes the window is ONE honest turn, not the count of
+    // stragglers. After a prompt and a `Stop` stamped inside the allowance,
+    // both remembered bounds are that `Stop`'s own stamp and the same straggler
+    // is refused for good. The bounds are asserted as VALUES because the
+    // `stale` outcome alone does not pin which one did it: either remembered
+    // bound refuses this stamp on its own, so deleting either clause leaves the
+    // outcome unchanged.
+    const healed = run(second.next, [
+      [ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 2_000 }), T0 + 2_000],
+      [ev({ event: "Stop", capturedAtMs: T0 + 2_500 }), T0 + 2_500],
+    ]);
+    const refused = applyHookEvent(healed, pre("tu-1", T0 + 100), T0 + 3_000);
+    expect({
+      watermark: healed.toldWatermarkMs,
+      terminal: healed.toldTerminalWmMs,
+      outcome: refused.outcome,
+      told: refused.next.toldState,
+    }).toEqual({
+      watermark: T0 + 2_500,
+      terminal: T0 + 2_500,
+      outcome: "stale",
+      told: "idle",
+    });
+  });
+
+  test("a jumped stamp on the TOMBSTONE does not make the session unrevivable", () => {
+    // The third comparison against a remembered watermark, and the one with no
+    // second chance: a tombstoned record accepts nothing but `SessionStart` and
+    // `UserPromptSubmit`, and the revival has to be newer than the tombstone.
+    // If the event that killed the row carried the jumped clock, the tombstone
+    // holds a stamp ten minutes out and the session can never come back — a
+    // dead row on the panel that a new prompt does not clear. The same bound
+    // test answers it, from the same reasoning: a watermark past the horizon is
+    // not evidence about ordering.
+    const buried: LiveSessionState = {
+      ...emptyLiveState(T0),
+      toldState: "idle",
+      toldAtMs: T0,
+      toldGoneAtMs: T0 + 200,
+      toldWatermarkMs: T0 + 600_000,
+    };
+    const back = applyHookEvent(
+      buried,
+      ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 3_000 }),
+      T0 + 3_000,
+    );
+    expect({
+      outcome: back.outcome,
+      gone: back.next.toldGoneAtMs,
+      told: back.next.toldState,
+    }).toEqual({ outcome: "applied", gone: null, told: "working" });
+  });
+
+  test("an UNSTAMPED event carries its null through", () => {
+    // `perl` is invoked per hook and can fail per hook, so "no watermark" is a
+    // per-EVENT condition that six sites in `applyHookEvent` branch on. `wm` is
+    // therefore `ev.capturedAtMs` unchanged and NOT `ev.capturedAtMs ?? nowMs`
+    // like its neighbours at the tool ring and the agent finish, which produce
+    // a number by contract.
+    //
+    // What the `?? nowMs` spelling would do, which is why this test exists:
+    // silently substitute THIS SERVER's receive clock for a missing sender
+    // clock, in a field every later event of that session is compared against.
+    const s = run(null, [[ev({ event: "UserPromptSubmit", capturedAtMs: T0 }), T0]]);
+    expect(s.toldWatermarkMs).toBe(T0);
+
+    // An unstamped `Stop`, five seconds of receive clock later.
+    const stopped = applyHookEvent(s, ev({ event: "Stop", capturedAtMs: null }), T0 + 5_000);
+    expect(stopped.outcome).toBe("applied");
+    expect(stopped.next.toldState).toBe("idle");
+    // NEITHER field takes the receive clock. `?? nowMs` writes `T0 + 5_000`
+    // into both — a sender-clock watermark holding a server instant, which the
+    // next stamped event from a sender running even slightly behind then loses
+    // against.
+    expect(stopped.next.toldWatermarkMs).toBe(T0);
+    expect(stopped.next.toldTerminalWmMs).toBeNull();
+  });
+
+  test("an UNSTAMPED event is never out of order, whatever the watermark says", () => {
+    // The other half of the null path, in its own case so the assertions below
+    // are REACHED rather than masked by the ones above — the two are killed by
+    // different mutations of the same line.
+    //
+    // A sender legitimately a few seconds fast leaves the watermark AHEAD of
+    // this server's clock (that is what the skew allowance is for). Under a
+    // `?? nowMs` clamp every stampless hook from that host then reads as a
+    // straggler and is refused: the arm is dropped, the told state does not
+    // move, and the row goes quiet for as long as the host stays ahead.
+    const fast = run(null, [[ev({ event: "UserPromptSubmit", capturedAtMs: T0 + 20_000 }), T0]]);
+    expect(fast.toldWatermarkMs).toBe(T0 + 20_000);
+    const unstamped = applyHookEvent(
+      fast,
+      ev({ event: "PreToolUse", toolName: "Bash", toolUseId: "tu-1", capturedAtMs: null }),
+      T0 + 1_000,
+    );
+    expect(unstamped.outcome).toBe("applied");
+    // ...and it does not REWIND the watermark on its way through either: the
+    // latest thing this session did is still the prompt's stamp.
+    expect(unstamped.next.toldWatermarkMs).toBe(T0 + 20_000);
   });
 
   test("a SessionEnd that is a mode change, not an exit, leaves the turn alone", () => {

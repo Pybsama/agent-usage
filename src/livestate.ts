@@ -1015,7 +1015,27 @@ export function applyHookEvent(
     return { next: base, outcome: "ignored" };
   }
 
+  /**
+   * The event's ORDERING clock — the sender's capture instant, RAW. Every
+   * comparison it takes part in is against another stamp from the same sender,
+   * so clamping it to this server's clock is the one thing that would make the
+   * comparison cross-clock (a sender legitimately minutes fast has all of its
+   * stamps clamped to one value, which manufactures ties and degrades ordering
+   * to arrival order — see the two tests named below).
+   */
   const wm = ev.capturedAtMs;
+  /**
+   * A remembered watermark more than `MAX_SIGNAL_SKEW_MS` past this server's
+   * clock is not evidence about ordering, and may not refuse an event that is
+   * itself inside that allowance — which is how one hook carrying a jumped
+   * clock stops parking the row (`a forward-skewed sender cannot pin the told
+   * state…`). Against a sender whose whole stream is beyond the horizon the
+   * bound applies as always, so its stragglers are still refused (`a
+   * persistently fast sender still refuses its own straggler`).
+   */
+  const horizonMs = nowMs + MAX_SIGNAL_SKEW_MS;
+  const boundApplies = (stamp: number, bound: number): boolean =>
+    bound <= horizonMs || stamp > horizonMs;
   const reviving =
     base.toldGoneAtMs !== null &&
     (ev.event === "SessionStart" || ev.event === "UserPromptSubmit");
@@ -1029,8 +1049,16 @@ export function applyHookEvent(
   // the sender's clock and the tombstone's watermark is the same sender's, so
   // this is a like-for-like comparison; an event with no watermark at all is
   // allowed through, since refusing it would make a `perl`-less host unable to
-  // ever resume a session.
-  if (reviving && wm !== null && base.toldWatermarkMs !== null && wm < base.toldWatermarkMs) {
+  // ever resume a session. `boundApplies` for the reason it guards the ordering
+  // rule below: a tombstone stamped hours ahead would otherwise refuse every
+  // revival this session could ever send.
+  if (
+    reviving &&
+    wm !== null &&
+    base.toldWatermarkMs !== null &&
+    boundApplies(wm, base.toldWatermarkMs) &&
+    wm < base.toldWatermarkMs
+  ) {
     return { next: base, outcome: "stale" };
   }
 
@@ -1041,8 +1069,11 @@ export function applyHookEvent(
   const outOfOrder =
     !reviving &&
     wm !== null &&
-    ((base.toldWatermarkMs !== null && wm < base.toldWatermarkMs) ||
+    ((base.toldWatermarkMs !== null &&
+      boundApplies(wm, base.toldWatermarkMs) &&
+      wm < base.toldWatermarkMs) ||
       (base.toldTerminalWmMs !== null &&
+        boundApplies(wm, base.toldTerminalWmMs) &&
         wm <= base.toldTerminalWmMs &&
         // Turn-openers may TIE a terminal event: a queued prompt (typed while
         // working, submitted the instant the turn ends) can carry the same
@@ -1433,13 +1464,22 @@ export function applyHookEvent(
       //    anchor of a turn that had already legitimately started, leaving a
       //    tool tail with no count for the rest of a live turn.
       //  - `!outOfOrder` alone (the second) made the turn-end hostage to the
-      //    watermark, which is NOT clamped the way ring entries are. One event
-      //    carrying a jumped clock parks `toldWatermarkMs` in the future and
-      //    every later event is out of order, including the turn's real `Stop`
-      //    AND the next prompt — so the anchor stayed on the previous turn and
-      //    the ring counted straight across the boundary. Measured at 4 for a
-      //    turn of 2, saturating at `64+`, which is the confident overcount
-      //    `endTurn` exists to prevent.
+      //    watermark. One event carrying a clock a few seconds ahead of its
+      //    siblings parks `toldWatermarkMs` past them and every later event is
+      //    out of order, including the turn's real `Stop` AND the next prompt —
+      //    so the anchor stayed on the previous turn and the ring counted
+      //    straight across the boundary. Measured at 4 for a turn of 2,
+      //    saturating at `64+`, which is the confident overcount `endTurn`
+      //    exists to prevent.
+      //
+      // THIS CLAUSE STAYS, AND ITS CASE IS NARROWER THAN IT WAS. `boundApplies`
+      // at the top of this function now refuses a watermark parked more than
+      // `MAX_SIGNAL_SKEW_MS` past this server's clock, so a jumped clock no
+      // longer strands anything. What is left for this clause is every ordering
+      // case that bound does not touch, because the watermark there is honest:
+      // a sender running BEHIND, a genuine re-delivery, a straggler that raced
+      // the turn's `Stop`, and the within-allowance skew above. Those are the
+      // first failure, which this clause has always been the answer to.
       //
       // Comparing against the anchor answers the question the ordering rule was
       // only approximating. `outOfOrder` still governs everything else in this

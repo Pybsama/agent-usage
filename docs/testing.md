@@ -72,9 +72,12 @@ test` step of the `typecheck + test` job over the 31 green ones: the step is
 63-88 s, **median 74**; that whole job 73-105 s; the workflow's own wall clock
 (`createdAt` → `updatedAt`) 81-224 s, **median 95**, where the 224 s run spent
 most of the difference queued — which is why wall time is the number least
-worth quoting. The same suite on the mini read **84.9-86.6 s** over four green
-`make test` runs on 2026-09-06 — 84.9, 86.6, 85.4, 86.2 — for **3,741 passing
-tests and one skip across 74 files on 2026-09-06** (`make test`); that spread is
+worth quoting. The same suite on the mini read **91.4-95.7 s** over three green
+`make test` runs on 2026-09-06 — 95.7, 91.8, 91.4 — for **3,806 passing tests
+and one skip across 78 files on 2026-09-06** (`make test`, re-counted the same
+day after the two repo-wide bundle guards, `test/walk.test.ts` and
+`test/webclient-fresh.test.ts` landed; it read 84.9-86.6 s for 3,741 tests
+across 74 files earlier that day); that spread is
 what else the machine was doing, not the suite, which is the other reason to
 quote a range. Every number here counts a live population and moves with it — the
 test count with every PR that adds one, the run counts with every day — so the
@@ -355,6 +358,58 @@ there always points it at a fresh temp dir instead.
 The installer is not unit-tested — there is no harness
 for a script that rewrites `~/.claude/statusline.sh`, and its idempotence is per
 wire-line `grep` guards exercised by re-running it on a real machine.
+
+## Two repo-wide guards on what ships in `/app.js`
+
+`src/webclient.ts` is bundled to `/app.js` for a browser, and a named import is
+not a tree-shaking hint: a bundler that has to evaluate a module for its side
+effects pulls in the whole module. Four such imports put a stubbed `node:fs`, a
+10 KB inlined `node:path` polyfill and the 647-line `HeartbeatStore` into the
+page. Two tests in `test/server.test.ts` stand where the old prose claim stood:
+
+* **Bundle purity** — `nothing in the browser bundle reaches node:fs or
+  node:path` builds its OWN **unminified** `Bun.build` of the same entrypoint
+  and counts six markers (builtin stubs, `// node:` banners, `assertPath`,
+  `existsSync`, `mkdirSync`, `HeartbeatStore`) in one object assertion. It
+  cannot be asserted against the served bundle: minification renames three of
+  the six away, so half the readings are 0 whether or not the module is there.
+* **The one-way import graph** — `no browser-side module imports a server-only
+  one` walks `webclient.ts`'s value imports with `Bun.Transpiler.scanImports`
+  (the parser the bundler uses, so `import type`, `export type` and the inline
+  `import { type X }` specifier are erased and a dynamic `import()` is not a
+  static edge), and asserts two things: no module in the browser set reaches
+  `node:*`, `bun:sqlite` or `bun:ffi`, and the set itself is exactly the 31
+  modules listed in the test. A pinned set rather than a size floor, so a module
+  joining or leaving the bundle is a failing diff and not a silent one.
+
+The bundle test says what a regression cost; the graph test names the edge that
+caused it. Adding a page view is one line in the pinned list — which is the
+moment to ask whether the newcomer belongs in a browser.
+
+## Two suites that are not about a module's output
+
+* **`test/walk.test.ts`** pins `jsonlEntryTest`, the one "is this a transcript"
+  rule the three JSONL walkers share — a factory, because the root's realpath is
+  resolved once per walk and closed over — and drives each of the three over a
+  tree whose only transcript is a symlink. One case repoints a root that is
+  ITSELF a symlink between two walks and asserts the second walk refuses (and
+  warns about) a link that now leaves the root. Its last case is a host-relabel
+  A/B: two
+  roots with two host labels and an `rsync -a`-style link in the mirror that
+  resolves back onto this machine, scanned twice in both orders, asserting the
+  per-host row counts do not move. That is the 2026-07-07 corruption class in
+  the shape that reaches it today, so it is a *store* assertion and not a
+  predicate one.
+* **`test/webclient-fresh.test.ts`** is the only suite here that runs its
+  subject in a CHILD PROCESS (`test/webclient-fresh-child.ts`, spawned with
+  `process.execPath` so `make test BUN=/abs/path` works without bun on `PATH`).
+  The subject is what `webclient.ts` does at *import* time, which the shared
+  instance every other case uses has already done; a second in-process instance
+  is what dragged `src/webclient.ts`'s reported coverage from ~71% to 6%, since
+  Bun files the two module instances separately and does not merge them. The
+  child prints one JSON object; the parent asserts on it, on exit code 0, and on
+  stderr carrying no line matching `/error/i` (not on stderr being empty — a
+  runtime is allowed to warn).
 
 ## What `make test` cannot reach: the rendered page
 

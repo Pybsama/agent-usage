@@ -23,7 +23,8 @@ import {
 } from "../src/opencode-ingest";
 import type { UsageRow } from "../src/parse";
 import { UNKNOWN_MODEL, costForTokens, priceForModel } from "../src/pricing";
-import { gitProjectRoot, normalizeProject, type IsProjectRoot } from "../src/project";
+import { normalizeProject, type IsProjectRoot } from "../src/project";
+import { gitProjectRoot } from "../src/projectroot";
 import { SqliteStore } from "../src/store";
 
 const FIXTURE = join(import.meta.dir, "fixtures", "opencode", "opencode-sanitized.sql");

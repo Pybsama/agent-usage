@@ -38,7 +38,8 @@ import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { UsageRow } from "./parse";
-import { gitProjectRoot, normalizeProject, type IsProjectRoot } from "./project";
+import { normalizeProject, type IsProjectRoot } from "./project";
+import { gitProjectRoot } from "./projectroot";
 
 /** `messages.provider` value every row this reader emits carries. */
 export const OPENCODE_PROVIDER = "opencode";

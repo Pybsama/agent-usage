@@ -2,6 +2,7 @@ import { expect, test, describe, beforeAll, afterAll } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -1925,6 +1926,178 @@ describe("static assets", () => {
     expect(js.length).toBeGreaterThan(100);
     // Bundled, not a bare re-export of the TS module.
     expect(js).not.toContain("import {");
+  });
+
+  test("nothing in the browser bundle reaches node:fs or node:path", async () => {
+    // THE SIBLING OF THE TEST ABOVE, AND IT BUILDS ITS OWN BUNDLE ON PURPOSE.
+    // The route serves a MINIFIED build, and minification is what decides which
+    // of these readings survives. Measured on ca525b3's minified bundle, with
+    // the modules still in it: `assertPath` 0, `HeartbeatStore` 0, and the stub
+    // marker 0 as spelled below (minified, it emits `=(()=>({}))`, with no
+    // spaces) — three of the six blind. `existsSync` 2 and `mkdirSync` 1 DO
+    // survive, as destructuring keys. So the served bundle is not a place this
+    // invariant can be asserted whole, and it was never asserted there at all:
+    // `webclient.test.ts` only claimed it in prose while four `node:fs` stubs,
+    // an inlined 10 KB `node:path` polyfill and the 647-line `HeartbeatStore`
+    // shipped inside `/app.js`.
+    //
+    // So: an UNMINIFIED build of the same entrypoint, where the names survive.
+    // Measured at ca525b3 before the fix — stubs 2, `existsSync` 4,
+    // `mkdirSync` 2, `assertPath` 11, `HeartbeatStore` 5, one `// node:path`
+    // module banner — and 0 for every one of them after.
+    // No `outdir`, so this build stays in memory and writes nothing — the same
+    // call `routes.ts` makes for `/app.js`, minus the minification. (`write` is
+    // not passed: the pinned `bun-types` has no such field on `BuildConfig`, and
+    // it would be a no-op here anyway.)
+    const built = await Bun.build({
+      entrypoints: [join(import.meta.dir, "..", "src", "webclient.ts")],
+      target: "browser",
+      minify: false,
+    });
+    expect(built.success).toBe(true);
+    const js = await built.outputs[0]!.text();
+    const count = (re: RegExp): number => (js.match(re) ?? []).length;
+
+    // ONE object, ONE assertion, on purpose: six separate `expect`s would let
+    // the first non-zero reading hide the other five, and the point of listing
+    // six is that they say WHICH module rode in. This way a regression prints
+    // the whole picture.
+    expect({
+      // Bun does not FAIL a browser build that imports a node builtin it has no
+      // polyfill for — it emits `var {existsSync} = (() => ({}));`, a stub whose
+      // every call throws at runtime, and says nothing. That assignment shape is
+      // the marker; the bare `(() => ({}))` is not, because `.catch(() => ({}))`
+      // is ordinary app code and appears twice in this bundle.
+      builtinStubs: count(/= \(\(\) => \(\{\}\)\)/g),
+      // `node:path` DOES have a polyfill, which is worse than a stub: 10 KB of
+      // POSIX path arithmetic silently inlined. Both its module banner and its
+      // private `assertPath` name it.
+      nodeBanners: js.match(/^\/\/ node:.*$/gm) ?? [],
+      assertPath: count(/assertPath/g),
+      // ...and the names that say WHICH server module reached in.
+      existsSync: count(/existsSync/g),
+      mkdirSync: count(/mkdirSync/g),
+      heartbeatStore: count(/HeartbeatStore/g),
+    }).toEqual({
+      builtinStubs: 0,
+      nodeBanners: [],
+      assertPath: 0,
+      existsSync: 0,
+      mkdirSync: 0,
+      heartbeatStore: 0,
+    });
+  });
+
+  test("no browser-side module imports a server-only one", () => {
+    // THE ONE-WAY RULE, checked on the import graph rather than on the bundle's
+    // text — because the bundle only shows what a regression already cost,
+    // while this names the edge that caused it.
+    //
+    // "Server-only" is not a list to keep in step with the code: a module is
+    // server-only exactly when it VALUE-reaches `node:*`, `bun:sqlite` or
+    // `bun:ffi`. Type-only imports are erased by the compiler and are not
+    // edges — `plans.ts` takes `CampaignCensusRow` from `store.ts` that way on
+    // purpose, and says so at the import.
+    const SRC = join(import.meta.dir, "..", "src");
+    const read = (m: string): string => readFileSync(join(SRC, m + ".ts"), "utf8");
+    /**
+     * Value-imports only, ASKED OF THE COMPILER rather than of a regex.
+     *
+     * `Bun.Transpiler` is the same parser that builds `/app.js`, so its answer
+     * is the graph the bundler walks: it erases `import type {…}`, `export type
+     * {…}` AND the inline `import { type X } from …` specifier this repo uses,
+     * it keeps a value re-export (`export { E } from …`) and a bare
+     * side-effect import, and it reports a dynamic `import()` under its own
+     * kind — which this rule does not count, since the browser set is about
+     * what the bundle pulls in statically.
+     *
+     * The regex this replaced got two of those wrong. It cut each statement at
+     * the first "from", so any clause CONTAINING that substring — `fromEntries`,
+     * an alias `existsSync as fromFs`, a comment saying "read from disk" —
+     * dropped the whole import (demonstrated with a used `node:fs` import that
+     * the guard did not see); and it only recognised a leading `type` keyword,
+     * so `import { type CampaignCensusRow } from "./store"` counted as a value
+     * edge and would have failed this test for an import that compiles to
+     * nothing.
+     */
+    const transpiler = new Bun.Transpiler({ loader: "ts" });
+    const valueDeps = (src: string): { local: string[]; builtin: string[] } => {
+      const local: string[] = [];
+      const builtin: string[] = [];
+      for (const imp of transpiler.scanImports(src)) {
+        if (imp.kind !== "import-statement") continue;
+        const spec = imp.path;
+        if (spec.startsWith("./")) local.push(spec.slice(2).replace(/\.ts$/, ""));
+        else if (/^(node:|bun:)/.test(spec)) builtin.push(spec);
+      }
+      return { local, builtin };
+    };
+
+    // The browser set is DERIVED, not listed: whatever `webclient.ts` reaches
+    // is what ships, so a new page view joins it without anyone remembering to.
+    const browser = new Set<string>();
+    const edges: string[] = [];
+    const walk = (mod: string): void => {
+      if (browser.has(mod)) return;
+      browser.add(mod);
+      const { local, builtin } = valueDeps(read(mod));
+      for (const b of builtin) edges.push(`src/${mod}.ts imports ${b}`);
+      for (const d of local) walk(d);
+    };
+    walk("webclient");
+
+    // ONE object again, for the reason the bundle test above gives: the
+    // violation list and the module set below must not mask each other.
+    //
+    // `edges` is every builtin edge found while walking, carrying the module
+    // that reaches it. `bun:sqlite` is the expensive one — a value import of
+    // `store.ts` anywhere in here drags the whole database layer into a page —
+    // and `node:fs` is the one that actually shipped.
+    //
+    // THE SET IS PINNED WHOLE, not floored at a size. `browser.size > 25` was
+    // both halves of a bad bargain: it passes with a walk that silently stopped
+    // (26 of 31 modules reached is not distinguishable from 31), and it says
+    // nothing about WHICH modules ship. The sorted list below fails on any move
+    // in either direction — a new page view joining the bundle, or a module
+    // dropping out because an import stopped being seen — and the fix for a
+    // legitimate addition is one line here, which is the moment to ask whether
+    // the newcomer belongs in a page.
+    expect({ edges, browser: [...browser].sort() }).toEqual({
+      edges: [],
+      browser: [
+        "agentsheet",
+        "campaigncard",
+        "chartpaint",
+        "chartwidth",
+        "concurrency",
+        "events",
+        "format",
+        "group",
+        "hbshared",
+        "limitspanel",
+        "live-format",
+        "livestate",
+        "liveview",
+        "parse",
+        "pipeline-ledger",
+        "pipelineview",
+        "plans",
+        "plansview",
+        "pref",
+        "project",
+        "providers",
+        "rework",
+        "ribbon",
+        "rowheight",
+        "searchpalette",
+        "searchshared",
+        "series",
+        "split",
+        "timeline-util",
+        "webclient",
+        "webshared",
+      ],
+    });
   });
 
   test("the shell styles prompt rows without reusing the panel class", async () => {

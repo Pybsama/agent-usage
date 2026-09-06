@@ -42,6 +42,7 @@ import {
   type SearchResponse,
 } from "../src/searchpalette";
 import { SNIPPET_MARK_CLOSE, SNIPPET_MARK_OPEN } from "../src/searchshared";
+import { resetBodyScrollLockForTest } from "../src/webshared";
 import type { SearchSessionHit } from "../src/search";
 
 beforeAll(() => {
@@ -199,6 +200,11 @@ function deferredFetch(): {
 const realFetch = globalThis.fetch;
 
 beforeEach(() => {
+  // `shell()` writes `document.body.style.overflow` directly, which is the one
+  // thing the shared scroll-lock counter cannot see. A hold leaked by an
+  // earlier case — or by an earlier FILE, since `bun test` runs them all in one
+  // process — would otherwise leave this file's palette locking nothing.
+  resetBodyScrollLockForTest();
   shell();
 });
 afterEach(() => {

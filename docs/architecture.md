@@ -6,7 +6,9 @@
 | File | Purpose |
 |---|---|
 | `src/pricing.ts` | Model pricing table + cost math (**edit prices here**) |
-| `src/project.ts` | `cwd` → canonical project-root normalization |
+| `src/project.ts` | `cwd` → canonical project-root normalization. Pure string arithmetic on paths, and it must stay that way — `parse.ts` and `pipeline-ledger.ts` put it **in the `/app.js` bundle** |
+| `src/projectroot.ts` | The one `IsProjectRoot` predicate that reads the filesystem (`.git` present?). Split out of `project.ts` so that module can stay browser-safe |
+| `src/walk.ts` | "Is this directory entry a `.jsonl` transcript?", shared by the three JSONL walkers — including through a symlink, which all three used to skip silently |
 | `src/group.ts` | Folder/repo/name grouping for the dashboard Projects tree |
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
@@ -45,7 +47,8 @@
 | `src/chartpaint.ts` | The marks the two overview time-series charts (by-model columns, concurrency) paint **in common**: `bucketTimeLabel`, `drawDaySeparators`, `drawXAxis` and the cumulative weekly-budget overlay `drawWeeklyPctOverlay`. Split out of `webclient.ts` on the same terms — imports nothing from it. Every function takes its geometry as an argument and appends to the `<svg>` it is handed, so again nothing had to stay behind; `series.ts` remains the arithmetic and this file is only the painting. The panels' own axis padding (`X_AXIS_PAD_B` / `X_AXIS_PAD_B_DAYS`) stayed in `webclient.ts` with their only readers |
 | `src/config.ts` | Sync config parse + root resolution + rsync argv (cross-machine collection) |
 | `src/main.ts` | `ingest` / `report` / `serve` / `sync` CLI. `report --pipeline --since <date>` replaces the usage report with the shipping-pipeline ledger (and refreshes `merge_confirm` first — the one `report` that WRITES, announced on stderr and skippable with `--no-refresh`) |
-| `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution |
+| `src/heartbeat.ts` | LIVE layer: heartbeat + attention-stamp validation, the bounded in-memory session store, host-alias resolution. Re-exports `hbshared.ts`'s symbols, so server-side callers keep spelling them `from "./heartbeat"` |
+| `src/hbshared.ts` | LIVE layer leaf: the validators and identity regexes (`str`, `num`, `parseIdentity`, `sanitizeOneLine`, `SESSION_ID_RE`, `HOST_RE`, `REAPER_FRESH_MS`) the three ingresses share. Exists so `events.ts` and `live-format.ts` can take them without dragging `HeartbeatStore` and a stubbed `node:fs` into `/app.js`. **In the `/app.js` bundle** |
 | `src/livestate.ts` | LIVE layer: the pure working / idle / needs-attention state machine |
 | `src/notify.ts` | LIVE layer: optional fire-and-forget forwarding of the two attention-worthy events (`notifyCommand`) |
 | `src/reaper.ts` | LIVE layer: the host-local **pid reaper** — session registry, pid/start-time/boot-generation judging, the >50% safety valve, and the in-process sweep `serve` runs |

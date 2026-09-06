@@ -8,16 +8,18 @@
 // project root before grouping.
 //
 // "Project root" detection is injected via `isProjectRoot` so it is testable
-// without touching the filesystem. The default (see scan.ts) treats a directory
-// containing a `.git` entry as a root.
-
-import { existsSync } from "node:fs";
+// without touching the filesystem. The default predicate — a directory
+// containing a `.git` entry — lives in `projectroot.ts`, and its being ELSEWHERE
+// is the point of this file's shape: it is the one thing here that touches the
+// filesystem, and this module is reached from the browser bundle (`parse.ts`
+// takes `normalizeProject`, `pipeline-ledger.ts` takes `stripWorktree`). A
+// single `existsSync` import here put a stubbed `node:fs` into `/app.js`.
+//
+// So: NOTHING IN THIS FILE MAY IMPORT `node:*`, `bun:sqlite`, OR THE STORE.
+// Everything below is string arithmetic on paths and answers only from its
+// injected predicate. `test/server.test.ts`'s import-graph guard enforces it.
 
 export type IsProjectRoot = (path: string) => boolean;
-
-/** Default predicate: a directory is a project root if it contains `.git`. */
-export const gitProjectRoot: IsProjectRoot = (path: string) =>
-  existsSync(`${path}/.git`);
 
 const WORKTREE_RE = /^(.*)\/\.claude\/worktrees\/[^/]+(?:\/.*)?$/;
 
