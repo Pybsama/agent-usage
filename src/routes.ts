@@ -3774,11 +3774,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!rowsCache || now - rowsCache.at >= METRICS_CACHE_MS) {
         rowsCache = { rows: store.metricsRows(), at: now };
       }
-      // Gauges are cheap (small snapshot-file reads + arithmetic), so re-select
-      // both windows every scrape rather than freezing them in the row cache.
+      // Gauges are cheap (small file reads + arithmetic), so re-select both
+      // windows every scrape rather than freezing them in the row cache — under
+      // the same declared reset `/api/limits` reads, or the export contradicts
+      // the card (2026-09-06: 0.49 here, 30 % there, for 80 minutes).
       const nowSec = Math.floor(now / 1000);
       const gauges = limitsGauges(
-        bestSnapshots(readSnapshotsFrom(rateLimitsDirs), nowSec),
+        bestSnapshots(readSnapshotsFrom(rateLimitsDirs), nowSec, weeklyWindowStart()),
         nowSec,
       );
       if (!transportCache || now - transportCache.at >= METRICS_CACHE_MS) {

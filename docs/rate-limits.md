@@ -1068,9 +1068,10 @@ point. With a reset in hand the selector applies the same filter shape as its
 provenance step: if any candidate's five-hour window provably **opened after**
 the reset (`resets_at − 5h − 15min ≥ reset`, the grace absorbing the 5/10-minute
 grid `resets_at` is rounded onto), candidates that cannot prove it are dropped;
-with no proof in the pool nothing is dropped. **A payload with no `five_hour`
-can never prove**, so while a peer proves it loses — for as long as the
-declared reset sits inside the window, which is the rest of it. That cost is
+with no proof in the pool nothing is dropped. **A payload with no window to
+read — no `five_hour`, and no carried `five_hour_last` (below) — can never
+prove**, so while a peer proves it loses — for as long as the declared reset
+sits inside the window, which is the rest of it. That cost is
 taken on one measured fact and one inference. Measured: both fossils on record
 (2026-09-01's 82 % — the blob is in `frozen-ratelimit-blobs.md` — and
 2026-09-05's 48 %, read off the macpro's live file that morning: `ts`
@@ -1079,8 +1080,36 @@ sessions re-rendering a cached reading with no `five_hour`. Inferred: that a
 session which has not spoken since its five-hour window rolled has no
 five-hour window to report, while an active one carries the window its last
 request was made in — consistent with the macpro's file carrying one whenever
-that machine is in use, and the assumption to revisit if a live host is ever
-seen reporting none. A 24 h bound was tried instead and refuted by execution:
+that machine is in use. The other half of that inference — an idle session
+on the LIVE host reporting none — was measured on 2026-09-06: the mini's
+5-hour window rolled at 05:49, and at 06:20 an idle session re-rendered with
+`seven_day` 49 % and no `five_hour`. The mini's file still carried the expired
+(post-reset, so proving) `five_hour` from its last real turn, but its `ts` was
+past `capture-ratelimits.sh`'s 30-minute regression hatch, so the equal reading
+replaced it with `five_hour: null`; step 3b then dropped the mini's 49 % for the
+macpro's proven, day-old 30 %, and the card read 30 % for 80 minutes while
+`/metrics`, selecting without the reset, kept graphing 0.49. Two changes. The
+capture script now writes such a blob as it came and CARRIES the host's last
+real window under **`five_hour_last`** when the weekly reading is the same
+window at the same or a higher percentage (higher too: the limit is
+account-wide, so another machine's spend moves this host's number without a
+turn here); a lower reading (a possible counter-reset drop that window
+predates) or a new window is written plain. `producedAfter` reads
+`five_hour ?? five_hour_last`, and it is the ONLY reader: the carried window
+proves when this host last turned, which is not a currentness claim — step 3,
+`frozenByAnchorWindow` and the five-hour card never see it (so the weekly
+gauge record, gated on `frozenByAnchorWindow`, keeps ticking on the idle host's
+reading, paired with a `ts` that refreshes each render — the pair that gate
+was written to question, held as is), because an
+expired window in `five_hour` is exactly the OLD class step 3 demotes, and
+two review rounds measured both alternatives failing (refusing the blob froze
+`ts` and swallowed a five_hour-less drop; carrying into `five_hour` made the
+idle host lose to any peer with a running window, declared reset or not). And
+`/metrics` selects under the same declared reset `/api/limits` reads. Still
+open: a file that is five_hour-less already (a host's first capture, or one
+written plain) loses step 3b for the rest of the window, and an active session
+that reports no `five_hour` has still not been seen. A
+24 h bound was tried instead and refuted by execution:
 nothing reaps the fossil and its `ts` refreshes while idle, so at the bound the
 card jumped back to the pre-reset percentage, the gauge tick ingested it and
 the next live reading opened a second false drop-run. The reset instant the

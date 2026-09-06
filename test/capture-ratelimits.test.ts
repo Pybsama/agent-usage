@@ -231,6 +231,96 @@ describe("...and refuses to write when the blob cannot be trusted", () => {
     );
     expect((snapshot(dir)!.five_hour as Record<string, unknown>).used_percentage).toBe(5);
   });
+
+  test("a blob with NO five_hour carries the file's five_hour as five_hour_last beside a non-regressing weekly", async () => {
+    // Measured 2026-09-06: an idle mini session re-rendered its status line
+    // after its 5-hour window rolled, carrying `seven_day` 49 % and no
+    // `five_hour`. The file was >30 min old, so the stale-by-ts hatch let the
+    // equal tuple through with `five_hour: null` — and the server's
+    // reset-provenance filter, which can only read a five-hour window, then
+    // dropped the mini's 49 % for macpro's proven, day-old 30 %. The last real
+    // five_hour is carried under its own key: proof for that filter, and not a
+    // five_hour, so the selector's currentness step and the stale rule never
+    // see an expired window they would demote.
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    const last = { used_percentage: 16, resets_at: t - 1200 };
+    const seed = () =>
+      writeFileSync(
+        join(dir, `${HOST}.json`),
+        JSON.stringify({
+          ts: t - 3600,
+          host: HOST,
+          five_hour: last,
+          seven_day: { used_percentage: 49, resets_at: t + 86400 },
+        }),
+      );
+    const weekly = (used_percentage: number, resets_at = t + 86400) =>
+      JSON.stringify({ rate_limits: { seven_day: { used_percentage, resets_at } } });
+    seed();
+    // Same weekly reading, no five_hour: written (fresh ts), five_hour moved.
+    await run(weekly(49), {}, dir);
+    expect(snapshot(dir)!.five_hour).toBeNull();
+    expect(snapshot(dir)!.five_hour_last).toEqual(last);
+    expect(snapshot(dir)!.ts as number).toBeGreaterThanOrEqual(t);
+    // The next identical re-render carries it on from five_hour_last — and is
+    // written again, so ts stays fresh across an idle stretch.
+    writeFileSync(
+      join(dir, `${HOST}.json`),
+      JSON.stringify({ ...snapshot(dir), ts: t - 3600 }),
+    );
+    await run(weekly(49), {}, dir);
+    expect(snapshot(dir)!.five_hour_last).toEqual(last);
+    expect(snapshot(dir)!.ts as number).toBeGreaterThanOrEqual(t);
+    // A HIGHER weekly reading, still no five_hour: the limit is account-wide,
+    // so another machine's spend moves this number without this host making
+    // a turn — carried here too, or one macpro tick would re-open the incident.
+    await run(weekly(50), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(50);
+    expect(snapshot(dir)!.five_hour_last).toEqual(last);
+    // A blob WITH its own five_hour: written as it came, nothing carried.
+    await run(
+      JSON.stringify({
+        rate_limits: {
+          five_hour: { used_percentage: 3, resets_at: t + 3600 },
+          seven_day: { used_percentage: 50, resets_at: t + 86400 },
+        },
+      }),
+      {},
+      dir,
+    );
+    expect(snapshot(dir)!.five_hour).toEqual({ used_percentage: 3, resets_at: t + 3600 });
+    expect(snapshot(dir)!.five_hour_last).toBeNull();
+    // A LOWER weekly reading past the 30-minute hatch is a possible counter
+    // reset (the #190 drop signal) that the old five_hour predates: written
+    // plain, so the drop reaches the gauge record unproven.
+    seed();
+    await run(weekly(42), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(42);
+    expect(snapshot(dir)!.five_hour).toBeNull();
+    expect(snapshot(dir)!.five_hour_last).toBeNull();
+    // A NEW weekly window, even at a higher percentage: the old five_hour says
+    // nothing about it, so it is not carried either.
+    seed();
+    await run(weekly(50, t + 86400 + 7 * 86400), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(50);
+    expect(snapshot(dir)!.five_hour_last).toBeNull();
+  });
+
+  test("a CORRUPT existing file is replaced by a live blob", async () => {
+    // The carry reads the existing file; a file it cannot parse must not wedge
+    // the host (jq aborting on a bad --argjson would exit 2 and write nothing).
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    writeFileSync(join(dir, `${HOST}.json`), "not json");
+    const r = await run(
+      JSON.stringify({ rate_limits: { seven_day: { used_percentage: 7, resets_at: t + 86400 } } }),
+      {},
+      dir,
+    );
+    expect(r.code).toBe(0);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(7);
+  });
 });
 
 describe("it survives everything the status line can hand it", () => {

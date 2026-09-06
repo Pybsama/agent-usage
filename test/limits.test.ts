@@ -2051,6 +2051,54 @@ describe("GET /metrics rate-limit gauges are selected per window", () => {
     r.stop();
     rmSync(d, { recursive: true, force: true });
   });
+
+  test("the weekly gauge is selected under the same declared reset as /api/limits", async () => {
+    // Measured 2026-09-06: the card read macpro's day-old 30 % (the reset
+    // filter had dropped the mini's five_hour-less 49 %) while Prometheus kept
+    // graphing 0.49, because `/metrics` selected without the reset — so the
+    // history could not even show the outage. The gauge exported is the gauge
+    // shown, `stale` included: it rides with the weekly winner and goes to 1
+    // here because that winner is 17 h old.
+    const d = mkdtempSync(join(tmpdir(), "claude-usage-metrics-reset-"));
+    const weeklyResetsAt = nowSec + 2 * 86400;
+    const declaredReset = nowSec - 36 * 3600;
+    writeFileSync(
+      join(d, "mini.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "mini",
+        five_hour: null,
+        seven_day: { used_percentage: 49, resets_at: weeklyResetsAt },
+      }),
+    );
+    writeFileSync(
+      join(d, "macpro.json"),
+      JSON.stringify({
+        ts: nowSec - 17 * 3600,
+        host: "macpro",
+        // A window that opened well after the declared reset: proven post-reset.
+        five_hour: { used_percentage: 81, resets_at: nowSec - 12 * 3600 },
+        seven_day: { used_percentage: 30, resets_at: weeklyResetsAt },
+      }),
+    );
+    const r = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: d,
+      weeklyWindowStartISO: new Date(declaredReset * 1000).toISOString(),
+    });
+    const base = `http://127.0.0.1:${r.port}`;
+    const limits = await (await fetch(base + "/api/limits")).json();
+    const text = await (await fetch(base + "/metrics")).text();
+    expect(limits.snapshot.sevenDay.usedPercentage).toBe(30);
+    expect(text).toContain('claudeusage_ratelimit_used_ratio{window="seven_day"} 0.3');
+    expect(text).toMatch(/^claudeusage_ratelimit_stale 1$/m);
+    r.stop();
+    rmSync(d, { recursive: true, force: true });
+  });
 });
 
 // ---------------------------------------------------------------------------

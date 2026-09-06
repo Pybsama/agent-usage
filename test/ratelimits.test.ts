@@ -679,3 +679,98 @@ describe("selection boundaries that are choices, not accidents", () => {
     expect(bestSnapshotFor([higher, lower], ts, "sevenDay")!.host).toBe("higher");
   });
 });
+
+describe("a carried five_hour_last: proof for step 3b, no currentness claim", () => {
+  // The 2026-09-06 shape, on a fixture clock: the mini's 5-hour window rolled
+  // at 03:50Z, an idle session re-rendered at 05:39Z with seven_day 49% and no
+  // five_hour, and the capture script carried the file's last real five_hour
+  // under `five_hour_last`. It proves this host's last turn was post-reset, and
+  // says nothing about whether the host is current — the one payload class
+  // step 3 demotes is exactly what a carried EXPIRED five_hour would be.
+  const weekReset = 1_788_861_600; // 2026-09-08T10:00Z
+  const resetAt = "2026-09-04T19:49:48Z";
+  const now = 1_788_673_200; // 2026-09-06T05:40Z
+  const idle = parseSnapshot(
+    JSON.stringify({
+      ts: now - 60,
+      host: "mini",
+      five_hour: null,
+      five_hour_last: { used_percentage: 16, resets_at: now - 6600 },
+      seven_day: { used_percentage: 49, resets_at: weekReset },
+    }),
+  )!;
+  const macproProven = parseSnapshot(
+    JSON.stringify({
+      ts: now - 17 * 3600,
+      host: "macpro",
+      five_hour: { used_percentage: 81, resets_at: now - 12 * 3600 },
+      seven_day: { used_percentage: 30, resets_at: weekReset },
+    }),
+  )!;
+
+  test("parses, and is neither OLD nor frozen", () => {
+    expect(idle.fiveHourLast).toEqual({ usedPercentage: 16, resetsAt: now - 6600 });
+    expect(predatesCurrentFiveHour(idle, now)).toBe(false);
+    expect(frozenByAnchorWindow(idle, now)).toBe(false);
+  });
+
+  test("proves post-reset production at step 3b (the 2026-09-06 outage)", () => {
+    expect(bestSnapshotFor([idle, macproProven], now, "sevenDay", resetAt)!.host).toBe("mini");
+    expect(bestSnapshotFor([macproProven, idle], now, "sevenDay", resetAt)!.host).toBe("mini");
+  });
+
+  test("one that opened BEFORE the reset proves nothing", () => {
+    const r = Date.parse(resetAt) / 1000;
+    const fossil = parseSnapshot(
+      JSON.stringify({
+        ts: now - 60,
+        host: "mini",
+        five_hour_last: { used_percentage: 16, resets_at: r - 3600 },
+        seven_day: { used_percentage: 49, resets_at: weekReset },
+      }),
+    )!;
+    expect(bestSnapshotFor([fossil, macproProven], now, "sevenDay", resetAt)!.host).toBe("macpro");
+  });
+
+  test("step 3 still reads the payload as UNKNOWN: a peer's running window with an older, lower weekly does not displace it", () => {
+    const peerRunning = parseSnapshot(
+      JSON.stringify({
+        ts: now - 2 * 3600,
+        host: "macpro",
+        five_hour: { used_percentage: 20, resets_at: now + 3 * 3600 },
+        seven_day: { used_percentage: 30, resets_at: weekReset },
+      }),
+    )!;
+    expect(bestSnapshotFor([idle, peerRunning], now, "sevenDay")!.host).toBe("mini");
+    expect(bestSnapshotFor([idle, peerRunning], now, "sevenDay", resetAt)!.host).toBe("mini");
+  });
+
+  test("it never bears the five-hour window", () => {
+    expect(bestSnapshotFor([idle], now, "fiveHour")).toBeNull();
+  });
+
+  test("a carried window still RUNNING is not currentness either: step 3 does not use it to demote an OLD peer", () => {
+    // Reachable: a real turn writes a five_hour, the next idle render moves it
+    // to five_hour_last while it is still running. If `hasCurrentFiveHour`
+    // read it, this idle 20% would demote a peer's OLD 95% — the 2026-09-01
+    // incident class, re-opened from the other side.
+    const running = parseSnapshot(
+      JSON.stringify({
+        ts: now - 60,
+        host: "mini",
+        five_hour_last: { used_percentage: 3, resets_at: now + 3600 },
+        seven_day: { used_percentage: 20, resets_at: weekReset },
+      }),
+    )!;
+    const oldPeer = parseSnapshot(
+      JSON.stringify({
+        ts: now - 3 * 3600,
+        host: "macpro",
+        five_hour: { used_percentage: 70, resets_at: now - 7200 },
+        seven_day: { used_percentage: 95, resets_at: weekReset },
+      }),
+    )!;
+    expect(bestSnapshotFor([running, oldPeer], now, "sevenDay")!.host).toBe("macpro");
+    expect(bestSnapshotFor([oldPeer, running], now, "sevenDay")!.host).toBe("macpro");
+  });
+});

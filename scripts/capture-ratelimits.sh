@@ -85,6 +85,7 @@ mkdir -p "$DIR"
 # recalculated downward (plan change etc.), every live write would regress
 # forever — a stale-by-ts existing file means nothing fresher is coming.
 out="$DIR/$HOST.json"
+carry=null
 if [ -f "$out" ]; then
   behind=$(printf '%s' "$input" | jq -r --argjson now "$now" \
     --slurpfile old "$out" '
@@ -94,6 +95,31 @@ if [ -f "$out" ]; then
     | (($o.ts // 0) >= ($now - 1800)) and ((.rate_limits | key) < ($o | key))
   ' 2>/dev/null || echo false)
   [ "$behind" = "true" ] && exit 0
+  # Carry the host's last real five_hour under a blob that offers none. The
+  # five_hour is the one part of a payload the API dates, and the server's
+  # reset-provenance filter reads nothing else: while a counter reset is
+  # declared inside the weekly window, a reading beside no five_hour loses to
+  # any peer whose five_hour opened after the reset. An idle session whose 5h
+  # window has rolled re-renders with seven_day alone (measured 2026-09-06: the
+  # mini's 49% arrived five_hour-less at 06:20, the file's ts was past the
+  # hatch above, and the card fell back to macpro's proven, day-old 30% until
+  # the next real turn). The reading is written as it came, and the last real
+  # window rides along as `five_hour_last` when the weekly is the same window
+  # at the same or a higher percentage: proof of when this host last turned,
+  # under a key the selector's currentness step never reads. Higher counts
+  # too: the counter is monotone within a window, so a higher reading came
+  # from a later turn than the carried one, and is post-reset if that was.
+  # A LOWER reading is a possible counter reset that window predates, and a
+  # new window is one it says nothing about: both go through plain.
+  carry=$(printf '%s' "$input" | jq -c --slurpfile old "$out" '
+    ($old[0] // {}) as $o
+    | ($o.five_hour // $o.five_hour_last) as $last
+    | if ($last != null) and (.rate_limits.five_hour == null)
+         and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at)
+         and ((.rate_limits.seven_day.used_percentage // -1) >= ($o.seven_day.used_percentage // -1))
+      then $last else null end
+  ' 2>/dev/null) || carry=null
+  [ -n "$carry" ] || carry=null
 fi
 
 # Sweep up our own leaked temp files from captures that were killed mid-write
@@ -102,13 +128,14 @@ fi
 find "$DIR" -maxdepth 1 -name ".$HOST.json.tmp.*" -mmin +5 -delete 2>/dev/null || true
 
 tmp="$DIR/.$HOST.json.tmp.$$"
-if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" '
+if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson carry "$carry" '
   {
     ts: $ts,
     host: $host,
     model_id: (.model.id // ""),
     model_display: (.model.display_name // ""),
     five_hour: (.rate_limits.five_hour // null),
+    five_hour_last: $carry,
     seven_day: (.rate_limits.seven_day // null),
     rate_limits: .rate_limits
   }' > "$tmp" 2>/dev/null; then

@@ -35,6 +35,16 @@ export interface RateLimitSnapshot {
   modelDisplay: string;
   fiveHour: RateWindow | null;
   sevenDay: RateWindow | null;
+  /**
+   * The host's last real five-hour window, carried by `capture-ratelimits.sh`
+   * under a blob that offered none (an idle session re-rendering after its
+   * window rolled, 2026-09-06). Read by ONE consumer, `producedAfter`: it
+   * proves this host's last turn was post-reset, and every later reading of a
+   * monotone counter with it. It is not a five_hour — never a currentness
+   * claim for step 3, the stale rule, or the five-hour card, whose one
+   * demotable class is exactly what an expired window here would be.
+   */
+  fiveHourLast?: RateWindow | null;
 }
 
 function parseWindow(v: unknown): RateWindow | null {
@@ -70,6 +80,7 @@ export function parseSnapshot(text: string): RateLimitSnapshot | null {
     modelDisplay: typeof o.model_display === "string" ? o.model_display : "",
     fiveHour,
     sevenDay,
+    fiveHourLast: parseWindow(o.five_hour_last),
   };
 }
 
@@ -215,8 +226,10 @@ function resetInsideWindow(w: RateWindow, resetSec: number): boolean {
  * which can put the nominal start a few minutes after the true one.
  *
  * An absent five_hour is NOT neutral here, unlike in `predatesCurrentFiveHour`:
- * it cannot prove, so while a peer proves, the payload is dropped — for as
- * long as the declared reset sits inside the window. That is the point: both
+ * with no window to read — neither `fiveHour` nor a carried `fiveHourLast`,
+ * this function's one extra source — the payload cannot prove, so while a
+ * peer proves, it is dropped, for as long as the declared reset sits inside
+ * the window. That is the point: both
  * fossils on record (2026-09-01's 82%, 2026-09-05's 48%) were idle sessions
  * re-rendering a cached reading with no five_hour — measured: the 82% blob is
  * in docs/frozen-ratelimit-blobs.md; the 48% one was read off the macpro's
@@ -228,18 +241,19 @@ function resetInsideWindow(w: RateWindow, resetSec: number): boolean {
  * that machine is in use. What the rule costs is a host that is genuinely
  * ahead while reporting no five_hour; on the evidence above that host is not
  * active, and an active one carries the window its last request was made in.
- * If a live host is ever seen reporting none, this is the assumption to
- * revisit. A time bound
+ * The live host WAS then seen reporting none (2026-09-06: an idle mini session
+ * re-rendering after its window rolled), and the revision is `fiveHourLast`:
+ * the capture script keeps the host's last real window beside such a blob,
+ * and it is read here and nowhere else. A time bound
  * was tried instead (24 h, fix round 1 of #190) and refuted by execution: the
  * fossil outlives any bound — nothing reaps it and its ts refreshes while
  * idle — so at the bound the card jumped back to the pre-reset percentage and
  * the gauge tick opened a second false drop-run.
  */
 function producedAfter(s: RateLimitSnapshot, resetSec: number): boolean {
-  return (
-    !!s.fiveHour &&
-    s.fiveHour.resetsAt - FIVE_HOUR_SPAN_SECONDS - FROZEN_BLOB_GRACE_SECONDS >= resetSec
-  );
+  // The carried `fiveHourLast` counts here and only here — see its doc.
+  const w = s.fiveHour ?? s.fiveHourLast ?? null;
+  return !!w && w.resetsAt - FIVE_HOUR_SPAN_SECONDS - FROZEN_BLOB_GRACE_SECONDS >= resetSec;
 }
 
 /**
@@ -332,7 +346,8 @@ export interface WindowSnapshots {
  *      same shape again: if any candidate's five_hour window opened after the
  *      declared reset, drop those whose did not, because after a reset the
  *      highest weekly percentage is the pre-reset one. See `producedAfter` for
- *      why an absent five_hour counts against a payload here and nowhere else.
+ *      why a payload with no window to read counts against itself here and
+ *      nowhere else, and why a carried `fiveHourLast` counts only here.
  *   4. ADVANCEMENT — a later `resets_at` (a newer window) and then a higher
  *      percentage within the same window order two readings by when the API
  *      produced them, regardless of the ts stamped on the file. Capture ts and
