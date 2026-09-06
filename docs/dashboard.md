@@ -7,9 +7,10 @@
 `serve` starts a dependency-free `Bun.serve` HTTP server: a small JSON API over
 the SQLite store plus a single self-contained page (inline CSS; the browser JS
 is bundled from `src/webclient.ts` by Bun's own bundler, so it shares the tested
-`src/format.ts` helpers). On startup and every `--interval` minutes it runs an
-incremental ingest against the same DB, so the dashboard stays current without a
-separate cron.
+`src/format.ts` helpers). On startup, and then `--interval` minutes after each
+ingest RETURNS (a gap, not a period — `src/tickloop.ts`), it runs an incremental
+ingest against the same DB, so the dashboard stays current without a separate
+cron.
 
 ```bash
 # Serve data/usage.db on 0.0.0.0:8787, re-ingesting ~/.claude/projects every 5 min
@@ -25,8 +26,8 @@ bun run src/main.ts serve --host 127.0.0.1,100.64.0.10
 ```
 
 Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
-other machine), `--interval 5` minutes (`0` = ingest once, no loop — the *scan*
-loop; the buffered agent-finish queue keeps a minimal drain timer of its own, or
+other machine), `--interval 5` minutes **between ticks**, measured from the end of
+the previous one (`0` = ingest once, no loop — the *scan* loop; the buffered agent-finish queue keeps a minimal drain timer of its own, or
 a `SubagentStop` taken after startup would wait for shutdown to be written).
 
 `--host` takes **one address or a comma-separated list**. A list is how you reach
@@ -964,8 +965,9 @@ is measuring. Under the **opencode** side of the provider switch it means a
 different span — see [The provider switch](#the-provider-switch) below. The ephemeral session scratchpads (see the Projects tree) fold into a
 single **scratchpad** bar here rather than scattering as many near-identical rows.
 Freshness is bounded by ingest cadence: the dashboard's
-`serve` job re-ingests every **1 minute** (`--interval 1` in
-`deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min;
+`serve` job re-ingests **1 minute after each tick ends** (`--interval 1` in
+`deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min
+plus the tick's own duration (2.07 s on a quiet box);
 remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
 activity can lag up to ~10 min. The panel labels this honestly. Changing the
 interval takes effect only after `make install` (re-renders the LaunchAgent), not

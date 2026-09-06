@@ -323,6 +323,10 @@ export function buildPlansRollup(input: PlansRollupInput): PlansPayload {
     refreshedAt: input.refreshedAt,
     refreshMs: input.refreshMs,
     refreshError: null,
+    // The ROUTE overwrites this from the live backoff — see `PlansPayload.shed`.
+    // It cannot be filled here: this build only ever runs on a tick that did
+    // NOT shed, so a value stamped in would be `null` for every shed run.
+    shed: null,
     // The INDEX's flag, plumbed through — not `true` because a rollup exists.
     // The two are configured apart in one real case and one test one: a
     // `PlanRollupIndex` built with no `planDir` and handed a corpus by the tick
@@ -607,6 +611,9 @@ export function emptyPlansPayload(
     refreshedAt: null,
     refreshMs: null,
     refreshError: null,
+    // The ROUTE overwrites this from the live backoff — see `PlansPayload.shed`.
+    // Null here because a payload nobody has served has no loop state to report.
+    shed: null,
     configured,
     since: null,
     maxDays: PLANS_MAX_DAYS,

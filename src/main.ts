@@ -870,8 +870,10 @@ export const IDLE_INGEST_LOG_MS = 60 * 60_000;
 /**
  * The `serve` ingest tick's logger — QUIET BY DEFAULT.
  *
- * The tick runs once a minute (the serve plist's `--interval 1`) and used to
- * log unconditionally, so the deployed job wrote ~1,440 lines a day whose
+ * The tick runs about once a minute — the serve plist's `--interval 1`, which
+ * is the GAP after a tick returns, so ~1,440 a day is the ceiling a quiet box
+ * approaches (a 2.07 s tick makes it 1,392) rather than a count. It used to log
+ * unconditionally, so the deployed job wrote ~1,400 lines a day whose
  * overwhelming majority read `ingest: 0 new Claude message rows`; the log this
  * replaces had reached 39,000 lines, in which every line that meant something
  * was buried.
@@ -908,11 +910,11 @@ export function makeIngestLogger(
     // that qualifier is the whole fix: `opencodeSkipped` is recomputed from a
     // PERSISTENT condition every tick, so "a source was configured and did not
     // run" stays true forever once the path is wrong. Unqualified it printed on
-    // every tick — one a minute under the serve plist's `--interval 1`, so 1,440
-    // a day saying the same sentence, which is the log this logger exists to
-    // stop. A change (including back to null, which is the recovery) is news;
-    // the same reason for the 1,439th minute is not, and the hourly heartbeat
-    // still carries it.
+    // every tick — roughly one a minute under the serve plist's `--interval 1`
+    // (the gap BETWEEN ticks, so ~1,400 a day rather than exactly 1,440) saying
+    // the same sentence, which is the log this logger exists to stop. A change
+    // (including back to null, which is the recovery) is news; the same reason
+    // an hour later is not, and the hourly heartbeat still carries it.
     const skipChanged = counts.opencodeSkipped !== lastSkipped;
     lastSkipped = counts.opencodeSkipped;
     const notable = counts.claude + counts.opencode !== 0 || skipChanged;
@@ -1103,9 +1105,13 @@ async function serve(argv: string[]): Promise<void> {
   // and the banner naming a file the process never opened is how you spend an
   // afternoon looking at the wrong DB.
   console.log(`Claude Usage dashboard on ${running.url}  (db: ${dbPath})`);
+  // "BETWEEN TICKS", because that is what the number now means: the loop arms
+  // the next tick `interval` minutes after the previous one returns, so on a
+  // slow box the ticks are further apart than the interval and a reader
+  // counting ticks per day off this line would be counting an upper bound.
   console.log(
-    `Ingesting ${describeRoots(roots)} every ${interval} min` +
-      (interval === 0 ? " (once, loop disabled)" : ""),
+    `Ingesting ${describeRoots(roots)} every ${interval} min between ticks` +
+      (interval === 0 ? " (once, loop disabled)" : " (measured from the end of the previous tick)"),
   );
   console.log(`Ingesting Codex rollouts from ${codexRootDir(cfg)}`);
   // The third source gets a startup line for the same reason the other two do:

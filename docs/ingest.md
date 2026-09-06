@@ -299,8 +299,9 @@ still admits only the configured labels on any run that carries a config.
   "Claude message rows", and `count()` is all-providers by design.
 - **A skip that does not CHANGE stops being news.** `opencodeSkipped` is
   recomputed from a persistent condition on every tick, so an unqualified
-  "a source was configured and did not run" printed once a minute forever under
-  the serve plist's `--interval 1`. The tick logger breaks its silence when the
+  "a source was configured and did not run" printed about once a minute forever
+  under the serve plist's `--interval 1` (the GAP after a tick returns, so a
+  little over a minute apart in practice). The tick logger breaks its silence when the
   reason *changes* (including back to `null`, the recovery); the hourly
   heartbeat still carries the current reason. In `serve` the soft-failure
   `warn` channel is a sink for the same reason — the tick line is where the

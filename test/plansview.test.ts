@@ -491,6 +491,57 @@ describe("the rendered row", () => {
     expect(mount.textContent).toContain("No plan directory is configured");
   });
 
+  test("a shed rollup says so, instead of reading as a dead loop", async () => {
+    // "Rolled up 17 minutes ago on the ingest tick (663 ms)" is the same
+    // sentence a hung tick would print, and at the backoff's 16-tick cap it is
+    // what the page shows while the loop is perfectly healthy and shedding on
+    // purpose (`src/tickloop.ts`). One line beside it, from the payload's
+    // `shed`, is the difference.
+    const shedding: PlansPayload = {
+      ...payload,
+      shed: { skippedTicks: 9, nextRefreshInTicks: 8 },
+    };
+    const note = (await renderPage(shedding)).querySelector(".pl-note-box")!;
+    expect(note.textContent).toContain(
+      "Plan refresh shed under load, 9 ticks since the last rollup; " +
+        "the next one is 8 ticks away.",
+    );
+    // ...and the rollup's own age is still there: the shed line explains that
+    // line rather than replacing it.
+    expect(note.textContent).toContain("on the ingest tick");
+  });
+
+  test("the shed line singularises, and is ABSENT when the loop is keeping up", async () => {
+    const one: PlansPayload = {
+      ...payload,
+      shed: { skippedTicks: 1, nextRefreshInTicks: 1 },
+    };
+    expect((await renderPage(one)).querySelector(".pl-note-box")!.textContent).toContain(
+      "shed under load, 1 tick since the last rollup; the next one is 1 tick away.",
+    );
+    // The healthy page carries nothing extra — the field is null, and this is
+    // the assertion that stops the line from becoming permanent furniture.
+    const healthy: PlansPayload = { ...payload, shed: null };
+    expect(
+      (await renderPage(healthy)).querySelector(".pl-note-box")!.textContent,
+    ).not.toContain("shed under load");
+  });
+
+  test("the first interval of a shed says only the half that is true yet", async () => {
+    // The loop decides to shed at the BOTTOM of the tick that overran and skips
+    // nothing until the TOP of the next one, so `/api/plans` reports the run
+    // with `skippedTicks: 0` for a whole interval (`PlanShedBackoff.shedding`).
+    // "0 ticks since the last rollup" reads as a bug on a page whose whole job
+    // there is to say the staleness is deliberate.
+    const armed: PlansPayload = {
+      ...payload,
+      shed: { skippedTicks: 0, nextRefreshInTicks: 2 },
+    };
+    const text = (await renderPage(armed)).querySelector(".pl-note-box")!.textContent;
+    expect(text).toContain("Plan refresh shed under load; the next one is 2 ticks away.");
+    expect(text).not.toContain("0 tick");
+  });
+
   test("a failed rebuild is visible on the page, not only in the log", async () => {
     const broken: PlansPayload = { ...payload, refreshError: "disk on fire", refreshMs: null };
     const mount = await renderPage(broken);

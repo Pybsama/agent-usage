@@ -1350,6 +1350,34 @@ chosen so the two terms print under 100 `[plans]` lines a day between them
 (measured 80/day; see `PLAN_INDEX_BUDGET_MS`). The whole tick and its per-stage
 breakdown are now exported too — `claudeusage_tick_duration_seconds` and
 `claudeusage_tick_stage_seconds{stage="plans"}` on `/metrics`.
+
+Both halves run on **every tick that is not shed**. A tick whose wall clock
+exceeds the ingest interval and **either would have fitted inside it without
+them** (`elapsed − plans ≤ interval`) **or spent at least half itself on them**
+(`plans ≥ elapsed / 2`) sheds the pair — the attribution refresh and the
+rollup together, since the rollup is built off `planIndex.corpus()` — on the
+next 1, 2, 4, 8 then 16 ticks, doubling per consecutive overrun and resetting on
+the first tick that fits with them included (`src/tickloop.ts`). An overrun that is neither — a small
+rollup behind a slow scan, a cold boot — sheds nothing and logs
+`[plans] overrun (… not shed)` once per run instead: shedding would neither make
+those ticks fit nor meaningfully shorten them, so it would buy a stale page for
+nothing.
+
+So under load **the live strip's plan attribution goes stale by the same ticks
+as the plan page** — but not in the way "no refresh" suggests, because
+`observeLive` resolves the LIVE set on every poll (title + path + dispatch gate,
+against the corpus the last refresh left behind). What actually goes stale is
+narrower: a plan whose **file** is new, since the strip can only match slugs the
+last `refresh` read off disk; and the leg universe those matches are numbered
+in, since sessions ingested since the last refresh are not in `attribution` — so
+a live session on a genuinely new plan shows no plan, and one on a known plan
+can report `leg 2 of 2` where a fresh corpus would say `leg 2 of 3`. The page
+says how old its rollup is (`refreshedAt`, rendered as "Rolled up N ago on the
+ingest tick", and `shed` beside it names the shed explicitly — see
+[api.md](./api.md)); the strip does not, which is the cost of the shed. The
+decision is logged once (`[plans] shed (tick 93.8 s > 60.0 s interval, …)`) and
+counted by `claudeusage_tick_stage_shed_total{stage="plans"}`.
+
 Neither half is in
 `ingestStats.lastDurationMs` — that is taken before the warm calls run, which is
 why the tick prints a `[plans]` line when a count moves or either refresh runs

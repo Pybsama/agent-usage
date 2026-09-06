@@ -70,7 +70,21 @@ export interface OpsMetricsInput {
      * `lastSuccessSec` and moves only when it does.
      */
     lastDurationSec: number | null;
-    /** Ticks that threw, since this process started (monotonic — a counter). */
+    /**
+     * THROWS on the ingest tick, since this process started (monotonic — a
+     * counter). Not ticks: a tick whose scan pass threw AND then escaped the
+     * body moves it twice (pinned in `test/tickloop.test.ts`); a per-tick
+     * guard is a filed follow-up.
+     *
+     * TWO SHAPES, and the second one is why the boundary above is not the whole
+     * story. The scan pass and its `onIngest` callback throwing is caught
+     * INSIDE the tick, which then carries on to its warm stages and its plan
+     * refreshes. A throw that escapes the tick body is caught by the loop
+     * (`startTickLoop`) instead: the tick is lost from wherever it threw, and
+     * `tick_stage_seconds{stage="plans"}` goes absent rather than reporting the
+     * top-of-tick 0 as a rollup that ran for free. Both move this counter — a
+     * failed tick that moved nothing was the alerting hole.
+     */
     errorsTotal: number;
   };
   /**
@@ -116,6 +130,15 @@ export interface OpsMetricsInput {
    * one number), `warm` (the caller's `onIngest` callback, the agent-finish
    * flush and the hourly-window warm) and `plans` (both plan refreshes).
    *
+   * THREE ON A SHED TICK, AND ON A TICK THAT THREW. `plans` is the one stage
+   * that can be ABSENT rather than 0, for two reasons. The overrun backoff
+   * skips it under load (`src/tickloop.ts`), and a tick that did not run it has
+   * no duration for it — see `tickStageShed`, which is what says so. And a
+   * throw that escapes the tick body leaves the stage at whatever the tick had
+   * reached, which before the plan block is the top-of-tick 0: a rollup that
+   * ran for free. `errorsTotal` is what says so there. The other three are
+   * written on every tick.
+   *
    * Not a partition to the millisecond: two steps at the BOTTOM of the tick, the
    * `[plans]` log line and the weekly-gauge sample, are outside every stage, so
    * the stages sum to slightly under the `steady` duration. The first is
@@ -125,6 +148,18 @@ export interface OpsMetricsInput {
    * fractional milliseconds so that a 0 cannot also mean "ran, but quickly".
    */
   tickStages: Array<{ stage: string; sec: number }>;
+  /**
+   * Ticks on which a stage was SKIPPED to keep the loop inside its interval,
+   * by stage, since this server started — today only `plans`.
+   *
+   * A counter beside the gauges rather than a 0 reading in `tickStages`: a
+   * shed tick has no duration for the stage it dropped, so the gauge sample is
+   * omitted and this is what says why. Published even at 0, unlike
+   * `eventsShed` — the vocabulary is one closed label, and 0 here is a real
+   * measurement ("nothing has been shed"), which is exactly what an
+   * `increase() > 0` alert needs a baseline for.
+   */
+  tickStageShed: Array<{ stage: string; count: number }>;
   /**
    * Hook events dropped by the per-host rate ceiling, by EVENT KIND, since this
    * process started.
@@ -282,10 +317,19 @@ export function renderMetrics(
         `claudeusage_tick_stage_seconds${labelSet([["stage", s.stage]])} ${s.sec}`,
       );
     }
+    out.push(
+      "# HELP claudeusage_tick_stage_shed_total Ingest-tick stages skipped to keep the loop inside its interval, by stage, since this server started.",
+      "# TYPE claudeusage_tick_stage_shed_total counter",
+    );
+    for (const s of ops.tickStageShed) {
+      out.push(
+        `claudeusage_tick_stage_shed_total${labelSet([["stage", s.stage]])} ${s.count}`,
+      );
+    }
     // A real counter — it only ever goes up within a process, and resets to 0 on
     // restart, which is exactly what `rate()` expects.
     out.push(
-      "# HELP claudeusage_ingest_errors_total Ingest ticks that threw, since this process started.",
+      "# HELP claudeusage_ingest_errors_total Throws on the ingest tick, since this process started (up to two per tick): the scan pass or its onIngest callback, plus a throw that escaped the tick body altogether and cost the tick every stage after it.",
       "# TYPE claudeusage_ingest_errors_total counter",
       `claudeusage_ingest_errors_total ${ops.ingest.errorsTotal}`,
     );

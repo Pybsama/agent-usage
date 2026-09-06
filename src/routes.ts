@@ -596,7 +596,35 @@ export interface ServerContext {
   tickStats: {
     bootMs: number | null;
     steadyMs: number | null;
-    stages: { prepassMs: number; scanMs: number; warmMs: number; plansMs: number };
+    /** `plansMs` is null on a tick the overrun backoff shed, or one that threw out of the body — no reading, not 0. */
+    stages: {
+      prepassMs: number;
+      scanMs: number;
+      warmMs: number;
+      plansMs: number | null;
+    };
+    /**
+     * The overrun backoff's state, mirrored at both ends of a tick (`PlanShedBackoff`).
+     * A ROUTE-CONTEXT ADDITION read by two surfaces, not one: `/metrics`
+     * publishes `plansTotal` as `claudeusage_tick_stage_shed_total`, and
+     * `/api/plans` renders the other three so the plan page can say its rollup is
+     * stale ON PURPOSE rather than looking like a dead loop.
+     */
+    shed: {
+      /** Plan stages skipped since the process started — monotonic. */
+      plansTotal: number;
+      /** Shed ticks since the last refresh; 0 when the last tick carried one. */
+      skippedSinceRefresh: number;
+      /** Ticks until the next refresh — 1 means "the next tick runs it". */
+      nextRefreshInTicks: number;
+      /**
+       * A shed run is in progress. NOT `skippedSinceRefresh > 0`: the decision
+       * is taken at the bottom of a tick and the first skip happens at the top
+       * of the next one, so the count is still 0 for a whole interval after the
+       * loop has committed to shedding. See `PlanShedBackoff.shedding`.
+       */
+      shedding: boolean;
+    };
   };
   /** The REMOTE ingest roots, for the transport-freshness gauge. */
   remoteRoots: RootConfig[];
@@ -2405,7 +2433,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // which the payload carries so the page can say what the window did rather
       // than imply that the costs are windowed. They are not: a shown plan is
       // shown whole.
-      return json(filterPlansSince(ctx.planRollup.payload(), sinceIso));
+      // THE SHED IS READ HERE, not stamped into the memo: the memo is built by
+      // the last tick that RAN the refresh, so a flag stored with it would be
+      // false for the whole of every shed run — exactly the window the page
+      // needs it. Null once the loop catches up (`shedding` goes back to false
+      // on the next tick that carries a refresh), so "shed" on the page means
+      // "right now", not "at some point" — and non-null from the moment the
+      // decision is taken, which is a whole interval before the first tick
+      // actually goes without.
+      const s = ctx.tickStats.shed;
+      return json({
+        ...filterPlansSince(ctx.planRollup.payload(), sinceIso),
+        shed:
+          s.shedding
+            ? {
+                skippedTicks: s.skippedSinceRefresh,
+                nextRefreshInTicks: s.nextRefreshInTicks,
+              }
+            : null,
+      });
     },
   });
   /**
@@ -3133,7 +3179,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // attribution plus itself — let two sessions on one plan report `leg 2 of
       // 2` and `leg 3 of 3` in the same response. And this handler AWAITS the
       // per-agent sentence read below before the row loop, while the ingest tick
-      // that rebuilds the index is a synchronous `setInterval`: reading mutable
+      // that rebuilds the index is SYNCHRONOUS — a `setTimeout` chain since
+      // `startTickLoop`, and the timer it rides makes no difference: reading mutable
       // index state after that await meant a tick could drop the resolved live
       // set mid-payload, push every row onto the unbatched per-session fallback
       // the batch exists to replace, and grow the leg universe underneath rows
@@ -3845,8 +3892,16 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           { stage: "prepass", sec: tickStats.stages.prepassMs / 1000 },
           { stage: "scan", sec: tickStats.stages.scanMs / 1000 },
           { stage: "warm", sec: tickStats.stages.warmMs / 1000 },
-          { stage: "plans", sec: tickStats.stages.plansMs / 1000 },
+          // DROPPED on a tick the backoff shed AND on a tick that threw, on the
+          // same rule as an unmeasured `phase`: a 0 s plan stage reads as a
+          // rollup that ran and cost nothing, which is the opposite of what
+          // happened in either case. `tickStageShed` below is where a shed tick
+          // is visible; `ingest_errors_total` is where a thrown one is.
+          ...(tickStats.stages.plansMs === null
+            ? []
+            : [{ stage: "plans", sec: tickStats.stages.plansMs / 1000 }]),
         ],
+        tickStageShed: [{ stage: "plans", count: tickStats.shed.plansTotal }],
         eventsShed: [...eventsShed].map(([event, count]) => ({ event, count })),
       };
       return new Response(renderMetrics(rowsCache.rows, gauges, ops), {

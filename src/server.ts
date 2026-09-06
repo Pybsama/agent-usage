@@ -75,6 +75,11 @@ import {
 import { SearchIndex } from "./search";
 import { LivePlanIndex, PLAN_INDEX_BUDGET_MS } from "./planlive";
 import { PLAN_ROLLUP_BUDGET_MS, PlanRollupIndex } from "./planrollup";
+import {
+  PlanShedBackoff,
+  startTickLoop,
+  type TickLoopHandle,
+} from "./tickloop";
 import { CodexRolloutScanner } from "./codex-ingest";
 import { ingestOpencode } from "./opencode-scan";
 
@@ -175,7 +180,12 @@ export interface StartServerOptions {
    * configuration.
    */
   opencodePartByteBudget?: number;
-  /** Minutes between incremental ingests. 0 disables the recurring loop. */
+  /**
+   * Minutes BETWEEN incremental ingests — a gap, not a period: the next tick is
+   * armed this long after the previous one RETURNS (`startTickLoop`), so a tick
+   * costs the interval plus its own duration and a slow one delays the next
+   * rather than being chased by it. 0 disables the recurring loop.
+   */
   intervalMinutes?: number;
   /** Called after each ingest with that pass's per-provider new-row counts. */
   onIngest?: (counts: IngestCounts) => void;
@@ -1084,8 +1094,28 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       scanMs: 0,
       /** `opts.onIngest` + `flushAgentFinishes` + `warmWindowHourly`. */
       warmMs: 0,
-      /** `planIndex.refresh` + `planRollup.refresh` — see `planTickLine`. */
-      plansMs: 0,
+      /**
+       * `planIndex.refresh` + `planRollup.refresh` — see `planTickLine`.
+       *
+       * NULL, not 0, on a tick the backoff shed (`PlanShedBackoff`): 0 ms reads
+       * as "ran, instantly", and the whole point of shedding is that it did not
+       * run. `/metrics` drops the sample instead, the way an unmeasured
+       * `phase="steady"` is dropped, and `claudeusage_tick_stage_shed_total`
+       * beside it counts the ticks that went without.
+       */
+      plansMs: 0 as number | null,
+    },
+    /**
+     * The overrun backoff's state, mirrored out of `PlanShedBackoff` once per
+     * tick so the routes read a plain object rather than the live machine.
+     * `plansTotal` is monotonic — a counter; the other two describe the run of
+     * shed ticks in progress and are what `/api/plans` renders.
+     */
+    shed: {
+      plansTotal: 0,
+      skippedSinceRefresh: 0,
+      nextRefreshInTicks: 1,
+      shedding: false,
     },
   };
   const remoteRoots = roots.filter(
@@ -1226,14 +1256,43 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     console.log(out.line);
   };
 
+  // The `--interval 0` agent-finish drain, and NOTHING ELSE — the recurring
+  // ingest is `tickLoop` below. See the `else` branch at the bottom of this
+  // block for why a server with no ingest loop still owes the queue a writer.
+  let timer: ReturnType<typeof setInterval> | undefined;
   // Startup + recurring incremental ingest.
   //
-  // It also drains the exact-agent-finish queue, which is why the timer is no
+  // It also drains the exact-agent-finish queue, which is why the loop is no
   // longer conditional on there being roots to scan: `POST /api/event` buffers
   // its only DB write for this loop (see `queueAgentFinish`), and a dashboard
   // configured with no local roots — a pure remote receiver — still takes hook
   // events and still owes those finishes a writer.
-  let timer: ReturnType<typeof setInterval> | undefined;
+  let tickLoop: TickLoopHandle | undefined;
+  const tickIntervalMs = intervalMinutes * 60_000;
+  // The plan stage's load shedder. It is armed with the interval the loop below
+  // runs on, because "the tick did not fit in its interval" is its whole
+  // trigger — see `PlanShedBackoff`. Under `--interval 0` there IS no interval
+  // and no second tick to shed: `Infinity` is what stops the one tick that runs
+  // from logging a shed decision nothing would ever act on.
+  const planShed = new PlanShedBackoff(
+    intervalMinutes > 0 ? tickIntervalMs : Infinity,
+  );
+  /**
+   * Copy the backoff's state onto `tickStats` for the routes to read.
+   *
+   * CALLED TWICE PER TICK, at both ends, because the state machine moves at
+   * both ends: `beginTick` at the top decides whether this tick refreshes, and
+   * `endTick` at the bottom arms the next run. Mirrored only at the top, the
+   * arming was invisible until the following tick began — a whole interval of
+   * `/api/plans` reporting a loop that was keeping up when it had already
+   * decided to shed. See `PlanShedBackoff.shedding`.
+   */
+  const mirrorShed = (): void => {
+    tickStats.shed.plansTotal = planShed.shedTotal;
+    tickStats.shed.skippedSinceRefresh = planShed.skippedSinceRefresh;
+    tickStats.shed.nextRefreshInTicks = planShed.nextRefreshInTicks;
+    tickStats.shed.shedding = planShed.shedding;
+  };
   const tick = () => {
     const tickStartedMs = Date.now();
     // Reset per tick, not accumulated: these are "the last tick's shape", and a
@@ -1246,7 +1305,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // there never reaches `onPrepassMs` and nothing else writes the stage. The
     // paths this tick body can take, and what each of them writes:
     //
-    //   * SUCCESS — all four.
+    //   * SUCCESS — all four, `plans` a duration.
+    //   * SUCCESS ON A SHED TICK — `prepass`, `scan` and `warm` as usual, and
+    //     `plans` set to NULL by the `else` below rather than left at the 0 this
+    //     line writes. Null is a fifth value the other three cannot take, and it
+    //     is the one `/metrics` drops the sample for and `endTick` reads as "this
+    //     tick decided nothing".
     //   * `store.count()` throws, BEFORE the pre-pass seam — `scan` (from the
     //     catch), then `warm` and `plans`. `prepass` is UNWRITTEN and reads 0
     //     only because of the line below. Pinned by "a tick that threw BEFORE
@@ -1262,7 +1326,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     //   * The warm calls and the plan refreshes CANNOT throw out of this
     //     function: `flushAgentFinishes`, `warmWindowHourly`, `LivePlanIndex
     //     .refresh` and `PlanRollupIndex.refresh` each swallow their own errors,
-    //     which is why `warm` and `plans` have no unwritten path of their own.
+    //     which is why `warm` and `plans` have no UNWRITTEN path of their own —
+    //     `plans` has a deliberately null one, the shed above.
     tickStats.stages.prepassMs = 0;
     tickStats.stages.scanMs = 0;
     tickStats.stages.warmMs = 0;
@@ -1411,24 +1476,42 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // `claudeusage_tick_stage_seconds{stage="plans"}` is the same number on the
     // scrape.
     tickStats.stages.warmMs = Date.now() - warmStartedMs;
-    const plansStartedMs = Date.now();
-    planIndex.refresh(store);
-    // ...and the ROLLUP the plan page is served from, off the attribution that
-    // call just built (`corpus()`), so the two surfaces cannot disagree and the
-    // plan files are read once between them. p50 670 ms on the production corpus
-    // against a 1,450 ms budget (re-baselined 2026-09-05 — see
-    // `PLAN_ROLLUP_BUDGET_MS`); it runs here for the same reason everything else
-    // on this tick does — the first tick is synchronous, before the first
-    // request, so the cold build lands in startup rather than in a page load.
-    planRollup.refresh(store, planIndex.corpus());
-    // A WALL CLOCK OVER THE TWO CALLS, not the sum of their two
-    // `lastDurationMs` fields, which is what the log line reads. The fields go
-    // null on a rollup that threw and stale on an index that did — so summing
-    // them under-reports the tick exactly on the ticks where the tick is slow,
-    // which is the one case this gauge exists for. The two agree on every
-    // healthy tick, to within the `corpus()` call between them.
-    tickStats.stages.plansMs = Date.now() - plansStartedMs;
-    logPlanTick();
+    // ...UNLESS THE LAST TICKS DID NOT FIT IN THEIR INTERVAL, in which case
+    // this is the stage that goes. Both refreshes go together: the rollup is
+    // built off `planIndex.corpus()`, so shedding one and keeping the other
+    // would pay the expensive half and skip the cheap one. The live strip's
+    // plan attribution goes stale by the same ticks — see `docs/live-sessions.md`.
+    const runPlans = planShed.beginTick();
+    // MIRRORED UNCONDITIONALLY, on every tick and not only in the shed branch
+    // below: `skippedSinceRefresh` going back to 0 is exactly what tells
+    // `/api/plans` the shed is OVER, and a sync that only ran while shedding
+    // could never deliver that edge. The other end of the tick mirrors again —
+    // see `mirrorShed`.
+    mirrorShed();
+    if (runPlans) {
+      const plansStartedMs = Date.now();
+      planIndex.refresh(store);
+      // ...and the ROLLUP the plan page is served from, off the attribution that
+      // call just built (`corpus()`), so the two surfaces cannot disagree and the
+      // plan files are read once between them. p50 670 ms on the production corpus
+      // against a 1,450 ms budget (re-baselined 2026-09-05 — see
+      // `PLAN_ROLLUP_BUDGET_MS`); it runs here for the same reason everything else
+      // on this tick does — the first tick is synchronous, before the first
+      // request, so the cold build lands in startup rather than in a page load.
+      planRollup.refresh(store, planIndex.corpus());
+      // A WALL CLOCK OVER THE TWO CALLS, not the sum of their two
+      // `lastDurationMs` fields, which is what the log line reads. The fields go
+      // null on a rollup that threw and stale on an index that did — so summing
+      // them under-reports the tick exactly on the ticks where the tick is slow,
+      // which is the one case this gauge exists for. The two agree on every
+      // healthy tick, to within the `corpus()` call between them.
+      tickStats.stages.plansMs = Date.now() - plansStartedMs;
+      logPlanTick();
+    } else {
+      // No reading rather than a zero one — see the field. It is also what
+      // `endTick` reads to know this tick decided nothing.
+      tickStats.stages.plansMs = null;
+    }
     // ...and then the one thing on this tick that WRITES something no rebuild
     // could reproduce: the seven-day gauge's percentage, paired with the spend
     // it was reported against (see `weeklygauge.ts`). Here rather than on a
@@ -1472,10 +1555,52 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // comparing them wants anyway.
     if (tickStats.bootMs === null) tickStats.bootMs = elapsedMs;
     else tickStats.steadyMs = elapsedMs;
+    // ...and the shed decision, off the same number and the plan stage's share
+    // of it: whether this tick fitted in the interval it is scheduled on, and
+    // whether dropping the rollup would have made it fit. `stages.plansMs` is
+    // null on a tick that already shed, which is how `endTick` knows this tick
+    // decides nothing. One line per DECISION — not per tick that goes without —
+    // which is what keeps a long overrun to a single line.
+    const shedLine = planShed.endTick(elapsedMs, tickStats.stages.plansMs);
+    // ...and mirror AGAIN, because that call is what arms the next run: without
+    // this line `/api/plans` reported "keeping up" for the whole interval
+    // between the decision to shed and the tick that acts on it.
+    mirrorShed();
+    if (shedLine) console.log(shedLine);
   };
   tick();
   if (intervalMinutes > 0) {
-    timer = setInterval(tick, intervalMinutes * 60_000);
+    // FROM THE END OF THE TICK, not from its start: see `startTickLoop`. With
+    // `setInterval` a 93.8 s tick on a 60 s interval had the next one already
+    // due when it returned, so ticks chained and the request path got the
+    // sliver between them (measured 2026-09-06).
+    tickLoop = startTickLoop({
+      tick,
+      intervalMs: tickIntervalMs,
+      // A CAUGHT THROW IS STILL A FAILED TICK, and without this handler it was
+      // invisible to everything except the log. `claudeusage_ingest_errors_total`
+      // counted only the scan's own catch inside the tick body, so a throw from
+      // anywhere else on the tick — the seam this catch exists to survive —
+      // moved no counter at all, and the one alert on the pair
+      // (`time() - last_success` beside a rising error count) stayed green
+      // through it.
+      onError: (err) => {
+        ingestStats.errors++;
+        // ...and the plan stage loses its reading, because `endTick` never ran
+        // and this tick did not finish. Two shapes, both wrong to publish: a
+        // throw BEFORE the plan block leaves the 0 the top-of-tick reset wrote,
+        // which reads as a rollup that ran for free; a throw after it leaves a
+        // real duration for a tick with no whole-tick gauge, no `[plans]` line
+        // and no shed decision beside it. Null drops the sample either way —
+        // the same rule as a shed tick. `prepass`, `scan` and `warm` keep the
+        // reset-to-0 reading they already had on a failed tick (documented in
+        // the path enumeration at the top of `tick`), and `bootMs`/`steadyMs`
+        // keep the last COMPLETE tick's duration, on the same last-value rule
+        // as `ingest_duration_seconds`.
+        tickStats.stages.plansMs = null;
+        console.error("ingest tick threw:", err);
+      },
+    });
   } else {
     // `--interval 0` is documented as "ingest once, no loop" — and it means the
     // INGEST loop, which is the expensive thing a human turns off. It cannot
@@ -1561,6 +1686,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     flushAgentFinishes,
     stop() {
       if (timer) clearInterval(timer);
+      tickLoop?.stop();
       if (reaperTimer) clearInterval(reaperTimer);
       // The same argument as the forced mirror below: an orderly restart is
       // exactly when a buffered write should be paid, not dropped.

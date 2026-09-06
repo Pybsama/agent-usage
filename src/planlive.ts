@@ -186,8 +186,9 @@ export class LivePlanIndex {
    * THE SNAPSHOT THE LAST POLL RESOLVED, and the live-set signature it was built
    * from.
    *
-   * The index's own state is MUTABLE — `refresh` replaces all of it, on a
-   * synchronous `setInterval` that can run at any await. So a poll does not read
+   * The index's own state is MUTABLE — `refresh` replaces all of it, on the
+   * ingest tick, which is synchronous and can run at any await. So a poll does
+   * not read
    * this state as it goes: `observeLive` freezes what it needs into a
    * `PlanPollSnapshot` synchronously, and the row loop reads only that. The
    * snapshot below is kept solely so that a poll whose set and generation have
@@ -392,7 +393,8 @@ export class LivePlanIndex {
    *
    * THE SNAPSHOT IS THE FIX FOR A RACE, not a convenience. `/api/live` names its
    * live set, then AWAITS the per-agent sentence read before its row loop, and
-   * the ingest tick is a synchronous `setInterval` that runs at that await.
+   * the ingest tick is synchronous and runs at that await (a `setTimeout` chain
+   * since `startTickLoop`, and the timer it is armed on changes nothing here).
    * While this index answered out of its own mutable fields, that tick's
    * `refresh` dropped the live set the poll had just resolved: every row then
    * took the per-session fallback the batch exists to replace, and rendered a
@@ -538,8 +540,8 @@ export class LivePlanIndex {
  * caches of work that is a pure function of those inputs, so a snapshot's answer
  * for a session never changes once given.
  *
- * WHY THIS IS AN OBJECT AND NOT INDEX STATE. The ingest tick is a synchronous
- * `setInterval` and `/api/live` awaits the per-agent sentence read between
+ * WHY THIS IS AN OBJECT AND NOT INDEX STATE. The ingest tick is synchronous —
+ * whichever timer arms it — and `/api/live` awaits the per-agent sentence between
  * naming its live set and rendering its rows. A tick landing at that await used
  * to drop the resolved set out from under the loop: every row fell back to the
  * per-session path the batch exists to replace, and the leg universe grew

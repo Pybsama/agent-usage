@@ -141,6 +141,7 @@ describe("renderMetrics pipeline-health series", () => {
       { stage: "warm", sec: 0.3 },
       { stage: "plans", sec: 0.9 },
     ],
+    tickStageShed: [{ stage: "plans", count: 0 }],
     eventsShed: [{ event: "PreToolUse", count: 15 }],
     ...over,
   });
@@ -175,6 +176,7 @@ describe("renderMetrics pipeline-health series", () => {
       remoteTransportByHost: [],
       tickDurations: [],
       tickStages: [],
+      tickStageShed: [],
       eventsShed: [],
     });
     // Headers declared, no sample lines under them.
@@ -213,6 +215,7 @@ describe("renderMetrics whole-tick and stage series", () => {
       { stage: "warm", sec: 0.3 },
       { stage: "plans", sec: 0.9 },
     ],
+    tickStageShed: [{ stage: "plans", count: 0 }],
     eventsShed: [],
     ...over,
   });
@@ -250,6 +253,43 @@ describe("renderMetrics whole-tick and stage series", () => {
     expect(text).toContain("# TYPE claudeusage_tick_stage_seconds gauge");
   });
 
+  test("the shed counter carries its HELP, its TYPE and a 0 before anything is shed", () => {
+    // NOTHING PINNED THIS. The `# HELP`/`# TYPE` pair could be deleted and 369
+    // tests stayed green; so could the emission loop under it. Prometheus reads
+    // an untyped series as untyped — `increase()` on it is undefined behaviour —
+    // and this counter's whole argument for being published at 0 is that 0 is
+    // the baseline an `increase() > 0` alert needs. All three are pinned here.
+    const text = renderMetrics([mrow()], undefined, ops());
+    expect(text).toContain(
+      "# HELP claudeusage_tick_stage_shed_total Ingest-tick stages skipped to keep the loop " +
+        "inside its interval, by stage, since this server started.",
+    );
+    expect(text).toContain("# TYPE claudeusage_tick_stage_shed_total counter");
+    // 0 IS A READING, and it is the one the default `ops()` carries: the series
+    // is present before a single tick has been shed.
+    expect(samples(text, "claudeusage_tick_stage_shed_total")).toEqual([
+      ['{stage="plans"}', 0],
+    ]);
+  });
+
+  test("the shed counter's value rides its stage label", () => {
+    // The emission loop, not just the headers: a count published under the wrong
+    // label — or the whole loop deleted, leaving the two header lines — is what
+    // this separates from a working counter. Two labels because one closed
+    // vocabulary today is not a reason the writer may collapse them.
+    const text = renderMetrics([mrow()], undefined, {
+      ...ops(),
+      tickStageShed: [
+        { stage: "plans", count: 7 },
+        { stage: "scan", count: 2 },
+      ],
+    });
+    expect(samples(text, "claudeusage_tick_stage_shed_total")).toEqual([
+      ['{stage="plans"}', 7],
+      ['{stage="scan"}', 2],
+    ]);
+  });
+
   test("a phase with no reading yet is omitted, and the headers still declare it", () => {
     // The boot tick has not finished, so there is no `boot` sample — on the same
     // rule as the timestamp gauges above. A placeholder 0 s would read as a
@@ -282,6 +322,7 @@ describe("renderMetrics shed-event counter", () => {
     remoteTransportByHost: [],
     tickDurations: [],
     tickStages: [],
+    tickStageShed: [],
     eventsShed,
   });
 

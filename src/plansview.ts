@@ -2494,6 +2494,31 @@ function noteNode(payload: PlansPayload): HTMLElement {
         : "Not rolled up yet") + (payload.refreshMs === null ? "." : ` (${payload.refreshMs} ms).`),
     ),
   );
+  // ...and WHY it is old, when it is old on purpose. The line above alone reads
+  // as a dead loop at the shed's 16-tick cap — "Rolled up 17 minutes ago on the
+  // ingest tick (663 ms)" is the same sentence a hung tick would print. One
+  // line, only while the shed is actually on (the field is null otherwise), so
+  // the healthy page is unchanged.
+  if (payload.shed) {
+    const { skippedTicks, nextRefreshInTicks } = payload.shed;
+    // ZERO SKIPPED IS A REAL STATE, and it lasts a whole interval: the loop
+    // decides to shed at the BOTTOM of the tick that overran and does not skip
+    // anything until the top of the next one (`PlanShedBackoff.shedding`). "0
+    // ticks since the last rollup" would read as a bug, so that first interval
+    // says only the half that is true yet.
+    note.append(
+      el(
+        "div",
+        { class: "pl-note-line pl-dim" },
+        "Plan refresh shed under load" +
+          (skippedTicks > 0
+            ? `, ${skippedTicks} tick${skippedTicks === 1 ? "" : "s"} since the last rollup`
+            : "") +
+          `; the next one is ${nextRefreshInTicks} tick` +
+          `${nextRefreshInTicks === 1 ? "" : "s"} away.`,
+      ),
+    );
+  }
   return note;
 }
 

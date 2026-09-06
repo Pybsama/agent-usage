@@ -49,8 +49,9 @@ and is what it serves current?":
 | `claudeusage_ingest_last_success_timestamp_seconds` | gauge | — | When the last tick that **fully** succeeded finished — scan *and* the caller's `onIngest` callback, which is part of the tick and can throw on its own (on the dashboard it is `serveIngestLogger`, whose `COUNT(*)` can fail under a lock). A tick whose scan or callback threw leaves this alone and moves `ingest_errors_total` instead, so `time() - metric` ages through a persistent failure; the warm stages and the plan refreshes log-and-swallow their own errors and are outside this boundary — a rollup failing every tick moves neither gauge. Alert on `time() - metric`; absent until the first one |
 | `claudeusage_ingest_duration_seconds` | gauge | — | The **scan only**, off the last **fully successful** tick. Stops when `runIngest` returns, ahead of the callback, the warm stages and the plan refresh, and a tick that threw leaves it where the last clean one put it — it is the duration of the pass `…_last_success_timestamp_seconds` names, and the two move together or not at all |
 | `claudeusage_tick_duration_seconds` | gauge | `phase` | The **whole tick**, warm stages and plan refresh included. `phase="boot"` is the **first** tick of the process and only it; `phase="steady"` is every tick after that one, so it is **absent for the first interval** and the two are never the same tick. A 60 s tick and a 60 s scrape alias, so one unlabelled last-value gauge could not say which tick it held — and publishing the boot tick under both labels would put its cold pre-pass on the steady series for that whole first interval |
-| `claudeusage_tick_stage_seconds` | gauge | `stage` | The last tick's breakdown: `prepass` (the remote cwd pre-pass, 0 unless a mirror moved), `scan` (the rest of the ingest — **all three providers**: the Claude scanner, the Codex rollout scanner and the opencode reader share this one number), `warm` (the `onIngest` callback + agent-finish flush + the hourly window warm), `plans` (both plan refreshes). Sums to slightly under the tick's own duration (`boot` on the first tick, `steady` after) — the `[plans]` log line and the weekly-gauge sample sit outside every stage. On a tick that threw, `prepass + scan` is **this** tick while `ingest_duration_seconds` is the last clean one, so the two stop adding up exactly when `ingest_errors_total` moves. A throw in the callback is charged to `warm`, where it ran, and never re-charged to `scan`; a throw before the pre-pass seam (`runIngest`'s opening `store.count()`) leaves `prepass` at 0 for that tick rather than repeating the last one's |
-| `claudeusage_ingest_errors_total` | counter | — | Ticks that threw, since process start |
+| `claudeusage_tick_stage_seconds` | gauge | `stage` | The last tick's breakdown: `prepass` (the remote cwd pre-pass, 0 unless a mirror moved), `scan` (the rest of the ingest — **all three providers**: the Claude scanner, the Codex rollout scanner and the opencode reader share this one number), `warm` (the `onIngest` callback + agent-finish flush + the hourly window warm), `plans` (both plan refreshes). Sums to slightly under the tick's own duration (`boot` on the first tick, `steady` after) — the `[plans]` log line and the weekly-gauge sample sit outside every stage, and on a SHED tick the `plans` term is not merely small but absent, so the three remaining stages fall short by whatever the rollup would have cost. On a tick that threw, `prepass + scan` is **this** tick while `ingest_duration_seconds` is the last clean one, so the two stop adding up exactly when `ingest_errors_total` moves. A throw in the callback is charged to `warm`, where it ran, and never re-charged to `scan`; a throw before the pre-pass seam (`runIngest`'s opening `store.count()`) leaves `prepass` at 0 for that tick rather than repeating the last one's. `plans` is **absent**, not 0, on a tick the overrun backoff shed — see `claudeusage_tick_stage_shed_total` below — and on a tick that threw out of the body altogether, where the reading would otherwise be the top-of-tick 0; `ingest_errors_total` is what says so there |
+| `claudeusage_tick_stage_shed_total` | counter | `stage` | Ticks on which a stage was **skipped** to keep the loop inside its interval — today only `stage="plans"`. A tick over its interval sheds the plan refresh on the next 1, 2, 4, 8 then 16 ticks when **either** dropping the plan stage would have made it fit (`elapsed − plans ≤ interval`) **or** the plan stage is at least half of it (`plans ≥ elapsed / 2`) — doubling per consecutive overrun and resetting on the first tick that fits with the refresh included. The second arm is the deepening-swap case: a box slow enough to cost 80 s of rollup is slow enough to cost 70 s of scan too, and shedding a 150 s tick to 70 s is worth doing even though 70 s still misses a 60 s interval. An overrun that is neither — a small rollup behind a slow scan or a cold boot, where shedding buys under a second — sheds nothing and logs `[plans] overrun (… plan refresh is not the cause — not shed)` once per run instead; one `[plans] shed (…)` line is logged per decision, not per skipped tick. Counts skipped TICKS, not decisions. Always present, 0 included — one closed label, and 0 is the reading an `increase() > 0` alert needs a baseline for |
+| `claudeusage_ingest_errors_total` | counter | — | Throws on the tick, since process start — **two shapes**, and a tick that hits both moves it by two (a per-tick guard is a filed follow-up). The scan pass or its `onIngest` callback throwing is caught inside the tick, which then carries on to its warm stages and plan refreshes. A throw that escapes the tick body is caught by the loop instead (`startTickLoop`): the tick is lost from wherever it threw, the loop re-arms, and `tick_stage_seconds{stage="plans"}` goes **absent** rather than publishing the top-of-tick 0 as a rollup that ran for free. Both move this counter |
 | `claudeusage_events_shed_total` | counter | `event` | Hook events dropped by the per-host rate ceiling, by kind. Counted at the shed return in `POST /api/event`, not in the token bucket — the bucket is keyed on host and cannot tell a shed event from an exempt one that overran it. Three names can ever appear (`PreToolUse`, `PreCompact`, `PostCompact`); the other eight the ingress accepts are exempt from shedding |
 | `claudeusage_last_message_timestamp_seconds` | gauge | `host` | Newest ingested message row per host — end-to-end freshness |
 | `claudeusage_remote_transport_timestamp_seconds` | gauge | `host` | Newest file in a remote host's synced tree — transport freshness alone. Fresh here + stale above means ingest is stuck |
@@ -61,10 +62,15 @@ can be in. `ingest_last_success_timestamp_seconds`, `ingest_duration_seconds`,
 `remote_transport_timestamp_seconds` (per host) emit nothing until they have
 one, because an absent series makes `time() - metric > threshold` return no data
 where a placeholder 0 reads as 1970 and alerts as if the pipeline were decades
-stale. The other two are always present and truthfully 0: `ingest_errors_total`
-is a counter and 0 errors is a reading, and `tick_stage_seconds` always carries
-its four stages — a stage that did not run this tick took no time, which is a
-measurement rather than a missing one. `events_shed_total` is the third
+stale. The other three are always present and truthfully 0: `ingest_errors_total`
+is a counter and 0 errors is a reading; `tick_stage_shed_total` is a counter on
+one closed label and 0 shed ticks is the baseline an `increase() > 0` alert
+needs; and `tick_stage_seconds` carries its four stages — a stage that did not
+run this tick took no time, which is a measurement rather than a missing one —
+**with one exception, a SHED `plans` stage**, which did not run because the loop
+was behind, so there is no duration to report and the sample is dropped rather
+than sent as 0 (which would read as a rollup that ran and cost nothing);
+`tick_stage_shed_total` is what moves instead. `events_shed_total` is the third
 behaviour: a series per event kind, appearing the first time that kind is shed.
 `_timestamp_seconds` marks an instant and bare `_seconds` a duration, which is
 why `rate()` belongs on neither of the two tick gauges.
@@ -104,10 +110,23 @@ tick). Check it with an anchored grep — `grep '^claudeusage_tick_duration_seco
 the series' HELP line also carries the literal `phase="steady"`. And the seam is still synchronous, so a future tick long enough
 will censor a scrape again.
 
-One observability limit is **not** fixed here: `tick_stage_seconds` is a gauge
-holding the last tick's stages, so a tick that overruns the 60 s interval can
-have its `prepass` value overwritten by the catch-up tick before any scrape sees
-it. Observed 2026-09-05 — a long tick finished 20:33:04 and the catch-up tick
-landed 20:33:10 and reset `prepass` to 0. Pre-existing since PR2a; noted, not
-fixed.
+`tick_stage_seconds` is still a gauge holding the LAST tick's stages, so a scrape
+can miss a stage reading between two ticks. What made that acute is gone: the
+loop now re-arms one interval after a tick RETURNS, so an overrunning tick is no
+longer chased by a catch-up tick that overwrites its stages within seconds
+(observed 2026-09-05 — a long tick finished 20:33:04, the catch-up landed
+20:33:10 and reset `prepass` to 0). A scrape still has to land in the right
+interval to see a given tick's breakdown.
+
+**A tick that overruns its interval can no longer chain back-to-back; a single
+long tick still holds the loop for its duration** (measured: a 553 s cold-boot
+tick, during which nothing is served). Measured
+2026-09-06 with the box swapping 1.7-3.7 GB: `tick_duration_seconds{phase="steady"}`
+93.842 s on the 60 s interval, of which `tick_stage_seconds{stage="plans"}` was
+80.488 (quiet-box p50: 0.67 s for that stage, 2.07 s for the whole tick). Under
+`setInterval` the next tick was already due when one returned, so ticks chained
+back-to-back and `/api/summary` answered in 32 s. Two mechanisms answer it: the
+loop re-arms from the tick's END, which bounds the loop's own busy fraction at
+`tick / (tick + interval)`, and the plan refresh is shed on the ticks after an
+overrun that shedding it would fix or at least halve (`tick_stage_shed_total`).
 
