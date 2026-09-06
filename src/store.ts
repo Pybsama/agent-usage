@@ -858,6 +858,49 @@ function addGroupRow(t: Totals, r: Omit<GroupRow, "k">): void {
   t.messages += r.messages;
 }
 
+/**
+ * The largest `limit` `sessions()` will accept, and the ceiling `/api/sessions`
+ * clamps its `?limit=` to (`clampInt`, in `routes.ts`).
+ *
+ * A thousand is an order of magnitude above the largest page anything asks for:
+ * the dashboard sends 200 (`PROJECT_SESSION_LIMIT`, `webclient.ts`), 50 is the
+ * route's default for a bare `curl`, and the provider differential passes 40.
+ *
+ * IT IS A LIMIT, NOT A FALLBACK. Past it the store throws rather than quietly
+ * folding every session, because the caller is HTTP query input and an
+ * unclamped page size is two hazards at once: a bind list this build cannot
+ * hold, and — behind the fold cache — a megabyte-scale cache entry per distinct
+ * spelling of the number. Clamping once at the ingress and refusing anything
+ * else is one defence instead of two.
+ *
+ * The bind bound, measured 2026-09-06 on bun 1.3.14 / SQLite 3.51.0: SQLite is
+ * built here with `MAX_VARIABLE_NUMBER=500000`, but BUN's binding arity is
+ * 16-bit — 65,535 holes bind, 65,536 fails with "expected 0 values, received
+ * 65536" and 100,000 with "expected 34464" (i.e. mod 65,536). So the ceiling is
+ * the driver's, not the engine's, and it is nowhere near 1,000 either way.
+ */
+export const SESSIONS_LIMIT_MAX = 1000;
+
+/**
+ * Tokens per model the price table does not know, over per-model group rows.
+ *
+ * Reads the five token columns rather than a `SUM(input + output + ...)` of its
+ * own, which is what let this fold share `modelTotalRows` with `grandTotals`
+ * instead of scanning the corpus a second time for the same numbers. Integers,
+ * so the two spellings agree exactly and not merely to a tolerance.
+ */
+function unpricedTokens(rows: GroupRow[]): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const r of rows) {
+    if (priceForModel(r.model)) continue;
+    map.set(
+      r.model,
+      r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h,
+    );
+  }
+  return map;
+}
+
 /** Per-project overview row (the dashboard's projects view). */
 export interface ProjectSummary extends ProjectTotals {
   /** ISO timestamp of the most recent message in the project. */
@@ -1599,6 +1642,34 @@ export interface SqliteStoreOptions {
    * about to re-read history under, said out loud BEFORE it does.
    */
   onOpenLog?: (line: string) => void;
+  /**
+   * SQLite page cache for this connection, in KiB — `PRAGMA cache_size` with a
+   * negative (memory-sized, not page-counted) argument. Omitted keeps SQLite's
+   * own default, which on THIS build is 2,000 PAGES at a 4,096-byte page —
+   * about 8 MB, not the 2 MB the familiar `-2000` spelling would mean
+   * (`DEFAULT_CACHE_SIZE=2000`, `DEFAULT_PAGE_SIZE=4096` in `compile_options`,
+   * measured 2026-09-06).
+   *
+   * A POSITIVE INTEGER, or omitted. Anything else throws: the value is
+   * interpolated into a PRAGMA (which takes no bind parameter), and a fraction
+   * or a float too large for an int is a silent `cache_size = 0` — SQLite reads
+   * that as "use the compiled default", so a typo would look exactly like
+   * success.
+   *
+   * OPT-IN, AND ONLY THE DASHBOARD OPTS IN (`serve`, via `openStore`). The
+   * dashboard is one long-lived process answering repeated whole-corpus folds
+   * over a 725 MB database, so the pages it reads for one route are the pages
+   * the next route wants; a CLI `ingest`, a one-shot script and the ~2,000
+   * stores the test suite opens are none of those, and handing each of them a
+   * three-figure-megabyte budget would be a cost with no reader.
+   *
+   * MEASURED, not guessed, and the SIZE is chosen against RSS as much as against
+   * latency — the table is at `SERVE_PAGE_CACHE_KIB` in `main.ts`, which is the
+   * one caller. It is a CEILING rather than an allocation: SQLite grows the
+   * cache as pages are read, which is why the RSS column of that table is
+   * "after the sequence" and not "at boot".
+   */
+  pageCacheKiB?: number;
 }
 
 /**
@@ -1770,6 +1841,23 @@ export class SqliteStore
     // second writer fails instantly with SQLITE_BUSY instead of queueing.
     this.db.exec("PRAGMA busy_timeout = 60000;");
     this.db.exec("PRAGMA foreign_keys = ON;");
+    // Interpolated because a PRAGMA takes no bind parameter — which is exactly
+    // why the value is CHECKED rather than coerced. The check is not tidiness:
+    // measured 2026-09-06 on SQLite 3.51.0, `PRAGMA cache_size = -0.5`,
+    // `= -1000000000000000` and `= -2147484000` all leave `cache_size` at 0,
+    // i.e. the compiled default, WITHOUT an error. The old `Math.floor` guard
+    // produced the first of those from `pageCacheKiB: 0.5`, so a typo read
+    // exactly like success. The bound is SQLite's own: the value is a signed
+    // 32-bit int, and anything past it wraps to 0.
+    if (opts.pageCacheKiB !== undefined) {
+      const kib = opts.pageCacheKiB;
+      if (!Number.isSafeInteger(kib) || kib <= 0 || kib > 2_147_483_647) {
+        throw new RangeError(
+          `pageCacheKiB must be an integer in [1, 2147483647], got ${kib}`,
+        );
+      }
+      this.db.exec(`PRAGMA cache_size = -${kib};`);
+    }
     this.migrate();
     // Said at open, after the migrations that could themselves have written a
     // base into every key: whether the keys already in the DB agree with the
@@ -3873,6 +3961,28 @@ export class SqliteStore
   }
 
   /**
+   * The all-time per-model token sums for one provider — ONE whole-corpus scan,
+   * and the only one behind `grandTotals`, `unknownModelTokens` and the pair of
+   * them `/api/summary` returns together.
+   *
+   * `k` is the model, so the rows are already the `GroupRow` shape both folds
+   * take. `grandTotals` used to read `groupedTotals("local_date")` instead, whose
+   * extra grouping column it summed away immediately: measured 2026-09-06 on the
+   * deployed copy (454,189 Claude rows), 905 groups instead of 12, for an answer
+   * that does not mention a date.
+   */
+  private modelTotalRows(provider: string): GroupRow[] {
+    return this.db
+      .query(
+        `SELECT model AS k, model,
+                ${TOKEN_SUM_SQL}
+         FROM messages WHERE provider = ?
+         GROUP BY model`,
+      )
+      .all(provider) as GroupRow[];
+  }
+
+  /**
    * PROVIDER-PARAMETERISED (default Claude), and it CANNOT share `metricsRows`'
    * fixed ruling even though the two are pinned equal to each other: this is
    * what `/api/summary` returns as `allTime` (`routes.ts`), so the provider
@@ -3880,20 +3990,51 @@ export class SqliteStore
    * `metricsRows` <=> `grandTotals()` invariant true for every existing caller
    * (`test/provider-scope.test.ts` pins it over a two-provider fixture, which is
    * the only shape in which the two rulings can disagree).
+   *
+   * THE SUMMATION ORDER MOVED with the grouping (see `modelTotalRows`), and for
+   * a float sum that is a real question rather than a formality: the same costs
+   * added per model instead of per (date, model) can land on a different double.
+   *
+   * THE ACCEPTANCE IS "EQUAL TO THE CENT", not "the same double". Measured
+   * 2026-09-06 on the deployed copy the two orders happen to land on the
+   * identical double ($53,350.9689068, `JSON.stringify` equal) — but that is
+   * this corpus, not a property: over four prefixes of the same corpus (25/50/
+   * 75/90% by timestamp) two of the four differ, by +1.8e-12 and −1.5e-11. The
+   * bound is the float epsilon of a few hundred additions, i.e. ~1e-11 on a
+   * five-figure dollar total: nine orders of magnitude below the cent that
+   * `toFixed(2)` renders, and unchanged by this PR either way. `costUSD` is
+   * therefore compared with a tolerance wherever the two spellings could meet
+   * (`test/server.test.ts` against the series); exact `costUSD` assertions exist
+   * elsewhere in the suite but only over synthetic fixtures small enough that
+   * both orders are exact.
    */
   grandTotals(provider: string = DEFAULT_PROVIDER): Totals {
     const total = emptyTotals();
-    for (const t of this.groupedTotals("local_date", "", [], provider).values()) {
-      total.input += t.input;
-      total.output += t.output;
-      total.cacheRead += t.cacheRead;
-      total.cacheWrite5m += t.cacheWrite5m;
-      total.cacheWrite1h += t.cacheWrite1h;
-      total.totalTokens += t.totalTokens;
-      total.costUSD += t.costUSD;
-      total.messages += t.messages;
-    }
+    for (const r of this.modelTotalRows(provider)) addGroupRow(total, r);
     return total;
+  }
+
+  /**
+   * `/api/summary`'s two all-time reads, from ONE scan.
+   *
+   * `grandTotals` and `unknownModelTokens` are the same query folded two ways —
+   * per-model token sums, one priced and summed, one filtered to the models the
+   * price table does not know. Called separately they scanned the whole corpus
+   * twice for it. Measured 2026-09-06 on a frozen copy of the deployed database
+   * (454,189 Claude rows, five runs, median, SQLite's default page cache): the
+   * two scans 383 ms, this one 171 ms.
+   *
+   * They keep their own single-read entry points, because the CLI report and the
+   * provider differential each want exactly one of them.
+   */
+  allTimeSummary(provider: string = DEFAULT_PROVIDER): {
+    totals: Totals;
+    unknownTokens: Map<string, number>;
+  } {
+    const rows = this.modelTotalRows(provider);
+    const totals = emptyTotals();
+    for (const r of rows) addGroupRow(totals, r);
+    return { totals, unknownTokens: unpricedTokens(rows) };
   }
 
   /** PROVIDER-PARAMETERISED (default Claude) — an overview aggregate. */
@@ -3991,6 +4132,39 @@ export class SqliteStore
    * inherits the skill of its LATEST launch rather than its lexicographically
    * greatest one. The UNION dedups, so a row that is both directly tagged and
    * inherited counts once.
+   *
+   * TWO SHAPES, and which one runs is decided by `sessionId` alone.
+   *
+   * The overview shape (no session) is the original: the `tagged` CTE is built
+   * over the whole corpus and the outer join cuts it back. It has to be — the
+   * overview asks for every tag there is.
+   *
+   * The SESSION shape hoists the session into a `scoped` CTE that both `tagged`
+   * arms read from, so nothing whole-corpus is built to be thrown away. The
+   * overview shape's inheritance arm joins all 454k `messages` rows against
+   * `agent_links` and SQLite builds an automatic covering index over them for
+   * it, on every call — which is what made one drill-down's two tag reads
+   * (skill and MCP) most of `/api/session`'s latency on a session holding a
+   * single message.
+   *
+   * THE SCOPED SHAPE IS NOT SESSION-SIZED EITHER, and that is worth stating
+   * because "costs the size of the session" is the obvious reading and it is
+   * wrong. Measured 2026-09-06 on the deployed copy against a session holding
+   * ONE message (medians of 7, store level, SQLite's default page cache):
+   * `kind=skill` 328.6 ms before this shape and 4.2 ms after, `kind=mcp` 7.9 ms
+   * before and 1.0 ms after. Four milliseconds for one row is a FLOOR, not a
+   * per-row cost — the direct arm is driven from
+   * `message_tags` (an index seek on `kind`, whose bucket is the whole corpus's
+   * tags) and the inheritance arm materialises `AGENT_LINK_LATEST`, 7,619 rows
+   * out of 7,791 `agent_links`, before it can join anything. What the rewrite
+   * removes is the transient index over all 454k `messages` rows, which is the
+   * part that scaled; a floor of a few milliseconds remains.
+   *
+   * The two are the same query. Every predicate the outer WHERE applied is a
+   * predicate on `messages`, and `scoped` IS `messages` filtered by exactly
+   * those; the arms then emit only rows already inside it, which the outer join
+   * would have kept anyway. `scripts/tagtotals-differential.ts` re-derives that
+   * over real sessions rather than asserting it.
    */
   tagTotals(
     kind: "skill" | "mcp",
@@ -4007,29 +4181,26 @@ export class SqliteStore
     // statement is not an error in SQLite, it silently takes the next unused
     // index and shifts everything after it.
     const pHole = `?${params.length}`;
-    // BOTH HALVES, and the CTE's copy is REDUNDANT — said out loud because a
-    // mutation check proves it and a future reader would otherwise assume it is
-    // load-bearing. The CTE's UNION arm selects `messages` in its own right (the
-    // skill-inheritance join), but everything it emits is re-joined to
-    // `messages m` on `(message_id, request_id)` — the table's PRIMARY KEY —
-    // under the outer predicate below. A CTE row sourced from a foreign message
-    // can therefore only ever match that same foreign message, which the outer
-    // WHERE rejects. So this predicate cannot change a result; it is kept as the
-    // statement of intent for the arm, and dropping it would leave the query
-    // correct by a coincidence of the join key rather than by design.
-    const clauses: string[] = [`m.provider = ${pHole}`];
+    let sinceHole: string | null = null;
     if (sinceIso) {
       params.push(sinceIso);
-      clauses.push(`m.timestamp >= ?${params.length}`);
+      sinceHole = `?${params.length}`;
     }
-    if (sessionId !== undefined) {
-      params.push(sessionId);
-      clauses.push(`m.session_id = ?${params.length}`);
-    }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const rows = this.db
-      .query(
-        `WITH tagged (message_id, request_id, name) AS (
+    let sql: string;
+    if (sessionId === undefined) {
+      // BOTH HALVES, and the CTE's copy is REDUNDANT — said out loud because a
+      // mutation check proves it and a future reader would otherwise assume it
+      // is load-bearing. The CTE's UNION arm selects `messages` in its own right
+      // (the skill-inheritance join), but everything it emits is re-joined to
+      // `messages m` on `(message_id, request_id)` — the table's PRIMARY KEY —
+      // under the outer predicate below. A CTE row sourced from a foreign
+      // message can therefore only ever match that same foreign message, which
+      // the outer WHERE rejects. So this predicate cannot change a result; it is
+      // kept as the statement of intent for the arm, and dropping it would leave
+      // the query correct by a coincidence of the join key rather than by design.
+      const clauses: string[] = [`m.provider = ${pHole}`];
+      if (sinceHole) clauses.push(`m.timestamp >= ${sinceHole}`);
+      sql = `WITH tagged (message_id, request_id, name) AS (
            SELECT message_id, request_id, name FROM message_tags WHERE kind = ?1
            UNION
            SELECT m.message_id, m.request_id, l.skill
@@ -4043,10 +4214,48 @@ export class SqliteStore
          FROM messages m
          JOIN tagged t
            ON t.message_id = m.message_id AND t.request_id = m.request_id
-         ${where}
-         GROUP BY t.name, m.model`,
-      )
-      .all(...(params as never[])) as GroupRow[];
+         WHERE ${clauses.join(" AND ")}
+         GROUP BY t.name, m.model`;
+    } else {
+      params.push(sessionId);
+      const sHole = `?${params.length}`;
+      // MATERIALIZED, not left to the planner: `scoped` is read three times
+      // (each arm and the fold), and an inlined copy is the session's index
+      // lookup run three times instead of once.
+      //
+      // The alias is `sc` rather than `m` so an `EXPLAIN QUERY PLAN` of this
+      // query cannot print `SCAN m` — the fold does scan its own CTE, and a
+      // reader (or a grep in a review) reading that as a scan of `messages` is
+      // exactly the confusion this shape exists to end.
+      sql = `WITH scoped AS MATERIALIZED (
+           SELECT message_id, request_id, model, agent_id,
+                  input, output, cache_read, cache_write_5m, cache_write_1h
+           FROM messages
+           WHERE session_id = ${sHole} AND provider = ${pHole}${
+             sinceHole ? ` AND timestamp >= ${sinceHole}` : ""
+           }
+         ),
+         tagged (message_id, request_id, name) AS (
+           SELECT s.message_id, s.request_id, mt.name
+           FROM scoped s
+           JOIN message_tags mt
+             ON mt.message_id = s.message_id AND mt.request_id = s.request_id
+            AND mt.kind = ?1
+           UNION
+           SELECT s.message_id, s.request_id, l.skill
+           FROM scoped s
+           JOIN ${AGENT_LINK_LATEST} l
+             ON l.agent_id = s.agent_id AND l.skill IS NOT NULL
+           WHERE ?2 = 'skill'
+         )
+         SELECT t.name AS k, sc.model,
+                ${tokenSums("sc.")}
+         FROM scoped sc
+         JOIN tagged t
+           ON t.message_id = sc.message_id AND t.request_id = sc.request_id
+         GROUP BY t.name, sc.model`;
+    }
+    const rows = this.db.query(sql).all(...(params as never[])) as GroupRow[];
 
     const map = new Map<string, Totals>();
     for (const r of rows) {
@@ -4106,8 +4315,10 @@ export class SqliteStore
     // Bound as literal `?` holes rather than interpolated, because the list
     // comes out of the DB but the SQL is still SQL.
     //
-    // The bound worth knowing: one hole per session, against SQLite's variable
-    // limit (32,766 on this build). A busy week of the real corpus produces 43
+    // The bound worth knowing: one hole per session, against the 65,535 holes
+    // this build binds (Bun's 16-bit arity, not SQLite's `MAX_VARIABLE_NUMBER`,
+    // which is 500,000 here — measured 2026-09-06, see `SESSIONS_LIMIT_MAX`).
+    // A busy week of the real corpus produces 43
     // sessions with a merge, so a decade would still be inside it; a window that
     // somehow was not would fail loudly on the prepare rather than quietly
     // return a subset.
@@ -6925,6 +7136,21 @@ export class SqliteStore
       provider?: string;
     } = {},
   ): SessionSummary[] {
+    // A PAGE SIZE IS AN INTEGER IN [1, SESSIONS_LIMIT_MAX], checked here rather
+    // than coped with. `limit` reaches a `LIMIT ?` bind, where `50.5` is a
+    // `datatype mismatch` from SQLite and a five-digit value is a fold of the
+    // whole corpus; there is no reading of either that the caller meant.
+    //
+    // ABSENT IS STILL ABSENT, and is not validated: no limit asks for every
+    // session, which is what the tests and `scripts/provider-differential.ts`'s
+    // sibling reads use. Every HTTP caller passes one.
+    if (filter.limit !== undefined) {
+      if (!Number.isInteger(filter.limit) || filter.limit < 1 || filter.limit > SESSIONS_LIMIT_MAX) {
+        throw new RangeError(
+          `sessions(): limit must be an integer in [1, ${SESSIONS_LIMIT_MAX}], got ${filter.limit}`,
+        );
+      }
+    }
     const clauses = ["m.session_id IS NOT NULL"];
     const params: unknown[] = [];
     if (filter.project) {
@@ -6936,6 +7162,47 @@ export class SqliteStore
       params.push(filter.provider);
     }
     const where = clauses.join(" AND ");
+    // TOP-N BEFORE THE FOLD, when the caller asked for one.
+    //
+    // The list is ranked by newest activity and cut to `limit` — 50 for a bare
+    // `curl`, 200 for the dashboard's project page — but the fold ran over EVERY
+    // session first and threw the other ~20,800 away in JS, which is why the
+    // cost grew with the corpus rather than with the page. Measured 2026-09-06
+    // on the deployed copy (20,851 Claude sessions, five runs, median, SQLite's
+    // default page cache): `sessions({limit: 50, provider: "claude"})` was 669
+    // ms folding all and is 123 ms picking the ids first. This picks them in
+    // SQL and folds only those.
+    //
+    // THE ORDERING KEY IS THE ONE THE JS SORT BELOW USES, tie-break included:
+    // `MAX(timestamp)` descending, then `session_id` ascending. The tie-break is
+    // FORWARD-DEFENSIVE rather than load-bearing today: no input distinguishes
+    // it from its absence, because the `ORDER BY`'s input is a `GROUP BY
+    // m.session_id` whose own order is `session_id` ascending, which is also the
+    // JS fold's insertion order under a stable sort. It stays because that
+    // equivalence rests on the planner's choice and SQLite does not document its
+    // sorter as stable, and because the ties are real rather than hypothetical:
+    // measured 2026-09-06, 17 timestamps on the deployed corpus are the newest
+    // message of more than one session. They are deep, though — the first
+    // corpus-wide tie is at rank 7,939, the earliest project-scoped one at rank
+    // 142 — so no page anything asks for reaches one today. Forward-defensive,
+    // not a bug fixed.
+    const scoped = [...params];
+    let inList = "";
+    if (filter.limit !== undefined) {
+      const top = this.db
+        .query(
+          `SELECT m.session_id AS id
+           FROM messages m
+           WHERE ${where}
+           GROUP BY m.session_id
+           ORDER BY MAX(m.timestamp) DESC, m.session_id ASC
+           LIMIT ?`,
+        )
+        .all(...([...params, filter.limit] as never[])) as { id: string }[];
+      if (top.length === 0) return [];
+      inList = ` AND m.session_id IN (${top.map(() => "?").join(",")})`;
+      scoped.push(...top.map((t) => t.id));
+    }
     const rows = this.db
       .query(
         `SELECT m.session_id AS k, m.model, m.project,
@@ -6946,10 +7213,10 @@ export class SqliteStore
                 ${TOKEN_SUM_SQL_M}
          FROM messages m
          LEFT JOIN session_meta sm ON sm.session_id = m.session_id
-         WHERE ${where}
+         WHERE ${where}${inList}
          GROUP BY m.session_id, m.project, m.model`,
       )
-      .all(...(params as never[])) as (GroupRow & {
+      .all(...(scoped as never[])) as (GroupRow & {
       project: string;
       lastActivity: string;
       firstActivity: string;
@@ -7026,20 +7293,7 @@ export class SqliteStore
      */
     provider: string = DEFAULT_PROVIDER,
   ): Map<string, number> {
-    const rows = this.db
-      .query(
-        `SELECT model,
-                SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
-                  AS tokens
-         FROM messages WHERE provider = ? GROUP BY model`,
-      )
-      .all(provider) as { model: string; tokens: number }[];
-    const map = new Map<string, number>();
-    for (const r of rows) {
-      if (priceForModel(r.model)) continue;
-      map.set(r.model, r.tokens);
-    }
-    return map;
+    return unpricedTokens(this.modelTotalRows(provider));
   }
 
   /**

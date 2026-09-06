@@ -91,6 +91,15 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   change rests on such a premise, defend it somewhere testable instead: `require-host`
   in the Makefile refuses an empty `SERVE_HOST` before either template renders, which
   is why the bind guarantee does not depend on systemd's parser.
+- **Six overview routes answer from a 60 s cache, so a latency you measure twice
+  is not the query.** `/api/summary`, `/api/projects`, `/api/sessions`,
+  `/api/models`, `/api/agents` and `/api/tags` serve their whole-corpus fold out
+  of a per-process TTL cache (`FOLD_CACHE_MS`, `src/routes.ts`); a `?hours=` read
+  is deliberately outside it. Measure the STORE method, not the route, or restart
+  between arms. Same shape for memory: `serve` alone opens SQLite with a 64 MiB
+  page cache (`SERVE_PAGE_CACHE_KIB`, `src/main.ts`), which is ~270 MB of RSS
+  after an overview paint — see `docs/api.md#cached-folds` and
+  `docs/architecture.md`.
 - `scripts/live-attach.sh` is zsh and is excluded from shellcheck (SC1071). The file
   set is spelled once, in the Makefile's `SHELL_SRC`.
 - Rate-limit percentages come **only** from the status-line JSON blob

@@ -40,6 +40,7 @@ import {
   normalizePathSpelling,
   shortHostname,
   SqliteStore,
+  type SqliteStoreOptions,
 } from "./store";
 import { MergeConfirmRefresher } from "./merge-confirm";
 import {
@@ -211,6 +212,13 @@ export function openStore(
   cfg: SyncConfig | null | undefined,
   roots: Array<string | RootConfig> | null,
   log: (line: string) => void = (line) => console.log(line),
+  /**
+   * Per-command store options. OPTIONAL and empty by default, unlike `roots`
+   * above: nothing here is a guard, so a caller that omits it loses no check —
+   * it gets SQLite's own defaults, which is what every command but `serve`
+   * wants (see `SqliteStoreOptions.pageCacheKiB`).
+   */
+  opts: Pick<SqliteStoreOptions, "pageCacheKiB"> = {},
 ): SqliteStore {
   mkdirSync(dirname(db), { recursive: true });
   return new SqliteStore(db, {
@@ -223,8 +231,37 @@ export function openStore(
         }
       : {}),
     onOpenLog: log,
+    ...opts,
   });
 }
+
+/**
+ * The dashboard's SQLite page cache, in KiB — 64 MiB.
+ *
+ * `serve` alone passes this. It is the one long-lived process in the repo, and
+ * its routes fold the same corpus over and over: without it every whole-corpus
+ * `GROUP BY` re-reads the same pages off disk through SQLite's own default,
+ * which on this build is 2,000 pages of 4,096 bytes — about 8 MB.
+ *
+ * SIZED AGAINST RSS, not against latency alone. Measured 2026-09-06 on a frozen
+ * copy of the deployed database (725 MB, 454,189 Claude rows) with the fold
+ * caches already in place, three runs per size, each run a fresh process paying
+ * one cold paint and then five warm ones; medians of the same 15-request
+ * overview sequence, RSS from `ps -o rss=` after the sequence:
+ *
+ *   size            RSS after   warm paint   cold paint
+ *   default (~8 MB)  115 MB      142 ms       2,988 ms
+ *   64 MiB           271 MB      125 ms       2,911 ms
+ *   128 MiB          344 MB      124 ms       3,011 ms
+ *   256 MiB          446 MB      126 ms       2,575 ms
+ *
+ * 64 MiB captures 17 of the 18 ms there is to win — everything past it is
+ * inside the run-to-run spread — and 256 MiB asks another 175 MB for it, on a
+ * host that also runs Prometheus and Grafana. The cold column is printed to be
+ * DISREGARDED: it has no monotone trend across the four sizes and is dominated
+ * by the OS page cache, so nobody should read a trend into it later.
+ */
+const SERVE_PAGE_CACHE_KIB = 65_536;
 
 /**
  * Every directory this run may store a path key under: the scan roots, plus the
@@ -994,7 +1031,9 @@ async function serve(argv: string[]): Promise<void> {
   assertAbsoluteRoots(cfg, roots);
   assertNarrowRoots(cfg, roots);
   const dbPath = resolveDb(db, cfg, dbExplicit);
-  const store = openStore(dbPath, cfg, roots);
+  const store = openStore(dbPath, cfg, roots, undefined, {
+    pageCacheKiB: SERVE_PAGE_CACHE_KIB,
+  });
   const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;

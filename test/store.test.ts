@@ -18,11 +18,12 @@ import { UsageScanner } from "../src/scan";
 import {
   AGENT_DESCRIPTION_MAX_CHARS,
   CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS,
+  SESSIONS_LIMIT_MAX,
   SqliteStore,
   UNATTRIBUTED_PARENT,
   type DelegationRow,
 } from "../src/store";
-import { costForTokens } from "../src/pricing";
+import { costForTokens, priceForModel } from "../src/pricing";
 import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import type { MessageTextRecord, UsageRow } from "../src/parse";
 import { ftsIntegrityCheck } from "./fts-integrity";
@@ -58,6 +59,24 @@ function row(over: Partial<UsageRow> = {}): UsageRow {
     cacheWrite1h: 0,
     agentId: null,
     ...over,
+  };
+}
+
+/**
+ * A zeroed `Totals`, spelled out in the test rather than imported from
+ * `store.ts` — this is the accumulator of an INDEPENDENT derivation, so it must
+ * not share a helper with the code it is the oracle for.
+ */
+function emptyOracleTotals() {
+  return {
+    input: 0,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    totalTokens: 0,
+    costUSD: 0,
+    messages: 0,
   };
 }
 
@@ -3243,6 +3262,269 @@ describe("one session-project rule", () => {
     seed(store);
     const scoped = store.sessions({ project: "/zzz-small" });
     expect(scoped.map((x) => x.project)).toEqual(["/zzz-small"]);
+    store.close();
+  });
+
+  /**
+   * PR 3 picks the top N sessions in SQL and folds only those, instead of
+   * folding all ~20,800 and slicing in JS. The two paths must return the same
+   * rows, and the case where they can differ is a TIE on the ordering key: the
+   * JS sort is stable over insertion order (the grouped query's, i.e.
+   * `session_id` ascending), so the SQL order has to carry the same tie-break.
+   */
+  test("the top-N list is the fold-all list, ties included", () => {
+    const store = new SqliteStore(join(dir, "topn.db"), { host: "h" });
+    // `b` and `a` share their newest timestamp; `c` is older, `d` newer.
+    const at = (id: string, ts: string, tokens: number) =>
+      store.upsert(row({ messageId: `${id}-1`, sessionId: id, timestamp: ts, input: tokens }));
+    at("d", "2026-07-04T10:00:00.000Z", 10);
+    at("b", "2026-07-03T10:00:00.000Z", 20);
+    at("a", "2026-07-03T10:00:00.000Z", 30);
+    at("c", "2026-07-02T10:00:00.000Z", 40);
+    const all = store.sessions().map((s) => s.sessionId);
+    expect(all).toEqual(["d", "a", "b", "c"]);
+    // Every prefix, because the tie sits at positions 2 and 3 and a limit that
+    // stops between them is the only one that can see a wrong tie-break.
+    for (let n = 1; n <= 4; n++) {
+      expect(store.sessions({ limit: n }).map((s) => s.sessionId)).toEqual(all.slice(0, n));
+    }
+    // The whole row, not just the id: the fold under the top-N reads the same
+    // group rows, so nothing a session carries may move either.
+    expect(store.sessions({ limit: 2 })).toEqual(store.sessions().slice(0, 2));
+    store.close();
+  });
+
+  /**
+   * THE TOP-N PATH IS TAKEN, pinned structurally rather than by the answer.
+   *
+   * The answers cannot see it: `if (false)` on the guard folds every session and
+   * slices in JS, which is what shipped before, so the whole suite stays green
+   * while the optimisation is gone. What distinguishes the two is WHICH
+   * STATEMENTS RUN — the ranking query with its `LIMIT ?`, and then a fold
+   * narrowed by an `IN (...)` list — so that is what this reads, by recording
+   * the SQL the store prepares.
+   */
+  test("a limited sessions() runs the ranking query and folds through an IN list", () => {
+    const store = new SqliteStore(join(dir, "topn-path.db"), { host: "h" });
+    store.upsert(row({ messageId: "a1", sessionId: "a" }));
+    store.upsert(row({ messageId: "b1", sessionId: "b", timestamp: "2026-07-04T10:00:00.000Z" }));
+
+    const record = (fn: () => unknown): string[] => {
+      const seen: string[] = [];
+      const real = store.db.query.bind(store.db);
+      (store.db as unknown as { query: unknown }).query = (sql: string) => {
+        seen.push(sql);
+        return real(sql);
+      };
+      try {
+        fn();
+      } finally {
+        delete (store.db as unknown as { query?: unknown }).query;
+      }
+      return seen;
+    };
+
+    const limited = record(() => store.sessions({ limit: 1 }));
+    const ranking = limited.filter(
+      // Whitespace-insensitive: a re-wrapped template literal is not the mutant
+      // this pins (dropping the tie-break or the LIMIT is).
+      (s) => /ORDER\s+BY\s+MAX\(m\.timestamp\)\s+DESC,\s*m\.session_id\s+ASC/.test(s) && /LIMIT\s+\?/.test(s),
+    );
+    expect(ranking).toHaveLength(1);
+    // Exactly one hole per id picked, so the fold is narrowed to the page and
+    // not merely decorated with a clause that matches everything.
+    const folds = limited.filter((s) => /m\.session_id IN \(\?\)/.test(s));
+    expect(folds).toHaveLength(1);
+
+    // ...and the unlimited call does NEITHER, so the two statements above are
+    // evidence of the limit and not of `sessions()` in general.
+    const unlimited = record(() => store.sessions());
+    expect(unlimited.filter((s) => /LIMIT \?/.test(s))).toEqual([]);
+    expect(unlimited.filter((s) => /session_id IN \(/.test(s))).toEqual([]);
+    store.close();
+  });
+
+  /**
+   * A PAGE SIZE OUT OF RANGE IS A THROW, not a fold of everything.
+   *
+   * `limit` reaches a `LIMIT ?` bind, so a non-integer is a `datatype mismatch`
+   * from SQLite (a 500 on the route) and a five-digit value is a whole-corpus
+   * fold the caller can then park in the route's cache. `/api/sessions` clamps
+   * before it gets here; this is the store's own refusal, so a future caller
+   * that forgets to clamp fails loudly at the boundary instead of quietly.
+   */
+  test("sessions() refuses a limit that is not an integer in [1, SESSIONS_LIMIT_MAX]", () => {
+    const store = new SqliteStore(join(dir, "limitguard.db"), { host: "h" });
+    store.upsert(row({ messageId: "g1", sessionId: "g" }));
+    for (const bad of [50.5, 0, -1, NaN, Infinity, SESSIONS_LIMIT_MAX + 1]) {
+      expect(() => store.sessions({ limit: bad })).toThrow(RangeError);
+    }
+    // The edges of the accepted range are accepted, so the guard cannot be
+    // passing by refusing everything.
+    expect(store.sessions({ limit: 1 })).toHaveLength(1);
+    expect(store.sessions({ limit: SESSIONS_LIMIT_MAX })).toHaveLength(1);
+    // ...and ABSENT is still absent: no limit asks for every session.
+    expect(store.sessions()).toHaveLength(1);
+    store.close();
+  });
+
+  /**
+   * `pageCacheKiB` is opt-in and negative-valued — `PRAGMA cache_size = -N`
+   * sizes the cache in KiB, a POSITIVE N would size it in PAGES and mean a
+   * 65,536-page (256 MiB) cache instead. Both halves are pinned because the sign
+   * is the whole difference between the measured setting and four times it.
+   *
+   * THE REJECTIONS ARE THE OTHER HALF, and they are here because SQLite accepts
+   * every one of them silently: measured on SQLite 3.51.0, `cache_size = -0.5`,
+   * `= -1000000000000000` and `= -2147484000` all leave the pragma at 0, which
+   * reads back as the compiled default. A guard that floors instead of refusing
+   * turns a typo into a successful no-op.
+   */
+  test("pageCacheKiB sets a KiB-sized page cache, is off by default, and refuses junk", () => {
+    const dflt = new SqliteStore(join(dir, "cache-default.db"), { host: "h" });
+    const sqliteDefault = (
+      dflt.db.query("PRAGMA cache_size").get() as { cache_size: number }
+    ).cache_size;
+    dflt.close();
+    // SQLite's own documented default, and the sign is the whole point of
+    // pinning it: 2,000 (POSITIVE) is 2,000 PAGES; the option writes a NEGATIVE
+    // value, which is KiB.
+    expect(sqliteDefault).toBe(2000);
+    const big = new SqliteStore(join(dir, "cache-big.db"), {
+      host: "h",
+      pageCacheKiB: 65_536,
+    });
+    expect((big.db.query("PRAGMA cache_size").get() as { cache_size: number }).cache_size).toBe(
+      -65_536,
+    );
+    big.close();
+    for (const bad of [0.5, 0, -1, 1e15, NaN, Infinity]) {
+      expect(
+        () => new SqliteStore(join(dir, `cache-bad-${bad}.db`), { host: "h", pageCacheKiB: bad }),
+      ).toThrow(RangeError);
+    }
+  });
+
+  /**
+   * `/api/summary` reads its two all-time folds from one scan.
+   *
+   * THE ORACLE IS THE PRE-PR SQL, run raw against the same fixture, rather than
+   * `grandTotals()`/`unknownModelTokens()` — those two now READ THE SAME SCAN
+   * this fold does, so comparing them to it compares the fold with itself and a
+   * dropped column moves both sides together. What the pre-PR spellings were:
+   * `GROUP BY local_date, model` folded per date (grandTotals) and a
+   * `SUM(input + output + ...)` per model (unknownModelTokens).
+   *
+   * ...AND THAT ORACLE IS WHY `costUSD` IS COMPARED TO THE CENT AND NOT TO THE
+   * BIT. The two spellings add the same costs in a different order, and this
+   * four-row fixture is already enough to split the double: $0.00129 the new
+   * way, $0.0012900000000000003 the old. Every INTEGER column is compared
+   * exactly, because those cannot drift; the cost is compared at 1e-10 and
+   * through `toFixed(2)`, which is the unit the dashboard renders.
+   */
+  test("allTimeSummary equals the pre-PR two-query derivation", () => {
+    const store = new SqliteStore(join(dir, "alltime.db"), { host: "h" });
+    store.upsert(row({ messageId: "p1", input: 100, output: 7 }));
+    store.upsert(row({ messageId: "p2", model: "claude-sonnet-4-5", input: 20 }));
+    // Two dates, so the pre-PR grouping really has more groups than the new one
+    // and the two summation orders are actually different orders.
+    store.upsert(
+      row({ messageId: "p3", input: 31, timestamp: "2026-07-04T10:00:00.000Z" }),
+    );
+    // An unpriced model, so the unknown half is non-empty — and all FIVE token
+    // columns carry a distinct value, because the merged fold adds them in JS
+    // where the single read added them in SQL, and a dropped column is exactly
+    // how those two spellings can disagree.
+    store.upsert(
+      row({
+        messageId: "u1",
+        model: "not-a-real-model",
+        input: 5,
+        output: 3,
+        cacheRead: 11,
+        cacheWrite5m: 13,
+        cacheWrite1h: 17,
+      }),
+    );
+
+    // --- the pre-PR `grandTotals`: GROUP BY local_date, model, folded per date.
+    const dateRows = store.db
+      .query(
+        `SELECT local_date AS k, model,
+                SUM(input) AS input, SUM(output) AS output,
+                SUM(cache_read) AS cacheRead, SUM(cache_write_5m) AS cacheWrite5m,
+                SUM(cache_write_1h) AS cacheWrite1h, COUNT(*) AS messages
+         FROM messages WHERE provider = 'claude'
+         GROUP BY local_date, model`,
+      )
+      .all() as Array<{
+      k: string;
+      model: string;
+      input: number;
+      output: number;
+      cacheRead: number;
+      cacheWrite5m: number;
+      cacheWrite1h: number;
+      messages: number;
+    }>;
+    const perDate = new Map<string, ReturnType<typeof emptyOracleTotals>>();
+    for (const r of dateRows) {
+      let t = perDate.get(r.k);
+      if (!t) perDate.set(r.k, (t = emptyOracleTotals()));
+      t.input += r.input;
+      t.output += r.output;
+      t.cacheRead += r.cacheRead;
+      t.cacheWrite5m += r.cacheWrite5m;
+      t.cacheWrite1h += r.cacheWrite1h;
+      t.totalTokens +=
+        r.input + r.output + r.cacheRead + r.cacheWrite5m + r.cacheWrite1h;
+      t.costUSD += costForTokens(r.model, r);
+      t.messages += r.messages;
+    }
+    const oldTotals = emptyOracleTotals();
+    for (const t of perDate.values()) {
+      oldTotals.input += t.input;
+      oldTotals.output += t.output;
+      oldTotals.cacheRead += t.cacheRead;
+      oldTotals.cacheWrite5m += t.cacheWrite5m;
+      oldTotals.cacheWrite1h += t.cacheWrite1h;
+      oldTotals.totalTokens += t.totalTokens;
+      oldTotals.costUSD += t.costUSD;
+      oldTotals.messages += t.messages;
+    }
+
+    // --- the pre-PR `unknownModelTokens`: one SUM(...) per model in SQL.
+    const oldUnknown = new Map<string, number>();
+    for (const r of store.db
+      .query(
+        `SELECT model,
+                SUM(input + output + cache_read + cache_write_5m + cache_write_1h)
+                  AS tokens
+         FROM messages WHERE provider = 'claude' GROUP BY model`,
+      )
+      .all() as Array<{ model: string; tokens: number }>) {
+      if (priceForModel(r.model)) continue;
+      oldUnknown.set(r.model, r.tokens);
+    }
+
+    const merged = store.allTimeSummary();
+    const { costUSD: newCost, ...newInts } = merged.totals;
+    const { costUSD: oldCost, ...oldInts } = oldTotals;
+    expect(newInts).toEqual(oldInts);
+    expect(newCost).toBeCloseTo(oldCost, 10);
+    expect(newCost.toFixed(2)).toBe(oldCost.toFixed(2));
+    expect(merged.unknownTokens).toEqual(oldUnknown);
+    // The oracle is not vacuous: it saw the unpriced row, over all five columns.
+    expect(oldUnknown).toEqual(new Map([["not-a-real-model", 5 + 3 + 11 + 13 + 17]]));
+    // p1 100+7, p2 20+10, p3 31+10 (`row()`'s default output is 10), u1 5+3+11+13+17.
+    expect(oldTotals.totalTokens).toBe(107 + 30 + 41 + 49);
+    expect(oldTotals.messages).toBe(4);
+    expect(oldCost).toBeGreaterThan(0);
+    // The two single-read entry points still answer, and still agree — they are
+    // what the CLI report and the provider differential call. Both now read the
+    // SAME scan this fold does, so these two are an equality, not an oracle.
+    expect(store.grandTotals()).toEqual(merged.totals);
+    expect(store.unknownModelTokens()).toEqual(merged.unknownTokens);
     store.close();
   });
 

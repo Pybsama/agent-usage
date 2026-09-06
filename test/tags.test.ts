@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync, appendFileSync, rmSync, utimesSync, mkdirSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner } from "../src/scan";
-import { SqliteStore } from "../src/store";
+import { AGENT_LINK_LATEST, SqliteStore } from "../src/store";
 
 const FIXTURES = join(import.meta.dir, "fixtures", "skills");
 const ROOTS = new Set(["/Users/rune/source/private/torrent-manager"]);
@@ -69,6 +69,215 @@ describe("SqliteStore.tagTotals", () => {
 
     // sinceIso filters.
     expect(store.tagTotals("skill", "2026-07-03T10:00:15.000Z").find((t) => t.name === "commit")!.totalTokens).toBe(240);
+    store.close();
+  });
+
+  /**
+   * THE SESSION SCOPE, which nothing pinned until PR 3: deleting the whole
+   * `if (sessionId !== undefined)` block left the suite green, so the drill-down
+   * could have started folding the WHOLE corpus into one session's card without
+   * a single failing test.
+   *
+   * Two sessions, and each carries a tag on BOTH of the UNION's arms — a direct
+   * `message_tags` row and a row that inherits its skill from `agent_links` —
+   * because the scoped query filters the two arms separately and an assertion
+   * that only reached the direct arm would leave the inherited one unpinned.
+   */
+  test("tagTotals scoped to a session sees only that session's rows", () => {
+    const store = new SqliteStore(join(dir, "scoped.db"), { host: "mini" });
+    const row = (
+      messageId: string,
+      sessionId: string,
+      input: number,
+      agentId: string | null,
+    ) =>
+      store.upsert({
+        dedupKey: `${messageId} `,
+        messageId,
+        requestId: null,
+        timestamp: "2026-09-01T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: "/srv/example/alpha",
+        host: "mini",
+        sessionId,
+        sourceFile: "/srv/example/transcripts/main.jsonl",
+        input,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId,
+      });
+    row("m1", "s-one", 100, null);
+    row("m2", "s-one", 10, "ag1");
+    row("m3", "s-two", 700, null);
+    row("m4", "s-two", 900, "ag2");
+    // Direct tags: one per session, same NAME, so a leaked row shows up as a
+    // wrong number rather than as an extra entry.
+    store.upsertTag({ messageId: "m1", requestId: null, kind: "skill", name: "commit" });
+    store.upsertTag({ messageId: "m3", requestId: null, kind: "skill", name: "commit" });
+    store.upsertTag({ messageId: "m1", requestId: null, kind: "mcp", name: "github" });
+    store.upsertTag({ messageId: "m3", requestId: null, kind: "mcp", name: "github" });
+    // Inherited tags: the UNION's second arm, one subagent per session.
+    store.upsertLink({ toolUseId: "tu1", agentId: "ag1", agentType: "claude", skill: "review" });
+    store.upsertLink({ toolUseId: "tu2", agentId: "ag2", agentType: "claude", skill: "review" });
+    // AN OPENCODE ROW UNDER THE SAME SESSION ID, by raw SQL because `upsert`
+    // writes Claude. Session ids are minted per provider and a collision is not
+    // a shape this corpus has, which is exactly why the scoped query's provider
+    // predicate is otherwise unpinned: without this row, dropping it from the
+    // `scoped` CTE changes nothing anywhere in the suite.
+    store.db
+      .query(
+        `INSERT INTO messages
+           (message_id, request_id, timestamp, local_date, model, provider, host,
+            project, session_id, source_file,
+            input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
+         VALUES ('m5', '', '2026-09-01T10:00:00.000Z', '2026-09-01', 'gpt-5-codex',
+                 'opencode', 'mini', '/srv/example/beta', 's-one',
+                 '/srv/example/oc.db', 6000, 0, 0, 0, 0, NULL)`,
+      )
+      .run();
+    store.upsertTag({ messageId: "m5", requestId: null, kind: "skill", name: "commit" });
+
+    const one = new Map(store.tagTotals("skill", undefined, "s-one").map((t) => [t.name, t]));
+    expect(one.get("commit")!.totalTokens).toBe(100);
+    expect(one.get("review")!.totalTokens).toBe(10);
+    const two = new Map(store.tagTotals("skill", undefined, "s-two").map((t) => [t.name, t]));
+    expect(two.get("commit")!.totalTokens).toBe(700);
+    expect(two.get("review")!.totalTokens).toBe(900);
+    expect(store.tagTotals("mcp", undefined, "s-one")).toEqual([
+      expect.objectContaining({ name: "github", totalTokens: 100, messages: 1 }),
+    ]);
+    // The unscoped read still folds both, so the assertions above measure the
+    // SCOPE and not an emptier corpus.
+    const all = new Map(store.tagTotals("skill").map((t) => [t.name, t]));
+    expect(all.get("commit")!.totalTokens).toBe(800);
+    expect(all.get("review")!.totalTokens).toBe(910);
+    // `sinceIso` and the session scope compose: a bound after every row empties
+    // the scoped read rather than falling back to the unscoped one.
+    expect(store.tagTotals("skill", "2026-09-02T00:00:00.000Z", "s-one")).toEqual([]);
+    // ...and so do the session scope and the PROVIDER one: `s-one` under
+    // opencode is a different session's rows, and asking for either must not
+    // fold in the other.
+    expect(
+      new Map(store.tagTotals("skill", undefined, "s-one", "opencode").map((t) => [t.name, t]))
+        .get("commit")!.totalTokens,
+    ).toBe(6000);
+    store.close();
+  });
+
+  /**
+   * THE REWRITE ITSELF, pinned by the QUERY PLAN — because the answers do not
+   * distinguish it. Reverting `tagTotals` to its pre-PR shape leaves every
+   * assertion above green: both shapes compute the same numbers, and the whole
+   * point of the change is WHICH ROWS SQLITE BUILDS on the way there.
+   *
+   * The discriminating line is an AUTOMATIC index over `messages`. The pre-PR
+   * shape joins the whole table against `agent_links` for the inheritance arm,
+   * and SQLite answers that by building a transient index over all of it on
+   * every call — `SEARCH m USING AUTOMATIC PARTIAL COVERING INDEX (provider=?
+   * AND agent_id=?)` in the plan, with `m` bound to `messages`. On the deployed
+   * corpus that is 454,189 rows, per drill-down.
+   *
+   * NOT A STRING MATCH ON `SCAN m`, which was the gate first written and is not
+   * discriminating: neither shape has one. And not a match on "AUTOMATIC"
+   * either — the scoped shape has two, over the `scoped` CTE (one session's
+   * rows), which is fine. What is asserted is the join of the two: an AUTOMATIC
+   * index whose subject is a NAME THE SQL BOUND TO `messages`.
+   *
+   * The pre-PR SQL is carried here as a copy and run through the same procedure,
+   * so the assertion cannot pass by the procedure finding nothing anywhere.
+   */
+  test("the session-scoped plan builds no automatic index over `messages`", () => {
+    const store = new SqliteStore(join(dir, "eqp.db"), { host: "mini" });
+    const ins = store.db.query(
+      `INSERT INTO messages
+         (message_id, request_id, timestamp, local_date, model, provider, host,
+          project, session_id, source_file,
+          input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
+       VALUES (?, '', '2026-09-01T10:00:00.000Z', '2026-09-01', 'claude-opus-4-8',
+               'claude', 'mini', '/p', ?, '/t.jsonl', 1, 0, 0, 0, 0, ?)`,
+    );
+    // Four sessions, and enough rows that both arms of the UNION have work: the
+    // plan is a property of the SQL, but a table SQLite can hold in one page is
+    // a fixture where it might decline to build anything at all.
+    for (let i = 0; i < 40; i++) {
+      ins.run(`m${i}`, `s${i % 4}`, i % 3 === 0 ? `ag${i}` : null);
+      if (i % 3 === 0) {
+        store.upsertLink({
+          toolUseId: `tu${i}`,
+          agentId: `ag${i}`,
+          agentType: "claude",
+          skill: "review",
+        });
+      }
+      if (i % 2 === 0) {
+        store.upsertTag({ messageId: `m${i}`, requestId: null, kind: "skill", name: "commit" });
+      }
+    }
+
+    /** Every name the SQL binds to the `messages` table — its aliases, or the
+     *  bare table name where it has none. */
+    const messagesNames = (sql: string): Set<string> => {
+      const names = new Set<string>();
+      const kw = new Set(["where", "group", "order", "join", "on", "left", "inner", "union", "limit"]);
+      for (const m of sql.matchAll(/\b(?:FROM|JOIN)\s+messages\b(?:\s+(?:AS\s+)?([A-Za-z_]\w*))?/gi)) {
+        const alias = m[1];
+        names.add(alias && !kw.has(alias.toLowerCase()) ? alias : "messages");
+      }
+      return names;
+    };
+    /** Plan lines that build an AUTOMATIC index over one of those names. */
+    const autoOverMessages = (sql: string): string[] => {
+      const names = messagesNames(sql);
+      const plan = store.db
+        .query(`EXPLAIN QUERY PLAN ${sql}`)
+        .all("skill", "skill", "claude", "s0") as { detail: string }[];
+      return plan
+        .map((r) => r.detail)
+        .filter((d) => {
+          if (!d.includes("AUTOMATIC")) return false;
+          const subject = /^(?:SEARCH|SCAN)\s+(\S+)/.exec(d)?.[1];
+          return subject !== undefined && names.has(subject);
+        });
+    };
+
+    // THE SQL THE SHIPPED CODE RUNS, captured rather than re-typed.
+    const seen: string[] = [];
+    const real = store.db.query.bind(store.db);
+    (store.db as unknown as { query: unknown }).query = (sql: string) => {
+      seen.push(sql);
+      return real(sql);
+    };
+    store.tagTotals("skill", undefined, "s0");
+    delete (store.db as unknown as { query?: unknown }).query;
+    expect(seen).toHaveLength(1);
+    const scopedSql = seen[0]!;
+    expect(autoOverMessages(scopedSql)).toEqual([]);
+    // ...and the capture really is the scoped shape: `messages` appears once,
+    // unaliased, inside the `scoped` CTE. (The pre-PR shape names it `m`, twice.)
+    expect(messagesNames(scopedSql)).toEqual(new Set(["messages"]));
+
+    // NON-VACUITY: the same procedure, over the pre-PR SQL, on this fixture.
+    const OLD_SQL = `WITH tagged (message_id, request_id, name) AS (
+         SELECT message_id, request_id, name FROM message_tags WHERE kind = ?1
+         UNION
+         SELECT m.message_id, m.request_id, l.skill
+         FROM messages m
+         JOIN ${AGENT_LINK_LATEST} l
+           ON l.agent_id = m.agent_id AND l.skill IS NOT NULL
+         WHERE ?2 = 'skill' AND m.provider = ?3
+       )
+       SELECT t.name AS k, m.model, SUM(m.input) AS input
+       FROM messages m
+       JOIN tagged t
+         ON t.message_id = m.message_id AND t.request_id = m.request_id
+       WHERE m.provider = ?3 AND m.session_id = ?4
+       GROUP BY t.name, m.model`;
+    expect(messagesNames(OLD_SQL)).toEqual(new Set(["m"]));
+    expect(autoOverMessages(OLD_SQL)).toEqual([
+      "SEARCH m USING AUTOMATIC PARTIAL COVERING INDEX (provider=? AND agent_id=?)",
+    ]);
     store.close();
   });
 });

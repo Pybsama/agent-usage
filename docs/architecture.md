@@ -160,3 +160,39 @@ EXISTS` never updates a view that already exists, and `migrate` drops only the
 two *pipeline* views before re-running `SCHEMA`. The four definitions live in one
 constant (`TOTALS_VIEWS_SQL`) that both `SCHEMA` and the numbered
 `totals-views-provider` migration use, so the two spellings cannot drift.
+
+## The serve process's memory
+
+`serve` — and only `serve` — opens its store with `pageCacheKiB`, which becomes
+`PRAGMA cache_size = -65536`: a **64 MiB** SQLite page cache instead of SQLite's
+own default, which on this build is 2,000 pages of 4,096 bytes — about 8 MB. It is the one long-lived process here, and its routes fold the same
+725 MB corpus over and over, so the pages one route reads are the pages the next
+one wants. `ingest`, the one-shot scripts and the ~2,000 stores the test suite
+opens get the default; a KiB budget with no repeat reader is a cost with no
+benefit.
+
+**It is a ceiling, not an allocation** — SQLite grows the cache as pages are
+read — so the number that matters is RSS after real traffic, not at boot.
+Measured 2026-09-06 against a frozen copy of the deployed database, three runs
+per size, medians of a 15-request overview paint (the four-size table and its
+reasoning live at `SERVE_PAGE_CACHE_KIB` in `src/main.ts`):
+
+| `cache_size` | RSS after the sequence | warm overview paint |
+|---|---|---|
+| SQLite default (~8 MB) | 115 MB | 142 ms |
+| **64 MiB (shipped)** | **271 MB** | **125 ms** |
+| 128 MiB | 344 MB | 124 ms |
+| 256 MiB | 446 MB | 126 ms |
+
+64 MiB takes 17 of the 18 ms there is to win; everything past it is inside the
+run-to-run spread and costs another 175 MB on a host that also runs Prometheus
+and Grafana.
+
+The other memory this process holds on purpose is the 60 s **fold cache** in
+`src/routes.ts` — see [api](./api.md#cached-folds) for which routes, which keys
+and what goes stale. It is capped at 64 entries with LRU eviction, and
+`/api/sessions` clamps `?limit=` to 1–1000 at the ingress so a caller cannot
+choose an entry's SIZE: before that clamp, 64 requests with distinct
+five-digit limits took the process to **1,908 MB** (measured 2026-09-06); the
+same 64 requests now share one entry and the worst case — 64 distinct clamped
+limits — is 259 MB.

@@ -1,0 +1,480 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { SqliteStore } from "../src/store";
+import { startServer, type RunningServer } from "../src/server";
+import { FOLD_CACHE_MAX, setFoldClockForTest } from "../src/routes";
+import type { UsageRow } from "../src/parse";
+
+/**
+ * THE 60-SECOND FOLD CACHE on the overview's whole-corpus reads
+ * (architecture-hardening-2 PR3, #197).
+ *
+ * The properties, and the suite could see none of them before this file existed.
+ *
+ * THE KEY IS THE RAW REQUEST PARAM, with one stated exception. `/api/sessions`
+ * answers provider-BLIND when no `provider` is given and Claude-scoped when
+ * `provider=claude` is — two different queries that a key built from the
+ * RESOLVED provider collapses into one, at which point whichever of the two
+ * asked first decides what the other one gets. That is invisible on a
+ * single-provider corpus, so the fixtures here carry an opencode row written by
+ * raw SQL (the shape `test/provider-scope.test.ts` uses, and for the same
+ * reason: `upsert` writes Claude). The exception is `limit`, which is CLAMPED at
+ * the ingress and keyed resolved — every spelling of fifty asks for the same
+ * fifty rows.
+ *
+ * THE FOLD IS CACHED, THE POINT-IN-TIME HALF IS NOT. Both directions are
+ * measured against a row written BEHIND the server: the cached half must not see
+ * it inside the TTL, and `/api/summary`'s `today` — which shares the payload —
+ * must.
+ *
+ * EVERY TEST BUILDS ITS OWN STORE AND SERVER. The cache is per-server and its
+ * entries are the state under test, so a shared fixture makes each test's
+ * expectation depend on which tests ran before it — this file's first draft had
+ * one that summed rows earlier tests had written, and `-t` filtering failed it.
+ */
+
+const CLAUDE_MODEL = "claude-opus-4-8";
+const CLAUDE_SESSION = "c-sess";
+const OPENCODE_SESSION = "o-sess";
+const PROJECT = "/srv/example/alpha";
+
+const dirs: string[] = [];
+const servers: RunningServer[] = [];
+const stores: SqliteStore[] = [];
+
+afterEach(() => {
+  setFoldClockForTest(null);
+  while (servers.length) servers.pop()!.stop();
+  while (stores.length) stores.pop()!.close();
+  while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
+});
+
+function claudeRow(over: Partial<UsageRow> & { messageId: string }): UsageRow {
+  return {
+    dedupKey: `${over.messageId} `,
+    requestId: null,
+    timestamp: "2026-08-10T10:00:00.000Z",
+    model: CLAUDE_MODEL,
+    project: PROJECT,
+    host: "mini",
+    sessionId: CLAUDE_SESSION,
+    sourceFile: "/srv/example/transcripts/main.jsonl",
+    input: 100,
+    output: 0,
+    cacheRead: 0,
+    cacheWrite5m: 0,
+    cacheWrite1h: 0,
+    agentId: null,
+    ...over,
+  };
+}
+
+interface Fixture {
+  store: SqliteStore;
+  get: (path: string) => Promise<{ status: number; body: Record<string, unknown> }>;
+  /**
+   * Count calls to one store method for the duration of `fn`. The routes call
+   * the store once per fold BUILD, so this counts builds — which is how a cache
+   * ENTRY is observed from outside the server: N requests and one build is one
+   * shared entry.
+   */
+  countCalls: (
+    name: "sessions" | "tagTotals" | "agentTypeTotals" | "modelSplit",
+    fn: () => Promise<void>,
+  ) => Promise<number>;
+}
+
+/** An opencode row — the one provider `upsert` cannot write. */
+function opencodeRow(store: SqliteStore, messageId: string): void {
+  store.db
+    .query(
+      `INSERT INTO messages
+         (message_id, request_id, timestamp, local_date, model, provider, host,
+          project, session_id, source_file,
+          input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
+       VALUES (?, '', '2026-08-10T11:00:00.000Z', '2026-08-10', 'gpt-5-codex',
+               'opencode', 'mini', '/srv/example/beta', ?, '/srv/example/oc.db',
+               50, 0, 0, 0, 0, NULL)`,
+    )
+    .run(messageId, OPENCODE_SESSION);
+}
+
+/** N extra sessions, by raw insert: this is about the read, the rows only have to exist. */
+function manySessions(store: SqliteStore, n: number): void {
+  const ins = store.db.query(
+    `INSERT INTO messages
+       (message_id, request_id, timestamp, local_date, model, provider, host,
+        project, session_id, source_file,
+        input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
+     VALUES (?, '', '2026-08-09T10:00:00.000Z', '2026-08-09', 'claude-opus-4-8',
+             'claude', 'mini', '/srv/example/many', ?, '/srv/example/m.jsonl',
+             1, 0, 0, 0, 0, NULL)`,
+  );
+  store.db.exec("BEGIN");
+  for (let i = 0; i < n; i++) ins.run(`many-m${i}`, `many-s${String(i).padStart(6, "0")}`);
+  store.db.exec("COMMIT");
+}
+
+async function fixture(seed?: (store: SqliteStore) => void): Promise<Fixture> {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-foldcache-"));
+  dirs.push(dir);
+  const store = new SqliteStore(join(dir, "fold.db"), { host: "mini" });
+  stores.push(store);
+  store.upsert(claudeRow({ messageId: "c1" }));
+  store.upsert(claudeRow({ messageId: "c2", input: 200 }));
+  store.upsertTag({ messageId: "c1", requestId: null, kind: "skill", name: "commit" });
+  opencodeRow(store, "o1");
+  seed?.(store);
+  const running = await startServer({
+    heartbeatPath: null,
+    store,
+    port: 0,
+    host: "127.0.0.1",
+    roots: [],
+    rateLimitsDir: join(dir, "no-ratelimits"),
+  });
+  servers.push(running);
+  const base = `http://127.0.0.1:${running.port}`;
+  return {
+    store,
+    get: async (path: string) => {
+      const r = await fetch(base + path);
+      return { status: r.status, body: (await r.json()) as Record<string, unknown> };
+    },
+    countCalls: async (name, fn) => {
+      let calls = 0;
+      const real = (store[name] as (...a: never[]) => unknown).bind(store);
+      (store as unknown as Record<string, unknown>)[name] = (...a: never[]) => {
+        calls++;
+        return real(...a);
+      };
+      try {
+        await fn();
+      } finally {
+        delete (store as unknown as Record<string, unknown>)[name];
+      }
+      return calls;
+    },
+  };
+}
+
+const sessionIds = (body: Record<string, unknown>): string[] =>
+  (body.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId);
+
+describe("the all-time fold cache", () => {
+  test("/api/sessions keys on the RAW provider: absent, claude and opencode are three entries", async () => {
+    const { get } = await fixture();
+    // CLAUDE FIRST, deliberately. A key built from the resolved provider would
+    // store this fold under "claude" and then hand it to the blind request
+    // below, whose correct answer includes the opencode session.
+    const claude = await get("/api/sessions?provider=claude");
+    expect(sessionIds(claude.body)).toEqual([CLAUDE_SESSION]);
+    const blind = await get("/api/sessions");
+    expect(sessionIds(blind.body).sort()).toEqual([CLAUDE_SESSION, OPENCODE_SESSION]);
+    const opencode = await get("/api/sessions?provider=opencode");
+    expect(sessionIds(opencode.body)).toEqual([OPENCODE_SESSION]);
+    // ...and back the other way, so the assertion cannot pass on an ordering
+    // accident: the two scoped reads still answer their own corpus after the
+    // blind one has been through the same cache.
+    expect(sessionIds((await get("/api/sessions?provider=claude")).body)).toEqual([
+      CLAUDE_SESSION,
+    ]);
+    expect(sessionIds((await get("/api/sessions?provider=opencode")).body)).toEqual([
+      OPENCODE_SESSION,
+    ]);
+  });
+
+  /**
+   * `?limit=` IS CLAMPED AT THE INGRESS AND KEYED RESOLVED, the one documented
+   * exception to the raw-key rule above.
+   *
+   * Raw keying was two defects at once. A non-integer reached a `LIMIT ?` bind
+   * and SQLite answered `datatype mismatch` — a 500 on a request main answered
+   * 200, because main sliced in JS. And every spelling of the same number minted
+   * its OWN entry holding its OWN fold, so the 64-key cap bounded the number of
+   * entries while the caller chose their size.
+   */
+  test("/api/sessions clamps ?limit= and keys the resolved integer", async () => {
+    const { get, countCalls } = await fixture((s) => manySessions(s, 1_100));
+
+    // SIX SPELLINGS OF FIFTY, ONE ENTRY, counted as builds — and FIRST in this
+    // test, so the count starts from an empty cache. (`50.4` rounds to 50 and
+    // `abc` falls back to the route default 50, so both belong in the list.)
+    const spellings = ["50", "050", "50.0", "%2050%20", "50.4", "abc"];
+    const builds = await countCalls("sessions", async () => {
+      for (const s of spellings) {
+        const r = await get(`/api/sessions?limit=${s}`);
+        expect([s, r.status]).toEqual([s, 200]);
+        expect(sessionIds(r.body)).toHaveLength(50);
+      }
+      // A SEVENTH, RESOLVING TO A DIFFERENT INTEGER: this one must build, which
+      // is what makes the six above evidence of a shared entry rather than of a
+      // spy that counts nothing.
+      expect(sessionIds((await get("/api/sessions?limit=77")).body)).toHaveLength(77);
+    });
+    expect(builds).toBe(2);
+
+    // A FLOAT IS AN ANSWER, NOT A 500 — the regression the clamp fixes. It
+    // ROUNDS, because that is what `clampInt` does everywhere else in this file
+    // of routes; 50.4 and 50.5 land either side of the half, which is what makes
+    // this an assertion about rounding and not about truncation.
+    const half = await get("/api/sessions?limit=50.5");
+    expect(half.status).toBe(200);
+    expect(sessionIds(half.body)).toHaveLength(51);
+
+    // A LIMIT PAST THE CEILING IS THE CEILING, not a fold of the whole corpus.
+    const huge = await get("/api/sessions?limit=99999");
+    expect(huge.status).toBe(200);
+    expect(sessionIds(huge.body)).toHaveLength(1_000);
+
+    // ...and a zero clamps to the floor rather than meaning "no limit".
+    expect(sessionIds((await get("/api/sessions?limit=0")).body)).toHaveLength(1);
+  });
+
+  test("/api/summary caches the all-time fold and leaves `today` live", async () => {
+    const { get, store } = await fixture();
+    const before = (await get("/api/summary")).body;
+    // Written BEHIND the server, into today's local date so both halves of the
+    // payload could see it.
+    store.upsert(
+      claudeRow({
+        messageId: "c-today",
+        timestamp: new Date().toISOString(),
+        sessionId: "today-sess",
+        input: 4242,
+      }),
+    );
+    const after = (await get("/api/summary")).body;
+    expect((after.allTime as { totalTokens: number }).totalTokens).toBe(
+      (before.allTime as { totalTokens: number }).totalTokens,
+    );
+    expect((after.today as { totalTokens: number }).totalTokens).toBe(
+      (before.today as { totalTokens: number }).totalTokens + 4242,
+    );
+  });
+
+  test("/api/models caches per raw project param", async () => {
+    const { get, store } = await fixture();
+    const overview = (await get("/api/models")).body;
+    // A project the fixture has no rows for: a shared key would hand it the
+    // overview's split.
+    expect((await get("/api/models?project=/srv/example/nowhere")).body).toEqual({
+      models: [],
+    });
+    expect((overview.models as unknown[]).length).toBeGreaterThan(0);
+    // ...and the overview split is CACHED: a row under a model nothing has used
+    // yet, written behind the server, does not appear inside the TTL.
+    store.upsert(
+      claudeRow({ messageId: "c-model", model: "claude-haiku-4-5", sessionId: "model-sess" }),
+    );
+    expect((await get("/api/models")).body).toEqual(overview);
+  });
+
+  test("/api/sessions serves the cached list after a new session lands", async () => {
+    const { get, store } = await fixture();
+    const before = sessionIds((await get("/api/sessions")).body);
+    store.upsert(
+      claudeRow({
+        messageId: "c-late",
+        timestamp: new Date().toISOString(),
+        sessionId: "late-sess",
+      }),
+    );
+    expect(sessionIds((await get("/api/sessions")).body)).toEqual(before);
+  });
+
+  /**
+   * THE TTL EXPIRES, which nothing could see before the clock became injectable:
+   * `FOLD_CACHE_MS = Number.MAX_SAFE_INTEGER` passed every test in the repo. A
+   * test cannot wait sixty seconds, so the seam is the clock.
+   */
+  test("an entry older than the TTL is rebuilt", async () => {
+    const { get, store, countCalls } = await fixture();
+    let now = 1_000;
+    setFoldClockForTest(() => now);
+    await get("/api/sessions");
+    store.upsert(
+      claudeRow({
+        messageId: "c-ttl",
+        timestamp: new Date().toISOString(),
+        sessionId: "ttl-sess",
+      }),
+    );
+    // Inside the TTL: still the cached answer, and no second build.
+    now += 59_999;
+    const inside = await countCalls("sessions", async () => {
+      expect(sessionIds((await get("/api/sessions")).body)).not.toContain("ttl-sess");
+    });
+    expect(inside).toBe(0);
+    // Past it: rebuilt, and the new session appears.
+    now += 2;
+    const outside = await countCalls("sessions", async () => {
+      expect(sessionIds((await get("/api/sessions")).body)).toContain("ttl-sess");
+    });
+    expect(outside).toBe(1);
+  });
+
+  test("/api/tags caches the all-time read and does NOT cache a windowed one", async () => {
+    const { get, store, countCalls } = await fixture();
+    const before = (await get("/api/tags?kind=skill")).body;
+    store.upsert(
+      claudeRow({
+        messageId: "c-tagged",
+        timestamp: new Date().toISOString(),
+        input: 777,
+        sessionId: "tag-sess",
+      }),
+    );
+    store.upsertTag({ messageId: "c-tagged", requestId: null, kind: "skill", name: "commit" });
+    expect((await get("/api/tags?kind=skill")).body).toEqual(before);
+    // The windowed read computes its window from the clock at every call, so it
+    // is deliberately outside the cache — and sees the row the cached one holds
+    // back. THE DECISION IS "NOT CACHED AT ALL", not "cached under a key that
+    // carries the window": the rejected alternative answers 777 here too, so
+    // what pins the decision is the BUILD COUNT — three requests, three builds
+    // — against the all-time read next to it, which builds once.
+    const windowedBuilds = await countCalls("tagTotals", async () => {
+      for (let i = 0; i < 3; i++) {
+        const windowed = (await get("/api/tags?kind=skill&hours=24")).body;
+        const commit = (windowed.tags as Array<{ name: string; totalTokens: number }>).find(
+          (t) => t.name === "commit",
+        );
+        expect(commit!.totalTokens).toBe(777);
+      }
+    });
+    expect(windowedBuilds).toBe(3);
+    const allTimeBuilds = await countCalls("tagTotals", async () => {
+      for (let i = 0; i < 3; i++) await get("/api/tags?kind=mcp");
+    });
+    expect(allTimeBuilds).toBe(1);
+  });
+
+  test("/api/agents caches the all-time read and does NOT cache a windowed one", async () => {
+    const { get, store, countCalls } = await fixture();
+    const before = (await get("/api/agents")).body;
+    store.upsert(
+      claudeRow({
+        messageId: "c-agent",
+        timestamp: new Date().toISOString(),
+        input: 555,
+        sessionId: "agent-sess",
+      }),
+    );
+    expect((await get("/api/agents")).body).toEqual(before);
+    const windowed = (await get("/api/agents?hours=24")).body;
+    const total = (windowed.agents as Array<{ totalTokens: number }>).reduce(
+      (n, a) => n + a.totalTokens,
+      0,
+    );
+    // The only now-timestamped row this test wrote; the seed rows are dated
+    // 2026-08-10 and fall outside the window.
+    expect(total).toBe(555);
+    const windowedBuilds = await countCalls("agentTypeTotals", async () => {
+      for (let i = 0; i < 3; i++) await get("/api/agents?hours=24");
+    });
+    expect(windowedBuilds).toBe(3);
+  });
+
+  /**
+   * The eviction bound, driven rather than asserted. `?project=` is caller input
+   * and rides in the key, so a map with no cap grows for the life of the
+   * process; the observable consequence of the cap is that the OLDEST key stops
+   * being served from cache, which a row written behind the server makes
+   * visible.
+   */
+  test("the fold cache evicts past FOLD_CACHE_MAX keys", async () => {
+    const { get, store } = await fixture();
+    const watched = "/api/sessions";
+    const before = sessionIds((await get(watched)).body);
+    store.upsert(
+      claudeRow({
+        messageId: "c-evict",
+        timestamp: new Date().toISOString(),
+        sessionId: "evict-sess",
+      }),
+    );
+    // Still cached, so still the old answer.
+    expect(sessionIds((await get(watched)).body)).toEqual(before);
+    // FOLD_CACHE_MAX further distinct keys, which pushes the blind list out.
+    for (let n = 0; n < FOLD_CACHE_MAX; n++) await get(`/api/models?project=/nope/${n}`);
+    expect(sessionIds((await get(watched)).body)).toContain("evict-sess");
+  });
+
+  /**
+   * EVICTION IS LRU, NOT FIFO-BY-BUILD, and the difference is the whole value of
+   * the cache under a scripted caller: a burst of cheap one-off keys evicts in
+   * insertion order, so the six keys the overview reads on every paint are the
+   * FIRST to go and the next paint pays the full cold cost (measured at 1.85 s
+   * before any of this existed).
+   *
+   * The shape: cache a key, mint half a cap of new ones, READ THE OLD KEY — the
+   * hit that must refresh its recency — then mint enough more to force eviction.
+   * Under LRU the watched key is younger than the first burst and survives;
+   * without the refresh it is the oldest entry there is and goes first.
+   */
+  test("a key read between two bursts of cold keys survives eviction", async () => {
+    const { get, store } = await fixture();
+    const watched = "/api/sessions";
+    const before = sessionIds((await get(watched)).body);
+    store.upsert(
+      claudeRow({
+        messageId: "c-lru",
+        timestamp: new Date().toISOString(),
+        sessionId: "lru-sess",
+      }),
+    );
+    const half = Math.floor(FOLD_CACHE_MAX / 2);
+    for (let n = 0; n < half; n++) await get(`/api/models?project=/burst-a/${n}`);
+    // THE HIT. Still inside the TTL, so this is served from cache — and under
+    // LRU it moves to the young end of the map.
+    expect(sessionIds((await get(watched)).body)).toEqual(before);
+    // Enough further keys that eviction has certainly run: the watched key plus
+    // FOLD_CACHE_MAX + 1 others have been minted.
+    for (let n = 0; n <= FOLD_CACHE_MAX - half; n++) {
+      await get(`/api/models?project=/burst-b/${n}`);
+    }
+    expect(sessionIds((await get(watched)).body)).toEqual(before);
+  });
+
+  /**
+   * AN EXPIRED ENTRY DOES NOT GET TO HOLD A SLOT. On a miss with the cache full,
+   * the expired entries are dropped BEFORE a live one is evicted.
+   *
+   * Recency and expiry are not the same order, which is what makes this
+   * reachable rather than theoretical: a hit moves an entry to the young end but
+   * does NOT reset its `at`, so an old entry that was read recently can be both
+   * the youngest and the only expired one. Evicting by recency alone then throws
+   * away a live entry and keeps the dead one.
+   *
+   * The fixture builds exactly that: one entry at t=0 that is read again at
+   * t=59.5 s, a full cap of entries built at t=59 s, and a miss at t=61 s.
+   */
+  test("a miss sweeps expired entries before evicting a live one", async () => {
+    const { get, countCalls } = await fixture();
+    let now = 0;
+    setFoldClockForTest(() => now);
+    const stale = "/api/sessions";
+    await get(stale); // entry at t=0
+    now = 59_000;
+    // Fill the cap with entries that are still live at t=61 s. One less than
+    // FOLD_CACHE_MAX, because `stale` is already in the map.
+    for (let n = 0; n < FOLD_CACHE_MAX - 1; n++) await get(`/api/models?project=/live/${n}`);
+    now = 59_500;
+    await get(stale); // A HIT: youngest by recency, still expiring at t=60 s.
+    now = 61_000;
+    await get("/api/models?project=/new/1"); // the miss that must sweep
+    // `/live/0` is the OLDEST by recency and the first thing a recency-only
+    // eviction would drop — but it is live, and the swept `stale` was not.
+    const rebuilt = await countCalls("modelSplit", async () => {
+      await get("/api/models?project=/live/0");
+    });
+    expect(rebuilt).toBe(0);
+    // Not vacuous: a key that was never cached does build.
+    const fresh = await countCalls("modelSplit", async () => {
+      await get("/api/models?project=/never-seen");
+    });
+    expect(fresh).toBe(1);
+  });
+});

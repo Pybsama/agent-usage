@@ -73,7 +73,7 @@ import {
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
-import { UNATTRIBUTED_PARENT } from "./store";
+import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT } from "./store";
 import {
   DEFAULT_PROVIDER,
   isProvider,
@@ -195,6 +195,72 @@ import {
  * 60s scrape interval instead.
  */
 const METRICS_CACHE_MS = 60_000;
+/**
+ * TTL for the cached all-time FOLDS behind the overview's slow routes, on the
+ * same reasoning as `METRICS_CACHE_MS` one line up and deliberately the same
+ * number: these are whole-corpus `GROUP BY`s with no time bound, and the ingest
+ * they can move with ticks once a minute in production.
+ *
+ * WHAT IT COSTS, said out loud: worst-case staleness roughly DOUBLES. A row
+ * ingested just after a fold was built is invisible for up to the tick (60 s)
+ * plus this TTL (60 s) instead of just the tick. The overview is a history
+ * dashboard whose smallest displayed unit is a day, and the live panel — the one
+ * surface where a minute matters — is not cached at all.
+ *
+ * NO INVALIDATION, deliberately. A tick-keyed invalidation seam would make every
+ * cached route depend on ingest's write bookkeeping being right, which is a
+ * second thing to get wrong for an answer that is a day-grained rollup. What
+ * makes a bare TTL safe here is the BASE it is measured against: `foldClock` is
+ * monotonic (`performance.now()`), so an entry cannot be wedged by the wall
+ * clock stepping backwards — with `Date.now()`, `now - at < FOLD_CACHE_MS` is
+ * trivially true for a negative difference and every entry would be served
+ * forever after an NTP step back.
+ */
+const FOLD_CACHE_MS = 60_000;
+/**
+ * Distinct fold keys kept at once.
+ *
+ * `/api/sessions` and `/api/models` key on the caller's `project`, which is not
+ * a closed vocabulary: without a bound, an unauthenticated local ingress could
+ * grow this map for the life of the process. That is a RULE this repo applies
+ * wherever a per-request map is fed by that ingress — `saidMemo` obeys it by
+ * pruning against the live heartbeat set, this map by capping, and the two
+ * mechanisms are different because the sets they bound are.
+ *
+ * The dashboard uses six keys (five routes, two tag kinds); a project page adds
+ * one per project visited. Sixty-four is room for every page anyone opens in a
+ * TTL and a bound either way.
+ *
+ * A BOUND ON KEYS IS NOT A BOUND ON BYTES, which is why `?limit=` is clamped at
+ * the ingress (`/api/sessions`, `clampInt(..., 1, 1000)`) rather than keyed
+ * verbatim: one key holding a fold of every session is a megabyte-scale entry,
+ * and 64 of those were measured at 1,908 MB of RSS before the clamp.
+ *
+ * EXPORTED so the test can drive the eviction rather than assert the number: a
+ * bound nothing evicts against is a comment, and this one is here because an
+ * unbounded per-request map is a shape this repo has shipped before.
+ */
+export const FOLD_CACHE_MAX = 64;
+/**
+ * The fold cache's clock, in milliseconds since an arbitrary origin.
+ *
+ * MONOTONIC BY CONSTRUCTION — see `FOLD_CACHE_MS`. `performance.now()` counts
+ * forward from process start and is not moved by NTP, a daylight-saving step or
+ * a hand-set clock, none of which a TTL comparison survives.
+ *
+ * INJECTABLE because the expiry is otherwise unpinnable: a test cannot wait 60
+ * seconds, so without a seam the whole TTL branch is dead weight the suite can
+ * neither exercise nor mutate. Setting `FOLD_CACHE_MS` to infinity passed every
+ * test in the repo before this existed.
+ */
+let foldClock: () => number = () => performance.now();
+/**
+ * Replace the fold cache's clock for one test, or restore the real one with
+ * `null`. TESTS ONLY — process-global, so a test that sets it must restore it.
+ */
+export function setFoldClockForTest(clock: (() => number) | null): void {
+  foldClock = clock ?? (() => performance.now());
+}
 /**
  * Body cap for `POST /api/limits/calibrate`. The body is `{"pct": 12.3}` — a
  * kilobyte is three orders of magnitude of slack, and the point of the cap is
@@ -714,6 +780,75 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // point-in-time accurate instead of frozen for the cache TTL.
   // Per-table (i.e. per-server) so tests don't share cached rows across servers.
   let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
+  // THE ALL-TIME FOLDS behind /api/summary, /api/sessions, /api/projects,
+  // /api/agents and /api/tags — see FOLD_CACHE_MS. Per-server, exactly like
+  // `rowsCache` above and for the same reason.
+  //
+  // THE FOLDS, NOT THE RESPONSES. `/api/summary` also carries `generatedAt`,
+  // `today` and `thisWeek`, which are point-in-time answers a reader would
+  // notice frozen; caching the payload would freeze them with the expensive
+  // half. Each route builds its response fresh around whatever this hands back.
+  const foldCache = new Map<string, { at: number; value: unknown }>();
+  /**
+   * A fold's cache key: the route plus the RAW value of each param it varies on,
+   * `null` when the param is absent.
+   *
+   * ABSENT IS NOT DEFAULTED, and on one route that is a correctness rule rather
+   * than tidiness: `/api/sessions` with no `provider` is provider-BLIND by
+   * ruling and `?provider=claude` is scoped, two different queries with two
+   * different answers. A key built from the resolved provider would collapse
+   * them and serve the blind reader the Claude fold. `JSON.stringify` of the raw
+   * `URLSearchParams.get` results keeps `null` and `""` apart for free.
+   *
+   * ONE PARAM IS DELIBERATELY NOT RAW, and it is passed through `extra` rather
+   * than named here: `/api/sessions`'s `limit`. It is not a semantic switch the
+   * way `provider` is — every spelling of fifty asks for the same fifty rows —
+   * so keying it raw minted `50`, `050`, `50.0`, `+50`, `" 50 "` and `abc` as
+   * six entries for one fold. It rides in `extra` as the RESOLVED integer
+   * `clampInt` returns, which is also what bounds the entry's SIZE (see
+   * `FOLD_CACHE_MAX`).
+   *
+   * `extra` is also where a component that is not a request param at all goes —
+   * `/api/projects` mixes in the week start it derives from the clock — so that
+   * every key in this map is built by one function rather than by string concat
+   * at the call site.
+   */
+  const foldKey = (
+    route: string,
+    q: URLSearchParams,
+    names: readonly string[],
+    extra: readonly (string | number)[] = [],
+  ): string => JSON.stringify([route, ...names.map((n) => q.get(n)), ...extra]);
+  const cachedFold = <T>(key: string, build: () => T): T => {
+    const now = foldClock();
+    const live = (e: { at: number }): boolean => now - e.at < FOLD_CACHE_MS;
+    const hit = foldCache.get(key);
+    if (hit && live(hit)) {
+      // RE-INSERTED ON A HIT, which is what makes the eviction below LRU rather
+      // than FIFO-by-build. Without this, a burst of cheap one-off keys (a
+      // scripted sweep of `?project=` values) evicts the six keys the overview
+      // actually reads, in the order they were built, and the next paint pays
+      // the full cold cost — 2,370 ms against 122 ms warm, measured 2026-09-06
+      // on the deployed copy.
+      foldCache.delete(key);
+      foldCache.set(key, hit);
+      return hit.value as T;
+    }
+    const value = build();
+    foldCache.delete(key);
+    if (foldCache.size >= FOLD_CACHE_MAX) {
+      // EXPIRED ENTRIES FIRST: they answer nobody, so evicting a live entry
+      // while one is still holding a slot spends the cap on rows already dead.
+      for (const [k, e] of foldCache) if (!live(e)) foldCache.delete(k);
+    }
+    while (foldCache.size >= FOLD_CACHE_MAX) {
+      const oldest = foldCache.keys().next().value;
+      if (oldest === undefined) break;
+      foldCache.delete(oldest);
+    }
+    foldCache.set(key, { at: now, value });
+    return value;
+  };
   // Newest file mtime under each REMOTE root — transport freshness. Cached on
   // the same TTL as the row rollup and for the same reason: the walk is
   // SYNCHRONOUS and covers the whole synced tree (34k files / ~130 ms on this
@@ -793,10 +928,16 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
+      // The two whole-corpus scans, from one query and behind the fold cache.
+      // Everything else on this payload is a windowed or metadata read that
+      // costs a few milliseconds, and stays live.
+      const allTime = cachedFold(foldKey("summary", q, ["provider"]), () =>
+        store.allTimeSummary(provider),
+      );
       return json({
         host: store.host,
         generatedAt: now.toISOString(),
-        allTime: store.grandTotals(provider),
+        allTime: allTime.totals,
         today: store.totalsForDate(todayStr(now), provider),
         // CALENDAR week and CALENDAR month, under every provider. These two are
         // not the "Since reset" window — that one is `?window=weekly` on the
@@ -805,7 +946,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // rows, so it keeps its name here.
         thisWeek: store.totalsSince(weekStartStr(now), provider),
         thisMonth: store.totalsSince(monthStartStr(now), provider),
-        unknownModel: unknownBucket(store.unknownModelTokens(provider)),
+        unknownModel: unknownBucket(allTime.unknownTokens),
         // WHICH CORPORA THIS DATABASE HOLDS — a fact about the machine, not
         // about the provider asked for, so it is identical on both arms and
         // every existing field is untouched. The dashboard reads it to decide
@@ -820,7 +961,15 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     GET: async (req, q) => {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
-      return json({ projects: store.projectSummaries(weekStartStr(), provider) });
+      // The week start rides in the KEY rather than only in the call: it is
+      // derived from the clock, so without it a fold built at 23:59:30 on a
+      // Sunday would answer for the first half-minute of the new week.
+      const weekStart = weekStartStr();
+      return json({
+        projects: cachedFold(foldKey("projects", q, ["provider"], [weekStart]), () =>
+          store.projectSummaries(weekStart, provider),
+        ),
+      });
     },
   });
   table.set("/api/usage", {
@@ -891,13 +1040,24 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (rawProvider !== null && !isProvider(rawProvider)) {
         return json({ error: PROVIDER_ERROR }, 400);
       }
-      const limit = Number(q.get("limit"));
+      // CLAMPED AT THE INGRESS, by the same helper and on the same terms as the
+      // sibling `/api/session-titles` below (`clampInt`, default 50). This route
+      // used to hand `Number(raw)` straight to the store, which made the page
+      // size caller input: `50.5` reached a `LIMIT ?` bind as a float, and a
+      // five-digit limit made every request a fold of the whole corpus that the
+      // cache then kept. A thousand is an order of magnitude above the largest
+      // page the client asks for (`PROJECT_SESSION_LIMIT` = 200).
+      const limit = clampInt(q.get("limit"), 50, 1, SESSIONS_LIMIT_MAX);
       return json({
-        sessions: store.sessions({
-          project: q.get("project") ?? undefined,
-          limit: Number.isFinite(limit) && limit > 0 ? limit : 50,
-          provider: rawProvider ?? undefined,
-        }),
+        sessions: cachedFold(
+          foldKey("sessions", q, ["project", "provider"], [limit]),
+          () =>
+            store.sessions({
+              project: q.get("project") ?? undefined,
+              limit,
+              provider: rawProvider ?? undefined,
+            }),
+        ),
       });
     },
   });
@@ -1991,7 +2151,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       // No project => split across all projects (overview Models tab).
       const project = q.get("project") ?? undefined;
-      return json({ models: store.modelSplit(project, provider) });
+      // The overview's paint fetches this unprojected (`loadOverview`, in
+      // `webclient.ts`), which makes it a whole-corpus fold like the four above
+      // it — and once those were cached it was the largest thing left on a warm
+      // paint. Measured 2026-09-06 on the deployed copy, five runs, median:
+      // `modelSplit(undefined, "claude")` is 150 ms, against a whole warm paint
+      // of 125 ms with it cached. Cached on the same terms; `project` rides in
+      // the key, so a project page's split is its own entry rather than the
+      // overview's.
+      return json({
+        models: cachedFold(foldKey("models", q, ["project", "provider"]), () =>
+          store.modelSplit(project, provider),
+        ),
+      });
     },
   });
   table.set("/api/agents", {
@@ -2007,7 +2179,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           : undefined;
       // `undefined` in the SESSION slot: this route is the overview rollup, so
       // it never scopes to one session, and the provider is the third argument.
-      return json({ agents: store.agentTypeTotals(sinceIso, undefined, provider) });
+      //
+      // ONLY THE ALL-TIME SHAPE IS CACHED. A `?hours=` read's window start is
+      // computed from `Date.now()` at every call, so caching one would freeze
+      // the window rather than the answer — a trailing hour that stops trailing.
+      // The overview sends no `hours`, which is the read this is here for.
+      const agents = sinceIso
+        ? store.agentTypeTotals(sinceIso, undefined, provider)
+        : cachedFold(foldKey("agents", q, ["provider"]), () =>
+            store.agentTypeTotals(undefined, undefined, provider),
+          );
+      return json({ agents });
     },
   });
   table.set("/api/tags", {
@@ -2031,7 +2213,14 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         hours > 0
           ? new Date(Date.now() - hours * 3_600_000).toISOString()
           : undefined;
-      return json({ tags: store.tagTotals(kind, sinceIso, undefined, provider) });
+      // All-time only, exactly as on `/api/agents` above and for the same
+      // reason — the overview fetches both kinds unwindowed on every paint.
+      const tags = sinceIso
+        ? store.tagTotals(kind, sinceIso, undefined, provider)
+        : cachedFold(foldKey("tags", q, ["kind", "provider"]), () =>
+            store.tagTotals(kind, undefined, undefined, provider),
+          );
+      return json({ tags });
     },
   });
   table.set("/api/pipeline", {
