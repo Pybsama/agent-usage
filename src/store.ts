@@ -5867,10 +5867,25 @@ export class SqliteStore
    * Both are single-row point lookups riding `idx_messages_session`, for the
    * LIVE panel (`/api/live`): a heartbeat arrives with a raw hostname and a cwd
    * and nothing else, so the DB is what turns those into the same host label and
-   * the same NORMALIZED project string every other panel groups by. `LIMIT 1`
-   * without an ORDER BY is deliberate — a session is one project on one machine,
-   * so any row answers, and asking for a deterministic one would cost a sort on
-   * a request that runs per live session per poll.
+   * the same NORMALIZED project string every other panel groups by.
+   *
+   * `LIMIT 1` WITHOUT AN ORDER BY RETURNS AN ARBITRARY ROW, and the premise that
+   * used to justify it here — "a session is one project on one machine, so any
+   * row answers" — is half false. The machine half holds: measured over the
+   * production corpus on 2026-09-05, **0 of 20,851** sessions carry more than
+   * one `host`, so the `.host` caller (`server.ts`'s live host-alias lookup) is
+   * exact. The project half does not: **138 of 20,851** (0.66%) carry more than
+   * one `project`, because `project` is derived from `cwd` and a `cd` mid-session
+   * moves it — `…/muninn` and `…/muninn/mimir`, `…/meadow-api-claude` and its
+   * `.claude/skills`. For those sessions the two `.project` callers
+   * (`routes.ts`'s live payload, `server.ts`'s project resolution) get whichever
+   * row SQLite hands back, which is not guaranteed stable between polls.
+   *
+   * Left unordered rather than fixed: the cost is a label on 0.66% of live rows
+   * naming one of two directories a reader would recognise as the same work,
+   * against a sort on a query that runs per live session per poll. Pinning it
+   * needs a RULE (newest row? most rows?) and not just an `ORDER BY` — there is
+   * no self-evidently correct project for a session that moved.
    *
    * A brand-new session legitimately has no rows (its transcript hasn't been
    * ingested yet), which is why this returns nulls rather than throwing; callers

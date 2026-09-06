@@ -707,10 +707,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   ) => interpolateGaugePct(weeklyGauge, windowStartISO, reportedPct, spendSince);
 
   // Cached `metricsRows()` result — the expensive full-table GROUP BY (see
-  // METRICS_CACHE_MS). Only the SQL rollup is cached; the Prometheus text and
-  // the rate-limit gauges are cheap to (re)build, so the gauges are recomputed
-  // from the best snapshot on every scrape — that keeps the reset countdown
-  // and stale flag point-in-time accurate instead of frozen for the cache TTL.
+  // METRICS_CACHE_MS). Two readings are cached on that TTL, this one and the
+  // transport-freshness walk below; the Prometheus text and the rate-limit
+  // gauges are cheap to (re)build, so the gauges are recomputed from the best
+  // snapshot on every scrape — that keeps the reset countdown and stale flag
+  // point-in-time accurate instead of frozen for the cache TTL.
   // Per-table (i.e. per-server) so tests don't share cached rows across servers.
   let rowsCache: { rows: MetricsRow[]; at: number } | null = null;
   // Newest file mtime under each REMOTE root — transport freshness. Cached on

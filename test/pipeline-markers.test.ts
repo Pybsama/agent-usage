@@ -53,6 +53,7 @@ import {
   type PipelineEvent,
   type PipelineEventKind,
 } from "../src/pipeline-markers";
+import gateShapes from "./fixtures/gate-shapes.json";
 
 const CU = "/Users/rune/source/private/claude-usage";
 const MIMIR = "/Users/rune/source/private/mimir";
@@ -1410,50 +1411,29 @@ describe("the phrase shapes themselves", () => {
  *
  * `PIPELINE_MARKERS_SOURCE` is one end of a versioned contract and this file is
  * the other; a widening here is only safe if EVERY shape the mandate spells is
- * still minted by it. So the nine mandated statements are pinned as literals,
- * transcribed from `global/CLAUDE.md`'s "Ad-hoc session checkpoints and review
- * floor" section (and the change-size tier's ceremony check), and they are what
- * makes "parser-only, no phrase moved" a checked claim rather than an assertion.
+ * still minted by it. That checklist is `test/fixtures/gate-shapes.json` — the
+ * ONE checked-in transcription of `global/CLAUDE.md`'s "Ad-hoc session
+ * checkpoints and review floor" section (plus the change-size tier's ceremony
+ * check), read from here rather than re-typed, so this suite and
+ * `scripts/check-markers-source.ts` cannot disagree about what the mandate says.
+ * It is what makes "parser-only, no phrase moved" a checked claim.
  *
- * The `ci-paused` clause is checked against `CI_PAUSED_RE` rather than a
- * `PROSE_GATE_MARKERS` kind: it is the one marker not anchored to a line
- * opening, because the mandate writes it as a clause inside another gate line.
+ * The fixture carries `ci-paused` like any other kind, because the assertion
+ * runs through the real extractor rather than through `PROSE_GATE_MARKERS`,
+ * where `ci-paused` has no entry: it is the one marker not anchored to a line
+ * opening, since the mandate writes it as a clause inside another gate line.
+ * (Which is why its fixture line mints `gate-review-floor` beside it — the host
+ * line is a review-floor statement, and both facts are true of it.)
  */
 describe("the mandated statements still mint (markers v11)", () => {
-  const MANDATED: [PipelineEventKind, string][] = [
-    [
-      "gate-campaign",
-      "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory); " +
-        "split check: 3 PRs / ~4h — continuing because the slate is nearly done.",
-    ],
-    [
-      "gate-split-check",
-      "split check: 2 PRs / running long — continuing because the last leg is small.",
-    ],
-    ["gate-closing", "closing gate: PR 1 #191, PR 2 #192 — both code-reviewer, empirical pass run."],
-    [
-      "gate-closing",
-      "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three " +
-        "opus-finders (empirical); split check: 1 PR / ~2h — session ends here.",
-    ],
-    [
-      "gate-review-floor",
-      "Review floor: reviewed by the code-reviewer agent, empirical pass executed.",
-    ],
-    ["triviality", "review skipped: docs-only"],
-    ["ceremony-check", "ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc."],
-    ["gate-verify", "verify pass (fix round 2): 4 findings — red→green 3/3 — merged."],
-    ["gate-verify", "verify pass skipped: comments only"],
-  ];
-  test.each(MANDATED)("mandated %s: %p", (kind, line) => {
-    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === kind)!;
-    expect(marker.re.test(line)).toBe(true);
-  });
+  const MANDATED = gateShapes.shapes.map(
+    (s) => [s.name, s.line, [...s.kinds].sort()] as [string, string, string[]],
+  );
 
   /**
-   * ...AND AGAIN THROUGH THE REAL EXTRACTOR, because the regex is not the
-   * pipeline. `pipelineEventsFromEntry` is what production runs, and it puts two
-   * gates in front of every one of these regexes that `marker.re.test` does not
+   * THROUGH THE REAL EXTRACTOR, because a regex is not the pipeline.
+   * `pipelineEventsFromEntry` is what production runs, and it puts two gates in
+   * front of every one of these regexes that a bare `marker.re.test` does not
    * have: the entry must be an ASSISTANT turn, and the line must not sit inside
    * a fenced code span. The gap is measurable rather than theoretical — over the
    * corpus, `gate-closing` reads 45 raw regex hits and 42 extracted events, so
@@ -1473,9 +1453,90 @@ describe("the mandated statements still mint (markers v11)", () => {
       newPipelineScanState(),
     ).map((e) => e.kind);
 
-  test.each(MANDATED)("mandated %s MINTS through the extractor: %p", (kind, line) => {
-    expect(kindsMintedFor(line)).toContain(kind);
+  /**
+   * EXACT SET, not `toContain`: the mandated shapes are the ledger's whole
+   * vocabulary, so a widening that mints an EXTRA kind on one of them is as
+   * wrong as one that drops a kind — a closing gate that also scored a campaign
+   * gate would double-count the same statement. The `[]` entry is the same
+   * assertion doing the other job: the class check is mandated prose that this
+   * parser deliberately does not read, and an accidental widening onto it would
+   * mint a compliance fact nobody stated.
+   */
+  test.each(MANDATED)("mandated %s mints exactly %p", (_name, line, kinds) => {
+    // Compared as plain strings, so a kind MISSPELLED in the fixture fails the
+    // assertion loudly instead of being cast into `PipelineEventKind` and
+    // silently never matching anything.
+    expect(kindsMintedFor(line).map(String).sort()).toEqual(kinds);
   });
+
+  /**
+   * ...AND THE FIXTURE'S TWO HALVES ARE TIED TOGETHER, because nothing else ties
+   * them. `line` is read only here and `phrase` only by
+   * `scripts/check-markers-source.ts`, so editing `phrase` alone greens both
+   * consumers at once — which is the exact repair that script's error text
+   * forbids ("do not fix this by editing the fixture to match a phrase the
+   * parser cannot read").
+   *
+   * CONTAINMENT IS THE WEAKER HALF OF THAT TIE, and says so rather than being
+   * read as the whole of it: this assertion and its `anchor` twin below catch a
+   * phrase replaced by an UNRELATED one, and nothing else. Shortening `"review
+   * floor"` to `"floor"` keeps it inside both `line` and `anchor` and stays
+   * green here — the extractor probe two tests down is what refuses that.
+   *
+   * `N` and `M` are the number placeholders the MANDATE writes into its
+   * templates — "fix round N", "PR N/M" — where a stated line carries a digit.
+   * Nothing else in a phrase is a metacharacter, so translating those two words
+   * is the whole of the translation.
+   */
+  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.line] as const))(
+    "fixture %s: its line states its phrase",
+    (_name, phrase, line) => {
+      const pattern = phrase
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace(/\bN\b/g, "\\d+")
+        .replace(/\bM\b/g, "\\d+");
+      expect(new RegExp(pattern, "i").test(line)).toBe(true);
+    },
+  );
+
+  /**
+   * The MANDATE side of the same entry, tied to the phrase for the same reason
+   * and with one extra job: `scripts/check-markers-source.ts` asks
+   * `raw.includes(anchor)`, and an empty or unrelated anchor passes that
+   * vacuously on every mandate there will ever be. `make check-markers` is
+   * deliberately outside `make test` (it reads a file this repo does not own),
+   * so nothing else in CI would ever look at these strings.
+   */
+  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.anchor] as const))(
+    "fixture %s: its anchor is the mandate sentence that defines its phrase",
+    (_name, phrase, anchor) => {
+      expect(anchor.toLowerCase()).toContain(phrase.toLowerCase());
+    },
+  );
+
+  /**
+   * ...AND THE `phrase` IS ONE THE PARSER ACTUALLY READS, which containment
+   * cannot ask. The phrase is put through the REAL extractor as the whole of a
+   * stated line — `"review floor"` becomes `review floor: why` — and the kinds
+   * that mints must be kinds this entry claims, with `kinds: []` minting
+   * nothing. A shortened phrase mints nothing at all, so it is red here:
+   * measured, `"floor:"`, `"gate:"`, `"check:"`, `"skipped:"` and
+   * `"pass skipped:"` all mint `[]`.
+   *
+   * Kinds are a SUBSET, not an equality: the two joint lines (`campaign gate`,
+   * `closing gate (campaign session):`) state a second gate in a clause the
+   * phrase alone does not carry, so the probe mints one of the two kinds
+   * `MANDATED` asserts for the full line above.
+   */
+  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.kinds as string[]] as const))(
+    "fixture %s: its phrase is one the extractor reads",
+    (_name, phrase, kinds) => {
+      const probe = phrase.endsWith(":") ? `${phrase} why` : `${phrase}: why`;
+      const minted = kindsMintedFor(probe).map(String);
+      expect(minted.filter((k) => !kinds.includes(k))).toEqual([]);
+      expect(minted.length > 0).toBe(kinds.length > 0);
+    },
+  );
 
   test("the mandated CI-paused clause still mints", () => {
     expect(CI_PAUSED_RE.test("CI paused — review is the only gate")).toBe(true);

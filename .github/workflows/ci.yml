@@ -5,8 +5,16 @@
 # scripts/reap-sessions.sh reads `stat -f %m` and `ps -o lstart=` — BSD spellings
 # that GNU coreutils rejects — from tests that spawn the real script
 # (test/reap-sessions.test.ts). A Linux runner would not be a cheaper version of
-# this job, it would be a green one that proves less. The suite is ~26s, so the
-# macOS minute multiplier costs nothing worth optimising.
+# this job, it would be a green one that proves less. Reading taken 2026-09-06
+# over the 31 green runs among the 34 CREATED on 2026-09-05: the `Run bun test`
+# step took 63-88 s (median 74) and the whole `typecheck + test` job 73-105 s,
+# so the macOS minute multiplier costs nothing worth optimising. Every one of
+# those counts a live population and moves with it, so re-derive rather than
+# trust them: `gh run list --workflow ci --limit 400 --json
+# databaseId,conclusion,createdAt`, then `gh api
+# repos/<owner>/<repo>/actions/runs/<id>/jobs` per run. The workflow's own wall
+# clock (81-224 s, median 95, over the same runs) is queue time as much as work
+# and is the number least worth quoting.
 name: ci
 
 on:
@@ -30,7 +38,9 @@ jobs:
     runs-on: macos-latest
     # The default job timeout is 360 minutes. A wedged `bun test` (these suites
     # spawn servers and sleep) would burn six hours of 10x-billed runner before
-    # anyone noticed; the suite itself is ~26s.
+    # anyone noticed; this job ran 73-105 s over the 31 green runs created on
+    # 2026-09-05 (read 2026-09-06, command in the header above), so the
+    # 15-minute bound is still an order of magnitude of headroom.
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

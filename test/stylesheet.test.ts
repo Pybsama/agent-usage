@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { INDEX_HTML } from "../src/server";
 
 /**
- * THE STYLESHEET HAS NO COMPILER. It is a 2,800-line template literal, since
+ * THE STYLESHEET HAS NO COMPILER. It is a 4,747-line template literal inside a
+ * 4,773-line file (`wc -l src/styles.ts`, 2026-09-06), since
  * 2026-08-09 in `src/styles.ts`: `tsc` sees a string and the full suite never
  * renders it, so a malformed rule ships green. That is not hypothetical — the
  * repo's CLAUDE.md records a stylesheet break on 2026-07-31 that `tsc` and 1115

@@ -33,22 +33,53 @@ fetched.
 
 ## CI, and the gates around a restart
 
-> **CI is PAUSED as of 2026-08-06.** The repo is private, private-repo Actions
-> minutes are billed, and the account's billing is rejected — so every macOS job
-> failed at scheduling, a red X on every PR that said nothing about the diff.
-> `ci.yml`'s triggers are commented out and replaced by `workflow_dispatch`; the
-> jobs themselves are untouched. Restore the `push`/`pull_request` block when the
-> repo goes public (public repos get Actions free) or when billing is fixed.
-> **Until then the gate is local:** run `make test` and `make lint` on the exact
-> commit being merged — the same two jobs, the same commands.
+> **CI RUNS. It runs real steps again, and has since 2026-09-01.** The pause
+> this note used to announce is over on both counts, and they moved separately.
+> The `push`/`pull_request` triggers came back in **`376cdcb`** (#140,
+> 2026-08-10), which is the commit that cut the pause paragraph out of
+> `ci.yml`. That alone did not make the jobs run: private-repo Actions minutes
+> are billed and the account's billing was still rejected, so every scheduled
+> run through 2026-08-31 failed **at scheduling** — 4-5 s wall, **zero steps**,
+> a red X that said nothing about the diff. The first run that executed a step
+> is `33454389460`, **2026-09-01T00:20:52Z**, and every run since has been a
+> real one.
+>
+> Read any `ci-paused` claim older than that date as history. This page's own
+> stale copy of it is the reason to say so: the mandated "CI paused — review is
+> the only gate" clause went on being stated into the ledger off this text long
+> after the jobs came back. Measured on 2026-09-05 over `pipeline_event`,
+> **26 `ci-paused` markers across 7 sessions have been minted since that first
+> real run — 18 of them, in 3 sessions, in this repo**, the most recent on
+> 2026-09-05. Running `make test` and `make lint` locally on the commit being
+> merged is still worth doing — it is the same two jobs — but it is no longer
+> the *only* gate, and saying it is puts a false compliance fact in the ledger.
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request,
 on **`macos-latest`** — this repo is macOS-*coupled*, not merely
 macOS-developed. `plutil` has no Linux equivalent, and `scripts/reap-sessions.sh`
 reads `stat -f %m` and `ps -o lstart=` (BSD spellings GNU coreutils rejects)
 from tests that spawn the real script. A Linux runner would not be a cheaper
-version of this job, it would be a green one that proves less; the suite is
-~26 s, so the macOS minute multiplier costs nothing worth optimising. Both jobs
+version of this job, it would be a green one that proves less; the `bun test`
+step is **63-88 s** on the runner, so the macOS minute multiplier costs nothing
+worth optimising. (A range, a DATE and the command that produced it, rather
+than samples: the five individual values this sentence used to name were one
+afternoon's five most recent runs, and they do not reproduce. Reading taken
+**2026-09-06** over the CI runs *created* on 2026-09-05 — **34 runs, 31
+success and 3 failure** — with `gh run list --workflow ci --limit 400 --json
+databaseId,conclusion,createdAt` and then `gh api
+repos/<owner>/<repo>/actions/runs/<id>/jobs` per run, reading the `Run bun
+test` step of the `typecheck + test` job over the 31 green ones: the step is
+63-88 s, **median 74**; that whole job 73-105 s; the workflow's own wall clock
+(`createdAt` → `updatedAt`) 81-224 s, **median 95**, where the 224 s run spent
+most of the difference queued — which is why wall time is the number least
+worth quoting. The same suite on the mini read **84.9-86.6 s** over four green
+`make test` runs on 2026-09-06 — 84.9, 86.6, 85.4, 86.2 — for **3,741 passing
+tests and one skip across 74 files on 2026-09-06** (`make test`); that spread is
+what else the machine was doing, not the suite, which is the other reason to
+quote a range. Every number here counts a live population and moves with it — the
+test count with every PR that adds one, the run counts with every day — so the
+date and the command are the claim, and the numbers are only what they read on
+that date.) Both jobs
 carry a 15-minute timeout (the default is 360) and the workflow cancels
 superseded runs on the same ref. Job 1 is `bun install --frozen-lockfile` → a
 `jq` assertion → `tsc --noEmit` → `bun test`; the assertion is there because the

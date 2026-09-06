@@ -1,8 +1,11 @@
 // The dashboard stylesheet, lifted verbatim out of `server.ts`'s INDEX_HTML
-// template literal on 2026-08-09. The sheet body is 2,800 lines; `server.ts`
-// was 3,776 lines before the move and is under 1,000 after, so three quarters
-// of that module was CSS. It is static: no `${}`, no CSS nesting, one flat list
-// of rules.
+// template literal on 2026-08-09. The FILE is 4,773 lines (`wc -l
+// src/styles.ts`, 2026-09-06); the template LITERAL is 4,747 of them, source
+// lines 26-4772 — the other 26 are this 24-line header plus the lines opening
+// and closing the literal. Two numbers, because one was being quoted for both.
+// `server.ts` was 3,776 lines before the move and under 1,000 immediately
+// after, so three quarters of that module was CSS. It is static: no `${}`, no
+// CSS nesting, one flat list of rules.
 //
 // THE SHEET STILL HAS NO COMPILER. `tsc` sees a string here exactly as it saw
 // one before the move; what changed is that the string now has a file of its

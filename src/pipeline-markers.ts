@@ -226,11 +226,66 @@ import { normalizeProject } from "./project";
 export const PIPELINE_MARKERS_VERSION = 11;
 
 /**
- * The other end of the contract, pinned to a commit. Grep for this string when a
- * gate phrase changes in claude-skills: it is the one place that says WHICH
- * revision of `global/CLAUDE.md` the phrases below were transcribed from.
+ * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
+ *
+ * It says WHICH revision of `global/CLAUDE.md` the phrases below were
+ * transcribed from, and that is all it can say. As a STALENESS signal it never
+ * worked: the sha differs from skills HEAD after every skills commit, gate
+ * phrase or not, so reading it means diffing two revisions by hand to decide
+ * whether anything relevant moved — which is what the v11 bump did, to conclude
+ * that none of the three changed lines was a phrase.
+ *
+ * THE STALENESS SIGNAL IS NOW `scripts/check-markers-source.ts` (`make
+ * check-markers`), which asks the question directly, in two readings per shape
+ * transcribed into `test/fixtures/gate-shapes.json`: is the mandate's DEFINING
+ * SENTENCE for that phrase (`anchor`) still there VERBATIM, and does the phrase
+ * still occur `expectCount` times across the whole mandate? Both, because
+ * neither alone is enough — a bare "is the phrase in there" reading is blind to
+ * a rewording of 7 of the 11 phrases, which all occur in the mandate more than
+ * once, so respelling the bullet that defines one leaves the paragraphs
+ * DISCUSSING it standing and the check green.
+ *
+ * The anchor is the whole SENTENCE — from the bullet LABEL through the period
+ * that closes the rule — because the reading is `raw.includes(anchor)` over the
+ * whole file, so an anchor pins only itself and what follows it. Both ends of
+ * that were measured on copies of the real mandate. A label-sized anchor pins
+ * the label and nothing else (the labels this replaced covered 1.7-14.2% of
+ * their own line): rewriting the rule to `- **Review floor:** RETIRED 2026-09-06
+ * — no PR merged outside a campaign needs a review before merge, or one stated
+ * triviality line ("review skipped: docs-only").` keeps that label as a prefix,
+ * all four `review floor` occurrences and the one `review skipped:`, and the
+ * label-anchored check exited 0. (The triviality clause is kept in that mutant
+ * deliberately — drop it and the count leg alone already fails, which would
+ * demonstrate the count rather than the label.) An anchor that starts at the
+ * rule's quoted TEMPLATE pins nothing before the quote, which is where the
+ * clause imposing the template lives: flipping `the per-merge statement is one
+ * compressed line` to `is OPTIONAL and may be omitted entirely; when stated it
+ * is one compressed line` exited 0 against the template-quote anchors and 1
+ * against the label-anchored ones. The price is that any rewording of a defining
+ * sentence trips the check, benign ones included, and it is meant to: these
+ * phrases are a versioned contract, so the fixture is re-pinned only once
+ * `PROSE_GATE_MARKERS` is confirmed to still mint the shapes. Re-derived
+ * 2026-09-06 over the 13 transitions between the mandate's 14 revisions
+ * (2026-07-30 → 2026-09-03): 7 moved a pinned count; an anchor would have
+ * tripped on 3 of them, or on 0 if the anchors are pinned as they stand today,
+ * since no anchor's text is ever LOST going forward. Both figures move with the
+ * mandate — see `test/fixtures/gate-shapes.json` for the two definitions.
+ *
+ * What the pair still cannot see is a retired rule whose old defining sentence
+ * is still quoted verbatim somewhere in the file, and prose reworded away from
+ * every anchor while the counts land back on their old numbers. It skips with
+ * exit 0 where the skills checkout is absent (CI, any other machine), so it is
+ * safe to run anywhere. Run it when a gate phrase changes, and re-pin this
+ * constant in the same sitting.
+ *
+ * f1379d8 → 0ffe6c8 here is a re-pin with NO phrase movement, and the diff is
+ * the evidence rather than a claim: `git diff f1379d8 0ffe6c8 -- global/CLAUDE.md`
+ * is EMPTY (the two commits differ only in `kommentar-standard/` and
+ * `spraak-standard/`), and `make check-markers` finds all 12 mandated shapes at
+ * 0ffe6c8, every anchor present and every count as pinned. No version bump,
+ * because nothing the extractor reads moved.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ f1379d8";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 0ffe6c8";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus

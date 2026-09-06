@@ -335,8 +335,23 @@ BUN="${CLAUDE_USAGE_BUN:-$(command -v bun || true)}"
 args=(run "$REPO/src/main.ts" serve --port "$PORT" --interval "${CLAUDE_USAGE_INTERVAL:-5}")
 # A config file is optional (single-machine setups have none); pass it iff present.
 [ -f "$REPO/claude-usage.json" ] && args+=(--config "$REPO/claude-usage.json")
-# Unset by default, so the bind address stays serve's own (0.0.0.0, the same one
-# the launchd plist gets) rather than this path quietly disagreeing with it.
+# Omitted when CLAUDE_USAGE_HOST names nothing, which leaves serve on its OWN
+# default — 0.0.0.0 (`DEFAULT_HOST` in main.ts).
+#
+# THAT IS NOT WHAT THE SERVICE JOB DOES, and the comment that used to sit here
+# claimed it was. The plist and the systemd unit both render `--host` from
+# `$(SERVE_HOST)` unconditionally, and the Makefile's `require-host` REFUSES an
+# empty one rather than letting it render, so the installed job always names
+# addresses: the default is `127.0.0.1` and this host runs
+# `127.0.0.1,100.64.0.10` (loopback + Tailscale, #165). So this path is the
+# WIDER of the two — it is the one that disagrees, not the one that matches.
+#
+# It is left that way deliberately rather than defaulted to loopback here: this
+# is the no-service-manager fallback, and a host with no launchd/systemd has no
+# `SERVE_HOST` for this script to read. What bounds it instead is the guard
+# above — a CLAUDE_USAGE_HOST that is SET but names nothing refuses to start at
+# all, which is the fat-finger case; an operator who wants the service job's
+# bind here sets CLAUDE_USAGE_HOST to the same list.
 [ -n "$BIND_HOST" ] && args+=(--host "$BIND_HOST")
 
 # The server must outlive this hook process and the terminal the session runs

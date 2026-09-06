@@ -1445,8 +1445,9 @@ export function setCodexCard(on: boolean): void {
  * hand each card its quiet-hour ranges live inside this function, and a review
  * proved that deleting them left the whole suite green — the chart's own tests
  * pass `dark` by hand, so they check `whenChart` and never the wiring into it.
- * With CI paused, `make test` is the only gate there is, so the gate has to be
- * able to see a payload go through the real render path.
+ * `bun test` is the only thing that looks at this wiring — CI runs the same
+ * suite and nothing more, and no one loads the page to check a quiet-hour band —
+ * so the gate has to be able to see a payload go through the real render path.
  */
 export function renderLimits(
   l: Limits,

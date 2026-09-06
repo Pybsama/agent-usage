@@ -1,5 +1,5 @@
 // Crash-safe JSON file writes, shared by the small state files this dashboard
-// keeps outside SQLite (`calibrate.ts`, `weeklygauge.ts`).
+// keeps outside SQLite (`calibrate.ts`, `weeklygauge.ts`, `weeklyreset.ts`).
 //
 // Extracted rather than copied: the routine below is subtle in three separate
 // ways (see the comment on `writeJsonAtomic`), and this repo had already grown

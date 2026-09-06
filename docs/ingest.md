@@ -647,6 +647,95 @@ one place, `src/pipeline-markers.ts`, as named constants with a version stamp
 claude-skills' `global/CLAUDE.md`, and changing a phrase's shape there means
 changing it here in the same sitting.
 
+**What tells you it drifted is `make check-markers`, not the pin.** The mandated
+statements are transcribed once, into `test/fixtures/gate-shapes.json`, and read
+from there by two consumers pointed in opposite directions:
+`test/pipeline-markers.test.ts` runs every line through the real extractor and
+asserts the exact set of kinds it mints (the parser side), while
+`scripts/check-markers-source.ts` reads each shape back out of the skills
+checkout (the mandate side).
+
+The mandate-side reading is **an anchor and a count**, not a substring search.
+Each shape carries the mandate's *defining sentence* for its phrase — whole, from
+the bullet label through the period that closes the rule — and the script
+requires it **verbatim, case-sensitively**, plus the phrase's total occurrence
+count across the file. Neither reading alone works. A bare "is the phrase still
+in there" check is blind to a rewording of **7 of the 11** phrases, because every
+one of them occurs more than once (read 2026-09-06 by `make check-markers`, which
+prints each count: `closing gate` six times, `split check:` five, `review floor`
+four): respell the bullet that defines one and the paragraphs that merely
+*discuss* it keep the check green — measured, by renaming `- **Review floor:**`
+to `- **Review gate:**` on a copy of the real mandate and watching the first cut
+of the script exit 0. The count is what catches the other direction, a mention
+added or dropped where no anchor sits.
+
+**The whole sentence, because the anchor test is `raw.includes`.** It asks
+whether the string is in the file, not where it sits, so an anchor pins only
+itself and whatever follows it — never what came before. Two mutations on copies
+of the real mandate, one per end of that.
+
+An anchor the size of a bullet label pins the label alone. The labels these
+replaced covered **1.7-14.2%** of their own line (`- **Review floor:**` is 19
+characters of a 1,147-character one), and rewriting that rule to
+
+> `- **Review floor:** RETIRED 2026-09-06 — no PR merged outside a campaign needs
+> a review before merge, or one stated triviality line ("review skipped:
+> docs-only").`
+
+keeps the label as a prefix, keeps all four `review floor` occurrences and the
+one `review skipped:`, and prints *"Contract is current"* with exit 0. The
+triviality clause is carried through the rewrite on purpose: replace the whole
+sentence instead and the label-anchored check already exits 1, on the **count**
+leg — `review skipped:` is gone from the mandate — which would be a
+demonstration of the count rather than of the label.
+
+An anchor that starts at the rule's quoted **template** pins nothing before the
+quote, and the clause that *imposes* the template lives there. Flipping the
+campaign form's `the per-merge statement is one compressed line` to `is OPTIONAL
+and may be omitted entirely; when stated it is one compressed line` exits 0
+against a template-quote anchor and 1 against one that starts at
+`- **Campaign form:**`; so does the mandate's real 2026-09-03 rewrite of the
+PR-per-session rule (`e4be53b`→`067626e`), which a template-quote anchor passes
+verbatim. Both campaign-form entries therefore start at their bullet label.
+Anchors run **109-639** characters where the labels and fragments they replaced
+ran 18-112.
+
+The price is that **any** rewording of a defining sentence trips the check, a
+benign one included — which is intended, because the gate phrases are a versioned
+contract: a changed definition is re-pinned in the fixture only after confirming
+`PROSE_GATE_MARKERS` still mints the shapes, which
+`test/pipeline-markers.test.ts` does from the same file. That price is measurable
+and small next to the count's. Re-derived 2026-09-06 over the mandate's 14
+revisions (2026-07-30 → 2026-09-03, ~2.8 a week — `git -C ~/.claude/skills
+rev-list --count HEAD -- global/CLAUDE.md`), i.e. 13 transitions: **7 of 13**
+moved a pinned count, and **3 of 13** reworded a defining sentence
+(`0141704`→`dce7721`, `1feba65`→`0034145`, `e4be53b`→`067626e`) — **0 of 13** if
+the question is instead whether an anchor pinned as it stands today was ever
+lost, which it cannot be, since an anchor's text only ever appears going forward.
+So the script's error text puts the "a mention was added or dropped" remedy
+first. Every one of these figures counts a live population and moves with the
+mandate; the commands are the claim, not the numbers.
+
+What the pair **cannot** see: a rule retired while its old defining sentence is
+still quoted verbatim elsewhere in the file, and prose reworded away from every
+anchor while the occurrence counts land back on their old numbers. Four anchors
+also still start at their template quote — `ceremony check`, both `verify pass`
+entries and `class check` — so the clause around those quotes can still be
+reworded green; known, and left for the round that measures it. It is a tripwire
+on the defining sentences plus a checksum on the rest, not a diff of the mandate.
+
+`PIPELINE_MARKERS_SOURCE` is **provenance** — which revision the shapes were read
+off — and not the alarm: its sha differs from skills HEAD after every skills
+commit, phrase or not, so it can only ever say "something moved". The script
+skips with exit 0 where there is no skills checkout, which is why it is its own
+target rather than part of `make lint` (CI's lint job has no bun, by design). The
+fixture also carries the mandate's **class check** line with an empty kind list —
+mandated prose this parser deliberately does not read, pinned so the omission
+stays a decision — and the campaign gate **twice**, once joined with a semicolon
+and once with an em dash, because only the em-dash form exercises the mid-line
+clause re-scan (`CAMPAIGN_INLINE_CLAUSES`); the semicolon reaches the split check
+through `LINE_OPEN` and would keep minting with that clause list emptied.
+
 **`pipeline_event`** is one row per marker observed in a **main** transcript,
 keyed `(uuid, kind, tool_use_id, seq)` and inserted **if absent** like every other
 sink. All four key parts earn their place: one entry routinely carries several
