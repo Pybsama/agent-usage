@@ -1210,10 +1210,19 @@ two spellings of every one of them. An unknown stored value falls back to
   layout already knows this shape: it is what the overview looks like on a
   machine where every session has gone stale.
 - **The Claude quota surfaces read `n/a`**, keeping their slots and their names:
-  the three Usage limits cards, and the **Fable weekly calibration history**
-  below them, whose body empties while the panel stays in the panel set.
-  `/api/limits` and `/api/limits/calibration` are Claude-only unconditionally —
-  see [rate limits](./rate-limits.md#the-provider-switch-does-not-reach-the-limits).
+  the Usage limits cards, and the **Fable weekly calibration history** below
+  them, whose body empties while the panel stays in the panel set. `/api/limits`
+  and `/api/limits/calibration` take no `?provider=` — see [rate
+  limits](./rate-limits.md#the-provider-switch-does-not-re-point-the-limits-route).
+  Where the config names `opencodeMonthlyBudgetUSD`, the **`Fable 5 weekly`**
+  slot is the exception: it holds a `Copilot · monthly` gauge of list-price
+  spend since the 1st against that allowance ([the Copilot monthly
+  card](./rate-limits.md#the-copilot-monthly-card)). Fable's is the slot that
+  gives way because it is an *estimated* gauge of one Claude model's separate
+  cap; the two real quota windows stay, and reporting them as absent is a fact
+  worth drawing. The panel set does not change either way — the opencode panel
+  is three cards with or without a budget, as the Claude panel is three (four
+  with Codex).
   The same rule reaches the **by model over time** chart, which is fed by that
   payload too: under opencode it draws neither the cumulative "share of the
   weekly budget" overlay with its dotted even-burn companion (≤7-day spans) nor

@@ -194,6 +194,81 @@ export interface LimitWindow {
   pace: Pace | null;
 }
 /**
+ * THE OPENCODE MONTHLY BUDGET BLOCK — the one quota figure the dashboard can
+ * report under the provider switch's other side.
+ *
+ * It exists because the subscription behind opencode's rows meters model usage
+ * at the vendors' own API LIST PRICE against a monthly dollar allowance, which
+ * is the unit `src/pricing.ts` already folds every row into. That is what makes
+ * this a gauge and not a decoration: `spentUSD` and `budgetUSD` are the same
+ * currency, measured the same way, so `usedPercentage` is a real fraction.
+ *
+ * It is NOT the Claude quota's shape and deliberately does not borrow its
+ * vocabulary. There is no snapshot behind it (nothing external reports it — it
+ * is folded from this database), no 5-hour sibling, and no back-extrapolated
+ * budget: the budget is CONFIGURED (`config.opencodeMonthlyBudgetUSD`) and the
+ * spend is measured, where every Claude window has it the other way round.
+ *
+ * Null — or absent, on a payload from an older server — whenever there is no
+ * budget configured. Missing and null both mean "draw the `n/a` cards", never
+ * an error.
+ */
+export interface OpencodeBudget {
+  /** The configured allowance, in list-price dollars per calendar month. */
+  budgetUSD: number;
+  /** Measured opencode spend since local midnight on the 1st, list price. */
+  spentUSD: number;
+  /** Raw tokens behind `spentUSD` — the hover figure, not a second gauge. */
+  totalTokens: number;
+  /** `spentUSD / budgetUSD * 100`, UNCLAMPED: past the cap it reads past 100. */
+  usedPercentage: number;
+  /** `budgetUSD - spentUSD`, which goes negative once the cap is passed. */
+  remainingUSD: number;
+  /**
+   * Local midnight on the 1st, as an ISO instant — the window's lower bound.
+   *
+   * NOT a date to print. It is a UTC rendering of a LOCAL midnight, so east of
+   * UTC its first ten characters name the last day of the previous month. Use
+   * `windowStartDate` for anything a reader sees.
+   */
+  windowStart: string;
+  /** Local midnight on the 1st of NEXT month, ISO — the window's upper bound. */
+  windowEnd: string;
+  /**
+   * `windowStart` as the LOCAL calendar date (`YYYY-MM-DD`) — the form to show
+   * a reader, resolved server-side for the reason `windowStart` cannot be
+   * sliced into one.
+   */
+  windowStartDate: string;
+  /** Seconds until `windowEnd`, for the card's corner countdown. */
+  resetsInSeconds: number;
+  /**
+   * How much of the calendar month has elapsed, 0-1 — the even-burn tick.
+   *
+   * Top-level rather than read off `pace`, because it outlives it: this is a
+   * POSITION ("where should I be right now"), correct from the first second of
+   * the month, and it stays present through the window in which `pace` is
+   * deliberately withheld.
+   */
+  elapsedFraction: number;
+  /**
+   * Burn-rate pacing over the month (`pace.ts`), or **null** for the first
+   * `PACE_MIN_ELAPSED_SECONDS` (48 h) of the month.
+   *
+   * That null is the common case on the 1st and 2nd, not an error state: a rate
+   * measured over a slice with no night in it, projected across up to 744
+   * remaining hours, rendered `running out` on an ordinary morning's spend. See
+   * `PACE_MIN_ELAPSED_SECONDS` in `opencode-budget.ts` for the measurements. A
+   * client draws the gauge, the spend line and the tick regardless, and only
+   * the projection ghost and the verdict wait.
+   *
+   * Its `projection` is always null: the hour-by-hour model was backtested on
+   * Claude's weekly window and has no arm for a month of another provider's
+   * spend.
+   */
+  pace: Pace | null;
+}
+/**
  * The /api/limits envelope.
  *
  * It travels with the live types rather than staying in `webclient.ts` because
@@ -221,6 +296,18 @@ export interface Limits {
       total: number;
     } | null;
   } | null;
+  /**
+   * The opencode provider's monthly budget gauge (`OpencodeBudget`), or null
+   * when none is configured. **Optional**: absent on a payload from an older
+   * server, and absent and null are the same instruction — draw the `n/a`
+   * cards the switch drew before this field existed.
+   *
+   * TOP-LEVEL, beside `codex`, rather than inside `snapshot`: `snapshot` is the
+   * Claude status line's own capture and everything under it describes that
+   * blob's freshness. This block is folded from the database on the request, so
+   * it has no capture time and no staleness to report.
+   */
+  opencodeBudget?: OpencodeBudget | null;
   /**
    * The hours this account normally does not work, as merged `[startMs, endMs)`
    * EPOCH ranges across the weekly window — the same ranges as

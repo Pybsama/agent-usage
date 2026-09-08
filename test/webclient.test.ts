@@ -10374,6 +10374,43 @@ describe("the projection's chart, verdict and note lines", () => {
     expect(rates!.title).not.toContain("last 4 weeks");
   });
 
+  // A CLAUDE GAUGE THE STATUS LINE REPORTS AT 100%. `computePace` pins
+  // `exhaustsInSeconds` to 0 there, and `formatCountdown(0)` is the word "now",
+  // so the "over" branch used to compose "empty in now — ~4d 2h short of the
+  // reset". This lives with the Claude cases, not with the opencode ones,
+  // because `paceNotes` is SHARED: the opencode budget card is what made the
+  // branch routine (its percentage is unclamped), but the wording change
+  // reaches every card and nothing here covered the 100% case.
+  test("a window already at its limit says so, rather than 'empty in now'", () => {
+    const spent: Pace = {
+      ...paceOf(null),
+      status: "over",
+      exhaustsInSeconds: 0,
+      remainingSeconds: 4 * 86_400 + 2 * 3600,
+      projectedEndPercentage: 140,
+    };
+    const [, verdict] = limits.paceNotes(spent);
+    expect(verdict!.textContent).toContain("already empty");
+    expect(verdict!.textContent).toContain("4d 2h still to go");
+    expect(verdict!.textContent).not.toContain("empty in now");
+    expect(verdict!.querySelector(".pace-pill")!.className).toBe("pace-pill over");
+  });
+
+  // ...and a window genuinely running out keeps the countdown it always had.
+  test("a window still burning down keeps the 'empty in' countdown", () => {
+    const burning: Pace = {
+      ...paceOf(null),
+      status: "over",
+      exhaustsInSeconds: 3600,
+      remainingSeconds: 4 * 86_400,
+      projectedEndPercentage: 140,
+    };
+    const [, verdict] = limits.paceNotes(burning);
+    expect(verdict!.textContent).toContain("empty in 1h");
+    expect(verdict!.textContent).toContain("short of the reset");
+    expect(verdict!.textContent).not.toContain("already empty");
+  });
+
   test("the null-budget window (0% used) still gets today's lines", () => {
     // `estimateLimit` returns null at `usedPercentage: 0`, so there is no
     // budget, no projection, and every $ figure on the block is null. The card
@@ -14096,5 +14133,281 @@ describe("the Handoff panel", () => {
       .renderHandoffPanel({ sessionId: "s1", generatedAt: "", available: true, handoff: HANDOFF })!
       .querySelector<HTMLElement>(".handoff-runs")!;
     expect(old.textContent).toContain("not run yet");
+  });
+});
+
+// --- the opencode monthly budget card ----------------------------------------
+//
+// Driven through the REAL `renderLimits` for the reason the Codex describe
+// above gives: the card is WIRING — a payload field, a slot in the placeholder
+// grid, the strip's default-open and the panel's `data-provider` stamp — and a
+// test that called `limitCard` directly would leave every one of those
+// deletable with the suite green.
+describe("the provider switch's other side draws a budget gauge", () => {
+  let client: typeof import("../src/webclient");
+  // The card builder and its label live in `limitspanel.ts` (it touches no
+  // module state, so `webclient.ts`'s own seam puts it there); the panel that
+  // places it is `renderLimits`. Both are dynamic imports for the same reason
+  // every other describe in this file uses them — happy-dom is registered here.
+  let OPENCODE_BUDGET_LABEL: string;
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+    ({ OPENCODE_BUDGET_LABEL } = await import("../src/limitspanel"));
+  });
+
+  const NOW = Date.parse("2026-09-16T12:00:00.000Z");
+  const HOUR = 3_600_000;
+
+  /** The `/api/limits` envelope with (or without) an opencode budget block. */
+  function limitsWith(budget: Limits["opencodeBudget"]): Limits {
+    return {
+      codex: null,
+      opencodeBudget: budget,
+      snapshot: null,
+      fable: { windowStart: new Date(NOW).toISOString(), alignedToLimit: true },
+    } as unknown as Limits;
+  }
+
+  /** $50 of a $400 month, half the month elapsed — the ordinary reading. */
+  const BUDGET = {
+    budgetUSD: 400,
+    spentUSD: 50,
+    totalTokens: 2_000_000,
+    usedPercentage: 12.5,
+    remainingUSD: 350,
+    // A UTC RENDERING OF A LOCAL MIDNIGHT, which east of UTC is the previous
+    // month's last day — the real shape `buildOpencodeBudget` emits, and the one
+    // the first draft's fixture papered over by using a UTC midnight.
+    windowStart: "2026-08-31T22:00:00.000Z",
+    windowEnd: "2026-09-30T22:00:00.000Z",
+    windowStartDate: "2026-09-01",
+    elapsedFraction: 0.5,
+    resetsInSeconds: 15 * 86_400,
+    pace: {
+      elapsedSeconds: 15 * 86_400,
+      elapsedFraction: 0.5,
+      remainingSeconds: 15 * 86_400,
+      avgPctPerHour: 0.0347,
+      allowancePctPerHour: 0.243,
+      recentPctPerHour: 0.05,
+      basis: "recent",
+      projectedEndPercentage: 30.5,
+      averageProjectedEndPercentage: 25,
+      exhaustsInSeconds: null,
+      status: "ok",
+      allowanceUSDPerHour: 0.97,
+      recentUSDPerHour: 0.2,
+      allowanceTokensPerHour: null,
+      recentTokensPerHour: null,
+      projection: null,
+    },
+  } as NonNullable<Limits["opencodeBudget"]>;
+
+  const labels = (panel: HTMLElement) =>
+    [...panel.querySelectorAll<HTMLElement>(".limit-label")].map((n) => n.textContent);
+  // BY THE EXPORTED CONST, not a second spelling of the string. `cardLabel`
+  // uses this text as the card's identity across a rebuild, so a test that
+  // respells it cannot notice the two drifting apart.
+  const budgetCard = (panel: HTMLElement) =>
+    [...panel.querySelectorAll<HTMLElement>(".limit-card")].find(
+      (c) => c.querySelector(".limit-label")?.textContent === OPENCODE_BUDGET_LABEL,
+    )!;
+
+  test("the first slot becomes a gauge and the other two keep their n/a", () => {
+    const panel = client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement;
+    // THE PANEL SET DOES NOT CHANGE, which is the switch's own rule: three
+    // slots under both providers, whatever is in them.
+    // THE GAUGE TAKES FABLE'S SLOT. The two real quota windows keep theirs, so
+    // the sentence under the panel ("the 5-hour and weekly windows are Claude
+    // Code's own quota") names cards that are actually on screen. A gauge in
+    // slot 0 displaced `5-hour session` and left that sentence lying.
+    expect(labels(panel)).toEqual([
+      "5-hour session",
+      "Copilot · monthly",
+      "Weekly · all models",
+    ]);
+    expect(labels(panel)).not.toContain("Fable 5 weekly");
+    const card = budgetCard(panel);
+    expect(card.querySelector(".limit-pct")?.textContent).toContain("13");
+    expect(card.querySelector(".limit-fill")).not.toBeNull();
+    expect(card.textContent).toContain("$50.00 of $400.00");
+    expect(card.textContent).toContain("$350.00 left");
+    // The other two are placeholders, and carry the marker the strip and the
+    // open-state carry both read.
+    const others = [...panel.querySelectorAll<HTMLElement>(".limit-card")].filter(
+      (c) => c !== card,
+    );
+    for (const c of others) {
+      expect(c.querySelector(".limit-pct")?.textContent).toBe("n/a");
+      expect(c.classList.contains("limit-card-na")).toBe(true);
+    }
+    expect(card.classList.contains("limit-card-na")).toBe(false);
+    // ...AND THE PLACEHOLDERS ARE NOT ROWS OF THE PHONE STRIP. The grid is
+    // wired for the one card that opens, so the chevron and the tap target both
+    // stop at the marker: a chevron over the word "n/a" promises something to
+    // open, and a tap that sets `data-open` on a placeholder writes a choice the
+    // reader never made into the record the next paint reads back.
+    expect(card.querySelector(".limit-chev")).not.toBeNull();
+    for (const c of others) expect(c.querySelector(".limit-chev")).toBeNull();
+    const na = others[0]!;
+    na.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(na.hasAttribute("data-open")).toBe(false);
+    // The real card still takes its tap, so the assertion above is about the
+    // marker and not about a listener that was never attached.
+    card.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(card.hasAttribute("data-open")).toBe(false); // it started open; one tap closes it
+    card.dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+    expect(card.hasAttribute("data-open")).toBe(true);
+  });
+
+  test("with no budget configured the panel is exactly what it was", () => {
+    const panel = client.renderLimits(limitsWith(null), null, "opencode") as HTMLElement;
+    expect(labels(panel)).toEqual([
+      "5-hour session",
+      "Fable 5 weekly",
+      "Weekly · all models",
+    ]);
+    for (const c of panel.querySelectorAll(".limit-card")) {
+      expect(c.querySelector(".limit-pct")?.textContent).toBe("n/a");
+    }
+    // No chevrons: three placeholders are not a strip, and a tap target over
+    // the word "n/a" opens nothing.
+    expect(panel.querySelector(".limit-chev")).toBeNull();
+    expect(panel.textContent).toContain("nothing is reported rather than something estimated");
+  });
+
+  // A payload from a server older than the field carries no key at all, which
+  // must read as "no budget" and not throw on the way to the placeholder branch.
+  test("a payload without the field reads as no budget", () => {
+    const l = { codex: null, snapshot: null, fable: {} } as unknown as Limits;
+    const panel = client.renderLimits(l, null, "opencode") as HTMLElement;
+    expect(labels(panel)[0]).toBe("5-hour session");
+  });
+
+  test("the tick, the ghost and the verdict come from the pace block", () => {
+    const card = budgetCard(client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement);
+    // Half the month gone: the even-burn mark sits at 50%. From top-level
+    // `elapsedFraction`, not from `pace` — pinned by the pace-less case below.
+    expect(card.querySelector<HTMLElement>(".limit-tick")!.style.left).toBe("50%");
+    // 13% used projected to land at 31% — a ghost from the fill to there.
+    expect(card.querySelector<HTMLElement>(".limit-proj")!.style.left).toBe("13%");
+    expect(card.textContent).toContain("lands ~31% at reset");
+    expect(card.querySelector(".pace-pill")?.textContent).toBe("on pace");
+    // The corner counts down to the 1st, not to a weekly reset.
+    expect(card.querySelector(".limit-reset")?.textContent).toContain("resets");
+  });
+
+  // The gauge is deliberately unclamped: a bar pinned at 100 cannot be told
+  // apart from a month that landed exactly on its allowance, and the wording
+  // has to stop saying "left" once there is none.
+  test("past the cap it reads over 100% and says how far over", () => {
+    const over = {
+      ...BUDGET,
+      spentUSD: 460,
+      usedPercentage: 115,
+      remainingUSD: -60,
+      pace: { ...BUDGET.pace!, projectedEndPercentage: 130, status: "over" as const, exhaustsInSeconds: 0 },
+    };
+    const card = budgetCard(client.renderLimits(limitsWith(over), null, "opencode") as HTMLElement);
+    expect(card.querySelector(".limit-pct")?.textContent).toContain("115");
+    expect(card.textContent).toContain("$60.00 over");
+    expect(card.textContent).not.toContain("left");
+    // The fill is clamped to the track even though the number is not.
+    expect(card.querySelector<HTMLElement>(".limit-fill")!.style.width).toBe("100%");
+    // ALREADY EMPTY, not "empty in now". `computePace` pins `exhaustsInSeconds`
+    // to 0 once the gauge reaches 100, and `formatCountdown(0)` is the word
+    // "now", so the general branch composed "empty in now" — a routine reading
+    // on this card, whose percentage is deliberately unclamped.
+    expect(card.textContent).toContain("already empty");
+    expect(card.textContent).not.toContain("empty in now");
+  });
+
+  // The hover names the LOCAL month start. `windowStart` is a UTC rendering of
+  // a local midnight, so slicing it — which the first draft did — labels the
+  // September window "since 2026-08-31" and claims a 39-day fold.
+  test("the hover dates the fold from windowStartDate, not the ISO instant", () => {
+    const card = budgetCard(client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement);
+    const title = card.getAttribute("title") ?? "";
+    expect(title).toContain("since 2026-09-01");
+    expect(title).not.toContain("2026-08-31");
+    expect(title).toContain("list price");
+  });
+
+  // THE FIRST 48 HOURS OF A MONTH ship `pace: null` — the common case on the
+  // 1st and 2nd, not an error state. What must survive it is everything that is
+  // a POSITION rather than a forecast: the gauge, the spend line and the
+  // even-burn tick. Only the ghost and the verdict wait.
+  //
+  // The tick is the load-bearing half. It reads top-level `elapsedFraction`
+  // precisely so it does not vanish with `pace`; a card that took it from
+  // `pace.elapsedFraction` would leave the reader, for two days, with a
+  // percentage and nothing to judge it against.
+  test("without a pace block the gauge, the spend line and the tick still draw", () => {
+    const card = budgetCard(
+      client.renderLimits(limitsWith({ ...BUDGET, pace: null }), null, "opencode") as HTMLElement,
+    );
+    expect(card.querySelector(".limit-pct")?.textContent).toContain("13");
+    expect(card.textContent).toContain("$50.00 of $400.00");
+    expect(card.querySelector<HTMLElement>(".limit-tick")!.style.left).toBe("50%");
+    // ...and the two forecasts are the things that are gone.
+    expect(card.querySelector(".limit-proj")).toBeNull();
+    expect(card.querySelector(".pace-pill")).toBeNull();
+    expect(card.textContent).not.toContain("at reset");
+  });
+
+  // THE CARRY STOPS AT THE SWITCH. Both panels now hold a real card, so
+  // `carriedOpenCards` no longer short-circuits on an all-placeholder panel —
+  // and the two sides draw different labels, so a set carried across the flip
+  // names nothing on the panel being built and every card comes back collapsed.
+  test("the phone strip's open state does not cross the provider switch", () => {
+    const opencode = client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement;
+    expect(opencode.getAttribute("data-provider")).toBe("opencode");
+    // The budget card is the one the first paint opens.
+    expect(
+      [...opencode.querySelectorAll<HTMLElement>(".limit-card[data-open]")].map(
+        (c) => c.querySelector(".limit-label")?.textContent,
+      ),
+    ).toEqual([OPENCODE_BUDGET_LABEL]);
+    // Put it on screen, then draw the Claude panel against it. Without the
+    // provider check the carried set is `["Copilot · monthly"]`, which matches
+    // no Claude card and leaves the whole strip shut.
+    document.body.append(opencode);
+    try {
+      const claude = client.renderLimits(
+        {
+          codex: null,
+          opencodeBudget: null,
+          snapshot: {
+            host: "mini",
+            capturedAt: new Date(NOW - 60_000).toISOString(),
+            ageSeconds: 60,
+            stale: false,
+            modelId: "claude-opus-5",
+            modelDisplay: "Opus 5",
+            fiveHour: null,
+            sevenDay: {
+              usedPercentage: 40,
+              usedPercentageFine: null,
+              resetsAt: Math.round((NOW + 48 * HOUR) / 1000),
+              resetsInSeconds: 48 * 3600,
+              windowStartSec: Math.round((NOW - 120 * HOUR) / 1000),
+              estimate: null,
+              pace: null,
+            },
+          },
+          fable: { windowStart: new Date(NOW).toISOString(), alignedToLimit: true },
+        } as unknown as Limits,
+        null,
+        "claude",
+      ) as HTMLElement;
+      expect(claude.getAttribute("data-provider")).toBe("claude");
+      expect(
+        [...claude.querySelectorAll<HTMLElement>(".limit-card[data-open]")].map(
+          (c) => c.querySelector(".limit-label")?.textContent,
+        ),
+      ).toEqual(["Weekly · all models"]);
+    } finally {
+      opencode.remove();
+    }
   });
 });

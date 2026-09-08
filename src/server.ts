@@ -210,6 +210,11 @@ export interface StartServerOptions {
    */
   fableWeeklyBudgetUSD?: number;
   /**
+   * The opencode provider's monthly allowance in list-price dollars (see
+   * `SyncConfig.opencodeMonthlyBudgetUSD`). Omit to draw no opencode gauge.
+   */
+  opencodeMonthlyBudgetUSD?: number;
+  /**
    * Optional baseline offset for the Fable gauge (see
    * `SyncConfig.fableWeeklyOffsetUSD`); 0/omitted keeps the origin model.
    */
@@ -633,6 +638,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   }
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
+  const opencodeMonthlyBudgetUSD = opts.opencodeMonthlyBudgetUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
   const weeklyResetPath = opts.weeklyResetPath;
   // The clamp every weekly figure reads: the config's `weeklyWindowStartISO`
@@ -1159,6 +1165,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // drill-down's second transcript source (`ServerContext.opencodeDbPath`).
     opencodeDbPath,
     fableWeeklyBudgetUSD,
+    opencodeMonthlyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
     weeklyResetPath,

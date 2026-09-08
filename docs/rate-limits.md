@@ -968,23 +968,22 @@ To stop the **server-side** read as well, point `codexRoot` at a directory with
 no rollouts — but note that this also disables the native Codex ingest
 (`codex_sessions` / `codex_turns`, see `docs/ingest.md`); the two share one knob.
 
-## The provider switch does not reach the limits
+## The provider switch does not re-point the limits route
 
 The overview's **Claude Code | opencode** switch ([dashboard
-docs](./dashboard.md#the-provider-switch)) re-points eleven endpoints. `/api/limits`
-and `/api/limits/calibration` are not among them, and they never take a
-`?provider=`: everything on this page comes from the status line's own
-`rate_limits` blob, which is an account-wide **Claude** figure. Under the other
-side of the switch the three cards render `n/a` and keep their slots.
+docs](./dashboard.md#the-provider-switch)) re-points eleven endpoints.
+`/api/limits` and `/api/limits/calibration` are not among them, and they never
+take a `?provider=`. Every **quota** figure on this page comes from the status
+line's own `rate_limits` blob, which is an account-wide **Claude** number, so
+there is no per-provider request to make: the switch decides which cards the
+client *draws* out of one payload. Under the other side of it the three cards
+keep their slots and render `n/a`.
 
-**No Copilot quota is invented to fill them**, and that is a ruling rather than a
-gap in the work. The subscription behind opencode's rows meters **premium
-requests** — a count of model calls against a monthly allowance — not dollars and
-not tokens. Nothing in this database is denominated in that unit: every number
-here is list-price dollars or raw tokens folded from `src/pricing.ts`. A bar
-built by mapping one onto the other would be a percentage of nothing, drawn with
-the same colour ramp and the same pacing verdict as the measured gauges beside
-it, and read as if it meant the same thing.
+**One slot is not `n/a` where a monthly allowance is configured** — see
+[The Copilot monthly card](#the-copilot-monthly-card). The 5-hour and weekly
+slots stay `n/a` whatever you configure: that subscription has no such windows,
+and a month's spend re-sliced into them would be arithmetic about a boundary
+nothing resets on.
 
 Two consequences follow, both already true elsewhere in this page's machinery and
 worth stating together:
@@ -1000,6 +999,148 @@ worth stating together:
   all (see [the JSON API](./api.md)). That is the *activity window*, not a quota:
   it names the reset the reader is pacing against, and for that subscription the
   reset is the 1st of the month. Nothing on this page reads it.
+
+## The Copilot monthly card
+
+Where the config names `opencodeMonthlyBudgetUSD`, the opencode panel's
+**middle slot** holds a real gauge instead of an `n/a`: `Copilot · monthly`,
+measuring list-price spend since local midnight on the 1st against that
+allowance. Without the key, or on a host that has never run opencode, the block
+is `null` and the panel is the three placeholders described earlier on this
+page.
+
+**It takes the `Fable 5 weekly` slot**, and that choice carries information. The
+panel keeps three cards under both providers, so one label has to give up its
+place, and Fable's is the one with nothing to say here: it is an *estimated*
+gauge of one Claude model's separate weekly cap, fitted from Desktop readings.
+`5-hour session` and `Weekly · all models` are the account's two real quota
+windows, and reporting those as absent under opencode is a fact worth drawing —
+which is also what the sentence under the panel says.
+
+```json
+{ "opencodeMonthlyBudgetUSD": 400 }
+```
+
+### Why this is one unit and not two
+
+An earlier ruling on this page refused any Copilot gauge, on the grounds that
+the subscription meters **premium requests** while every dollar in this database
+is list price folded from `src/pricing.ts`. Two units, and a bar mapping one onto
+the other is a percentage of nothing.
+
+The premise is what changed, not the standard. That subscription bills model
+usage at the vendors' own published API rates against a monthly dollar
+allowance — the same unit `src/pricing.ts` already folds every row into, so
+`spentUSD / budgetUSD` is a real fraction rather than a conversion. The corpus
+agrees: folded at list price, opencode's month totals came to **$389.04**
+(2026-07) and **$382.62** (2026-08) against a $400 allowance, twice landing just
+under the cap. Two unrelated units do not produce that shape.
+
+**What that evidence rests on.** Both near-cap months are priced *entirely* from
+the Anthropic block of `pricing.ts` — 2026-07 is opus-5 $239.35 plus opus-4-8
+$149.69, and 2026-08 is opus-5 $382.62. The estimated-rate share of both is
+**$0.00**. So the argument is "Copilot charges Anthropic's list price for Opus",
+which those two months evidence directly; it says nothing about the confirmed or
+estimated entries for other vendors' models.
+
+**What is still estimated, and it is not nothing.** `src/pricing.ts` carries
+three `// Estimated —` blocks covering four model entries GitHub does not list
+directly (see the non-Anthropic block there). A month dominated by those reads
+only as well as those guesses. The card's own wording is the honest claim: list
+price is what the tokens *would* cost at published rates, not a receipt.
+
+### What the card reads
+
+| Field | Source |
+|---|---|
+| The percentage and fill | `spentUSD / budgetUSD`, **unclamped** — a month past its allowance reads over 100 and the fill pins at the track's end. A capped 100 cannot be told apart from landing exactly on the allowance. |
+| `$50.00 of $400.00 · $350.00 left` | The measured fold and the configured budget. Past the cap the wording flips to `$60.00 over`. |
+| The even-burn tick | Top-level `elapsedFraction` — how much of the calendar month has passed. Deliberately *not* read off `pace`, so it survives the window in which `pace` is withheld. |
+| The projection ghost and the verdict | `pace`, through the same `paceNotes` the Claude cards use. Absent for the first 48 h of the month — see the next section. |
+| The hover's "tokens since …" date | `windowStartDate`, the LOCAL calendar date. `windowStart` is a UTC rendering of a local midnight, so east of UTC its first ten characters name the last day of the previous month. |
+| `resets …` in the corner | Countdown to local midnight on the 1st of the next month. |
+
+The window is the calendar's, from `monthStartInstant` to `monthEndInstant`
+(`src/format.ts`) — the same boundary the provider switch's *Since reset*
+activity window resolves under opencode, spelled through the same two helpers so
+the gauge and that window cannot drift. Month length follows the calendar, so
+February and a 31-day month divide their ticks by their own lengths. Measured
+over 2024-2030 in Europe/Oslo, real month lengths run from 48 h short of 30 days
+to 25 h long.
+
+The fold is **bounded on both ends** (`usageBetween`, not `usageSince`). An
+open-ended *upper* bound would fold a row stamped after `windowEnd` into this
+month's gauge while the burn slice — which ends at `now` — excluded it, so the
+two would disagree without either looking wrong. One row dated three months out
+raised a probed September gauge from 6% to 31%. No such row exists in the corpus;
+a skewed clock on an ingest source is all it would take.
+
+### The first 48 hours: why a young month reports no pace
+
+`pace` is **null** for the first `PACE_MIN_ELAPSED_SECONDS` (48 h) of every
+month, and that is a correctness gate rather than a stylistic one.
+
+`computePace` projects a measured rate across the whole remaining window, and
+this window runs to 744 hours. Early in a month the rate is measured over a
+slice with no night in it, so the lever arm is enormous. Measured, on a $400
+budget:
+
+| When | Spend | Rendered verdict |
+|---|---|---|
+| 00:00:40 on the 1st | $10 | `running out · empty in 26m — ~31d 0h short of the reset` |
+| 09:00 on the 1st | $30 | `running out · empty in 4d 15h — ~26d 1h short of the reset` |
+| End of day 2 | $60 | `running out · empty in 11d 2h — ~17d 23h short of the reset` |
+
+$30 on day 1 of a $400 month is 7.5% of the allowance on 3.2% of the month —
+comfortably on pace — under a red `running out` pill. `MIN_RECENT_SECONDS`
+(15 min) cannot carry this: it was calibrated against a 5-hour window, where it
+is 5% of the span; against a month it is 0.03%. The whole-window average is no
+safer, since it has the same lever arm and would otherwise stand in.
+
+Two days is the shortest span that puts whole day/night cycles on both sides of
+the ratio. It is the same 48 hours as `PROJECTION_AGE_ESCAPE_HOURS`, which
+exists for the neighbouring problem.
+
+**What is not withheld:** the gauge, the spend line and the even-burn tick.
+Those are positions rather than forecasts and are exactly right on day one —
+which is why `elapsedFraction` is a top-level field and not a member of `pace`.
+
+### What the card deliberately does not carry
+
+- **No hour-by-hour projection.** `project()`'s persistence chain and the band
+  around it were fitted and backtested on Claude's weekly window
+  (`test/projection.test.ts`). Nothing has measured their landing error over a
+  month of another provider's spend, so `pace.projection` is always `null` here
+  and `paceNotes` prints its straight-line rate lines. A clock-time
+  `empty ~tomorrow 09:12` off an unbacktested model is precision this card must
+  not claim.
+- **No `estimated` badge.** That badge means "the budget was back-derived from a
+  meter this dashboard cannot read", which is the Fable gauge's situation. Here
+  the budget comes from an invoice and the *spend* is the modelled half.
+- **No calibration.** Nothing fits `opencodeMonthlyBudgetUSD`. Set it to the
+  allowance the seat carries, and do not bend it to make a gauge agree with
+  something.
+
+### The burn slice is a week, not a fraction of the window
+
+The Claude windows measure their pacing rate over a *fraction* of the window
+rather than the whole of it, but not one fixed ratio:
+`RECENT_BURN_FIVE_HOUR_SECONDS` is 1 h of 5 (a fifth) and
+`RECENT_BURN_WEEKLY_SECONDS` is 24 h of 7 d (a seventh), both in
+`src/limits.ts`.
+
+A fifth to a seventh of a month is four to six days, and that range is wrong
+here: opencode use on this corpus is bursty at a weekly scale, not a daily one —
+12 active days across the five weeks to 2026-09-08, with a seven-day gap inside
+it. Measured on 2026-09-08, a four-day slice reaching back into that gap saw
+**$9.92** of spend against the seven-day slice's **$36.87** — $0.103/h against
+$0.219/h. It halves the measured rate by reaching into a week the reader did not
+work, and a gap one day longer zeroes it outright.
+
+`RECENT_BURN_MONTHLY_SECONDS` is therefore a full week
+(`src/opencode-budget.ts`), the shortest slice that spans one of those cycles. At
+7 d of a 30-day month that is between a quarter and a fifth of the window —
+wider than either Claude ratio, which is the point rather than an oversight.
 
 ## Out-of-band resets (declared from the card, or `weeklyWindowStartISO`)
 

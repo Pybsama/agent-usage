@@ -159,6 +159,24 @@ export function monthStartStr(now: Date = new Date()): string {
   return ymd(monthStartInstant(now));
 }
 
+/**
+ * Local midnight on the 1st of the month AFTER the one containing `now` — the
+ * instant the monthly window `monthStartInstant` opens closes again.
+ *
+ * Written as `(year, month + 1, 1)` and not by adding a day count: `Date`
+ * normalizes month 12 into January of the next year, so December needs no
+ * branch, and no month length is ever assumed. It is also the reason this is a
+ * function rather than `monthStart + 30d` at the call site. Measured over
+ * 2024-2030 in Europe/Oslo, real month lengths run from 48 h SHORT of 30 days
+ * (February) to 25 h LONG (an October, whose fall-back adds an hour to a
+ * 31-day month) — a 73 h spread, and DST moves the ends by an hour in each
+ * direction on top of the calendar. That error lands directly in the "% of the
+ * month elapsed" tick.
+ */
+export function monthEndInstant(now: Date = new Date()): Date {
+  return new Date(now.getFullYear(), now.getMonth() + 1, 1);
+}
+
 // --- Model identity (colour + label) -----------------------------------------
 
 /**

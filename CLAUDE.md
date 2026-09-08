@@ -108,5 +108,17 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   than reported: `sevenDay.usedPercentageFine` refines that whole-percent integer
   to one decimal by interpolating transcript-derived spend between two of its
   steps (`interpolateGaugePct`, see `docs/rate-limits.md`).
+- **The opencode budget card is the one gauge NOT fed by that blob.** `Copilot ·
+  monthly` divides list-price spend since the 1st (`usageBetween` over the
+  calendar month, scoped to `provider = 'opencode'`) by the configured
+  `opencodeMonthlyBudgetUSD` — legal because that subscription meters at the
+  same published API rates `src/pricing.ts` folds every row into. It takes the
+  **Fable 5 weekly** slot, never the 5-hour or weekly ones: those are the
+  account's two real quota windows and reporting them absent is informative,
+  where an estimated Claude-model gauge is not. It carries no `projection` (the
+  hour-by-hour model is backtested on Claude's weekly window only) and no `pace`
+  at all for the first 48 h of a month — a rate measured over a slice with no
+  night in it, projected across up to 744 hours, reads `running out` on an
+  ordinary morning. See `docs/rate-limits.md#the-copilot-monthly-card`.
 - `claude-usage.json` is the real (gitignored) sync config; commit changes to
   `claude-usage.example.json` instead.

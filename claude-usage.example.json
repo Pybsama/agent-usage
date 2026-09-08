@@ -4,6 +4,7 @@
   "codexRoot": "/Users/rune/.codex/sessions",
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
+  "opencodeMonthlyBudgetUSD": 400,
   "fableWeeklyOffsetUSD": 1098,
   "hostAliases": {
     "example-mini": "mac",

@@ -1647,6 +1647,17 @@ export const stylesheet = `
   .limits-panel.has-codex .limit-cards {
     grid-template-columns: 1fr 1fr 1.35fr 1fr;
   }
+  /* Under opencode the wide third column has nothing to be wide FOR: no card on
+     that side draws a chart, so the 1.35fr held an n/a placeholder while the
+     one card with content sat in a 1fr beside it. Measured at 1400px before
+     this rule: the gauge got ~400px and wrapped its notes, with ~940px of blank
+     placeholder next to it. Equal thirds instead.
+     NOTE the attribute selector out-specifies the plain .limits-panel rules in
+     the two media queries below, so it is repeated in both -- without that it
+     would hold three columns onto a 1100px screen and one column onto a phone. */
+  .limits-panel[data-provider="opencode"] .limit-cards {
+    grid-template-columns: 1fr 1fr 1fr;
+  }
   /* A card here is a COLUMN, not a box: no border of its own, no background,
      just a rule between it and the next. This is the ONLY place a .limit-card
      is styled — see .limit-cards above for why there is no base variant. */
@@ -1656,6 +1667,7 @@ export const stylesheet = `
   .limits-panel .limit-chev { display: none; }
   @media (max-width: 1100px) {
     .limits-panel .limit-cards,
+    .limits-panel[data-provider="opencode"] .limit-cards,
     .limits-panel.has-codex .limit-cards { grid-template-columns: 1fr 1fr; }
     /* Two columns: the divider belongs to the second of each PAIR, and the
        cards on the second row need a rule above them instead. */
@@ -1673,6 +1685,7 @@ export const stylesheet = `
      two screens down; this is ~380px for all three. */
   @media (max-width: 560px) {
     .limits-panel .limit-cards,
+    .limits-panel[data-provider="opencode"] .limit-cards,
     .limits-panel.has-codex .limit-cards { grid-template-columns: 1fr; }
     /* A FIXED first column, not auto: each card is its own grid, so an auto
        column is sized by that card's own number and "15% used" / "~17% used" /

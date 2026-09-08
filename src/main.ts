@@ -1037,6 +1037,7 @@ async function serve(argv: string[]): Promise<void> {
     pageCacheKiB: SERVE_PAGE_CACHE_KIB,
   });
   const fableWeeklyBudgetUSD = cfg?.fableWeeklyBudgetUSD;
+  const opencodeMonthlyBudgetUSD = cfg?.opencodeMonthlyBudgetUSD;
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;
 
@@ -1053,6 +1054,7 @@ async function serve(argv: string[]): Promise<void> {
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStartISO,
+    opencodeMonthlyBudgetUSD,
     codexSessionsDir: codexRootDir(cfg),
     // The local opencode database, absent everywhere but the machine that runs
     // opencode (see `SyncConfig.opencodeDb`), and its rows' host label.

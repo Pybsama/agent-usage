@@ -140,6 +140,7 @@ import {
   fiveHourSeriesUrl,
   fiveSeriesMatches,
   limitCard,
+  opencodeBudgetCard,
   paceNotes,
   renderFableHistory,
   whenChart,
@@ -653,14 +654,25 @@ const LIMIT_CARD_LABELS = [
   "Weekly · all models",
 ] as const;
 
+/**
+ * Which `LIMIT_CARD_LABELS` slot the opencode budget gauge replaces: the Fable
+ * one. An index into that array rather than a second list, so a label added or
+ * reordered there moves this with it. See the branch in `renderLimits` for why
+ * it is Fable's slot and not the first.
+ */
+const OPENCODE_BUDGET_SLOT = 1;
+
+
 // The cards, the pacing prose and the burn-up chart live in `limitspanel.ts`.
-// What is left here is four functions, and only ONE of them is pinned here by
+// What is left here is five functions, and only ONE of them is pinned here by
 // the language: `submitCalibration` ASSIGNS `limits`, `weeklySeries`,
 // `fiveHourSeries` and `calHistory` — the bindings the overview fetch owns — and
 // an ES module cannot assign through an imported binding. `renderLimits` and
 // `fableCard` only READ those bindings and `calibrateControl` touches none of
 // them; all three stay as `submitCalibration`'s call chain, which is a judgement
 // about where the seam is rather than something the module system forced.
+// `wireLimitStrip` is the fifth and is here for a different reason again — it
+// reads `carriedOpenCards`, `cardLabel` and `LIMIT_CARD_NA_CLASS`, all local.
 
 /**
  * The prefix every Fable model id starts with — the client half of the server's
@@ -1371,9 +1383,23 @@ const cardLabel = (card: Element): string =>
  * models"]`, flipping to opencode and back gives `[]` — every card collapsed,
  * on a phone, for the life of the tab and through every 60s refresh.
  */
-function carriedOpenCards(): Set<string> | null {
+function carriedOpenCards(provider: Provider): Set<string> | null {
   const prev = document.querySelector(".limits-panel");
   if (!prev?.querySelector(`.limit-card:not(.${LIMIT_CARD_NA_CLASS})`)) return null;
+  // A PANEL FOR THE OTHER PROVIDER IS NOT ONE EITHER — the same rule again, and
+  // the reason this function has an argument at all. The two sides draw
+  // DIFFERENT LABELS ("Copilot · monthly" against the three Claude ones), so a
+  // set carried across the switch names nothing on the panel being built and
+  // every card comes back collapsed: on a phone, one tap of the switch and one
+  // tap back leaves the whole strip shut. Emptiness cannot be the test — a
+  // reader who closes all three Claude cards produces the same empty set and
+  // must not have weekly re-opened under them on the next 60s refresh — so the
+  // panel says which provider it is FOR and the carry stops at that boundary.
+  //
+  // Before the `n/a` branch had a real card in it this could not happen: an
+  // all-placeholder panel took the `:not()` branch above and returned null,
+  // which is why the check arrives with the budget gauge and not before it.
+  if (prev.getAttribute("data-provider") !== provider) return null;
   return new Set([...prev.querySelectorAll(".limit-card[data-open]")].map(cardLabel));
 }
 
@@ -1428,6 +1454,126 @@ export function setCodexCard(on: boolean): void {
 }
 
 /**
+ * THE PHONE STRIP's behaviour, for whichever set of cards a branch built.
+ *
+ * ONE implementation, called from both — the Claude panel's three (or four,
+ * with Codex) and the opencode panel's budget card. It was inline in the Claude
+ * branch while the other branch had nothing openable to wire; the moment the
+ * `n/a` trio gained a real gauge, a second copy of the carry rule, the aria
+ * mirroring and the `cardFor` exclusion is exactly the kind of drift this file
+ * argues against everywhere else.
+ *
+ * `defaultOpen` is the card the FIRST paint opens — the one whose reset you are
+ * actually pacing against (weekly on the Claude side, the budget card on the
+ * other). Null leaves the strip closed.
+ *
+ * WHAT THE STRIP IS. Under 560px the columns become rows, and a full card each
+ * is ~350px of a 393pt screen — the live panel, which is what the phone is
+ * actually opened for, ends up a screen and a half down. So each row collapses
+ * to its number, its chart squashed to a 34px spark, and its verdict; the rest
+ * opens on tap. All of that is CSS inside the media query (`.limits-panel` in
+ * styles.ts) — the only thing that cannot be is the tap, so it lives here, as
+ * ONE delegated listener rather than three.
+ *
+ * Deliberately not gated on `matchMedia`: toggling `open` on a wide screen
+ * changes nothing (no rule outside the query reads it), and a gate would need
+ * re-arming on every rotation and every resize across the breakpoint. The
+ * chevron is drawn by the same query, so on a desktop there is nothing that
+ * says "tap me" either.
+ */
+function wireLimitStrip(
+  cards: HTMLElement,
+  defaultOpen: HTMLElement | null,
+  provider: Provider,
+): void {
+  // PLACEHOLDERS ARE NOT ROWS. The opencode panel hands this a grid whose other
+  // two slots are `n/a` cards, and a chevron over the word "n/a" is a tap that
+  // opens nothing. The same `LIMIT_CARD_NA_CLASS` `carriedOpenCards` reads.
+  //
+  // THE MARKER IS APPLIED ON THE OPENCODE SIDE ONLY, so this is not the global
+  // rule it reads as: a Claude card for a window the snapshot is missing goes
+  // through `windowCard(label, null)`, whose body is the same word `n/a` with
+  // no marker on it, and it keeps its chevron and its tap. Pre-existing and
+  // left alone — that card can gain a window on the next refresh, where these
+  // two never can.
+  const openable = ([...cards.children] as HTMLElement[]).filter(
+    (c) => !c.classList.contains(LIMIT_CARD_NA_CLASS),
+  );
+  for (const card of openable) card.append(el("div", { class: "limit-chev" }, "▾"));
+  // ...AND THE DEFAULT IS ONLY THE FIRST PAINT'S. Every tap the reader makes on
+  // this strip lives in the DOM and nowhere else, so the 60s refresh — which
+  // rebuilds this panel from scratch — used to hand back the default: the rows
+  // they had opened closed again, the weekly row they had closed open again, on
+  // the minute. Carried across here rather than by the callers, because there
+  // are two of them (the route render and the Codex switch's own re-render) and
+  // this is the only place that knows what a card's identity is.
+  const carried = carriedOpenCards(provider);
+  if (carried)
+    for (const card of openable) card.toggleAttribute("data-open", carried.has(cardLabel(card)));
+  else defaultOpen?.setAttribute("data-open", "");
+  // The strip is a phone affordance, so its SEMANTICS come from the same
+  // breakpoint its CSS does: on a wide screen these cards do not collapse, and
+  // a card that announced itself as a button expanding something already on
+  // screen would be worse than one that says nothing.
+  //
+  // Read once per render rather than through a `change` listener: renderLimits
+  // runs on every 60s overview refresh, and one MediaQueryList listener per
+  // render is a leak that outlives the nodes it captured. The cost is that a
+  // resize across 560px leaves the attributes stale until the next refresh —
+  // the handlers below are viewport-independent, so the control itself keeps
+  // working across the resize either way.
+  const phone = phoneViewport();
+  if (phone)
+    for (const card of openable) {
+      card.setAttribute("role", "button");
+      card.setAttribute("tabindex", "0");
+      card.setAttribute("aria-expanded", String(card.hasAttribute("data-open")));
+    }
+  const setOpen = (card: HTMLElement, open: boolean) => {
+    card.toggleAttribute("data-open", open);
+    if (phone) card.setAttribute("aria-expanded", String(open));
+  };
+  /**
+   * The card a UI event should toggle, or null if the event was not for the
+   * card at all.
+   *
+   * NOT EVERY CLICK IN A CARD IS A CLICK ON IT: the Fable column carries the
+   * calibration control — a link that swaps itself for a number input with
+   * Save and Cancel (`calibrateControl`). Toggling on those made calibration
+   * impossible on a phone: the form the link built lived among the notes the
+   * collapsed state hides, so the same tap that created it collapsed the card
+   * around it, and `input.focus()` landed on a `display: none` element with no
+   * keyboard behind it. The control has since moved to the card's corner, which
+   * is inside `.limit-top` and therefore drawn in both states — so that failure
+   * needs this exclusion no longer. It stays for the plain reason: a tap on a
+   * link is a tap on the link. Anything interactive keeps its own click.
+   */
+  const cardFor = (target: EventTarget | null): HTMLElement | null => {
+    const node = target as HTMLElement | null;
+    if (node?.closest?.("a,button,input,select,textarea,label")) return null;
+    const card = node?.closest?.(".limit-card") as HTMLElement | null;
+    if (!card || !cards.contains(card)) return null;
+    // A PLACEHOLDER IS NOT A ROW, the same rule the chevron loop applies —
+    // stated twice because these are two different affordances and only one of
+    // them is visible. A tap on the word "n/a" would otherwise set `data-open`
+    // on a card with nothing under it, and that attribute is what the next
+    // paint reads back as the reader's own choice.
+    return card.classList.contains(LIMIT_CARD_NA_CLASS) ? null : card;
+  };
+  cards.addEventListener("click", (ev) => {
+    const card = cardFor(ev.target);
+    if (card) setOpen(card, !card.hasAttribute("data-open"));
+  });
+  cards.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter" && ev.key !== " ") return;
+    const card = cardFor(ev.target);
+    if (!card) return;
+    ev.preventDefault(); // Space scrolls the page otherwise
+    setOpen(card, !card.hasAttribute("data-open"));
+  });
+}
+
+/**
  * THE LIMITS BLOCK — one panel, three columns (styles.ts `.limits-panel`).
  *
  * It used to be three free-standing `.limit-card` panels in a half-row beside
@@ -1470,18 +1616,23 @@ export function renderLimits(
    */
   provider: Provider = overviewProvider,
 ): HTMLElement {
-  const wrap = el("div", { class: "panel limits-panel" });
+  // The provider this panel was drawn FOR, read back by `carriedOpenCards` on
+  // the next paint so the phone strip's open state stops at the switch.
+  const wrap = el("div", { class: "panel limits-panel", "data-provider": provider });
   const head = el("div", { class: "limits-head" });
   head.append(el("h2", {}, "Usage limits"));
 
-  // THREE `n/a` CARDS, AND NO INVENTED QUOTA. `/api/limits` is Claude-only and
-  // unconditionally so — the payload in `l` is the status line's own
+  // ONE MEASURED SLOT AND TWO `n/a` CARDS. `/api/limits`'s QUOTA half is
+  // Claude-only and unconditionally so — `l.snapshot` is the status line's own
   // `rate_limits` blob, an account-wide Claude figure with no counterpart for
-  // another provider. The subscription behind opencode's rows meters premium
-  // REQUESTS rather than dollars or tokens, so there is no number on this
-  // machine that could honestly fill these bars, and a panel that quietly kept
-  // showing Claude's percentages under an opencode heading would be read as
-  // opencode's.
+  // another provider — and a panel that quietly kept showing Claude's
+  // percentages under an opencode heading would be read as opencode's.
+  //
+  // The exception is `l.opencodeBudget`, which is not from that blob at all: it
+  // is folded from this database against a configured allowance, in the unit
+  // that subscription actually meters. The argument for why that is one unit
+  // and not two lives in `opencode-budget.ts` and
+  // `docs/rate-limits.md#the-copilot-monthly-card`, not here.
   //
   // THE PANEL AND ITS THREE SLOTS STAY, which is the switch's own rule: what a
   // panel COUNTS may change, the panel set may not. `limitCard`'s `usedPct:
@@ -1495,26 +1646,68 @@ export function renderLimits(
   if (provider !== DEFAULT_PROVIDER) {
     wrap.append(head);
     const cards = el("div", { class: "limit-cards" });
-    for (const label of LIMIT_CARD_LABELS) {
-      const card = limitCard({ label, usedPct: null });
+    const budget = opencodeBudgetCard(l.opencodeBudget);
+    // WHICH SLOT THE GAUGE TAKES, and it is FABLE'S — not, as the first draft
+    // had it, whichever card happens to be first.
+    //
+    // The panel set does not change: three cards under both providers, which is
+    // the switch's own rule (flipping it changes what a panel COUNTS, never
+    // which panels there are). But one of the three labels has to give up its
+    // slot, and `Fable 5 weekly` is the one with nothing to say here — it is an
+    // ESTIMATED gauge of one Claude model's separate weekly cap, fitted from
+    // Desktop readings, and `n/a` is the least informative thing on this panel.
+    // `5-hour session` and `Weekly · all models` are the account's two real
+    // quota windows, and reporting them as absent is a fact worth drawing.
+    //
+    // The prose under the panel says exactly this ("the 5-hour and weekly
+    // windows are Claude Code's own quota"), so a gauge that displaced the
+    // 5-hour card left that sentence naming a card that was not on screen.
+    // There is deliberately no attempt to give either surviving slot an
+    // opencode meaning: that subscription has no such windows, and a month's
+    // spend re-sliced into them would be arithmetic about a boundary nothing
+    // resets on.
+    //
+    // DRIVEN OFF `LIMIT_CARD_LABELS` rather than a parallel array, so the two
+    // cannot drift in length — the whole reason that const exists.
+    LIMIT_CARD_LABELS.forEach((label, i) => {
+      if (i === OPENCODE_BUDGET_SLOT && budget) {
+        cards.append(budget);
+        return;
+      }
+      const na = limitCard({ label, usedPct: null });
       // WHAT THE PHONE STRIP MUST NOT MISTAKE THIS FOR — see
-      // `LIMIT_CARD_NA_CLASS` and `carriedOpenCards`. These three hold a label
+      // `LIMIT_CARD_NA_CLASS` and `carriedOpenCards`. These hold a label
       // and the word `n/a`: nothing the collapsed state hides, so they get no
       // chevron, take no taps and never carry `data-open`. Without the marker
       // the next Claude paint read them as a strip the reader had closed.
-      card.classList.add(LIMIT_CARD_NA_CLASS);
-      cards.append(card);
-    }
+      na.classList.add(LIMIT_CARD_NA_CLASS);
+      cards.append(na);
+    });
     wrap.append(
       cards,
       el(
         "div",
         { class: "muted" },
-        `Usage limits are Claude Code's own quota, read from the status line. ` +
-          `There is no equivalent figure for ${PROVIDER_LABELS[provider]}, so ` +
-          `nothing is reported rather than something estimated.`,
+        budget
+          ? `The monthly figure is this dashboard's own list-price fold of ` +
+            `${PROVIDER_LABELS[provider]}'s rows, measured against the ` +
+            `configured monthly allowance — not a meter anything reports back. ` +
+            `The 5-hour and weekly windows are Claude Code's own quota, read ` +
+            `from the status line, and that subscription has no counterpart ` +
+            `to them.`
+          : `Usage limits are Claude Code's own quota, read from the status line. ` +
+            `There is no equivalent figure for ${PROVIDER_LABELS[provider]}, so ` +
+            `nothing is reported rather than something estimated. Configure a ` +
+            `monthly allowance (opencodeMonthlyBudgetUSD) to gauge its spend ` +
+            `against one instead.`,
       ),
     );
+    // Unconditional, and `budget` is the default-open card only when there is
+    // one. With no budget this grid is three placeholders, which `wireLimitStrip`
+    // gives no chevron and `cardFor` gives no tap — so there is nothing here for
+    // a caller-side guard to prevent, and a third spelling of the same rule is
+    // one more place for it to drift.
+    wireLimitStrip(cards, budget, provider);
     return wrap;
   }
 
@@ -1589,7 +1782,14 @@ export function renderLimits(
         // calls, which is what the guarantee being page-wide instead of
         // per-control looks like from inside the control.
         const spot = captureFocus();
-        const next = renderLimits(l, series);
+        // `provider` THREADED THROUGH, not left to the module binding: it now
+        // also decides `data-provider`, which decides whether the next paint
+        // carries the phone strip's open state. The two agree on the production
+        // path (that caller passes neither), so this is about the injected
+        // form — a rebuild that read the module while the call was given
+        // something else would render the other provider's branch over this
+        // panel.
+        const next = renderLimits(l, series, provider);
         wrap.replaceWith(next);
         restoreFocus(spot);
       };
@@ -1741,22 +1941,10 @@ export function renderLimits(
       }),
     );
   }
-  // THE PHONE STRIP. Under 560px the columns become rows, and a
-  // full card each is ~350px of a 393pt screen — the live panel, which is what
-  // the phone is actually opened for, ends up a screen and a half down. So each
-  // row collapses to its number, its chart squashed to a 34px spark, and its
-  // verdict; the rest opens on tap. All of that is CSS inside the media query
-  // (`.limits-panel` in styles.ts) — the only thing that cannot be is the tap,
-  // so it lives here, as ONE delegated listener rather than three.
-  //
-  // Deliberately not gated on `matchMedia`: toggling `open` on a wide screen
-  // changes nothing (no rule outside the query reads it), and a gate would need
-  // re-arming on every rotation and every resize across the breakpoint. The
-  // chevron is drawn by the same query, so on a desktop there is nothing that
-  // says "tap me" either.
-  //
-  // The weekly card starts open: it is the one with the reset you are actually
-  // pacing against, and an all-collapsed strip reads as three disabled rows.
+  // THE WEEKLY CARD IS THE DEFAULT-OPEN ONE — the argument, which is this call
+  // site's business; the strip's own mechanics are documented on
+  // `wireLimitStrip`. It is the card with the reset you are actually pacing
+  // against, and an all-collapsed strip reads as three disabled rows.
   //
   // BY NAME, NOT BY POSITION. This was `openable.at(-1)`, written when weekly
   // was last — and the Codex card is appended after it, so on any machine with
@@ -1764,73 +1952,7 @@ export function renderLimits(
   // the sentence above went on claiming otherwise. With a switch on that column
   // the position also FLIPS as the reader uses it, which is the version of the
   // bug that is visible: one tap, and a different row is the open one.
-  const openable = [...cards.children] as HTMLElement[];
-  for (const card of openable) card.append(el("div", { class: "limit-chev" }, "▾"));
-  // ...AND THE DEFAULT IS ONLY THE FIRST PAINT'S. Every tap the reader makes on
-  // this strip lives in the DOM and nowhere else, so the 60s refresh — which
-  // rebuilds this panel from scratch — used to hand back the default: the rows
-  // they had opened closed again, the weekly row they had closed open again, on
-  // the minute. Carried across here rather than by the callers, because there
-  // are two of them (the route render and the Codex switch's own re-render) and
-  // this is the only place that knows what a card's identity is.
-  const carried = carriedOpenCards();
-  if (carried)
-    for (const card of openable) card.toggleAttribute("data-open", carried.has(cardLabel(card)));
-  else weeklyCard.setAttribute("data-open", "");
-  // The strip is a phone affordance, so its SEMANTICS come from the same
-  // breakpoint its CSS does: on a wide screen these cards do not collapse, and
-  // a card that announced itself as a button expanding something already on
-  // screen would be worse than one that says nothing.
-  //
-  // Read once per render rather than through a `change` listener: renderLimits
-  // runs on every 60s overview refresh, and one MediaQueryList listener per
-  // render is a leak that outlives the nodes it captured. The cost is that a
-  // resize across 560px leaves the attributes stale until the next refresh —
-  // the handlers below are viewport-independent, so the control itself keeps
-  // working across the resize either way.
-  const phone = phoneViewport();
-  if (phone)
-    for (const card of openable) {
-      card.setAttribute("role", "button");
-      card.setAttribute("tabindex", "0");
-      card.setAttribute("aria-expanded", String(card.hasAttribute("data-open")));
-    }
-  const setOpen = (card: HTMLElement, open: boolean) => {
-    card.toggleAttribute("data-open", open);
-    if (phone) card.setAttribute("aria-expanded", String(open));
-  };
-  /**
-   * The card a UI event should toggle, or null if the event was not for the
-   * card at all.
-   *
-   * NOT EVERY CLICK IN A CARD IS A CLICK ON IT: the Fable column carries the
-   * calibration control — a link that swaps itself for a number input with
-   * Save and Cancel (`calibrateControl`). Toggling on those made calibration
-   * impossible on a phone: the form the link built lived among the notes the
-   * collapsed state hides, so the same tap that created it collapsed the card
-   * around it, and `input.focus()` landed on a `display: none` element with no
-   * keyboard behind it. The control has since moved to the card's corner, which
-   * is inside `.limit-top` and therefore drawn in both states — so that failure
-   * needs this exclusion no longer. It stays for the plain reason: a tap on a
-   * link is a tap on the link. Anything interactive keeps its own click.
-   */
-  const cardFor = (target: EventTarget | null): HTMLElement | null => {
-    const node = target as HTMLElement | null;
-    if (node?.closest?.("a,button,input,select,textarea,label")) return null;
-    const card = node?.closest?.(".limit-card") as HTMLElement | null;
-    return card && cards.contains(card) ? card : null;
-  };
-  cards.addEventListener("click", (ev) => {
-    const card = cardFor(ev.target);
-    if (card) setOpen(card, !card.hasAttribute("data-open"));
-  });
-  cards.addEventListener("keydown", (ev) => {
-    if (ev.key !== "Enter" && ev.key !== " ") return;
-    const card = cardFor(ev.target);
-    if (!card) return;
-    ev.preventDefault(); // Space scrolls the page otherwise
-    setOpen(card, !card.hasAttribute("data-open"));
-  });
+  wireLimitStrip(cards, weeklyCard, provider);
   wrap.append(cards);
   return wrap;
 }

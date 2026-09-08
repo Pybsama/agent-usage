@@ -453,9 +453,21 @@ function rateNotes(p: Pace): HTMLElement[] {
         // 11h" against a 4d 18h countdown is a nudge; the same line against 2d
         // is an emergency, and the raw countdown alone doesn't distinguish them.
         (p.status === "over" && p.exhaustsInSeconds !== null
-          ? `empty in ${formatCountdown(p.exhaustsInSeconds)} — ` +
-            `~${formatCountdown(Math.max(0, p.remainingSeconds - p.exhaustsInSeconds))} ` +
-            `short of the reset`
+          ? // ALREADY EMPTY reads as its own sentence rather than as a
+            // zero-length countdown. `computePace` pins `exhaustsInSeconds` to
+            // 0 the moment the gauge reaches 100, and `formatCountdown(0)` is
+            // the word "now", so the general branch composed "empty in now".
+            // SHARED, so this changes the Claude cards too: a gauge the status
+            // line reports at a full 100 now renders `already empty — 4d 2h
+            // still to go` where it rendered `empty in now`. Rare there and an
+            // improvement, but a cross-provider change rather than a local one.
+            // Routine on the opencode budget card, whose percentage is
+            // deliberately unclamped, so any month over its allowance sits here.
+            p.exhaustsInSeconds === 0
+            ? `already empty — ${formatCountdown(p.remainingSeconds)} still to go`
+            : `empty in ${formatCountdown(p.exhaustsInSeconds)} — ` +
+              `~${formatCountdown(Math.max(0, p.remainingSeconds - p.exhaustsInSeconds))} ` +
+              `short of the reset`
           : `lands ~${Math.round(p.projectedEndPercentage)}% at reset`),
     ),
   );
@@ -1363,6 +1375,71 @@ function whenSwatch(m: WhenMark): HTMLElement | SVGElement {
   );
   return line;
 }
+
+/**
+ * The opencode panel's first-slot label.
+ *
+ * A const rather than a literal because it is a card IDENTITY: `cardLabel`
+ * reads it back off the DOM to carry the phone strip's open state across a
+ * rebuild, so a second spelling collapses that card on every 60s refresh. It is
+ * exported for `test/webclient.test.ts`, which asserts the rendered label — the
+ * `FABLE_MODEL_PREFIX` precedent, where a test pinning a string against the
+ * const is what stops the two drifting.
+ *
+ * "Copilot", not "opencode": the switch's segment already names the tool, and
+ * what this card measures is the SUBSCRIPTION's allowance. Someone running
+ * opencode against a different provider would be reading a bar labelled for a
+ * seat they do not have.
+ */
+export const OPENCODE_BUDGET_LABEL = "Copilot · monthly";
+
+/**
+ * THE ONE CARD THE PROVIDER SWITCH'S OTHER SIDE CAN FILL, or null when no
+ * monthly allowance is configured (and on a payload from a server older than
+ * the field, where `l.opencodeBudget` is simply absent).
+ *
+ * It reads as the Claude cards do — a percentage, a fill, the even-burn tick,
+ * the projection ghost and `paceNotes`' verdict — because it is the same
+ * arithmetic over the same units, and a reader who has learned that vocabulary
+ * on the weekly card should not have to learn a second one here. What it does
+ * NOT borrow is the "estimated" badge: that badge means "we back-derived the
+ * budget from a meter we cannot read" (the Fable gauge), and this budget is
+ * configured from an invoice. The number that is modelled here is the SPEND,
+ * and the note line says so in the two words that carry it — "list price".
+ *
+ * `usedPercentage` is unclamped by the payload, so a month past its allowance
+ * draws a full red bar and a big number over 100. That is the correct reading
+ * and the one the reader needs: a capped 100 would be indistinguishable from
+ * landing exactly on it.
+ */
+export function opencodeBudgetCard(b: Limits["opencodeBudget"]): HTMLElement | null {
+  if (!b) return null;
+  const spend =
+    `${formatUsd(b.spentUSD)} of ${formatUsd(b.budgetUSD)} · ` +
+    // Negative once the cap is passed, and `formatUsd` prints the minus sign —
+    // so the wording flips rather than printing "-$18.02 left".
+    (b.remainingUSD >= 0
+      ? `${formatUsd(b.remainingUSD)} left`
+      : `${formatUsd(-b.remainingUSD)} over`);
+  const notes: (string | Node)[] = [spend];
+  if (b.pace) notes.push(...paceNotes(b.pace));
+  return limitCard({
+    label: OPENCODE_BUDGET_LABEL,
+    corner: `resets ${formatCountdown(b.resetsInSeconds)}`,
+    usedPct: b.usedPercentage,
+    // FROM THE PAYLOAD, not from `pace` — the tick is a position and survives
+    // the first 48 h in which the projection beside it is deliberately withheld.
+    tickFraction: b.elapsedFraction,
+    projectedPct: b.pace ? b.pace.projectedEndPercentage : null,
+    notes,
+    title:
+      `${formatTokens(b.totalTokens)} tokens since ${b.windowStartDate}, ` +
+      `costed at published API list prices — the unit this subscription's ` +
+      `monthly allowance is metered in. Four model entries are priced by ` +
+      `estimate (see the non-Anthropic block in src/pricing.ts).`,
+  });
+}
+
 
 /** Card for a measured status-line window (5h session / weekly all-models). */
 export function windowCard(

@@ -844,19 +844,33 @@ export function fiveHourWindowFor(
  * The slice is capped by how much of the window has actually elapsed (a window
  * that reset 20 min ago can't report an hour of burn) and dropped entirely when
  * that leaves too little to measure — see `MIN_RECENT_SECONDS`.
+ *
+ * EXPORTED, and with a trailing `provider`, for the opencode monthly gauge
+ * (`opencode-budget.ts`), which needs exactly this arithmetic over exactly this
+ * shape of slice. The parameter adds no hazard that was not already here: the
+ * `usageBetween` call below has carried its own trailing `provider` since the
+ * provider switch landed, and THAT is the load-bearing default
+ * (`test/provider-scope.test.ts` names it).
+ *
+ * BOTH Claude callers omit `provider` and so keep the store's Claude default —
+ * the 5-hour/weekly one at the `win()` site passes five arguments, the Fable
+ * gauge passes six (it needs `modelLike`). Neither changed when this grew its
+ * seventh: `usageBetween`'s own `provider` is a DEFAULT parameter, so an
+ * omitted or `undefined` argument resolves to `DEFAULT_PROVIDER`.
  */
-function recentBurn(
+export function recentBurn(
   store: SqliteStore,
   nowSec: number,
   nowIso: string,
   elapsedSeconds: number,
   lookbackSeconds: number,
   modelLike?: string,
+  provider?: string,
 ): RecentUsageSlice | null {
   const seconds = Math.min(lookbackSeconds, Math.max(0, elapsedSeconds));
   if (seconds < MIN_RECENT_SECONDS) return null;
   const fromIso = new Date((nowSec - seconds) * 1000).toISOString();
-  const u = store.usageBetween(fromIso, nowIso, modelLike);
+  const u = store.usageBetween(fromIso, nowIso, modelLike, provider);
   return { costUSD: u.costUSD, totalTokens: u.totalTokens, seconds };
 }
 

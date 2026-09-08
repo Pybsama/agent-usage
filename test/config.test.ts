@@ -604,3 +604,80 @@ describe("knownHostsFromConfig", () => {
     expect(hosts[0]).toBeTruthy();
   });
 });
+
+describe("opencodeMonthlyBudgetUSD", () => {
+  const cfg = (v: unknown) =>
+    parseConfig(JSON.stringify({ remotes: [], opencodeMonthlyBudgetUSD: v }));
+
+  test("a positive number is carried through", () => {
+    expect(cfg(400).opencodeMonthlyBudgetUSD).toBe(400);
+    expect(cfg(0.5).opencodeMonthlyBudgetUSD).toBe(0.5);
+  });
+
+  test("absent stays absent — that is how a host turns the gauge off", () => {
+    expect(parseConfig(JSON.stringify({ remotes: [] })).opencodeMonthlyBudgetUSD).toBeUndefined();
+  });
+
+  // REJECTED AT THE EDGE, not defended against downstream. `buildOpencodeBudget`
+  // has its own guard for a programmatic caller, but a config that reached it
+  // with a zero would mean the dashboard divides by it somewhere else later.
+  test("zero and negative are refused", () => {
+    for (const bad of [0, -1, -400]) {
+      expect(() => cfg(bad)).toThrow(/opencodeMonthlyBudgetUSD must be a positive number/);
+    }
+  });
+
+  test("a non-number is refused", () => {
+    for (const bad of ["400", null, true, [], {}]) {
+      expect(() => cfg(bad)).toThrow(/opencodeMonthlyBudgetUSD must be a positive number/);
+    }
+  });
+
+  // AN OVERFLOWING LITERAL IS THE ONE INPUT ONLY `Number.isFinite` REJECTS, and
+  // it is reachable through the ordinary config path: JSON has no `Infinity`
+  // literal, but any decimal literal above ~1.8e308 overflows to one, with
+  // `typeof` still `"number"` and `Infinity <= 0` false.
+  //
+  // Written from the raw text rather than through `cfg`, because that helper
+  // round-trips a JS value through `JSON.stringify` — which emits `null` for
+  // Infinity and would test a different arm entirely.
+  //
+  // Two earlier revisions of this file got this wrong in opposite directions:
+  // the first claimed to reach the arm "with a parsed object" (there is no such
+  // entry point), the second claimed the arm was unreachable (this input
+  // reaches it). Both were claims about a state space nobody had enumerated.
+  test("a literal that overflows to Infinity is refused", () => {
+    for (const literal of ["1e999", "-1e999", "1e400"]) {
+      expect(() =>
+        parseConfig(`{"remotes":[],"opencodeMonthlyBudgetUSD":${literal}}`),
+      ).toThrow(/opencodeMonthlyBudgetUSD must be a positive number/);
+    }
+  });
+
+  // THE STATE SPACE, ENUMERATED — not sampled, because two revisions of this
+  // file asserted the wrong thing about it.
+  //
+  // `parseConfig` takes JSON TEXT (`src/config.ts`) and there is no other entry
+  // point, so the value reaching the validator is whatever `JSON.parse` can
+  // produce: null, boolean, number, string, array or object. `NaN` is not among
+  // them — the bare token is a SyntaxError — but ±Infinity is, by overflow.
+  //
+  // Against that space the three arms divide as:
+  //
+  //   * `!Number.isFinite(v)` — the ONLY arm rejecting +Infinity. Load-bearing
+  //     and killable; pinned by the test above.
+  //   * `v <= 0` — the only arm rejecting 0 and finite negatives. Killable;
+  //     pinned by "zero and negative are refused".
+  //   * `typeof v !== "number"` — rejects null, boolean, string, array and
+  //     object, and `Number.isFinite` returns false for every one of them
+  //     without coercing. So no input distinguishes it, and no mutation can
+  //     kill it. UNPINNED, and correctly so: it is the arm that makes the
+  //     error message right rather than the arm that makes the check sound.
+  //
+  // That last line is the honest form of what the previous two revisions were
+  // reaching for. It stays because it matches `fableWeeklyBudgetUSD` beside it
+  // and reads as the intended contract.
+  test("the smallest positive number is accepted, which is where <= 0 stops", () => {
+    expect(cfg(Number.MIN_VALUE).opencodeMonthlyBudgetUSD).toBe(Number.MIN_VALUE);
+  });
+});

@@ -72,6 +72,7 @@ import {
   readOpencodeSessionParts,
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
+import { buildOpencodeBudget } from "./opencode-budget";
 import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
 import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT } from "./store";
 import {
@@ -519,6 +520,13 @@ export interface ServerContext {
    * exactly the envelopes it served before this field existed.
    */
   readonly opencodeDbPath?: string | null;
+  /**
+   * The opencode monthly allowance the budget gauge divides by, in list-price
+   * dollars (`SyncConfig.opencodeMonthlyBudgetUSD`). Absent on every host but
+   * the one running opencode, where `buildOpencodeBudget` returns null and
+   * `/api/limits` carries no `opencodeBudget` block.
+   */
+  readonly opencodeMonthlyBudgetUSD?: number;
   readonly fableWeeklyBudgetUSD?: number;
   readonly fableWeeklyOffsetUSD?: number;
   /**
@@ -752,6 +760,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     rateLimitsDirs,
     codexSessionsDir,
     opencodeDbPath,
+    opencodeMonthlyBudgetUSD,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
@@ -2486,6 +2495,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       finePct,
     ),
     codex: readCodexWeeklyUsage(codexSessionsDir, now),
+    // Beside `codex` and outside `buildLimits` for the same reason that one is:
+    // `buildLimits` is the status-line snapshot's own arithmetic — Claude's
+    // quota, every figure back-extrapolated from a reported percentage — and
+    // this block shares none of that machinery. It is folded straight from the
+    // database against a configured allowance, and null on every host that has
+    // not configured one.
+    opencodeBudget: buildOpencodeBudget(store, now, opencodeMonthlyBudgetUSD),
     weeklyReset: weeklyResetBlock(Math.floor(now.getTime() / 1000)),
   });
   table.set("/api/limits", {

@@ -122,6 +122,22 @@ export interface SyncConfig {
    * the opt-in.
    */
   opencodeDb?: string;
+  /**
+   * The monthly allowance, in this dashboard's list-price dollars, that the
+   * subscription behind opencode's rows meters model usage against — a GitHub
+   * Copilot seat's monthly budget today. Dashboard only. Omit to draw no
+   * opencode gauge at all, which is the state every host but the one running
+   * opencode is in.
+   *
+   * IT IS ONE UNIT WITH THE SPEND, which is the whole reason this key may
+   * exist: that subscription bills usage at the vendors' own API list price,
+   * and list price is what `src/pricing.ts` folds every row into. Set it to the
+   * allowance the seat actually carries; it is not a calibration and nothing
+   * fits it — unlike `fableWeeklyBudgetUSD`, which is a budget BACK-DERIVED
+   * from a meter this dashboard cannot read, this is a number the invoice
+   * states. Do not bend it to make a gauge agree with something.
+   */
+  opencodeMonthlyBudgetUSD?: number;
   /** Host label for local rows (default this machine's short hostname). */
   localHost?: string;
   /** Remote machines to pull + ingest. */
@@ -392,6 +408,14 @@ export function parseConfig(text: string): SyncConfig {
   if (o.opencodeDb !== undefined && typeof o.opencodeDb !== "string") {
     throw new Error("config.opencodeDb must be a string");
   }
+  if (
+    o.opencodeMonthlyBudgetUSD !== undefined &&
+    (typeof o.opencodeMonthlyBudgetUSD !== "number" ||
+      !Number.isFinite(o.opencodeMonthlyBudgetUSD) ||
+      o.opencodeMonthlyBudgetUSD <= 0)
+  ) {
+    throw new Error("config.opencodeMonthlyBudgetUSD must be a positive number");
+  }
   if (o.localHost !== undefined && typeof o.localHost !== "string") {
     throw new Error("config.localHost must be a string");
   }
@@ -648,6 +672,7 @@ export function parseConfig(text: string): SyncConfig {
     localRoot: o.localRoot as string | undefined,
     codexRoot: o.codexRoot as string | undefined,
     opencodeDb: o.opencodeDb as string | undefined,
+    opencodeMonthlyBudgetUSD: o.opencodeMonthlyBudgetUSD as number | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,
