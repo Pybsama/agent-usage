@@ -36,6 +36,32 @@ export const PRICING: Record<string, ModelPrice> = {
   "claude-sonnet-4": { input: 3, output: 15 },
   // Haiku tier — $1 / $5 per 1M
   "claude-haiku-4-5": { input: 1, output: 5 },
+
+  // Non-Anthropic models routed through GitHub Copilot. Confirmed rates are
+  // from https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
+  // (checked 2026-09-08); estimated rates are noted per entry and should be
+  // replaced once GitHub lists the model directly.
+  // Confirmed — GPT-6 Astra, ≤272K input tier.
+  "gpt-6-astra": { input: 10, output: 50 },
+  // Estimated — gpt-5-1-codex and gpt-5-2-codex predate the current listing;
+  // priced as GPT-5.3-Codex (same Codex lineage, closest confirmed rate).
+  "gpt-5-1-codex": { input: 1.75, output: 14 },
+  "gpt-5-2-codex": { input: 1.75, output: 14 },
+  // Estimated — gemini-3-pro-preview isn't listed (Copilot only lists Gemini
+  // 3.5/3.6/3.7/3.8 Flash). Priced like the other "Powerful" tier models
+  // (GPT-5.5, Claude Opus 4.7/4.8/5), which is the closest confirmed analog
+  // for a frontier "Pro" model.
+  "gemini-3-pro-preview": { input: 5, output: 30 },
+  // Estimated — antigravity-gemini-3-flash is Google's agentic IDE, not on
+  // GitHub's list. Priced like Gemini 3.6/3.7/3.8 Flash's promotional rate.
+  "antigravity-gemini-3-flash": { input: 0.75, output: 3.75 },
+  // glm-4-7-free — name indicates a free tier; priced at $0.
+  "glm-4-7-free": { input: 0, output: 0 },
+
+  // Local models (run on-device via MLX) — no token cost.
+  "qwen3-6:35b-a3b-mlx-bf16": { input: 0, output: 0 },
+  "qwen3-8:27b-mlx": { input: 0, output: 0 },
+  "qwen3-8:27b-mlx-bf16": { input: 0, output: 0 },
 };
 
 // Cache-token cost multipliers relative to the base input rate.
