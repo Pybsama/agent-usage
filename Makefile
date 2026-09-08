@@ -371,6 +371,39 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 	$(require-host)
 	$(BUN) run $(REPO)/src/main.ts serve $(CONFIG_ARGS) $(DB_ARGS) --host "$(SERVE_HOST)" --port 8787
 
+# A THROWAWAY dashboard, for looking at a page without touching the installed
+# service — the shape CLAUDE.local.md asks for on a producer host, and the one a
+# browser check on the SERVING host should use too, rather than restarting the
+# real job under someone.
+#
+# `--host 127.0.0.1` IS HARDCODED, not $(SERVE_HOST). That variable legitimately
+# carries a comma list including a Tailscale address for the installed job, and
+# this target would inherit it — publishing a second unauthenticated dashboard
+# over the same corpus of verbatim prompt text, tool inputs and tool results,
+# which is never what "let me look at a page" meant. Same hazard `run` documents
+# above; the difference is that `run` has to honour the variable and this does
+# not.
+#
+# 8787 IS REFUSED rather than merely defaulted away from. On the serving host it
+# is the real service's port, so a second listener there either loses the bind or
+# shadows the instance you meant to compare against — both of which read as "my
+# change did nothing".
+#
+# The config comes from $(CONFIG_ARGS), and that is what makes a non-Claude
+# provider visible at all: `serve` with no `--config` runs configless, so
+# `opencodeDb` is never read, no provider switch renders, and a clicked opencode
+# session answers `no-transcript`.
+PREVIEW_PORT ?= 8799
+
+.PHONY: preview
+preview: ## Throwaway dashboard on 127.0.0.1:8799 (Ctrl-C to stop)
+	$(require-bun)
+	@test -n "$(strip $(PREVIEW_PORT))" && test "$(strip $(PREVIEW_PORT))" != "8787" || { \
+		echo "make: PREVIEW_PORT must be a spare port, and never 8787 (the installed service's)." >&2; \
+		echo "  make preview PREVIEW_PORT=8799" >&2; \
+		exit 1; }
+	$(BUN) run $(REPO)/src/main.ts serve $(CONFIG_ARGS) $(DB_ARGS) --host 127.0.0.1 --port $(PREVIEW_PORT)
+
 # THIS TARGET INSTALLS ONE JOB — the dashboard's `serve`. It always did (LABEL
 # is com.rune.claude-usage-serve), but it was called `install`, which reads like
 # "install the deployment" and is not what any host wants:
