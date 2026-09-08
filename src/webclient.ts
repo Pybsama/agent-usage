@@ -1438,7 +1438,7 @@ const LIMIT_CARD_NA_CLASS = "limit-card-na";
 export const CODEX_CARD_PREF = "codexCard";
 let codexCardOn = readPref(CODEX_CARD_PREF) !== "0";
 
-/** Is the `Codex · weekly` card drawn? See `CODEX_CARD_PREF`. */
+/** Are the Codex quota cards drawn? See `CODEX_CARD_PREF`. */
 export function codexCardShown(): boolean {
   return codexCardOn;
 }
@@ -1737,7 +1737,7 @@ export function renderLimits(
     // control that can bring it back, and a switch that hid itself on the way
     // out would be a one-way door. With no Codex on the machine at all there is
     // nothing to switch and nothing is drawn.
-    if (l.codex) {
+    if (l.codex || l.codexFiveHour) {
       const on = codexCardShown();
       const toggle = el(
         "button",
@@ -1749,7 +1749,7 @@ export function renderLimits(
           // text is announced as "button" and nothing else.
           "aria-pressed": String(on),
           title: on
-            ? "hide the Codex · weekly card — the snapshot is still read, and this switch stays"
+            ? "hide the Codex cards — the snapshots are still read, and this switch stays"
             : "show Codex subscription usage, as the local Codex CLI last reported it",
         },
         on ? "codex on" : "codex off",
@@ -1910,12 +1910,17 @@ export function renderLimits(
     fableCard(l.fable, weekly, l.quietHours, series),
     weeklyCard,
   );
-  // The switch in the head decides whether the fourth column exists at all —
-  // `has-codex` is what widens the grid to four (styles.ts), so hiding the card
-  // without it would leave a 1fr hole where the column was.
-  if (l.codex && codexCardShown()) {
+  // One visibility preference controls both Codex quota windows.
+  const codexCards = codexCardShown()
+    ? [
+        { label: "Codex · 5-hour session", usage: l.codexFiveHour },
+        { label: "Codex · weekly", usage: l.codex },
+      ].filter((card) => card.usage)
+    : [];
+  for (const { label, usage } of codexCards) {
     wrap.classList.add("has-codex");
-    const c = l.codex;
+    wrap.classList.toggle("has-codex-both", codexCards.length === 2);
+    const c = usage!;
     const details: string[] = [];
     if (c.tokens) {
       details.push(
@@ -1933,7 +1938,7 @@ export function renderLimits(
     }
     cards.append(
       limitCard({
-        label: "Codex · weekly",
+        label,
         corner: `resets ${formatCountdown(c.resetsInSeconds)}`,
         usedPct: c.usedPercentage,
         notes: details,

@@ -24,7 +24,7 @@
 
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { readCodexWeeklyUsage } from "./codex-usage";
+import { readCodexUsage } from "./codex-usage";
 import {
   AgentProseReader,
   agentProseKey,
@@ -2494,7 +2494,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       calibration(),
       finePct,
     ),
-    codex: readCodexWeeklyUsage(codexSessionsDir, now),
+    ...readCodexUsage(codexSessionsDir, now),
     // Beside `codex` and outside `buildLimits` for the same reason that one is:
     // `buildLimits` is the status-line snapshot's own arithmetic — Claude's
     // quota, every figure back-extrapolated from a reported percentage — and

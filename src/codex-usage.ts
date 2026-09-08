@@ -100,10 +100,10 @@ function recentRollouts(root: string): string[] {
     .map((x) => x.file);
 }
 
-function candidateFrom(file: string, nowSec: number): Candidate | null {
+function candidateFrom(rows: unknown[], nowSec: number, windowMinutes: number): Candidate | null {
   let model: string | null = null;
   let best: Candidate | null = null;
-  for (const raw of jsonLinesFromTail(file)) {
+  for (const raw of rows) {
     if (!raw || typeof raw !== "object") continue;
     const row = raw as Record<string, unknown>;
     const payload = row.payload;
@@ -118,7 +118,7 @@ function candidateFrom(file: string, nowSec: number): Candidate | null {
     const windows = [rl.primary, rl.secondary];
     const weekly = windows.find((w) => {
       if (!w || typeof w !== "object") return false;
-      return number((w as Record<string, unknown>).window_minutes) === 7 * 24 * 60;
+      return number((w as Record<string, unknown>).window_minutes) === windowMinutes;
     }) as Record<string, unknown> | undefined;
     if (!weekly) continue;
 
@@ -149,7 +149,7 @@ function candidateFrom(file: string, nowSec: number): Candidate | null {
       usedPercentage,
       resetsAt,
       resetsInSeconds: Math.max(0, Math.floor(resetsAt - nowSec)),
-      windowMinutes: 7 * 24 * 60,
+      windowMinutes,
       planType: typeof rl.plan_type === "string" ? rl.plan_type : null,
       model,
       tokens,
@@ -164,17 +164,28 @@ export function readCodexWeeklyUsage(
   sessionsDir: string | null | undefined,
   now: Date = new Date(),
 ): CodexWeeklyUsage | null {
-  if (!sessionsDir) return null;
+  return readCodexUsage(sessionsDir, now).codex;
+}
+
+/** Read both quota windows from the same bounded set of local rollouts. */
+export function readCodexUsage(
+  sessionsDir: string | null | undefined,
+  now: Date = new Date(),
+): { codex: CodexWeeklyUsage | null; codexFiveHour: CodexWeeklyUsage | null } {
+  const result: ReturnType<typeof readCodexUsage> = { codex: null, codexFiveHour: null };
+  if (!sessionsDir) return result;
   const nowSec = now.getTime() / 1000;
   for (const file of recentRollouts(sessionsDir)) {
-    const next = candidateFrom(file, nowSec);
-    // Files are newest-mtime first. The first rollout carrying a weekly
-    // snapshot is the freshest local account observation; stopping here also
-    // keeps one request from reading megabytes out of every historical session.
-    if (next) {
-      const { capturedMs: _, ...usage } = next;
-      return usage;
+    const rows = jsonLinesFromTail(file);
+    for (const [key, minutes] of [["codex", 10080], ["codexFiveHour", 300]] as const) {
+      if (result[key]) continue;
+      const next = candidateFrom(rows, nowSec, minutes);
+      if (next) {
+        const { capturedMs: _, ...usage } = next;
+        result[key] = usage;
+      }
     }
+    if (result.codex && result.codexFiveHour) break;
   }
-  return null;
+  return result;
 }

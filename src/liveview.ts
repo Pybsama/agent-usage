@@ -278,6 +278,7 @@ export interface OpencodeBudget {
  * its parts; `webclient.ts` imports all four back for the limits panel.
  */
 export interface Limits {
+  codexFiveHour?: Limits["codex"];
   codex?: {
     capturedAt: string;
     ageSeconds: number;

@@ -7821,6 +7821,24 @@ describe("the Codex · weekly card can be switched off", () => {
     expect(switchIn(panel)!.getAttribute("aria-pressed")).toBe("false");
   });
 
+  test("both Codex windows share the toggle, including five-hour-only snapshots", () => {
+    const limits = limitsWith(CODEX);
+    limits.codexFiveHour = { ...CODEX, usedPercentage: 31, windowMinutes: 300 };
+    const panel = client.renderLimits(limits, null) as HTMLElement;
+    expect(labels(panel).slice(-2)).toEqual(["Codex · 5-hour session", "Codex · weekly"]);
+    expect(panel.classList.contains("has-codex-both")).toBe(true);
+    expect(cardNamed(panel, "Codex · 5-hour session").textContent).toContain("31%");
+    limits.codex = null;
+    const fiveOnly = client.renderLimits(limits, null) as HTMLElement;
+    expect(labels(fiveOnly)).toContain("Codex · 5-hour session");
+    expect(switchIn(fiveOnly)).not.toBeNull();
+    client.setCodexCard(false);
+    const hidden = client.renderLimits(limits, null) as HTMLElement;
+    expect(labels(hidden)).not.toContain("Codex · 5-hour session");
+    expect(hidden.classList.contains("has-codex")).toBe(false);
+    expect(switchIn(hidden)).not.toBeNull();
+  });
+
   test("no Codex on the machine: no card and no switch to offer", () => {
     const panel = client.renderLimits(limitsWith(null), null) as HTMLElement;
     expect(labels(panel)).not.toContain("Codex · weekly");

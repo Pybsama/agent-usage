@@ -138,8 +138,8 @@ as a managed job (`com.rune.claude-usage-serve` under launchd,
 - **A dashboard** over the same DB: projects tree, session drill-down and agent
   sheet, live sessions across machines, realtime 5h/weekly limit gauges, ⌘K
   full-text search over transcript text.
-- **A local Codex weekly gauge** sourced from the exact
-  seven-day quota snapshot Codex CLI persists under `~/.codex/sessions`, with
+- **Local Codex five-hour and weekly gauges** sourced from the exact
+  quota snapshots Codex CLI persists under `~/.codex/sessions`, with
   the latest session's token breakdown shown as context rather than cost — and
   a switch in the limits panel's head for readers who are not on Codex.
 

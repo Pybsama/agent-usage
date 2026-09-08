@@ -1647,6 +1647,9 @@ export const stylesheet = `
   .limits-panel.has-codex .limit-cards {
     grid-template-columns: 1fr 1fr 1.35fr 1fr;
   }
+  .limits-panel.has-codex-both .limit-cards {
+    grid-template-columns: 1fr 1fr 1.35fr 1fr 1fr;
+  }
   /* Under opencode the wide third column has nothing to be wide FOR: no card on
      that side draws a chart, so the 1.35fr held an n/a placeholder while the
      one card with content sat in a 1fr beside it. Measured at 1400px before

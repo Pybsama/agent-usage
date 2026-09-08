@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readCodexWeeklyUsage } from "../src/codex-usage";
+import { readCodexUsage, readCodexWeeklyUsage } from "../src/codex-usage";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -19,6 +19,35 @@ function rollout(lines: unknown[]): string {
 }
 
 describe("readCodexWeeklyUsage", () => {
+  test("reads five-hour usage in either slot, with independent reset freshness", () => {
+    for (const swap of [false, true]) {
+      const five = { used_percent: 31, window_minutes: 300, resets_at: 1786273200 };
+      const week = { used_percent: 54, window_minutes: 10080, resets_at: 1787000000 };
+      const root = rollout([{
+        timestamp: "2026-08-09T11:00:00.000Z",
+        type: "event_msg",
+        payload: { type: "token_count", rate_limits: {
+          primary: swap ? week : five, secondary: swap ? five : week,
+        } },
+      }]);
+      const usage = readCodexUsage(root, new Date("2026-08-09T11:01:00.000Z"));
+      expect(usage.codexFiveHour).toMatchObject({ usedPercentage: 31, windowMinutes: 300, stale: true, resetsInSeconds: 0 });
+      expect(usage.codex).toMatchObject({ usedPercentage: 54, windowMinutes: 10080, stale: false });
+    }
+  });
+
+  test("does not invent a missing five-hour window", () => {
+    const root = rollout([{
+      timestamp: "2026-08-09T11:00:00.000Z",
+      type: "event_msg",
+      payload: { type: "token_count", rate_limits: {
+        primary: { used_percent: 54, window_minutes: 10080, resets_at: 1787000000 },
+        secondary: null,
+      } },
+    }]);
+    expect(readCodexUsage(root).codexFiveHour).toBeNull();
+  });
+
   test("reads the newest seven-day quota and cumulative session tokens", () => {
     const root = rollout([
       { type: "turn_context", payload: { model: "gpt-5.6-sol" } },
