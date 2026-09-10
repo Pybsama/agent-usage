@@ -52,6 +52,8 @@ import {
   maskQuoted,
   mergeSubjectArg,
   PIPELINE_QUOTE_MAX_BYTES,
+  VERIFY_NOT_PROMISED,
+  VERIFY_TERMINATED_BY_COUNT,
 } from "./pipeline-ledger";
 import { normalizeProject } from "./project";
 
@@ -222,8 +224,59 @@ import { normalizeProject } from "./project";
  * gate phrase among them, verified by diffing the file. A stale pin under a NEW
  * version is precisely the drift the pin exists to catch, so it is re-read here
  * rather than left to be re-read under v12.
+ *
+ * 12 — the round-9 audit round (R9-2 and R9-5), two changes and one of them is
+ * the first NARROWING this kind has taken.
+ *
+ * (a) `gate-verify` REFUSES A PROMISE. `verify pass (fix round 4): pending —
+ * dispatching now` minted an atomic "a verify pass ran" fact for a pass that
+ * had not run; the round-9 audit counted four such rows (mimir
+ * `blogs/2026-09-10-shipping-pipeline-review-9.mdx`, finding 3). The v9 tokens
+ * rule is fail-closed against NEGATIONS and reads *pending* as a statement,
+ * because a promise is not a negation: it denies nothing, it postpones.
+ *
+ * The refusal is the MANDATE'S OWN GRAMMAR — a PASS statement mints only when
+ * its value slot opens with a count — and not a stoplist. Fix round 1 of the
+ * shipping PR measured the stoplist spelling failing in both directions at once:
+ * fail-OPEN on five real spellings it did not list, and BYPASSABLE by an
+ * em-dash tail that backtracked past the promise word before the lookahead ran.
+ * See `VERIFY_COUNT_FIRST` and `VERIFY_NOT_PROMISED` in `pipeline-ledger.ts`,
+ * which spell both rules once for this extractor and for the parser.
+ *
+ * The DEFECT SLOT the same recommendation adds — `verify pass (fix round N): X
+ * findings, D defects — red→green Y/Y — <disposition>` — needs no phrase change
+ * at all, and saying so is the point: the marker's tail ends at the mandated
+ * colon, so everything the slot adds sits in the free text this extractor never
+ * reads. It is read by `parseVerifyStatements` on the QUERY side
+ * (`pipeline-ledger.ts`, beside `PIPELINE_QUOTE_MAX_BYTES` for the same
+ * import-direction reason), and the old slotless form goes on minting unchanged
+ * — the corpus has ~300 rows in it and a bump that stopped reading them would be
+ * a rewrite, not a widening.
+ *
+ * (b) `merge-cmd`/`merge-ok`'s REPO again (the fifth move; v3, v8 and v10 are
+ * the earlier ones): a `cd` to a strict PARENT of the entry's own project keys
+ * the row to the parent. `cd /Users/rune/source/private && gh pr merge 513 …`
+ * from a muninn session filed muninn #513 under `/Users/rune/source/private`,
+ * a key that names no repository and folds with nothing (round-9 R9-5). The
+ * session's own project is the better answer whenever the project sits UNDER
+ * the directory the merge ran in, and it is the only answer available here —
+ * `config.repoPaths` is a query-side fact this extractor is not given, so the
+ * other half of R9-5 (a parent of a CONFIGURED checkout, in a session whose
+ * project is elsewhere) is reported rather than resolved, as
+ * `PipelineMerge.repoKeyUnresolved`. Stored v10/v11 rows keep the old key until
+ * `make backfill-pipeline ARGS="--force --rebuild"`; until then the ledger flag
+ * is what makes them visible.
+ *
+ * `PIPELINE_MARKERS_SOURCE` moves `0ffe6c8` → `8f80caf` in the same bump —
+ * the skills commit that writes the defect slot into the mandate ("Round 9:
+ * PreToolUse merge deny hook, defect slot in the verify line, count-first
+ * rebuild check"). `test/fixtures/gate-shapes.json`'s `verify pass (stated)`
+ * anchor moves with it, to the mandate's new defining sentence verbatim; the
+ * phrase's `expectCount` is unchanged at 1, and `make check-markers` exits 0
+ * against that revision. A stale pin under a NEW version is precisely the drift
+ * the pin exists to catch.
  */
-export const PIPELINE_MARKERS_VERSION = 11;
+export const PIPELINE_MARKERS_VERSION = 12;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -278,14 +331,18 @@ export const PIPELINE_MARKERS_VERSION = 11;
  * safe to run anywhere. Run it when a gate phrase changes, and re-pin this
  * constant in the same sitting.
  *
- * f1379d8 → 0ffe6c8 here is a re-pin with NO phrase movement, and the diff is
- * the evidence rather than a claim: `git diff f1379d8 0ffe6c8 -- global/CLAUDE.md`
+ * f1379d8 → 0ffe6c8 was a re-pin with NO phrase movement, and the diff was the
+ * evidence rather than a claim: `git diff f1379d8 0ffe6c8 -- global/CLAUDE.md`
  * is EMPTY (the two commits differ only in `kommentar-standard/` and
- * `spraak-standard/`), and `make check-markers` finds all 12 mandated shapes at
- * 0ffe6c8, every anchor present and every count as pinned. No version bump,
- * because nothing the extractor reads moved.
+ * `spraak-standard/`), and `make check-markers` found all 12 mandated shapes at
+ * 0ffe6c8. No version bump then, because nothing the extractor reads had moved.
+ *
+ * 0ffe6c8 → 8f80caf DOES move one: the verify line's defining sentence grows the
+ * defect slot, which is what v12 is for. The fixture's anchor moves with it and
+ * `make check-markers` exits 0 at 8f80caf — 12 shapes, every anchor present,
+ * every count as pinned.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 0ffe6c8";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 8f80caf";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1277,8 +1334,47 @@ const VERIFY_ROUND_SCOPE =
   String.raw`(?:${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?[ \t]{0,2},?[ \t]+)?`;
 
 const VERIFY_PASS_PHRASE =
-  String.raw`verify\s+pass\s+(?:\(${VERIFY_ROUND_SCOPE}fix\s+round\b|skipped\b)`;
+  String.raw`verify\s+pass\s+(?:` +
+  String.raw`\(${VERIFY_ROUND_SCOPE}fix\s+round\b${VERIFY_TERMINATED_BY_COUNT}` +
+  String.raw`|skipped\b${VERIFY_NOT_PROMISED})`;
 
+/**
+ * A PROMISE IS NOT A FACT (v12), and the rule that says so is the mandate's own
+ * grammar rather than a list of ways to say "later".
+ *
+ * `verify pass (fix round 4): pending — dispatching now` states a round number
+ * and a colon, so every v9/v11 guard passes it: those refuse NEGATIONS inside
+ * the bracket, and this line negates nothing. It postpones, and the ledger reads
+ * `gate-verify` as an atomic compliance FACT, so the four such rows the round-9
+ * audit counted are claims their own transcripts do not make (mimir
+ * `blogs/2026-09-10-shipping-pipeline-review-9.mdx`).
+ *
+ * THE FIRST SPELLING OF THIS FIX WAS A STOPLIST AND IT WAS BOTH FAIL-OPEN AND
+ * BYPASSABLE — measured in fix round 1, not reasoned about. `still pending`,
+ * `not yet run`, `TBD`, `venter på verifikatoren` and `— status pending:` all
+ * minted; and with an em-dash tail (`verify pass (fix round 4) — pending — will
+ * report back`, en dash too) `PHRASE_TAIL`'s `[^\n:"'` + "`" + r`]{0,40}?[—–]`
+ * alternative simply backtracked past the promise word, so a lookahead placed
+ * AFTER the tail never saw it. `docs/ingest.md` claimed "mints NOTHING on either
+ * anchoring"; it was false on both counts.
+ *
+ * WHAT SHIPPED INSTEAD is fail-CLOSED and needs no vocabulary: the mandate puts
+ * the COUNT first, so a PASS statement mints only when its value slot opens with
+ * one (`VERIFY_COUNT_FIRST`). A promise has no count, whatever words it uses.
+ * The lookahead is asked over a run that EXCLUDES the terminators, so it reads
+ * the statement's OWN slot and cannot backtrack to a later colon — which is what
+ * closes the em-dash bypass on this branch and on the skip branch alike.
+ *
+ * THE SKIP BRANCH keeps a stoplist, because a skip states a reason rather than a
+ * tally and there is no count to require. It is asked the same terminator-bounded
+ * way (`VERIFY_NOT_PROMISED`), so `verify pass skipped — pending — …` no longer
+ * walks past it either.
+ *
+ * Both rules are spelled ONCE, in `pipeline-ledger.ts` beside
+ * `parseVerifyStatements`, and imported here: the extractor decides what MINTS
+ * and the parser decides what a stored quote SAYS, and two spellings would let a
+ * row mint and then parse as nothing.
+ */
 /**
  * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
  * (review floor / split check / campaign gate / closing gate / triviality), plus
@@ -2011,7 +2107,28 @@ function mergeRepo(
       ? (expandable && home ? home + tilde.slice(1) : undefined)
       : (m[1] ?? m[2] ?? m[3]);
   }
-  return path ? normalizeProject(path, ctx.isProjectRoot) : fallback;
+  if (!path) return fallback;
+  const key = normalizeProject(path, ctx.isProjectRoot);
+  // A `cd` to a strict PARENT of the entry's own project is a MIS-KEY, not a
+  // repo (v12, round-9 R9-5). `cd /Users/rune/source/private && gh pr merge 513`
+  // from a muninn session keyed that merge to `/Users/rune/source/private` — a
+  // directory holding a dozen checkouts, which names no repository, confirms
+  // against no git history and folds with none of muninn's other rows.
+  //
+  // The session's project is the answer BECAUSE it is under that directory: the
+  // shell really did stand there, and the only repo the transcript can name
+  // beneath it is the one the session was working in. Where the project is NOT
+  // under the parent this rule declines and the key stands — two checkouts under
+  // one parent are two candidate answers and a transcript cannot pick between
+  // them, so the ledger REPORTS the key instead (`PipelineMerge.repoKeyUnresolved`,
+  // which is also where the `config.repoPaths` half of R9-5 lives: this
+  // extractor is not given the config).
+  //
+  // STRICT, with the separator inside the prefix: `/a/b` is a parent of `/a/b/c`
+  // and not of `/a/bc`, and a key EQUAL to the project cannot satisfy it — a
+  // string never starts with itself plus a slash — which is the ordinary `cd`
+  // into the session's own repo and stays exactly as it was.
+  return fallback.startsWith(`${key}/`) ? fallback : key;
 }
 
 /**

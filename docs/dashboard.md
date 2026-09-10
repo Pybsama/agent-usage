@@ -534,14 +534,16 @@ compressed campaign line was standardized (`preStandardPhrase` on the card,
 rather than "not stated" in danger ink, and says on the card why — those campaigns wrote
 `**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent *channel*, not an
 absent statement. The long-form floor count is still printed. **Floor stated** on a card
-counts the same three forms the window's own number does — long form, compressed
-campaign line, or a single-merge campaign session's combined closing gate — from one
-shared predicate (`reviewFloorStated` in `src/pipeline-ledger.ts`). Until PR5 the card
+counts the same four forms the window's own number does — long form, compressed
+campaign line, a single-merge campaign session's combined closing gate, or (since
+markers v12) an ENUMERATING closing gate that names this PR and a mechanism for it —
+from one shared predicate (`reviewFloorStated` in `src/pipeline-ledger.ts`). Until PR5 the card
 kept its own copy that dropped the third, so five PR-per-session campaigns read
 `Floor stated 0/1` while the compliance tile counted those same merges as stated. A
-multi-merge session still reads `0/N` on that form: one closing gate cannot say which of
-its merges it covers, and a stated triviality is counted as the floor's *exemption*
-instead. A card carries **no
+multi-merge session reads `N/N` when its closing gate enumerates each PR with a
+mechanism, and `0/N` when one closing gate covers them all without saying which is
+which — that line cannot say which of its merges it covers. A stated triviality is
+counted as the floor's *exemption* instead. A card carries **no
 "whole-session numbers" note at all** any more: that sentence existed for the Pipeline
 page's host/repo/mode filters, which narrowed the table under a card without narrowing
 the card, and that page draws no cards now. Here a card sits under the plan row whose

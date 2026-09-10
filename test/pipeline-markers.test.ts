@@ -53,6 +53,7 @@ import {
   type PipelineEvent,
   type PipelineEventKind,
 } from "../src/pipeline-markers";
+import { VERIFY_GRAMMAR, VERIFY_PARSER_SOURCES } from "../src/pipeline-ledger";
 import gateShapes from "./fixtures/gate-shapes.json";
 
 const CU = "/Users/rune/source/private/claude-usage";
@@ -218,14 +219,24 @@ describe("pipeline marker events", () => {
       toolUseId: "tu_tilde",
     });
     // A BARE `cd ~` is the same principle with an empty rest: the shell went
-    // home, so the row keys to home — not to the absolute `cd` before it.
+    // home, so the row does NOT key to the absolute `cd` before it — that
+    // directory was left, and reporting it would be affirmatively wrong.
     // Fix-round 1: the first cut matched only `~/…`, so bare `~` silently
     // survived an earlier `cd` the shell had already left.
+    //
+    // WHERE IT LANDS INSTEAD MOVED IN v12, from `/Users/rune` to the entry's own
+    // project. Home is the mis-key R9-5 is about: a directory holding a dozen
+    // checkouts, which names no repository, confirms against no git history and
+    // folds with nothing — and it is a strict PARENT of the session's project,
+    // so `mergeRepo` resolves it to the project the same way it resolves
+    // `cd /Users/rune/source/private` for muninn #513. The v10 property this
+    // fixture was written for is untouched: the answer is still not MIMIR.
     expect(one("s-tildebare", "merge-cmd")).toMatchObject({
       prNumber: 4,
-      repo: "/Users/rune",
+      repo: CU,
       toolUseId: "tu_tildebare",
     });
+    expect(one("s-tildebare", "merge-cmd").repo).not.toBe(MIMIR);
     // A QUOTED tilde is NOT expanded by bash — `cd "~/x"` fails and the merge
     // really runs wherever the session already was — so the extractor must NOT
     // read it as a repo. Fix-round 1: the first cut modeled the quoted
@@ -1240,15 +1251,17 @@ describe("the phrase shapes themselves", () => {
     ["gate-verify", "Verify pass skipped, pure revert.", false],
     ["gate-verify", "Verify pass skipped.", false],
     ["gate-verify", "Verify pass skipped — pure revert, no new code.", true],
-    // KNOWN RESIDUALS, pinned as behavior not blessed as intent: an
-    // announcement that itself carries the round tokens mints, and so does an
-    // UNQUOTED restatement of the rule inside a gate line ("Review floor: the
-    // mandate is verify pass (fix round N): X findings for every fix round.")
-    // — the quote guards refuse every quoted spelling, and no shape rule can
-    // tell an unquoted paraphrase from a statement. Zero corpus instances of
-    // either; a stoplist is the literal-chasing trap the token rule replaced —
-    // revisit only if a real false row appears.
-    ["gate-verify", "Verify pass (fix round 2) running — status:", true],
+    // ONE OF THE TWO KNOWN RESIDUALS IS NOW CLOSED, by the v12 count rule and
+    // not by a stoplist: an ANNOUNCEMENT that carries the round tokens states no
+    // count in its value slot, so it no longer mints. (Fix round 1 flipped this
+    // pin from `true`; the line is the same, the rule is what moved.)
+    ["gate-verify", "Verify pass (fix round 2) running — status:", false],
+    // The residual that REMAINS is an UNQUOTED restatement of the rule inside a
+    // gate line — "Review floor: the mandate is verify pass (fix round N): X
+    // findings for every fix round." — which states a count because the rule it
+    // paraphrases does. The quote guards refuse every QUOTED spelling, and no
+    // shape rule can tell an unquoted paraphrase from a statement. Zero corpus
+    // instances; revisit only if a real false row appears.
     // The OTHER skill files' rule-text pastes, verbatim at 1feba65 — only
     // global/CLAUDE.md's wording was pinned above, and each file quotes the
     // mandated line its own way.
@@ -1425,7 +1438,7 @@ describe("the phrase shapes themselves", () => {
  * (Which is why its fixture line mints `gate-review-floor` beside it — the host
  * line is a review-floor statement, and both facts are true of it.)
  */
-describe("the mandated statements still mint (markers v11)", () => {
+describe("the mandated statements still mint (markers v12)", () => {
   const MANDATED = gateShapes.shapes.map(
     (s) => [s.name, s.line, [...s.kinds].sort()] as [string, string, string[]],
   );
@@ -1531,7 +1544,11 @@ describe("the mandated statements still mint (markers v11)", () => {
   test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.kinds as string[]] as const))(
     "fixture %s: its phrase is one the extractor reads",
     (_name, phrase, kinds) => {
-      const probe = phrase.endsWith(":") ? `${phrase} why` : `${phrase}: why`;
+      // `0 findings` and not `why`: since v12 a `verify pass (fix round N):`
+      // mints only when its value slot opens with a COUNT, and a probe whose
+      // value is a bare word would report the mandate's own phrase as one this
+      // parser cannot read. Every other kind takes a count as happily as a word.
+      const probe = phrase.endsWith(":") ? `${phrase} 0 findings` : `${phrase}: 0 findings`;
       const minted = kindsMintedFor(probe).map(String);
       expect(minted.filter((k) => !kinds.includes(k))).toEqual([]);
       expect(minted.length > 0).toBe(kinds.length > 0);
@@ -1665,7 +1682,7 @@ describe("the mandated statements still mint (markers v11)", () => {
     "placeholder", "stub", "dummy", "illustrative", "quoted", "pasted", "wrong",
   ];
   test.each(VERIFY_BAREWORD_TOKENS)("a bare word is not a verify target: %p", (word) => {
-    const line = `verify pass (${word} fix round 2): x`;
+    const line = `verify pass (${word} fix round 2): 0 findings`;
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
     expect(marker.re.test(line)).toBe(false);
     expect(kindsMintedFor(line)).not.toContain("gate-verify");
@@ -1677,9 +1694,9 @@ describe("the mandated statements still mint (markers v11)", () => {
    * and carried a whole clause of narrative into a compliance fact.
    */
   const VERIFY_COMMA_NARRATIVE = [
-    "verify pass (rerun, later fix round 3): x",
-    "verify pass (mock, fixture fix round 2): x",
-    "verify pass (partial, provisional fix round 1): x",
+    "verify pass (rerun, later fix round 3): 0 findings",
+    "verify pass (mock, fixture fix round 2): 0 findings",
+    "verify pass (partial, provisional fix round 1): 0 findings",
   ];
   test.each(VERIFY_COMMA_NARRATIVE)("two comma-joined words are not targets: %p", (line) => {
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
@@ -1707,15 +1724,20 @@ describe("the mandated statements still mint (markers v11)", () => {
    * residual is DECLARED here instead. If a later change closes or widens it,
    * these assertions are what break.
    */
+  //
+  // Every line states `0 findings` because v12 requires the value slot to open
+  // with a count (`VERIFY_COUNT_FIRST`). That is a second, independent guard and
+  // not the one under test: the residual is about what the BRACKET admits, so
+  // the lines carry a mandated value and vary only inside the bracket.
   const VERIFY_RESIDUAL_ADMITTED = [
-    "verify pass (not #1 fix round 2): x",
-    "verify pass (never #1 fix round 2): x",
-    "verify pass (deferred #193 fix round 2): x",
-    "verify pass (pending #193 fix round 2): x",
-    "verify pass (see #193 fix round 2): x",
-    "verify pass (TODO #1 fix round 2): x",
-    "verify pass (mock #1 fix round 2): x",
-    "verify pass (fake #1 fix round 2): x",
+    "verify pass (not #1 fix round 2): 0 findings",
+    "verify pass (never #1 fix round 2): 0 findings",
+    "verify pass (deferred #193 fix round 2): 0 findings",
+    "verify pass (pending #193 fix round 2): 0 findings",
+    "verify pass (see #193 fix round 2): 0 findings",
+    "verify pass (TODO #1 fix round 2): 0 findings",
+    "verify pass (mock #1 fix round 2): 0 findings",
+    "verify pass (fake #1 fix round 2): 0 findings",
   ];
   test.each(VERIFY_RESIDUAL_ADMITTED)("the declared residual still MINTS: %p", (line) => {
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
@@ -1726,9 +1748,11 @@ describe("the mandated statements still mint (markers v11)", () => {
   test("a stoplist escape refuses bare and mints with an issue number appended", () => {
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
     for (const word of VERIFY_BAREWORD_TOKENS) {
-      expect(marker.re.test(`verify pass (${word} fix round 2): x`)).toBe(false);
-      expect(marker.re.test(`verify pass (${word} #1 fix round 2): x`)).toBe(true);
-      expect(kindsMintedFor(`verify pass (${word} #1 fix round 2): x`)).toContain("gate-verify");
+      expect(marker.re.test(`verify pass (${word} fix round 2): 0 findings`)).toBe(false);
+      expect(marker.re.test(`verify pass (${word} #1 fix round 2): 0 findings`)).toBe(true);
+      expect(kindsMintedFor(`verify pass (${word} #1 fix round 2): 0 findings`)).toContain(
+        "gate-verify",
+      );
     }
   });
 
@@ -1868,8 +1892,11 @@ describe("the mandated statements still mint (markers v11)", () => {
    */
   test("the bare-adjective paste intro still reaches a scoped verify bracket", () => {
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
-    expect(marker.re.test("Example verify pass (#1 fix round 2): a paste")).toBe(true);
-    expect(marker.re.test("Example verify pass (fix round 2): a paste")).toBe(true);
+    expect(marker.re.test("Example verify pass (#1 fix round 2): 0 findings")).toBe(true);
+    expect(marker.re.test("Example verify pass (fix round 2): 0 findings")).toBe(true);
+    // ...and the v12 count rule narrows the hole without closing it: a paste
+    // whose value is prose no longer reaches the row at all.
+    expect(marker.re.test("Example verify pass (#1 fix round 2): a paste")).toBe(false);
   });
 
   /**
@@ -1879,6 +1906,595 @@ describe("the mandated statements still mint (markers v11)", () => {
    * recall fix into ledger rows, has nothing to key the re-read on.
    */
   test("the version stamp moved with the shapes", () => {
-    expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(11);
+    expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(12);
+  });
+
+  /**
+   * A PROMISE IS NOT A FACT (v12, round-9 R9-2) — the kind's first NARROWING.
+   *
+   * `verify pass (fix round 4): pending — dispatching now` states a round and a
+   * colon, so every v9/v11 guard passes it: those are fail-closed against
+   * NEGATIONS inside the bracket, and this line negates nothing. The ledger
+   * reads `gate-verify` as an atomic "a verify pass ran" FACT, so the four such
+   * rows the round-9 audit counted are claims their own transcripts do not make.
+   *
+   * Through the EXTRACTOR as well as the regex, because a regex is not the
+   * pipeline — and on the `skipped` branch too, since a skip is exactly as much
+   * a stated decision as a pass.
+   */
+  const VERIFY_PROMISES = [
+    "verify pass (fix round 4): pending — dispatching now",
+    // FIX ROUND 1 — the five spellings the first, stoplist-shaped fix let
+    // through. None of them is on any list; all of them state no count, which
+    // is why the count rule refuses them without knowing the words.
+    "verify pass (fix round 4): still pending",
+    "verify pass (fix round 4): not yet run",
+    "verify pass (fix round 4): TBD",
+    "verify pass (fix round 1): venter på verifikatoren",
+    "verify pass (fix round 4): status pending: will report back",
+    // ...and the BYPASS: with an em-dash tail, `PHRASE_TAIL`'s
+    // `[^\n:"'`]{0,40}?[—–]` alternative backtracked past the promise word, so
+    // a lookahead placed after the tail never ran. Both dashes, both branches.
+    "verify pass (fix round 4) — pending — will report back",
+    "verify pass (fix round 4) – pending – will report back",
+    "verify pass skipped — pending — comments only",
+    "verify pass skipped – pending – comments only",
+    // ...and the two DECLARED recall losses: a real result stated without
+    // opening on its count. The mandate puts the count first, and refusing
+    // these is what makes the rule a property instead of a judgment call.
+    "verify pass (fix round 2): running the suite surfaced 1 finding",
+    "verify pass (fix round 2): dispatched a code-reviewer; 0 findings",
+    "verify pass (fix round 4): pågår — venter på resultatet",
+    "verify pass (fix round 4): dispatching the opus-finder now",
+    "verify pass (fix round 4): dispatched, will report back",
+    "verify pass (fix round 4): running — 3 agents out",
+    "verify pass (fix round 4): in flight",
+    "verify pass (fix round 4): **pending** — dispatching now",
+    "verify pass (#481 fix round 4): pending",
+    "verify pass (fix round 4) — pending, will update",
+    "verify pass skipped: pending a decision on the slice",
+    "- **verify pass (fix round 2): pending**",
+  ];
+  test.each(VERIFY_PROMISES)("a promised verify pass mints nothing: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * ...AND THE NARROWING STOPS AT THE VALUE SLOT, which is what keeps it from
+   * eating the statements it is meant to keep. Each line below states a real
+   * count first and only then mentions something still running — the residual
+   * this refusal declares rather than closes, since no shape rule can tell a
+   * provisional count from a final one.
+   */
+  const VERIFY_PROMISE_NEGATIVES = [
+    "verify pass (fix round 4): 0 findings — the follow-up is pending",
+    // The em-dash TAIL is a mandated spelling too, so the count rule has to
+    // read the slot after a dash exactly as it reads the slot after a colon —
+    // the same alternative the bypass above rode in on.
+    "verify pass (fix round 2) — 3 findings, 1 defect — merged",
+    "verify pass (fix round 2): 4 funn, 0 defekter — alt lukket",
+    "verify pass (fix round 4): 2 findings — red→green 2/2 — dispatching the merge",
+    "verify pass skipped: comments only; the next round is pending",
+    "verify pass (fix round 4): 1 finding — pending items stay in the backlog",
+  ];
+  test.each(VERIFY_PROMISE_NEGATIVES)("a stated tally still mints: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(true);
+    expect(kindsMintedFor(line)).toContain("gate-verify");
+  });
+
+  /**
+   * ...AND A STATED SKIP WEARING THE PASS BRANCH'S BRACKET, which a count rule
+   * alone would have thrown away. Measured over the local corpus while this fix
+   * was being written: TEN such lines against six real promises, every one of
+   * them a compliant decision. The skip word sits on either side of the
+   * terminator, and both spellings are corpus shapes.
+   */
+  const VERIFY_BRACKETED_SKIPS = [
+    "verify pass (fix round 6): skipped — docs-only, no behaviour change.",
+    "verify pass (fix round 2) skipped: test-only pin, mutation-checked in-session.",
+    "**verify pass (#481 fix round 6): skipped — one noun in a string, no logic change.**",
+    "verify pass (fix round 3): hoppet over — R6 fjernet i sin helhet.",
+    "- verify pass (fix round 2): skipped: comments only.",
+  ];
+  test.each(VERIFY_BRACKETED_SKIPS)(
+    "a stated skip in the bracket is still a skip, and mints: %p",
+    (line) => {
+      const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+      expect(marker.re.test(line)).toBe(true);
+      expect(kindsMintedFor(line)).toContain("gate-verify");
+    },
+  );
+
+  /**
+   * The narrowing rides BOTH anchorings. The compressed campaign line and the
+   * ad-hoc review-floor line carry the verify as a mid-line CLAUSE
+   * (`clauseRe`), and a refusal applied to the line-opening anchor alone would
+   * leave the clause as a way around it — the campaign form being the one the
+   * ledger reads most.
+   */
+  test("a promise inside a compressed campaign line mints the campaign, not the verify", () => {
+    const line =
+      "campaign gate PR 2/6: reviewed by code-reviewer (empirical) — verify pass " +
+      "(fix round 1): pending — split check: 2 PRs / ~3h — continuing.";
+    const kinds = kindsMintedFor(line);
+    expect(kinds).toContain("gate-campaign");
+    expect(kinds).toContain("gate-split-check");
+    expect(kinds).not.toContain("gate-verify");
+  });
+
+  test("...and a stated one inside the same line still mints all three", () => {
+    const line =
+      "campaign gate PR 2/6: reviewed by code-reviewer (empirical) — verify pass " +
+      "(fix round 1): 0 findings — red→green 2/2 — split check: 2 PRs / ~3h — continuing.";
+    const kinds = kindsMintedFor(line);
+    expect(kinds).toContain("gate-campaign");
+    expect(kinds).toContain("gate-split-check");
+    expect(kinds).toContain("gate-verify");
+  });
+
+  test("a promise inside a review-floor line mints the floor, not the verify", () => {
+    const line = "Review floor: code-reviewer (empirical) — verify pass (fix round 1): dispatching.";
+    const kinds = kindsMintedFor(line);
+    expect(kinds).toContain("gate-review-floor");
+    expect(kinds).not.toContain("gate-verify");
+  });
+
+  /**
+   * FIX ROUND 2 — the EXTRACTOR half of the promised-skip finding. The parser
+   * has its own mirror of these assertions; both ends need pinning, because a
+   * row that mints and then parses as nothing is a row nobody can audit.
+   */
+  const PROMISED_SKIPS = [
+    "verify pass (fix round 2) skipped: pending a decision",
+    "verify pass (fix round 6): skipped — pending the decision",
+    "verify pass (fix round 2) hoppet over: pending",
+    "verify pass (fix round 4): sløyfet — pending",
+  ];
+  test.each(PROMISED_SKIPS)("a promised skip mints nothing: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * ...and the skip word has to BE the value, not a word near it. Matching it
+   * anywhere in the run before the terminator read a round SCOPED to skipped
+   * tests, and a round stated ON a skipped PR, as stated skips.
+   */
+  const SKIP_NEAR_MISSES = [
+    "verify pass (fix round 3, skipped tests): pending",
+    "verify pass (fix round 3) on the skipped PR: pending",
+  ];
+  test.each(SKIP_NEAR_MISSES)("a skip word outside the value slot mints nothing: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * FIX ROUND 4 — the `verify pass skipped:` branch joins the class. Round 3
+   * composed the bracketed spelling and left this one on `VERIFY_LEAD`, so
+   * seven promise spellings minted here and refused on the sibling. Both
+   * members of every pair are asserted on the EXTRACTOR, as the parser asserts
+   * them on its own end.
+   */
+  const VERIFY_BRANCH_PAIRS: [string, string][] = [
+    ["verify pass skipped: (pending a decision)", "verify pass (fix round 2): skipped: (pending a decision)"],
+    ["verify pass skipped: ... pending", "verify pass (fix round 2): skipped: ... pending"],
+    ["verify pass skipped: \u2026 pending", "verify pass (fix round 2): skipped: \u2026 pending"],
+    ["verify pass skipped: ; pending", "verify pass (fix round 2): skipped: ; pending"],
+    ["verify pass skipped: - pending", "verify pass (fix round 2): skipped: - pending"],
+    ["verify pass skipped: , pending", "verify pass (fix round 2): skipped: , pending"],
+    ["verify pass skipped: /pending", "verify pass (fix round 2): skipped: /pending"],
+  ];
+  test.each(VERIFY_BRANCH_PAIRS)("both branches refuse: %p / %p", (bare, bracketed) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    for (const line of [bare, bracketed]) {
+      expect(marker.re.test(line)).toBe(false);
+      expect(kindsMintedFor(line)).not.toContain("gate-verify");
+    }
+  });
+
+  test("...and both branches still mint a stated reason", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    for (const line of [
+      "verify pass skipped: comments only",
+      "verify pass (fix round 2): skipped: comments only",
+    ]) {
+      expect(marker.re.test(line)).toBe(true);
+      expect(kindsMintedFor(line)).toContain("gate-verify");
+    }
+  });
+
+  /**
+   * FIX ROUND 5 — the two bound corrections, on the extractor.
+   *
+   * (a) THE JOIN'S WHITESPACE. Round 4 wrote the class as `[ \t]` plus
+   * punctuation, which dropped NBSP, CR, the vertical tab and every Unicode
+   * space — so `skipped,<NBSP>pending` minted where `skipped, pending` refused.
+   * `[^\S\n]` is exactly "whitespace but not a newline".
+   *
+   * (b) THE PROMISE GAP. Composing the join run alone on the `skipped:` branch
+   * narrowed it from the lead's eleven characters to six, so seven spaces
+   * before a promise walked past the refusal. The gap is the union of both.
+   */
+  const VERIFY_GAP_SHAPES = [
+    ["NBSP", "verify pass (fix round 2): skipped,\u00a0pending"],
+    ["a carriage return", "verify pass (fix round 2): skipped,\rpending"],
+    ["a vertical tab", "verify pass (fix round 2): skipped,\u000bpending"],
+    ["an en space", "verify pass (fix round 2): skipped,\u2002pending"],
+    ["seven spaces", "verify pass skipped:       pending"],
+    ["emphasis inside the lead", "verify pass skipped:    **  pending"],
+    ["NBSP on the bare branch", "verify pass skipped:\u00a0pending"],
+  ];
+  test.each(VERIFY_GAP_SHAPES)("a promise behind %s mints nothing", (_n, line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  test("...and a NEWLINE is still not a join", () => {
+    // The other half of the same class: `\s` carried the newline, and a quote
+    // is a LINE — the next paragraph's first word is not this statement's
+    // disposition.
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test("verify pass (fix round 6): skipped\n\npending on the rerun")).toBe(true);
+  });
+
+  /**
+   * THE TWO WIDTHS THE STRUCTURAL TEST CANNOT PIN. It derives its expectation
+   * FROM the constant, so a widened constant passes it — the same hole `H2`
+   * covers for `VERIFY_RUN`. One boundary value-test per constant, per end.
+   */
+  test("`VERIFY_LEAD` is four spaces, three emphasis characters, four spaces", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    const line = (a: number, e: number, b: number) =>
+      `verify pass (fix round 2):${" ".repeat(a)}${"*".repeat(e)}${" ".repeat(b)}3 findings`;
+    expect(marker.re.test(line(4, 3, 4))).toBe(true);
+    expect(marker.re.test(line(5, 3, 4))).toBe(false);
+    expect(marker.re.test(line(4, 4, 4))).toBe(false);
+    expect(marker.re.test(line(4, 3, 5))).toBe(false);
+  });
+
+  test("`VERIFY_EMPH` is four characters of space and emphasis", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    const line = (n: number) => `verify pass (fix round 2) skipped${"*".repeat(n)}: comments only`;
+    expect(marker.re.test(line(4))).toBe(true);
+    expect(marker.re.test(line(5))).toBe(false);
+  });
+
+  /**
+   * FIX ROUND 3 — THE CLASS. The value slot was spelled twice, once per end,
+   * and every round re-opened a gap in one copy: the em-dash tail, then the
+   * 20-character run, then the JOIN class three characters short of English.
+   * These are the round-3 spellings, pinned on the EXTRACTOR; the parser has
+   * the same list, and a structural test asserts the two ends compose the same
+   * constants rather than agreeing by inspection.
+   */
+  const VERIFY_PROMISE_JOINS = [
+    "verify pass (fix round 2): skipped, pending a decision",
+    "verify pass (fix round 2): skipped - pending",
+    "verify pass (fix round 2): skipped ... pending",
+    "verify pass (fix round 2): skipped … pending",
+    "verify pass (fix round 2): hoppet over, venter",
+    "verify pass (fix round 2): sløyfet, pending",
+    "verify pass (fix round 2): skipped; pending",
+    "verify pass (fix round 2): skipped (pending)",
+  ];
+  test.each(VERIFY_PROMISE_JOINS)("a promise behind ANY join mints nothing: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(false);
+    expect(kindsMintedFor(line)).not.toContain("gate-verify");
+  });
+
+  /**
+   * THE TERMINATOR RULE, pinned separately and labelled as such (fix round 4).
+   * `verify pass skipped, pending` refuses because it states no TERMINATOR —
+   * not because of the join class — so it was a vacuous control for the join:
+   * no mutation of the join, its width or the promise words made it fail.
+   */
+  test("a statement with no terminator mints nothing, whatever follows", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    for (const line of ["verify pass skipped, pending", "verify pass skipped, comments only"]) {
+      expect(marker.re.test(line)).toBe(false);
+      expect(kindsMintedFor(line)).not.toContain("gate-verify");
+    }
+  });
+
+  test("a skip word 21-40 characters into the run still mints, as a PASS", () => {
+    // The two ends bounded that run at 20 and at 40, so this line minted as a
+    // pass and parsed as a skip with its tally dropped. One width now.
+    const line =
+      "verify pass (fix round 3) on the PR whose CI everyone skipped: 4 findings, 0 defects";
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(true);
+    expect(kindsMintedFor(line)).toContain("gate-verify");
+  });
+
+  /**
+   * THE STRUCTURAL TEST the class fix exists for: both ends must COMPOSE the
+   * shared grammar, not re-type it. It asks the compiled sources whether they
+   * contain the exported constants, so a re-typed width or class goes red on
+   * whichever side re-typed it — which is what the three previous rounds each
+   * needed a corpus sweep to notice.
+   */
+  /**
+   * THE STRUCTURAL TEST the class fix exists for: both ends must COMPOSE the
+   * shared grammar, not re-type it.
+   *
+   * `toContain` IS NOT THE TEST, and round 4 is why the distinction is spelled
+   * out here: a side that re-types ONE of its two uses still contains the
+   * shared string at the other, and containment reads that as agreement. So
+   * every OCCURRENCE of every shared piece, on every source, must carry the
+   * shared spelling — which is what a re-typed width or class fails.
+   *
+   * EVERY PIECE, not two of them (round 3 checked the run and the join and let
+   * `lead`, `emph`, `terminator`, `value` and `skipSlot` through). A piece is
+   * identified by its own leading CLASS or literal, so an occurrence that opens
+   * like the piece and then differs is exactly what gets caught.
+   */
+  test("the extractor and the parser compose the SAME value-slot grammar", () => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!.re.source;
+    /**
+     * THE VERIFY SLOT'S OWN SOURCES. The extractor's marker also carries
+     * `LINE_OPEN` and `PHRASE_TAIL`, which every gate kind shares and which use
+     * counted classes of their own (`[*_]{1,3}`, `[ \t]{0,8}`) — reading those
+     * as re-typed value-slot pieces would be the test measuring the wrong
+     * surface. So part one is asked over the two composed LOOKAHEADS, which are
+     * the extractor's whole reading of the slot, and part two is what pins them
+     * into the marker.
+     */
+    const sides: [string, string][] = [
+      ["extractor terminatedByValue", VERIFY_GRAMMAR.terminatedByValue],
+      ["extractor notPromised", VERIFY_GRAMMAR.notPromised],
+      ...Object.entries(VERIFY_PARSER_SOURCES).map(
+        ([k, v]) => [`parser ${k}`, v] as [string, string],
+      ),
+    ];
+
+    /**
+     * PART ONE — every COUNTED CLASS carries the shared count.
+     *
+     * The pairs are DERIVED from the grammar constants, never re-typed here: a
+     * piece is split at its own `{`, so the class and the quantifier this test
+     * demands are by construction the ones the module exports. Any occurrence
+     * of that class followed by a `{` must be followed by that quantifier — a
+     * re-typed width is exactly an occurrence that is not.
+     */
+    const split = (piece: string) => {
+      const at = piece.indexOf("{");
+      return [piece.slice(0, at), piece.slice(at, piece.indexOf("}", at) + 1)] as const;
+    };
+    const lead = VERIFY_GRAMMAR.lead;
+    const PAIRS: [string, readonly [string, string]][] = [
+      ["run", split(VERIFY_GRAMMAR.run)],
+      ["emph", split(VERIFY_GRAMMAR.emph)],
+      ["joinRun", split(VERIFY_GRAMMAR.joinRun)],
+      ["lead (space run)", split(lead)],
+      ["lead (emphasis run)", split(lead.slice(lead.indexOf("[*_]")))],
+    ];
+    const failures: string[] = [];
+    for (const [sideName, src] of sides) {
+      for (const [pieceName, [cls, quant]] of PAIRS) {
+        const open = `${cls}{`;
+        for (let i = src.indexOf(open); i >= 0; i = src.indexOf(open, i + open.length)) {
+          if (!src.startsWith(cls + quant, i)) {
+            failures.push(
+              `${sideName} re-types ${pieceName}: ${JSON.stringify(src.slice(i, i + cls.length + 8))}`,
+            );
+          }
+        }
+      }
+    }
+
+    /**
+     * PART TWO — every WHOLE piece is carried verbatim by the sources that read
+     * it. These have no quantifier of their own, so a re-typed spelling simply
+     * is not there; the pairing below says which source must carry which piece,
+     * and a piece that stops being composed drops out of its source.
+     */
+    const WHOLE: [string, string, string][] = [
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.terminatedByValue],
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.notPromised],
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.value],
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.skipSlot],
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.countFirst],
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.terminator],
+      ["parser statement", VERIFY_PARSER_SOURCES.statement, VERIFY_GRAMMAR.run],
+      ["parser statement", VERIFY_PARSER_SOURCES.statement, VERIFY_GRAMMAR.terminator],
+      ["parser countFirst", VERIFY_PARSER_SOURCES.countFirst, VERIFY_GRAMMAR.countFirst],
+      ["parser countCapture", VERIFY_PARSER_SOURCES.countCapture, VERIFY_GRAMMAR.lead],
+      ["parser skipFirst", VERIFY_PARSER_SOURCES.skipFirst, VERIFY_GRAMMAR.lead],
+      ["parser skipFirst", VERIFY_PARSER_SOURCES.skipFirst, VERIFY_GRAMMAR.skipValue],
+      ["parser skipTail", VERIFY_PARSER_SOURCES.skipTail, VERIFY_GRAMMAR.skipValue],
+      ["parser skipTail", VERIFY_PARSER_SOURCES.skipTail, VERIFY_GRAMMAR.emph],
+      ["parser promiseFirst", VERIFY_PARSER_SOURCES.promiseFirst, VERIFY_GRAMMAR.promiseGap],
+      ["parser promiseAfter", VERIFY_PARSER_SOURCES.promiseAfter, VERIFY_GRAMMAR.promiseGap],
+    ];
+    for (const [sideName, src, piece] of WHOLE) {
+      if (!src.includes(piece)) {
+        failures.push(`${sideName} no longer composes ${JSON.stringify(piece.slice(0, 28))}…`);
+      }
+    }
+
+    /**
+     * PART THREE — every COMPOSITE **IS** its composition, character for
+     * character.
+     *
+     * Containment is not enough here either, and fix round 4 measured why: a
+     * composite that re-types ONE of its two uses of a piece still contains
+     * that piece at the other (`VERIFY_VALUE` spelling the skip arm's lead as
+     * `[ ]{0,4}[*_]{0,3}[ ]{0,4}` keeps the count arm's copy intact). Equality
+     * has no such gap — it says the composite is exactly what the pieces build,
+     * so any re-typing anywhere in it fails, whatever class or width it uses.
+     */
+    const J = VERIFY_GRAMMAR;
+    const EXACT: [string, string, string][] = [
+      ["joinRun", J.joinRun, `${J.join}{0,${J.joinMax}}`],
+      ["countFirst opens with lead", J.countFirst.slice(0, J.lead.length), J.lead],
+      ["promiseGap", J.promiseGap, `(?:${J.joinRun}|${J.lead})`],
+      ["promiseAfter", J.promiseAfter.slice(0, 3 + J.promiseGap.length), `(?!${J.promiseGap}`],
+      ["skipSlot", J.skipSlot, `${J.skipValue}${J.promiseAfter}`],
+      ["value", J.value, `(?:${J.countFirst}|${J.lead}${J.skipSlot})`],
+      [
+        "terminatedByValue",
+        J.terminatedByValue,
+        `(?=${J.run}${J.terminator}${J.value}|${J.run}${J.skipSlot}${J.emph}${J.terminator})`,
+      ],
+      [
+        "notPromised opens with its run and terminator",
+        J.notPromised.slice(0, 3 + J.run.length + J.terminator.length + J.promiseGap.length),
+        `(?!${J.run}${J.terminator}${J.promiseGap}`,
+      ],
+      ["parser countFirst", VERIFY_PARSER_SOURCES.countFirst, `^${J.countFirst}`],
+      ["parser skipFirst", VERIFY_PARSER_SOURCES.skipFirst, `^${J.lead}${J.skipValue}`],
+      ["parser skipTail", VERIFY_PARSER_SOURCES.skipTail, `${J.skipValue}${J.emph}$`],
+      // ONE ASSERTION IN TWO ROWS: `promiseFirst` and `promiseAfter` have been
+      // byte-identical since round 5, so these two rows cannot fail apart.
+      // They are kept apart because the two names are, and collapsing the pair
+      // is the follow-up issue's job.
+      [
+        "parser promiseFirst opens with the promise gap",
+        VERIFY_PARSER_SOURCES.promiseFirst.slice(0, 1 + J.promiseGap.length),
+        `^${J.promiseGap}`,
+      ],
+      [
+        "parser promiseAfter opens with the promise gap (identical to the row above)",
+        VERIFY_PARSER_SOURCES.promiseAfter.slice(0, 1 + J.promiseGap.length),
+        `^${J.promiseGap}`,
+      ],
+    ];
+    for (const [name, actual, expected] of EXACT) {
+      if (actual !== expected) {
+        failures.push(`${name} is not its composition: ${JSON.stringify(actual.slice(0, 60))}`);
+      }
+    }
+
+    expect(failures).toEqual([]);
+  });
+
+  /**
+   * THE PROMISE GAP'S OWN RESIDUAL, pinned as ADMITTED rather than described.
+   *
+   * A gap has to end somewhere, and these are where. Measured on `918ad7f`,
+   * one shape per branch, and stated as the numbers rather than as "more than
+   * `VERIFY_JOIN_MAX`" — which an earlier draft of the docstring said and which
+   * was wrong about both branches:
+   *
+   *   BARE `verify pass skipped:` — the gap is `VERIFY_LEAD`, whose SPACE
+   *   ceiling is 4 + 4 = 8 (its eleven characters need three `*`/`_` between
+   *   the two runs). Eight spaces refuse; NINE mint.
+   *   BRACKETED `(fix round N): skipped,…` — the refusal is asked right after
+   *   the skip word, a punctuation join has spent one of the run's six, and the
+   *   lead cannot start on a comma. Five spaces refuse; SIX mint.
+   *
+   * These are tests that DOCUMENT A HOLE, not tests of a fix: if either bound
+   * is ever closed, they go red and whoever closed it has to say so.
+   */
+  const VERIFY_PROMISE_GAP_RESIDUAL_ADMITTED: [string, string][] = [
+    ["nine spaces on the bare branch", `verify pass skipped:${" ".repeat(9)}pending`],
+    [
+      "six spaces behind a comma on the bracketed branch",
+      `verify pass (fix round 2): skipped,${" ".repeat(6)}pending`,
+    ],
+  ];
+  test.each(VERIFY_PROMISE_GAP_RESIDUAL_ADMITTED)(
+    "the promise gap's declared residual still MINTS: %s",
+    (_n, line) => {
+      const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+      expect(marker.re.test(line)).toBe(true);
+      expect(kindsMintedFor(line)).toContain("gate-verify");
+    },
+  );
+
+  test("...and one character less is refused, on both branches", () => {
+    // The bound, from the other side: without this the pins above would pass
+    // just as well against a gap that refuses nothing at all.
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(`verify pass skipped:${" ".repeat(8)}pending`)).toBe(false);
+    expect(marker.re.test(`verify pass (fix round 2): skipped,${" ".repeat(5)}pending`)).toBe(false);
+  });
+
+  /**
+   * THE COUNT RULE'S OWN RESIDUAL, pinned as ADMITTED rather than described —
+   * the `VERIFY_RESIDUAL_ADMITTED` pattern one guard over.
+   *
+   * A promise stated PAST the count mints. `verify pass (fix round 2): 3
+   * findings pending` opens with a count, and no shape rule can tell a
+   * provisional count from a final one: the line states a number, and whether
+   * that number is the last word on the subject is a fact about the world
+   * rather than about the sentence. Closing it means a stoplist over the
+   * disposition, which is the shape this rule replaced. Zero corpus instances;
+   * the pin is what makes a later change to it deliberate.
+   */
+  const VERIFY_COUNT_RESIDUAL_ADMITTED = [
+    "verify pass (fix round 2): 3 findings pending",
+    "verify pass (fix round 2): 0 findings so far, verifier still running",
+    "verify pass (fix round 2): 2 findings — the rest is pending",
+  ];
+  test.each(VERIFY_COUNT_RESIDUAL_ADMITTED)(
+    "the count rule's declared residual still MINTS: %p",
+    (line) => {
+      const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+      expect(marker.re.test(line)).toBe(true);
+      expect(kindsMintedFor(line)).toContain("gate-verify");
+    },
+  );
+
+  /**
+   * THE DEFECT SLOT NEEDS NO PHRASE CHANGE, and this is the assertion that says
+   * so. The mandated line grew a `, D defects` token after its findings count
+   * (round-9 R9-2); the marker's tail ends at the mandated colon, so everything
+   * the slot adds sits in free text this extractor never reads. Both spellings
+   * mint, in both languages, and the OLD slotless form goes on minting — the
+   * corpus has ~300 rows in it.
+   */
+  const VERIFY_SLOT_LINES = [
+    "verify pass (fix round 2): 4 findings, 1 defect — red→green 3/3 — merged.",
+    "verify pass (fix round 2): 4 findings, 0 defects — red→green 3/3 — merged.",
+    "verify pass (fix round 2): 4 funn, 2 defekter — rød→grønn 3/3 — fikset.",
+    "verify pass (fix round 2): 4 findings — red→green 3/3 — merged.",
+  ];
+  test.each(VERIFY_SLOT_LINES)("the defect slot is free text to the marker: %p", (line) => {
+    const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
+    expect(marker.re.test(line)).toBe(true);
+    expect(kindsMintedFor(line)).toContain("gate-verify");
+  });
+});
+
+/**
+ * A `cd` TO A DIRECTORY ABOVE THE PROJECT IS A MIS-KEY, NOT A REPO (v12,
+ * round-9 R9-5).
+ *
+ * `cd /Users/rune/source/private && gh pr merge 513 …` from a muninn session
+ * keyed that merge to `/Users/rune/source/private` — a directory holding a dozen
+ * checkouts, which names no repository, confirms against no git history and
+ * folds with none of muninn's other rows. The session's own project is the
+ * answer BECAUSE it is under that directory.
+ */
+describe("a parent-directory cd keys to the session's project (v12)", () => {
+  const parent = inSession("p_parent");
+  const one = (uuid: string) => parent.find((e) => e.uuid === uuid && e.kind === "merge-cmd")!;
+
+  test("a cd to a strict PARENT of the project keys to the project", () => {
+    expect(one("s-parent")).toMatchObject({ prNumber: 21, repo: CU });
+    // Stated as an inequality too: the failure being fixed is a key that names a
+    // directory rather than a repository, so the row that proves it fixed is the
+    // one that shows the directory gone.
+    expect(one("s-parent").repo).not.toBe("/Users/rune/source/private");
+  });
+
+  test("...and a SIBLING whose path is a string prefix is not a parent", () => {
+    // `/Users/rune/source/priv` is a prefix of `/Users/rune/source/private/…`
+    // and is not above it. The separator lives inside the comparison for exactly
+    // this: a prefix test without it rewrites a merge run in one directory into
+    // a repo it never touched.
+    expect(one("s-parentsibling")).toMatchObject({
+      prNumber: 22,
+      repo: "/Users/rune/source/priv",
+    });
   });
 });

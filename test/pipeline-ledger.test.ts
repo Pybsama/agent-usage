@@ -24,6 +24,7 @@ import {
   type LedgerReview,
   markersVersionCaveat,
   parsePipelineSince,
+  parseVerifyStatements,
   PIPELINE_AFTER_PENALTY,
   PIPELINE_ASSOC_WINDOW_SEC,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
@@ -31,6 +32,7 @@ import {
   PIPELINE_RULES_STANDARDIZED,
   PIPELINE_RULES_STANDARDIZED_DATE,
   renderPipelineMarkdown,
+  canonRepoKey,
   repoAliasMap,
   soleNamedPr,
 } from "../src/pipeline-ledger";
@@ -830,12 +832,12 @@ describe("mode, campaigns and compliance", () => {
     // One of the two landed merges is gated, and the row says so over `landed`.
     expect(l.compliance.gatedMerges).toBe(1);
     expect(md).toContain(
-      "| Gated (per-merge line, single-PR campaign closing gate, or triviality) | 1 | 2 landed |",
+      "| Gated (per-merge line, campaign closing gate, or triviality) | 1 | 2 landed |",
     );
     // ...and the floor row's label names all THREE forms its numerator counts.
     // It said "long form or campaign line" while the count had begun including
     // the closing form, which is a number an auditor cannot check.
-    expect(md).toContain("| Review floor stated (long form, campaign line, or single-PR closing gate) |");
+    expect(md).toContain("| Review floor stated (long form, campaign line, or closing gate) |");
     // ...and the association sentence no longer promises a window alone, which
     // is exactly what the tile note said wrongly until the page was loaded. It
     // has to say RESCUES: the rule is second and hole-filling, and a sentence
@@ -899,17 +901,19 @@ describe("mode, campaigns and compliance", () => {
   });
 
   test("the campaign gate line is counted over CAMPAIGN merges only", () => {
-    // The Pipeline page's coverage tile. An ad-hoc merge that never stated a
-    // compressed campaign line is compliant — putting it in the denominator
-    // would score every ad-hoc week as a campaign violation.
+    // The Pipeline page's coverage tile. A merge in a session that never
+    // declared a campaign at all is compliant without a compressed line, so it
+    // sits outside this denominator entirely — putting it in would score every
+    // ad-hoc week as a campaign violation.
     const l = ledger({
-      merges: [merged(0, 10), merged(3600, 11)],
+      merges: [merged(0, 10)],
       gates: [ev("gate-campaign", -5, { prNumber: 3, quote: "campaign gate PR 3/6: reviewed" })],
     });
+    const adhoc = ledger({ merges: [merged(0, 11)] });
     expect(l.compliance.campaignLanded).toBe(1);
     expect(l.compliance.campaignGateStated).toBe(1);
-    // ...and the ad-hoc one is in neither, not merely in the numerator's miss.
-    expect(l.merges.find((m) => m.prNumber === 11)!.mode).toBe("ad-hoc");
+    expect(adhoc.compliance.campaignLanded).toBe(0);
+    expect(adhoc.merges[0]!.mode).toBe("ad-hoc");
   });
 
   test("a campaign merge with no campaign line is in the denominator only", () => {
@@ -1140,9 +1144,19 @@ describe("the exact assignment, the alarm, and the window guards", () => {
     expect(l.compliance.sessionsWithSplitCheck).toBe(1);
   });
 
-  test("a campaign session's ad-hoc merges are not stamped campaign", () => {
-    // The marker is primary PER MERGE once the session has any: a campaign that
-    // ran in the morning must not stamp the afternoon's unrelated merge.
+  test("a campaign session's UNGATED merges are campaign merges too (R9-3)", () => {
+    // This test asserted the opposite until round 9, and the reason it did is
+    // worth keeping: the marker was read PER MERGE so that a session which ran a
+    // campaign in the morning could not stamp the afternoon's unrelated merge.
+    //
+    // What that missed is which side of the fraction `mode` sits on.
+    // `campaignLanded` is the DENOMINATOR the campaign-gate rate is divided by,
+    // so reading the marker per merge moved exactly the campaign merges that
+    // skipped their line out of the population the rule is about — measured over
+    // the round-9 window, seven merges, and the reported campaign rate rose from
+    // 10/34 to 10/27 by excluding its own failures. The afternoon merge now
+    // lands in the denominator as a MISS, which is the strict direction rather
+    // than the flattering one.
     const l = ledger({
       merges: [merged(0, 1), merged(20_000, 2)],
       gates: [ev("gate-campaign", -20, { prNumber: 1, quote: "campaign gate PR 1/2: reviewed" })],
@@ -1150,7 +1164,12 @@ describe("the exact assignment, the alarm, and the window guards", () => {
     });
     const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
     expect(byPr.get(1)!.mode).toBe("campaign");
-    expect(byPr.get(2)!.mode).toBe("ad-hoc");
+    expect(byPr.get(2)!.mode).toBe("campaign");
+    // ...and the second merge is a miss INSIDE that denominator, not a
+    // compliant ad-hoc merge outside it.
+    expect(byPr.get(2)!.gates["gate-campaign"]).toBeUndefined();
+    expect(l.compliance.campaignLanded).toBe(2);
+    expect(l.compliance.campaignGateStated).toBe(1);
   });
 
   test("`PR 3 of 6` states a campaign total too", () => {
@@ -1853,20 +1872,30 @@ describe("PR-scoped gate association", () => {
   });
 
   test("a gate naming TWO PRs scopes to neither — it falls back to the clock", () => {
-    // The fail-OPEN guard, and the shape that makes it necessary: a closing gate
-    // enumerating a campaign's merges names all of them and is the gate for none
-    // of them in particular. Handing it to one arbitrarily would clear the alarm
-    // on a merge nobody stated a gate for, so several-means-null and pass 2 —
-    // which is window-bounded — decides. Here the nearest merge takes it.
+    // The fail-OPEN guard: a line that names several PRs is the gate for none of
+    // them in particular, and handing it to one arbitrarily would clear the
+    // alarm on a merge nobody stated a gate for. So several-means-null and the
+    // clock — which is window-bounded — decides. Here the nearest merge takes it.
+    //
+    // ON `gate-review-floor`, WHERE THIS CASE USED TO BE SPELLED ON
+    // `gate-closing`: since R9-3 a CLOSING gate that names a mechanism for each
+    // of several PRs reaches all of them through pass 3, deliberately (see "the
+    // enumerating closing gate" below). `soleNamedPr` is unchanged and is still
+    // the only name rule the other five associable kinds have, which is what
+    // this pins.
     const l = ledger({
       merges: [merged(0, 10), merged(60, 11)],
-      gates: [ev("gate-closing", 30, { quote: "Closing gate: #10 and #11 both reviewed by opus-finder fan-outs." })],
+      gates: [
+        ev("gate-review-floor", 30, {
+          quote: "**Review floor:** #10 and #11 both reviewed by opus-finder fan-outs.",
+        }),
+      ],
     });
     const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
-    expect(!!by(10).gates["gate-closing"]).not.toBe(!!by(11).gates["gate-closing"]);
-    expect(by(10).gates["gate-closing"]?.deltaSec ?? by(11).gates["gate-closing"]!.deltaSec).toBe(
-      -30,
-    );
+    expect(!!by(10).gates["gate-review-floor"]).not.toBe(!!by(11).gates["gate-review-floor"]);
+    expect(
+      by(10).gates["gate-review-floor"]?.deltaSec ?? by(11).gates["gate-review-floor"]!.deltaSec,
+    ).toBe(-30);
   });
 
   test("a gate naming a PR this session never merged scopes to nothing", () => {
@@ -2010,15 +2039,18 @@ describe("the gated verdict (R7-4)", () => {
     expect(l.compliance.silentUnreviewed).toBe(2);
   });
 
-  test("...and NOT for an ad-hoc session", () => {
-    // `closing-single` is a rule about the CAMPAIGN form. An ad-hoc session's
-    // closing gate is not the sanctioned combined line and does not stand in for
-    // the review floor.
+  test("...and NOT on the strength of the closing gate alone (the R9-3 circle)", () => {
+    // `closing-single` is a rule about the CAMPAIGN form, and since R9-3 a
+    // closing gate is itself enough to put a session's merges in the campaign
+    // COLUMN. Those two together would be a circle: the closing gate proving the
+    // campaign that qualifies that same closing gate to suppress the alarm. So
+    // `closingCovers` keys on `campaignDeclared` — a `gate-campaign` line or a
+    // fable-orchestrate span — and never on `mode`.
     const l = ledger({
       merges: [merged(0, 468)],
       gates: [ev("gate-closing", -20, { quote: "Closing gate: done for the day." })],
     });
-    expect(l.merges[0]!.mode).toBe("ad-hoc");
+    expect(l.merges[0]!.mode).toBe("campaign");
     expect(l.merges[0]!.gatedBy).toBeNull();
     expect(l.merges[0]!.floorStatedBy).toBeNull();
     expect(l.merges[0]!.silentUnreviewed).toBe(true);
@@ -2507,5 +2539,1470 @@ describe("one predicate for the floor, one gate for the percentages", () => {
       rules: false,
       campaignPhrase: false,
     });
+  });
+});
+
+/**
+ * ROUND 9 — THE FIX-ROUND VERIFY COUNTS (R9-2).
+ *
+ * The verify gate went live in markers v9 and the round-9 audit found it could
+ * not answer the one question it was built for: the injection rate. The line's
+ * first number is *findings*, and a verify pass returns findings essentially
+ * always (217 of 218 parsed lines), so the mandate grew a DEFECT SLOT and the
+ * ledger grew the four counts that read it.
+ *
+ * Fixtures are invented: this repo is public and a ledger test may not carry
+ * transcript lines.
+ */
+describe("the fix-round verify counts (R9-2)", () => {
+  const verify = (quote: string, sessionId: string | null = "s1") => ({ sessionId, quote });
+
+  test("passes and skips are counted apart", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 3 findings — red→green 2/2 — merged."),
+        verify("verify pass (fix round 2): 1 finding — red→green 1/1 — merged."),
+        verify("verify pass skipped: comments only"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifySkips).toBe(1);
+    // A skip is a stated decision about a round that had nothing to verify, so
+    // it is not in the population an injection rate is a rate over.
+    expect(l.compliance.verifyWithDefectSlot).toBe(0);
+    expect(l.compliance.verifyDefectRounds).toBe(0);
+  });
+
+  test("the injection rate is the slot's numerator over the slot's own population", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 5 findings, 2 defects — red→green 3/3 — fixed."),
+        verify("verify pass (fix round 2): 4 findings, 0 defects — red→green 2/2 — merged."),
+        // ...and one line in the OLD slotless form, which the corpus has ~300
+        // of. It counts as a round and NOT as a denominator: the rate is
+        // undefined over a line that did not state the number.
+        verify("verify pass (fix round 3): 6 findings — red→green 4/4 — merged."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(3);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+
+  /**
+   * A SESSION RECAP RESTATES ITS VERIFY LINES, and each restatement is its own
+   * `pipeline_event` row — 13 of them in the round-9 window, ~6% over-statement.
+   * The key is (session, first 60 characters once the leading markdown is off),
+   * so a bullet-formatted repeat of the same line folds and a genuinely
+   * different round does not.
+   */
+  test("a restated verify line is one round, not two", () => {
+    const line = "verify pass (fix round 1): 3 findings, 1 defect — red→green 2/2 — fixed.";
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify(line),
+        verify(`- **${line}**`),
+        verify("verify pass (fix round 2): 3 findings, 1 defect — red→green 2/2 — fixed."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+    expect(l.compliance.verifyDefectRounds).toBe(2);
+  });
+
+  test("...but the same line in two SESSIONS is two rounds", () => {
+    const line = "verify pass (fix round 1): 3 findings, 0 defects — red→green 2/2 — merged.";
+    const l = ledger({
+      merges: [merged(0, 10), merged(60, 11, { sessionId: "s2", toolUseId: "tu-s2" })],
+      verifyEvents: [verify(line, "s1"), verify(line, "s2")],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+  });
+
+  test("a window with no verify rows reports zeros, never a division", () => {
+    const l = ledger({ merges: [merged(0, 10)] });
+    expect(l.compliance.verifyRounds).toBe(0);
+    expect(l.compliance.verifySkips).toBe(0);
+    expect(l.compliance.verifyWithDefectSlot).toBe(0);
+    expect(l.compliance.verifyDefectRounds).toBe(0);
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    // `coverageCount`, which prints `n/of` — and `n/a` on an empty population
+    // rather than "0%": an undefined rate printed as a percentage reads as a
+    // clean corpus rather than as a silent one.
+    expect(md).toContain("| **Injected a defect** (D > 0, over the slot-bearing rounds) | 0 | 0 with a slot | n/a |");
+  });
+});
+
+/**
+ * ...and the statement parser itself. `parseVerifyStatements` is pure and
+ * TOTAL — `[]` for a quote that states none — because the population is three
+ * revisions of one mandate and a parser that read an unparseable line as a zero
+ * would report a clean injection rate over lines that said nothing.
+ */
+describe("parseVerifyStatements", () => {
+  test("the mandated line, in full", () => {
+    expect(
+      parseVerifyStatements(
+        "verify pass (fix round 2): 5 findings, 1 defect — red→green 7/7 (2 existence) — fixed.",
+      ),
+    ).toEqual([
+      {
+        skip: false,
+        round: 2,
+        scope: null,
+        findings: 5,
+        defects: 1,
+        disposition: "— red→green 7/7 (2 existence) — fixed.".slice(0, 60).toLowerCase(),
+      },
+    ]);
+  });
+
+  test("the Norwegian and mixed spellings", () => {
+    expect(
+      parseVerifyStatements("verify pass (fix round 2): 5 funn, 2 defekter — fikset."),
+    ).toMatchObject([{ findings: 5, defects: 2, round: 2 }]);
+    expect(
+      parseVerifyStatements("verify pass (fix round 3): 1 funn, 1 defekt — fikset."),
+    ).toMatchObject([{ findings: 1, defects: 1, round: 3 }]);
+  });
+
+  test("the old slotless line parses its findings and states no defect count", () => {
+    // Null is not zero, and the difference is the whole instrument: `defects:
+    // null` keeps the statement OUT of the injection rate's denominator instead
+    // of reporting it clean.
+    expect(
+      parseVerifyStatements("verify pass (fix round 3): 6 findings — red→green 4/4 — merged."),
+    ).toMatchObject([{ findings: 6, defects: null }]);
+  });
+
+  /**
+   * FIX ROUND 1 — the count is the STATEMENT'S own, not the line's.
+   *
+   * A stored quote is the whole matched LINE, and the first parser read the
+   * findings count from anywhere in it. 2 of the 276 corpus quotes state a
+   * number before the phrase, and a host line that does reads as the verify
+   * statement's tally: `{4, 2}` for a statement that says `0 findings, 0
+   * defects`. Both directions are asserted — the host line's numbers are
+   * ignored, and the statement's own are read.
+   */
+  test("a count in the HOST line is not the statement's count", () => {
+    const line =
+      "review floor: found 4 findings, 2 defects in the diff — " +
+      "verify pass (fix round 2): 0 findings, 0 defects — merged.";
+    expect(parseVerifyStatements(line)).toMatchObject([{ findings: 0, defects: 0, round: 2 }]);
+  });
+
+  /**
+   * ...and the pass/skip split is the STATEMENT'S, not a free search. Four
+   * corpus rows state a pass and mention a skip later in the same line; the
+   * shipped rule counted them as skips (212/46 against 221/37 anchored).
+   */
+  test("a pass that MENTIONS a skip is a pass", () => {
+    expect(
+      parseVerifyStatements(
+        "verify pass (fix round 2): 3 findings, 0 defects — merged; round 3 will be a " +
+          "verify pass skipped: comments only.",
+      ).map((v) => v.skip),
+    ).toEqual([false, true]);
+  });
+
+  /**
+   * ...and a RECAP is as many rounds as it restates. 7 of the 276 corpus quotes
+   * name several rounds on one line; the shipped rule counted one, wearing the
+   * first statement's numbers.
+   */
+  test("every statement in a recap is its own round", () => {
+    const recap =
+      "Rounds so far — verify pass (fix round 1): 9 findings, 2 defects — fixed; " +
+      "verify pass (fix round 2): 6 findings, 0 defects — merged.";
+    expect(parseVerifyStatements(recap)).toMatchObject([
+      { round: 1, findings: 9, defects: 2 },
+      { round: 2, findings: 6, defects: 0 },
+    ]);
+  });
+
+  test("the defect slot is read by ADJACENCY, not by search", () => {
+    // The mandated form is `X findings, D defects`. A count that turns up
+    // somewhere in the disposition is prose about defects, not the slot, and
+    // taking it would fold the author's narration into the instrument.
+    expect(
+      parseVerifyStatements(
+        "verify pass (fix round 2): 4 findings — merged, and 2 defects were already fixed.",
+      ),
+    ).toMatchObject([{ findings: 4, defects: null }]);
+  });
+
+  /**
+   * ...but the SEPARATOR is not only a comma (fix round 1). The mandate writes
+   * one, and a drift to a dash would have zeroed `verifyWithDefectSlot` with
+   * nothing going red — an instrument that reports "no data" when the corpus
+   * changed punctuation is worse than one that reports a wrong number, because
+   * nobody looks for the cause.
+   */
+  test.each([",", ";", "—", "–"])("the two counts may be joined by %p", (sep) => {
+    expect(
+      parseVerifyStatements(`verify pass (fix round 2): 4 findings${sep} 1 defect — merged.`),
+    ).toMatchObject([{ findings: 4, defects: 1 }]);
+  });
+
+  test("a promise is not a statement, on either branch", () => {
+    // The same rule the extractor mints by, so anything that minted yields at
+    // least one statement here and anything refused there yields none.
+    expect(parseVerifyStatements("verify pass (fix round 4): pending — dispatching")).toEqual([]);
+    expect(parseVerifyStatements("verify pass (fix round 4) — still pending")).toEqual([]);
+    expect(parseVerifyStatements("verify pass skipped — pending — comments only")).toEqual([]);
+    expect(parseVerifyStatements("verify pass skipped: comments only")).toMatchObject([
+      { skip: true, findings: null, defects: null },
+    ]);
+  });
+
+  /**
+   * A STATED SKIP WEARING THE PASS BRANCH'S BRACKET is a skip, on either side of
+   * the terminator. The first cut of this fix required a COUNT in the value slot
+   * and threw all ten of the local corpus's such lines away — compliant
+   * decisions, refused as if they were promises.
+   */
+  test.each([
+    "verify pass (fix round 6): skipped — docs-only, no behaviour change.",
+    "verify pass (fix round 2) skipped: test-only pin, mutation-checked in-session.",
+    "verify pass (fix round 3): hoppet over — R6 fjernet i sin helhet.",
+  ])("a stated skip in the bracket parses as a skip: %p", (line) => {
+    expect(parseVerifyStatements(line)).toMatchObject([
+      { skip: true, findings: null, defects: null },
+    ]);
+  });
+
+  test("...and the count may carry an adjective before its noun", () => {
+    // `0 new findings` is a corpus line. The slot still has to OPEN with a
+    // digit, which is what keeps the rule a property rather than a vocabulary.
+    expect(
+      parseVerifyStatements("verify pass (#482 fix round 3): 0 new findings; 1 pre-existing."),
+    ).toMatchObject([{ skip: false, findings: 0 }]);
+    expect(
+      parseVerifyStatements("verify pass (fix round 3): running the suite surfaced 1 finding"),
+    ).toEqual([]);
+  });
+
+  test("the bracket's scope is carried, for the dedup key", () => {
+    expect(parseVerifyStatements("verify pass (muninn #470 fix round 1): 0 findings")).toMatchObject(
+      [{ scope: "muninn #470", round: 1 }],
+    );
+  });
+
+  test("a quote that states nothing yields nothing, and does not throw", () => {
+    expect(parseVerifyStatements("Review floor: reviewed by code-reviewer.")).toEqual([]);
+    expect(parseVerifyStatements("")).toEqual([]);
+  });
+});
+
+/**
+ * ROUND 9 — THE ENUMERATING CLOSING GATE (R9-3).
+ *
+ * A closing gate that names several PRs and a MECHANISM for each is the
+ * strongest per-merge statement the practice makes, and both existing passes
+ * threw it away: the clock hands it to whichever merge is nearest, and
+ * `soleNamedPr` refuses it outright for naming more than one `#N`. Six merges
+ * in the round-9 window read as ungated behind exactly that — counted across
+ * BOTH hosts; this laptop's corpus holds two of them.
+ */
+describe("the enumerating closing gate (R9-3)", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  // Far outside `PIPELINE_ASSOC_WINDOW_SEC`, so nothing here can be the clock
+  // doing the work: pass 1 reaches neither merge.
+  const FAR = 9000;
+  // The session merges in the repo its closing gate NAMES. Since fix round 2 an
+  // item carrying a repo-shaped token resolves through the session's own repos
+  // or through nothing at all, so a fixture whose token names no merge of this
+  // session would be asserting the refusal rather than the rescue.
+  const WIDGET = "/src/widget";
+  const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const closing = (quote: string, sec = FAR) =>
+    ev("gate-closing", sec, { quote, project: WIDGET, repo: WIDGET });
+
+  test("it gates EVERY merge it names with a mechanism", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [
+        closing(
+          "Closing gate (widget slate): widget #31 reviewed by code-reviewer, empirical; " +
+            "widget #32 reviewed by a 3-angle opus-finder fan-out, empirical.",
+        ),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(31).gatedBy).toBe("closing-enumerated");
+    expect(by(32).gatedBy).toBe("closing-enumerated");
+    expect(by(31).floorStatedBy).toBe("closing");
+    expect(by(32).floorStatedBy).toBe("closing");
+    expect(l.compliance.gatedMerges).toBe(2);
+    // ONE event on BOTH rows — the one association in this ledger that is not
+    // one-to-one, because the line says so.
+    expect(by(31).gates["gate-closing"]!.quote).toBe(by(32).gates["gate-closing"]!.quote);
+    // ...and it suppresses the alarm without claiming a review happened.
+    expect(l.compliance.silentUnreviewed).toBe(0);
+    expect(by(31).reviewed).toBe(false);
+    expect(by(31).unreviewed).toBe(true);
+  });
+
+  test("a PR the line merely LISTS takes the quote and not the verdict", () => {
+    // The mechanism requirement is per PR, not per line. #33 is named without
+    // one, so the row carries the gate — an auditor can read what the session
+    // said — and is not counted as gated.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32), w(240, 33)],
+      gates: [
+        closing(
+          "Closing gate (widget slate): widget #31 reviewed by code-reviewer; " +
+            "widget #32 reviewed by opus-finder fan-out; widget #33 landed too.",
+        ),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(33).gates["gate-closing"]).toBeDefined();
+    expect(by(33).gatedBy).toBeNull();
+    expect(by(33).floorStatedBy).toBeNull();
+    expect(by(33).silentUnreviewed).toBe(true);
+    expect(l.compliance.gatedMerges).toBe(2);
+  });
+
+  /**
+   * WHAT MAKES A LINE AN ENUMERATION — two NAMED merges and at least ONE stated
+   * mechanism — asserted from both sides in one test so neither half can be
+   * satisfied vacuously.
+   *
+   * Fix round 2 lowered the mechanism half from two to one, because demanding
+   * two made a single negated item cost the whole line (see "one negated item
+   * does not cost the line its enumeration" below). It is safe because the gate
+   * is decided PER PR: a listed PR with no mechanism takes the quote and not the
+   * verdict either way. What the threshold still separates is an enumeration
+   * from a handoff list or a slate recap — several PRs and NO mechanism at all.
+   */
+  test("two named PRs and no mechanism is not an enumeration; one mechanism is", () => {
+    const none = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [closing("Closing gate (widget slate): widget #31 landed; widget #32 landed.")],
+    });
+    expect(none.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+    expect(none.compliance.gatedMerges).toBe(0);
+
+    const one = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [
+        closing("Closing gate (widget slate): widget #31 reviewed by code-reviewer; #32 landed."),
+      ],
+    });
+    const by = (pr: number) => one.merges.find((m) => m.prNumber === pr)!;
+    expect(by(31).gatedBy).toBe("closing-enumerated");
+    expect(by(32).gatedBy).toBeNull();
+    expect(one.compliance.gatedMerges).toBe(1);
+  });
+
+  test("...and ONE named PR is never an enumeration, whatever it states", () => {
+    // That is the `closing-single` shape, which has session conditions of its
+    // own — a two-merge session must not have them waived by a line naming one.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [
+        closing("Closing gate: widget #31 reviewed by code-reviewer, empirical, two verify passes."),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+
+  test("a mechanism named in ANOTHER item does not reach across the list", () => {
+    // The segment is the list item or sentence. `#31` is in a bullet with no
+    // mechanism and `#32`'s bullet has one, so only #32 is gated — which is what
+    // stops a single "reviewed by" at the end of a long line from covering
+    // every PR above it.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [
+        closing(
+          "Closing gate (widget slate):\n- widget #31 landed\n" +
+            "- widget #32 reviewed by code-reviewer\n- widget #40 reviewed by opus-finder angles.",
+        ),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(32).gatedBy).toBe("closing-enumerated");
+    expect(by(31).gatedBy).toBeNull();
+  });
+
+  test("an ORDINAL `#N` is not a PR here either", () => {
+    // `finding #1` is a finding in an enumeration too — the guard is shared with
+    // `soleNamedPr`, so a line discussing its own findings cannot gate a PR
+    // whose number happens to match one.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 1), w(120, 2)],
+      gates: [
+        closing(
+          "Closing gate: round 3's own finding #1 reviewed by code-reviewer, and " +
+            "finding #2 reviewed by code-reviewer.",
+        ),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+
+  test("it never MOVES an association the clock already made", () => {
+    // Strictly additive, like pass 2. The nearer closing gate keeps #31; the
+    // enumeration fills #32's hole and still supplies #31's verdict, because the
+    // mechanism it names is a fact about the session's statement whichever quote
+    // sits on the row.
+    const near = closing("Closing gate: widget #31, done.", -20);
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(120, 32)],
+      gates: [
+        near,
+        closing(
+          "Closing gate (widget slate): widget #31 reviewed by code-reviewer; " +
+            "widget #32 reviewed by opus-finder fan-out.",
+        ),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(31).gates["gate-closing"]!.quote).toBe(near.quote);
+    expect(by(32).gates["gate-closing"]!.quote).toContain("opus-finder");
+    expect(l.compliance.gatedMerges).toBe(2);
+  });
+
+  test("`closing-single` keeps its own shape and its own name", () => {
+    // The PR-per-session line names ONE PR, so it is not an enumeration and must
+    // still come back as `closing-single` — the two shapes are counted together
+    // and reported apart.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31)],
+      gates: [
+        closing(
+          "Closing gate (campaign session): PR 2/4 — widget #31 — reviewed by " +
+            "code-reviewer, empirical.",
+          -20,
+        ),
+      ],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+  });
+});
+
+/**
+ * ROUND 9 — THE TWO REPO-KEY RESIDUALS (R9-5).
+ *
+ * The cross-repo attribution class round 8 closed left two rows behind: a merge
+ * recorded under a `-R owner/repo` slug whose casing differs from the configured
+ * key, and a merge keyed to the DIRECTORY ABOVE a repository.
+ */
+describe("the repo-key residuals (R9-5)", () => {
+  test("a slug and its checkout path are one row across a CASE difference", () => {
+    // GitHub coordinates are case-insensitive, so `gh -R Acme/Widget pr merge`
+    // and `gh -R acme/widget pr merge` name one repository — and keying on the
+    // raw string split them into two ledger rows, one holding the gates and the
+    // other the alarm. That is the same split `repoPaths` exists to close, one
+    // casing away.
+    //
+    // BOTH DIRECTIONS, because they are held by two different pieces of code and
+    // each one alone leaves the other case broken: the configured key spelled
+    // one way and the merge the other is `repoAliasMap`'s folded ENTRY, and the
+    // merge spelled a third way is `canonRepoKey`'s folded LOOKUP.
+    const rows = (slug: string) => [
+      ev("squash-composed", 0, {
+        prNumber: 41,
+        toolUseId: `tu_a_${slug}`,
+        repo: "/src/widget",
+        project: "/src/widget",
+        quote: "Add the widget picker (#41)",
+      }),
+      ev("merge-cmd", 6000, {
+        prNumber: 41,
+        mergeOk: 1,
+        toolUseId: `tu_b_${slug}`,
+        repo: slug,
+        project: "/src/widget",
+      }),
+    ];
+    // ...and it really is the alias map doing it: with no config the two keys
+    // are two rows in either direction.
+    expect(ledger({ merges: rows("Acme/Widget") }).merges).toHaveLength(2);
+    expect(ledger({ merges: rows("acme/widget") }).merges).toHaveLength(2);
+
+    const lowerKey = ledger({
+      merges: rows("Acme/Widget"),
+      repoAliases: repoAliasMap({ "acme/widget": "/src/widget" }),
+    });
+    expect(lowerKey.merges).toHaveLength(1);
+    expect(lowerKey.merges[0]!.repo).toBe("/src/widget");
+    expect(lowerKey.merges[0]!.state).toBe("merged");
+
+    const mixedKey = ledger({
+      merges: rows("acme/widget"),
+      repoAliases: repoAliasMap({ "Acme/Widget": "/src/widget" }),
+    });
+    expect(mixedKey.merges).toHaveLength(1);
+    expect(mixedKey.merges[0]!.repo).toBe("/src/widget");
+    expect(mixedKey.merges[0]!.state).toBe("merged");
+  });
+
+  test("...and an AMBIGUOUS case fold is dropped rather than guessed", () => {
+    // Two configured keys differing only by case, pointing at different
+    // checkouts, make the folded spelling ambiguous — and an ambiguous alias
+    // resolves a merge into whichever entry came last. Both EXACT spellings go
+    // on resolving; only the tolerance is lost.
+    //
+    // ASKED THROUGH `canonRepoKey`, which is the seam every repo key goes
+    // through: fix round 1 moved the folded entries into a namespace of their
+    // own so a fold can never masquerade as an exact configured key, and a test
+    // reading the raw map would be testing the storage rather than the rule.
+    const mixed = repoAliasMap({ "Acme/Widget": "/src/one", "ACME/WIDGET": "/src/two" });
+    expect(canonRepoKey("Acme/Widget", mixed)).toBe("/src/one");
+    expect(canonRepoKey("ACME/WIDGET", mixed)).toBe("/src/two");
+    expect(canonRepoKey("acme/widget", mixed)).toBe("acme/widget");
+
+    // ...AND THE COLLISION THE FIRST GUARD COULD NOT SEE: when one of the two
+    // spellings is ALREADY lowercase, the first cut returned early before
+    // registering it, so the pair never collided and the lowercase entry won.
+    // The lowercase key still resolves as itself — it is an exact key — while
+    // the FOLD of the other spelling resolves to nothing.
+    const lower = repoAliasMap({ "acme/widget": "/src/one", "Acme/Widget": "/src/two" });
+    expect(canonRepoKey("acme/widget", lower)).toBe("/src/one");
+    expect(canonRepoKey("Acme/Widget", lower)).toBe("/src/two");
+    expect(canonRepoKey("ACME/WIDGET", lower)).toBe("ACME/WIDGET");
+
+    // ...while an unambiguous one resolves, which is what makes the lines above
+    // a decision rather than a missing feature.
+    expect(canonRepoKey("acme/widget", repoAliasMap({ "Acme/Widget": "/src/one" }))).toBe(
+      "/src/one",
+    );
+  });
+
+  test("a key ABOVE a configured checkout is reported, never rewritten", () => {
+    // The half the extractor cannot resolve: the merge ran in a directory that
+    // holds two checkouts and the session was working in neither, so both
+    // candidate answers are guesses. The row keeps the key it was recorded under
+    // and says the key is unusable.
+    const l = ledger({
+      merges: [merged(0, 51, { repo: "/src", project: "/elsewhere/tool" })],
+      repoAliases: repoAliasMap({ "acme/widget": "/src/widget" }),
+    });
+    expect(l.merges[0]!.repo).toBe("/src");
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(true);
+  });
+
+  test("...and a key that IS a checkout, or a coordinate, is not flagged", () => {
+    // `/src/widget` is the checkout, not the directory above it; `acme/widget`
+    // is not a path at all and is never "above" anything, which is what keeps a
+    // coordinate whose text is a prefix of another from reading as a mis-key.
+    const aliases = repoAliasMap({ "acme/widget": "/src/widget" });
+    const path = ledger({
+      merges: [merged(0, 52, { repo: "/src/widget", project: "/src/widget" })],
+      repoAliases: aliases,
+    });
+    expect(path.merges[0]!.repoKeyUnresolved).toBe(false);
+    const slug = ledger({
+      merges: [merged(0, 53, { repo: "acme/widget", project: "/elsewhere/tool" })],
+      repoAliases: aliases,
+    });
+    expect(slug.merges[0]!.repoKeyUnresolved).toBe(false);
+  });
+
+  test("a key above the SESSION'S OWN project is flagged on a stored row", () => {
+    // Markers v12 resolves this at extraction, so what reaches the ledger is a
+    // row a PREVIOUS extractor wrote — every stored row keeps its old key until
+    // `make backfill-pipeline ARGS="--force --rebuild"`. The flag is what makes
+    // those visible in the meantime, with no `repoPaths` entry needed.
+    const l = ledger({
+      merges: [merged(0, 54, { repo: "/src", project: "/src/widget" })],
+    });
+    expect(l.merges[0]!.repo).toBe("/src");
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(true);
+  });
+});
+
+/**
+ * FIX ROUND 1 — the findings three independent finders returned on this PR's
+ * first cut, as executable cases. Fixtures are invented: this repo is public.
+ */
+describe("fix round 1 — the verify counts read the statement, not the line", () => {
+  const verify = (quote: string, sessionId: string | null = "s1") => ({ sessionId, quote });
+
+  test("a count in the HOST line does not become the round's tally", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify(
+          "review floor: found 4 findings, 2 defects in the diff — " +
+            "verify pass (fix round 2): 0 findings, 0 defects — merged.",
+        ),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyWithDefectSlot).toBe(1);
+    // The statement says ZERO defects; the host line's `2 defects` is prose
+    // about the diff and used to be read as the injection rate's numerator.
+    expect(l.compliance.verifyDefectRounds).toBe(0);
+  });
+
+  test("a pass that MENTIONS a skip is counted as a pass", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify(
+          "verify pass (fix round 2): 3 findings, 0 defects — merged; the next round " +
+            "will close with a verify pass skipped: comments only.",
+        ),
+      ],
+    });
+    // Two statements on one line, and the FIRST one is the pass. The shipped
+    // rule searched the whole quote for `verify pass skipped` and counted the
+    // row as a skip — 4 corpus rows, 212/46 against 221/37 anchored.
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("a recap line is as many rounds as it restates", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify(
+          "Rounds so far — verify pass (fix round 1): 9 findings, 2 defects — fixed; " +
+            "verify pass (fix round 2): 6 findings, 0 defects — merged.",
+        ),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+
+  test("the defect slot survives a punctuation drift to a dash", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [verify("verify pass (fix round 1): 4 findings — 1 defect — fixed.")],
+    });
+    expect(l.compliance.verifyWithDefectSlot).toBe(1);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+
+  /**
+   * THE DEDUP KEY IS THE STATEMENT'S CONTENT, not its line's first 60
+   * characters. Two rounds of one campaign session whose lines agree for 60
+   * characters and diverge after are two rounds — folding them SHRINKS the
+   * denominator and INFLATES the injection rate, the opposite of the under-count
+   * the first docstring claimed.
+   */
+  test("two rounds that agree for 60 characters are still two rounds", () => {
+    const head = "**verify pass (fix round 1): 5 findings, 0 defects — merged, ";
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify(`${head}the slides route is live on the scratch server.**`),
+        verify(`${head}the picker route is live on the scratch server.**`),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+  });
+
+  test("...and a bullet restatement of the SAME statement is still one round", () => {
+    // The declared residual, pinned: a recap re-emits the line as a bold bullet
+    // and nothing about the statement changes, so it folds. That is a real
+    // restatement in every corpus case, and the fold is the under-count
+    // direction — the safe one for a denominator.
+    const line = "verify pass (fix round 1): 3 findings, 1 defect — red→green 2/2 — fixed.";
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [verify(line), verify(`- **${line}**`)],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+});
+
+/**
+ * FIX ROUND 1 — the enumerating rescue resolves a `#N` to a MERGE, not to a
+ * number. The BLOCKER of the round: pass 3 matched `prNumber` with no repo
+ * comparison, so a gate naming one repo's PR cleared another repo's alarm.
+ */
+describe("fix round 1 — the enumeration is keyed on (repo, PR)", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const FAR = 9000;
+  const WIDGET = "/src/widget";
+  const GADGET = "/src/gadget";
+  const w = (sec: number, pr: number) =>
+    merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const g = (sec: number, pr: number) =>
+    merged(sec, pr, { repo: GADGET, project: GADGET });
+  const closing = (quote: string, project = WIDGET) =>
+    ev("gate-closing", FAR, { quote, project, repo: project });
+  const by = (l: ReturnType<typeof ledger>, repo: string, pr: number) =>
+    l.merges.find((m) => m.repo === repo && m.prNumber === pr)!;
+
+  test("a gate naming one repo's PR does not gate another repo's same number", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), g(60, 21), w(120, 22)],
+      gates: [
+        closing(
+          "Closing gate (widget slate): widget #21 reviewed by code-reviewer, empirical; " +
+            "#22 reviewed by a 3-angle opus-finder fan-out.",
+        ),
+      ],
+    });
+    // The qualified `widget #21` reaches widget and nothing else...
+    expect(by(l, WIDGET, 21).gatedBy).toBe("closing-enumerated");
+    // ...and the bare `#22` reaches the session's own project.
+    expect(by(l, WIDGET, 22).gatedBy).toBe("closing-enumerated");
+    // THE BLOCKER: gadget #21 is a different merge in a different repository and
+    // the line says nothing about it. It must keep its alarm.
+    expect(by(l, GADGET, 21).gatedBy).toBeNull();
+    expect(by(l, GADGET, 21).floorStatedBy).toBeNull();
+    expect(by(l, GADGET, 21).gates["gate-closing"]).toBeUndefined();
+    expect(by(l, GADGET, 21).silentUnreviewed).toBe(true);
+    expect(l.compliance.gatedMerges).toBe(2);
+  });
+
+  test("a bare `#N` two repos answer to associates to NOTHING", () => {
+    // The session's own project is what a bare number resolves to, so a gate
+    // stated from a third checkout names no merge at all — which is the promise
+    // `docs/api.md` makes about a multi-PR line: it scopes to nothing.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), g(60, 21)],
+      gates: [
+        closing(
+          "Closing gate: #21 reviewed by code-reviewer; #99 reviewed by opus-finder fan-out.",
+          "/src/other",
+        ),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+    expect(l.compliance.gatedMerges).toBe(0);
+  });
+
+  test("the item's repo TOKEN is what resolves it, not the session's project", () => {
+    // Stated from a third checkout, so the session's project settles nothing and
+    // only the token can: `widget #21` reaches widget, `gadget #21` reaches
+    // gadget, and neither reaches the other.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), g(60, 21)],
+      gates: [
+        closing(
+          "Closing gate: widget #21 reviewed by code-reviewer; " +
+            "gadget #21 reviewed by a 3-angle opus-finder fan-out.",
+          "/src/other",
+        ),
+      ],
+    });
+    expect(by(l, WIDGET, 21).gatedBy).toBe("closing-enumerated");
+    expect(by(l, GADGET, 21).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 21).gates["gate-closing"]).toBeDefined();
+  });
+
+  test("a middle dot separates items, as the corpus's own closing gate does", () => {
+    // The live four-PR gate (session 8287ebe1) joins its items with `·` and
+    // nothing else — no newline, no semicolon, no sentence end.
+    //
+    // THE LAST ITEM IS WHERE IT MATTERS: every other `#N` is bounded by the next
+    // one, but the last has nothing after it, so without the separator its
+    // window runs to the end of the line and swallows a clause that states a
+    // mechanism for the slate rather than for that PR.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 71), w(60, 72), w(120, 73)],
+      gates: [
+        closing(
+          "Closing gate: widget #71 reviewed by code-reviewer; " +
+            "widget #72 reviewed by code-reviewer; widget #73 landed · " +
+            "a full opus-finder fan-out ran on everything else",
+        ),
+      ],
+    });
+    expect(by(l, WIDGET, 71).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 72).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 73).gatedBy).toBeNull();
+  });
+
+  test("...and the session's own project is what disambiguates a bare number", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), g(60, 21), w(120, 22)],
+      gates: [
+        closing("Closing gate: #21 reviewed by code-reviewer; #22 reviewed by code-reviewer."),
+      ],
+    });
+    expect(by(l, WIDGET, 21).gatedBy).toBe("closing-enumerated");
+    expect(by(l, GADGET, 21).gatedBy).toBeNull();
+  });
+
+  /**
+   * THE MECHANISM WINDOW ENDS AT THE NEXT `#N`. It used to run to the end of the
+   * segment, so a mechanism BLED BACKWARDS across a comma-joined list and gated
+   * a PR the line says was not reviewed. The docstring claimed commas do not
+   * bleed and the test that covered it used newline bullets, so nothing was red.
+   */
+  test("a mechanism does not bleed backwards across a comma-joined list", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 31), w(60, 32), w(120, 33)],
+      gates: [
+        closing(
+          "Closing gate: landed widget #33, widget #31 reviewed by opus-finder, " +
+            "widget #32 reviewed by code-reviewer.",
+        ),
+      ],
+    });
+    expect(by(l, WIDGET, 31).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 32).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 33).gatedBy).toBeNull();
+    expect(by(l, WIDGET, 33).silentUnreviewed).toBe(true);
+  });
+
+  /**
+   * A MECHANISM NAMED AFTER A DENIAL IS A DENIAL. Naming a mechanism and stating
+   * that it ran are different sentences, and `gatedBy` reads the second.
+   */
+  const NEGATED: [string, string][] = [
+    ["an explicit NOT", "widget #40 was NOT reviewed by anyone"],
+    ["reviewed by nobody", "widget #40 reviewed by nobody"],
+    ["a future need", "still open — widget #40 needs a code-reviewer pass"],
+    ["a Norwegian denial", "widget #40 ikke reviewed by anyone"],
+    ["reviewed by no one", "widget #40 reviewed by no one"],
+  ];
+  test.each(NEGATED)("a denied mechanism does not gate: %s", (_name, item) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 40), w(60, 41), w(120, 42)],
+      gates: [
+        closing(
+          `Closing gate: ${item}; widget #41 reviewed by code-reviewer; ` +
+            "widget #42 reviewed by code-reviewer.",
+        ),
+      ],
+    });
+    expect(by(l, WIDGET, 41).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 42).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 40).gatedBy).toBeNull();
+    expect(by(l, WIDGET, 40).silentUnreviewed).toBe(true);
+  });
+
+  test("an abbreviation inside an item does not cut the item in half", () => {
+    // `incl.` is how the corpus's own four-PR closing gate is written (session
+    // 343da598), and a bare sentence-end split fired inside it — cutting every
+    // item in half, stranding three of the four mechanisms and leaving the line
+    // reading as a non-enumeration.
+    //
+    // THE FIXTURE PUTS THE MECHANISM AFTER THE ABBREVIATION, which is what makes
+    // it an assertion about the split rather than about the vocabulary: with the
+    // bare split, `two verify passes` lands in a segment of its own and neither
+    // `#N` reaches it.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 51), w(60, 52)],
+      gates: [
+        closing(
+          "Closing gate: widget #51 — a full sweep incl. empirical, two verify passes; " +
+            "widget #52 — a full sweep incl. empirical, two verify passes.",
+        ),
+      ],
+    });
+    expect(by(l, WIDGET, 51).gatedBy).toBe("closing-enumerated");
+    expect(by(l, WIDGET, 52).gatedBy).toBe("closing-enumerated");
+  });
+});
+
+/**
+ * FIX ROUND 1 — `repoKeyUnresolved` says a key names no repository, and a
+ * configured checkout is a repository whatever is nested inside it.
+ */
+describe("fix round 1 — the mis-key flag", () => {
+  test("a configured checkout that CONTAINS another is not a mis-key", () => {
+    // `acme/api` -> `/src/api` with `acme/e2e` -> `/src/api/e2e` beside it: a
+    // nested checkout is ordinary, and the operator naming the path settles it.
+    //
+    // The merge is keyed to `/src/api` from a session standing SOMEWHERE ELSE,
+    // so `repo === project` cannot carry this assertion and the configured
+    // checkout is the only thing that answers it.
+    const aliases = repoAliasMap({ "acme/api": "/src/api", "acme/e2e": "/src/api/e2e" });
+    const l = ledger({
+      merges: [merged(0, 61, { repo: "/src/api", project: "/src/other" })],
+      repoAliases: aliases,
+    });
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(false);
+  });
+
+  test("...and the ROOT is the widest mis-key there is, not the one exception", () => {
+    // `/` + "/" is `//`, which nothing starts with, so the first spelling never
+    // flagged the one directory that is above every repository on the machine.
+    const l = ledger({
+      merges: [merged(0, 62, { repo: "/", project: "/src/widget" })],
+    });
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(true);
+  });
+});
+
+/**
+ * FIX ROUND 2 — the scoped verify pass on `74ab5aa`. Four production defects,
+ * three of them in the widenings fix round 1 added beyond its brief.
+ */
+describe("fix round 2 — a promised skip is a promise, whichever slot states it", () => {
+  const PROMISED_SKIPS = [
+    "verify pass (fix round 2) skipped: pending a decision",
+    "verify pass (fix round 6): skipped — pending the decision",
+    "verify pass (fix round 2) hoppet over: pending",
+    "verify pass (fix round 4): sløyfet — pending",
+  ];
+  test.each(PROMISED_SKIPS)("a promised skip states nothing: %p", (line) => {
+    // The sibling spelling (`verify pass skipped: pending …`) was pinned as
+    // refused from the start; these four minted, which is two rules for one
+    // kind. The refusal is asked immediately after the skip word now, across
+    // whatever punctuation joins it to its reason.
+    expect(parseVerifyStatements(line)).toEqual([]);
+  });
+
+  const REAL_SKIPS = [
+    "verify pass (fix round 2) skipped: test-only pin, mutation-checked in-session.",
+    "verify pass (fix round 6): skipped — docs-only, no behaviour change.",
+    "verify pass (fix round 3): hoppet over — R6 fjernet i sin helhet.",
+  ];
+  test.each(REAL_SKIPS)("...while a stated reason is still a skip: %p", (line) => {
+    expect(parseVerifyStatements(line)).toMatchObject([{ skip: true }]);
+  });
+
+  /**
+   * THE SKIP WORD IS THE VALUE, not a word in the bracket. Matching it anywhere
+   * in the run before the terminator read a round SCOPED to skipped tests, and
+   * a round stated ON a skipped PR, as skips whose reason was `pending`.
+   */
+  const SKIP_NEAR_MISSES = [
+    "verify pass (fix round 3, skipped tests): pending",
+    "verify pass (fix round 3) on the skipped PR: pending",
+  ];
+  test.each(SKIP_NEAR_MISSES)("a skip word outside the value slot states nothing: %p", (line) => {
+    expect(parseVerifyStatements(line)).toEqual([]);
+  });
+
+  test("a near-miss skip word is not a skip even when the value is a real tally", () => {
+    // The two lines above are refused twice over — by the slot anchor and by the
+    // promise refusal — so neither of them can tell the anchor from the refusal.
+    // This one states a COUNT, so only the anchor decides: a round scoped to
+    // `skipped tests` is a PASS that found four things, not a skipped round.
+    expect(
+      parseVerifyStatements("verify pass (fix round 3, skipped tests): 4 findings, 0 defects"),
+    ).toMatchObject([{ skip: false, findings: 4, defects: 0 }]);
+  });
+});
+
+describe("fix round 2 — an unrecognised repo token associates to nothing", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const FAR = 9000;
+  const WIDGET = "/src/widget";
+  const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const closing = (quote: string) =>
+    ev("gate-closing", FAR, { quote, project: WIDGET, repo: WIDGET });
+
+  /**
+   * THE BLOCKER, HALF-CLOSED. Fix round 1 resolved `token ?? sessionRepo`, so a
+   * repo-shaped token the session does not know was indistinguishable from an
+   * item that names no repo — and fell back to the session's own project. A
+   * gate about `gadget` then gated `widget`, which is the shape the whole
+   * (repo, PR) keying exists to refuse.
+   */
+  test("a gate naming another repo's PR does not gate this session's same number", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [
+        closing(
+          "Closing gate: gadget #21 reviewed by code-reviewer; gadget #22 reviewed by opus-finder angles.",
+        ),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+    expect(l.merges.every((m) => m.gates["gate-closing"] === undefined)).toBe(true);
+    expect(l.compliance.gatedMerges).toBe(0);
+  });
+
+  test("...and the audit's own two-repo line does not reach a third repo's numbers", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 129), w(120, 531)],
+      gates: [
+        closing(
+          "Closing gate: huginn #129 reviewed by code-reviewer; muninn #531 reviewed by opus-finder angles.",
+        ),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+
+  test("an item with NO token is the only one that may use the session's project", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [
+        closing("Closing gate: #21 reviewed by code-reviewer; #22 reviewed by code-reviewer."),
+      ],
+    });
+    expect(l.merges.every((m) => m.gatedBy === "closing-enumerated")).toBe(true);
+  });
+});
+
+describe("fix round 2 — the positive form covers all three mechanism alternatives", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const FAR = 9000;
+  const WIDGET = "/src/widget";
+  const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const closing = (quote: string) =>
+    ev("gate-closing", FAR, { quote, project: WIDGET, repo: WIDGET });
+  const by = (l: ReturnType<typeof ledger>, pr: number) =>
+    l.merges.find((m) => m.prNumber === pr)!;
+
+  /**
+   * Fix round 1 required a positive form of `reviewed by` and left the other two
+   * alternatives as bare vocabulary, so a mechanism NAMED but not stated gated
+   * its merge through the back — and the negation guard could not see it,
+   * because the denial follows the mechanism token rather than preceding it.
+   */
+  const NAMED_NOT_STATED = [
+    ["a promised verify pass", "widget #21 — verify pass pending"],
+    ["a refused verify pass", "widget #21 — verify pass not run"],
+    ["promised finder angles", "widget #21 — finder angles pending"],
+    // ...and two with NO negation anywhere, so the positive form is the only
+    // thing that can refuse them. Without these the negation guard masks the
+    // completion rule and its mutation survives.
+    ["scheduled finder angles", "widget #21 — opus-finder angles were scheduled"],
+    ["a scheduled verify pass", "widget #21 — verify pass scheduled for tomorrow"],
+  ];
+  test.each(NAMED_NOT_STATED)("a mechanism named but not stated does not gate: %s", (_n, item) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [closing(`Closing gate: ${item}; widget #22 reviewed by code-reviewer.`)],
+    });
+    expect(by(l, 21).gatedBy).toBeNull();
+    expect(by(l, 21).silentUnreviewed).toBe(true);
+    // ...and the line is still an enumeration, so #22 keeps the gate its own
+    // item states.
+    expect(by(l, 22).gatedBy).toBe("closing-enumerated");
+  });
+
+  const STATED = [
+    ["a counted verify pass", "widget #21 — two verify passes"],
+    ["a verify pass that ran", "widget #21 — verify pass ran"],
+    ["finder angles that ran", "widget #21 — three opus-finder angles incl. empirical"],
+    ["a code-reviewer pass", "widget #21 — a code-reviewer pass, empirical"],
+  ];
+  test.each(STATED)("...while a mechanism that ran does gate: %s", (_n, item) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [closing(`Closing gate: ${item}; widget #22 reviewed by code-reviewer.`)],
+    });
+    expect(by(l, 21).gatedBy).toBe("closing-enumerated");
+  });
+
+  /**
+   * ONE NEGATED ITEM DOES NOT COST THE LINE ITS ENUMERATION (finding 7). With
+   * two mechanisms required, a negation in one item's parenthetical dropped the
+   * count below the threshold and returned null — so the OTHER PR lost a gate
+   * its own item states plainly, which is the fail-to-NULL direction on the one
+   * verdict this rescue exists to produce.
+   */
+  test("a negation in one item does not strip the gate from the next", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [
+        closing(
+          "Closing gate: widget #21 — no CI — reviewed by code-reviewer; " +
+            "widget #22 — reviewed by opus-finder angles.",
+        ),
+      ],
+    });
+    expect(by(l, 22).gatedBy).toBe("closing-enumerated");
+    expect(by(l, 21).gatedBy).toBeNull();
+  });
+});
+
+/**
+ * FIX ROUND 3 — the CLASS, from the parser's end. Every shape rounds 1, 2 and 3
+ * found is pinned on BOTH ends; these are the parser's copies.
+ */
+describe("fix round 3 — one value-slot grammar, both ends", () => {
+  const PROMISE_JOINS = [
+    "verify pass (fix round 2): skipped, pending a decision",
+    "verify pass (fix round 2): skipped - pending",
+    "verify pass (fix round 2): skipped ... pending",
+    "verify pass (fix round 2): skipped … pending",
+    "verify pass (fix round 2): hoppet over, venter",
+    "verify pass (fix round 2): sløyfet, pending",
+    "verify pass (fix round 2): skipped; pending",
+    "verify pass (fix round 2): skipped (pending)",
+    "verify pass skipped, pending",
+  ];
+  test.each(PROMISE_JOINS)("a promise behind ANY join states nothing: %p", (line) => {
+    expect(parseVerifyStatements(line)).toEqual([]);
+  });
+
+  test("the join run is six characters, at the boundary", () => {
+    // A bound and not a guard: a promise reaches the value across a run of
+    // joiners, and six is where the corpus's longest (`skipped ... pending`,
+    // five) sits inside and a paragraph of punctuation does not.
+    const line = (n: number) => `verify pass (fix round 2): skipped${".".repeat(n)}pending`;
+    expect(parseVerifyStatements(line(6))).toEqual([]);
+    expect(parseVerifyStatements(line(7))).toMatchObject([{ skip: true }]);
+  });
+
+  /**
+   * THE TWO WIDTHS. The extractor bounded the pre-terminator run at 20 and the
+   * parser at 40, so this line minted as a PASS and parsed as a SKIP with its
+   * tally on the floor — a row the ledger counted in one population and
+   * reported in another.
+   */
+  test("a skip word deep in the prose does not eat the statement's tally", () => {
+    expect(
+      parseVerifyStatements(
+        "verify pass (fix round 3) on the PR whose CI everyone skipped: 4 findings, 0 defects",
+      ),
+    ).toMatchObject([{ skip: false, round: 3, findings: 4, defects: 0 }]);
+  });
+
+  test("...and a skip word that IS the value keeps its disposition", () => {
+    expect(parseVerifyStatements("verify pass (fix round 2): skipped: 3 findings")).toMatchObject([
+      { skip: true, findings: null, defects: null, disposition: ": 3 findings" },
+    ]);
+  });
+
+  test("a stated reason is still a skip, through every join", () => {
+    for (const line of [
+      "verify pass (fix round 6): skipped — docs-only, no behaviour change.",
+      "verify pass (fix round 2) skipped: test-only pin.",
+      "verify pass (fix round 3): hoppet over, R6 fjernet i sin helhet.",
+      "verify pass (fix round 4): skipped, comments only",
+    ]) {
+      expect(parseVerifyStatements(line)).toMatchObject([{ skip: true }]);
+    }
+  });
+});
+
+/**
+ * FIX ROUND 3 — the negation guard reads the WHOLE item, with one enumerated
+ * exemption. Reading only the text before the mechanism token let four measured
+ * shapes gate merges off sentences saying they had not been reviewed.
+ */
+describe("fix round 3 — a denial anywhere in the item is a denial", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const FAR = 9000;
+  const WIDGET = "/src/widget";
+  const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const closing = (quote: string) =>
+    ev("gate-closing", FAR, { quote, project: WIDGET, repo: WIDGET });
+  const by = (l: ReturnType<typeof ledger>, pr: number) =>
+    l.merges.find((m) => m.prNumber === pr)!;
+
+  const DENIED: [string, string][] = [
+    ["a mechanism that never ran", "widget #21 — a code-reviewer pass, never ran"],
+    ["a plan and no run", "widget #21 — two verify passes were planned, none ran"],
+    ["a Norwegian denial after the noun", "widget #21 — three opus-finder angles, ikke empirisk"],
+    ["a question and a refusal", "widget #21 — reviewed by code-reviewer? not yet"],
+  ];
+  test.each(DENIED)("a denial after the mechanism does not gate: %s", (_n, item) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [closing(`Closing gate: ${item}; widget #22 reviewed by code-reviewer.`)],
+    });
+    expect(by(l, 21).gatedBy).toBeNull();
+    expect(by(l, 21).silentUnreviewed).toBe(true);
+    expect(by(l, 22).gatedBy).toBe("closing-enumerated");
+  });
+
+  test("a NON-verb denial after the mechanism is a denial too", () => {
+    // The verb rule catches the four shapes above; this one is what the
+    // after-span read is for on its own — a negation that is neither a verb
+    // phrase nor the exempted `no`/`none`.
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [
+        closing(
+          "Closing gate: widget #21 — reviewed by code-reviewer, unreviewed as of now; " +
+            "widget #22 reviewed by code-reviewer.",
+        ),
+      ],
+    });
+    expect(by(l, 21).gatedBy).toBeNull();
+    expect(by(l, 22).gatedBy).toBe("closing-enumerated");
+  });
+
+  /**
+   * ...AND THE ONE EXEMPTION, which is why the guard was not widened in round
+   * 2: `no findings` is how a clean review ends, and refusing it would cost more
+   * than the guard buys. The exemption is `no`/`none` heading a NOUN phrase
+   * immediately after the mechanism run — `none ran` is a verb and is refused
+   * above.
+   */
+  const EXEMPT = [
+    ["a clean fan-out", "widget #21 — reviewed by an opus-finder fan-out, no findings"],
+    ["nothing blocking", "widget #21 — three opus-finder angles incl. empirical, none blocking"],
+  ];
+  test.each(EXEMPT)("a clean result after the mechanism still gates: %s", (_n, item) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [closing(`Closing gate: ${item}; widget #22 reviewed by code-reviewer.`)],
+    });
+    expect(by(l, 21).gatedBy).toBe("closing-enumerated");
+  });
+
+  /**
+   * THE ORDINAL GUARD IS LOAD-BEARING after all, and this is the fixture that
+   * shows it. The round-2 PR body claimed the token rule subsumes it; the
+   * verifier replayed both mutations and the test survived them, because in
+   * every earlier fixture the ordinal WORD was also an unrecognised repo token.
+   * Here the session's repo IS named `finding`, so the token resolves and only
+   * the ordinal guard refuses — the residual the round-2 enumeration named and
+   * then failed to test.
+   */
+  test("an ordinal `#N` is refused even where its word IS a repo name", () => {
+    const FINDING = "/src/finding";
+    const f = (sec: number, pr: number) => merged(sec, pr, { repo: FINDING, project: FINDING });
+    const l = ledger({
+      ...campaign,
+      merges: [f(0, 1), f(120, 2)],
+      gates: [
+        ev("gate-closing", FAR, {
+          quote:
+            "Closing gate: round 3's own finding #1 reviewed by code-reviewer; " +
+            "finding #2 reviewed by code-reviewer.",
+          project: FINDING,
+          repo: FINDING,
+        }),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+
+  test("...and the name gap is ONE allowance, so the two guards agree", () => {
+    // `finding   #1` — three spaces. The token reader allowed two and the
+    // ordinal guard allowed any number, which is the gap that made the round-2
+    // subsumption claim false.
+    const FINDING = "/src/finding";
+    const f = (sec: number, pr: number) => merged(sec, pr, { repo: FINDING, project: FINDING });
+    const l = ledger({
+      ...campaign,
+      merges: [f(0, 1), f(120, 2)],
+      gates: [
+        ev("gate-closing", FAR, {
+          quote:
+            "Closing gate: finding   #1 reviewed by code-reviewer; " +
+            "finding   #2 reviewed by code-reviewer.",
+          project: FINDING,
+          repo: FINDING,
+        }),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+});
+
+/**
+ * FIX ROUND 4 — the class COMPLETED. Round 3 composed the bracketed spelling
+ * and two of the pieces; the `verify pass skipped:` branch and three more
+ * pieces were still outside it.
+ */
+describe("fix round 4 — the skipped branch joins the class", () => {
+  /**
+   * SEVEN PAIRS, each a promise spelling that minted on the `verify pass
+   * skipped:` branch while its bracketed sibling refused it. Both members of
+   * every pair are asserted, which is what makes this a class assertion rather
+   * than seven more shapes: the two branches must answer alike.
+   */
+  const PAIRS: [string, string][] = [
+    ["verify pass skipped: (pending a decision)", "verify pass (fix round 2): skipped: (pending a decision)"],
+    ["verify pass skipped: ... pending", "verify pass (fix round 2): skipped: ... pending"],
+    ["verify pass skipped: … pending", "verify pass (fix round 2): skipped: … pending"],
+    ["verify pass skipped: ; pending", "verify pass (fix round 2): skipped: ; pending"],
+    ["verify pass skipped: - pending", "verify pass (fix round 2): skipped: - pending"],
+    ["verify pass skipped: , pending", "verify pass (fix round 2): skipped: , pending"],
+    ["verify pass skipped: /pending", "verify pass (fix round 2): skipped: /pending"],
+  ];
+  test.each(PAIRS)("both branches refuse a promise behind a join: %p / %p", (bare, bracketed) => {
+    expect(parseVerifyStatements(bare)).toEqual([]);
+    expect(parseVerifyStatements(bracketed)).toEqual([]);
+  });
+
+  test("...and both branches still take a stated reason", () => {
+    expect(parseVerifyStatements("verify pass skipped: comments only")).toMatchObject([
+      { skip: true },
+    ]);
+    expect(parseVerifyStatements("verify pass (fix round 2): skipped: comments only")).toMatchObject(
+      [{ skip: true }],
+    );
+  });
+
+  /**
+   * FIX ROUND 5 — the same two bound corrections, from the parser's end. Both
+   * ends carry both lists; that is what the class is for.
+   */
+  test.each([
+    ["NBSP", "verify pass (fix round 2): skipped,\u00a0pending"],
+    ["a carriage return", "verify pass (fix round 2): skipped,\rpending"],
+    ["a vertical tab", "verify pass (fix round 2): skipped,\u000bpending"],
+    ["an en space", "verify pass (fix round 2): skipped,\u2002pending"],
+    ["seven spaces", "verify pass skipped:       pending"],
+    ["emphasis inside the lead", "verify pass skipped:    **  pending"],
+    ["NBSP on the bare branch", "verify pass skipped:\u00a0pending"],
+  ])("a promise behind %s states nothing", (_n, line) => {
+    expect(parseVerifyStatements(line)).toEqual([]);
+  });
+
+  test("`VERIFY_LEAD`'s width, at the boundary", () => {
+    const line = (a: number, e: number, b: number) =>
+      `verify pass (fix round 2):${" ".repeat(a)}${"*".repeat(e)}${" ".repeat(b)}3 findings`;
+    expect(parseVerifyStatements(line(4, 3, 4))).toMatchObject([{ findings: 3 }]);
+    expect(parseVerifyStatements(line(5, 3, 4))).toEqual([]);
+    expect(parseVerifyStatements(line(4, 4, 4))).toEqual([]);
+  });
+
+  test("`VERIFY_EMPH`'s width, at the boundary", () => {
+    const line = (n: number) => `verify pass (fix round 2) skipped${"*".repeat(n)}: comments only`;
+    expect(parseVerifyStatements(line(4))).toMatchObject([{ skip: true }]);
+    expect(parseVerifyStatements(line(5))).toEqual([]);
+  });
+
+  /**
+   * THE TERMINATOR RULE, pinned separately and labelled as such. `verify pass
+   * skipped, pending` refuses because it states no TERMINATOR at all — not
+   * because of the join class — so it was a vacuous control for the join
+   * (fix round 4: no mutation of the join, its width or the promise words made
+   * it fail). It is a real pin of a different rule, kept under its own name.
+   */
+  test("a statement with no terminator states nothing, whatever follows", () => {
+    expect(parseVerifyStatements("verify pass skipped, pending")).toEqual([]);
+    expect(parseVerifyStatements("verify pass skipped, comments only")).toEqual([]);
+    expect(parseVerifyStatements("verify pass (fix round 2) 4 findings")).toEqual([]);
+  });
+
+  /**
+   * A NEWLINE IS NOT A JOIN (fix round 4). `VERIFY_JOIN` carried `\\s`, which
+   * carries the newline, so a refusal crossed into the next paragraph and read
+   * its first word as this statement's disposition. A stored quote is a LINE;
+   * a newline ends the statement.
+   */
+  test("a promise on the NEXT line does not refuse this statement", () => {
+    expect(
+      parseVerifyStatements("verify pass (fix round 6): skipped\n\nStill to come: the rerun"),
+    ).toMatchObject([{ skip: true }]);
+  });
+});
+
+describe("fix round 4 — every denial in the item is read", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const FAR = 9000;
+  const WIDGET = "/src/widget";
+  const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+  const closing = (quote: string) =>
+    ev("gate-closing", FAR, { quote, project: WIDGET, repo: WIDGET });
+  const by = (l: ReturnType<typeof ledger>, pr: number) =>
+    l.merges.find((m) => m.prNumber === pr)!;
+  const gatedBy = (item: string) => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(120, 22)],
+      gates: [closing(`Closing gate: ${item}; widget #22 reviewed by code-reviewer.`)],
+    });
+    return by(l, 21).gatedBy;
+  };
+
+  /**
+   * AN EXEMPT `no` IN FRONT OF A REAL DENIAL. The guard read the FIRST negation
+   * token after the mechanism, found the exempted `no`, and stopped — so a
+   * denial two words later gated the merge.
+   */
+  test.each([
+    ["a later denial", "widget #21 — reviewed by code-reviewer, no findings, unreviewed empirically"],
+    ["a later need", "widget #21 — reviewed by code-reviewer, no findings, needs a real review"],
+  ])("an exempt word does not shelter a later denial: %s", (_n, item) => {
+    expect(gatedBy(item)).toBeNull();
+  });
+
+  /**
+   * ...AND THE CLARIFICATION EXEMPTION IS GONE (fix round 5). Round 4 exempted a
+   * negation inside a parenthetical, or one opening `not a`/`not the`/`ikke
+   * en`, on the argument that it says WHICH mechanism ran rather than that none
+   * did. It was fail-OPEN in six measured ways — every shape below was gated by
+   * it — and an UNBALANCED `(` exempted everything after it in the item.
+   *
+   * THE COST IS THE FIRST TWO ROWS, and it is declared rather than hidden: a
+   * genuine clarification now DENIES its own item. That is the fail-closed
+   * direction — a merge reads as ungated rather than gated off a sentence
+   * nobody checked — and the corpus measurement is zero: no stored closing gate
+   * carries a bracketed negation.
+   */
+  test.each([
+    ["a bracketed clarification (the declared cost)", "widget #21 — reviewed by code-reviewer (not the fan-out)"],
+    [
+      "a `not a` clause (the declared cost)",
+      "widget #21 — reviewed by an opus-finder fan-out (empirical included), not a docs-only skip",
+    ],
+    ["a bracketed promise", "widget #21 — reviewed by code-reviewer (pending)"],
+    ["a bracketed wait", "widget #21 — reviewed by code-reviewer (awaiting the empirical pass)"],
+    ["a bracketed denial", "widget #21 — reviewed by code-reviewer (unreviewed empirically)"],
+    ["a bracketed nobody", "widget #21 — reviewed by code-reviewer (nobody read the fix)"],
+    ["a bracketed hedge", "widget #21 — reviewed by code-reviewer (not really)"],
+    ["a `not a` denial", "widget #21 — reviewed by code-reviewer, not a single pass ran"],
+    ["an UNBALANCED bracket", "widget #21 — reviewed by code-reviewer (empirical, unreviewed docs"],
+  ])("nothing but `no`/`none` exempts a denial: %s", (_n, item) => {
+    expect(gatedBy(item)).toBeNull();
+  });
+
+  test("...and the clean-result exemption is unchanged", () => {
+    expect(gatedBy("widget #21 — reviewed by an opus-finder fan-out, no findings")).toBe(
+      "closing-enumerated",
+    );
+  });
+
+  /**
+   * THE TOKEN SIDE of `NAME_GAP`, which was pinned on the ordinal side only:
+   * reverting `REPO_TOKEN_BEFORE_RE` to `[ \\t]{0,2}` survived the whole suite.
+   * Three spaces between a repo name and its `#N` must still resolve as a
+   * token — otherwise the item silently falls back to the session's project.
+   */
+  test("a repo token three spaces from its `#N` still resolves", () => {
+    const GADGET = "/src/gadget";
+    const l = ledger({
+      ...campaign,
+      merges: [
+        merged(0, 21, { repo: WIDGET, project: WIDGET }),
+        merged(120, 21, { repo: GADGET, project: GADGET, toolUseId: "tu-g" }),
+      ],
+      gates: [
+        ev("gate-closing", FAR, {
+          quote:
+            "Closing gate: gadget   #21 reviewed by code-reviewer; " +
+            "widget   #21 reviewed by opus-finder angles.",
+          project: WIDGET,
+          repo: WIDGET,
+        }),
+      ],
+    });
+    // Both resolve through their OWN token, three spaces and all. With a
+    // two-space allowance neither has a token and both fall to the session's
+    // project, which would gate widget twice and gadget never.
+    expect(by(l, 21).gatedBy).toBe("closing-enumerated");
+    expect(l.merges.filter((m) => m.gatedBy === "closing-enumerated")).toHaveLength(2);
   });
 });

@@ -77,6 +77,7 @@ const T = "2026-08-06T12:00:00.000Z";
 function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
   return {
     repo: "/Users/rune/source/private/muninn",
+    repoKeyUnresolved: false,
     prNumber: 400,
     sessionId: "sess-aaaaaaaa-1",
     sessionTitle: "a campaign",
@@ -158,6 +159,10 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       campaignLanded: 4,
       campaignGateStated: 3,
       gatedMerges: 3,
+      verifyRounds: 2,
+      verifySkips: 1,
+      verifyWithDefectSlot: 1,
+      verifyDefectRounds: 0,
     },
     campaigns: [campaign()],
     merges: [

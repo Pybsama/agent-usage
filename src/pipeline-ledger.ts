@@ -282,7 +282,7 @@ export type AssociableGateKind = (typeof ASSOCIABLE_GATE_KINDS)[number];
  * HAND-CLASSIFIED THEM, so the bar they would be measured against still has no
  * measurement behind it and "100% of nothing" has merely become "100% of
  * something nobody counted". Their absence here is what keeps the campaign-gate
- * tile — and the R7-4 gated tile, two of whose three shapes rest on these two
+ * tile — and the R7-4 gated tile, three of whose four shapes rest on these two
  * kinds — a COUNT. Do not add them on the strength of an unclassified sample;
  * the population now exists, so the way in is to classify it.
  *
@@ -347,7 +347,7 @@ export function coverageBig(
  * `n/of`, or `n/a` over an empty population.
  *
  * Two measures read it, for two different reasons. The R7-4 `gatedMerges` verdict
- * folds three shapes, two of which rest on gate kinds `PRECISION_BEARING_GATE_KINDS`
+ * folds four shapes, three of which rest on gate kinds `PRECISION_BEARING_GATE_KINDS`
  * leaves out, so `coverageBig` would refuse it whatever the window; dividing it by
  * hand is that same refusal with the check taken out. The SILENTLY UNREVIEWED
  * alarm is a count because it is the alarm: one is a finding, "3%" is not.
@@ -495,8 +495,27 @@ export interface LedgerInput {
   sessionTitles?: Map<string, string>;
   /** See `MarkersVersionSpread` — the age of the rows, carried to every surface. */
   markersVersion?: MarkersVersionSpread;
+  /**
+   * The window's `gate-verify` rows — the fix-round verify statements.
+   *
+   * NOT A GATE, and read on a different scope from everything above it. It is
+   * never associated with a merge (it is a fact about a fix ROUND, and a round
+   * is not a merge), so it is not in `pipeline_gate_event` and does not join the
+   * session-membership read: it is queried straight off `pipeline_event`,
+   * bounded by the REPORTED window alone, which is both what `docs/ingest.md`
+   * says of the kind and how the round-9 audit counted its 301 rows. Scoping it
+   * by "sessions that merged something" would drop every fix round whose PR
+   * lands in the next session — the PR-per-session campaign shape.
+   */
+  verifyEvents?: LedgerVerifyEvent[];
   /** Merges before this instant are context only and are not reported. */
   sinceIso?: string;
+}
+
+/** One `gate-verify` row: the two columns the verify counts are derived from. */
+export interface LedgerVerifyEvent {
+  sessionId: string | null;
+  quote: string;
 }
 
 /**
@@ -550,6 +569,26 @@ export interface ReviewState {
 export interface PipelineMerge {
   /** The repo key: an owner/repo coordinate, or a normalized checkout path. */
   repo: string;
+  /**
+   * THE KEY NAMES NO REPOSITORY — a directory holding one, or several (round-9
+   * R9-5). Reported rather than repaired, because repairing it would be a guess.
+   *
+   * `cd /Users/rune/source/private && gh pr merge 513 …` keys a merge to the
+   * parent of a dozen checkouts. Where the SESSION'S OWN PROJECT sits under that
+   * directory the extractor already resolves it (`mergeRepo`, markers v12) and
+   * this is false; what reaches here is the rest — a key that is a strict parent
+   * of a configured `repoPaths` checkout from a session working somewhere else,
+   * and every stored row extracted before v12, which keeps its old key until
+   * `make backfill-pipeline ARGS="--force --rebuild"`.
+   *
+   * A FLAG AND NOT A REWRITE: two checkouts under one parent are two candidate
+   * answers, and picking either would fold a merge into a repo nobody can show
+   * it belongs to. The row keeps the key it was recorded under, and this says
+   * the key is unusable — for `merge_confirm`, which will confirm nothing
+   * against it, and for any group-by that would otherwise report the parent as
+   * a repository.
+   */
+  repoKeyUnresolved: boolean;
   prNumber: number | null;
   sessionId: string | null;
   sessionTitle: string | null;
@@ -576,9 +615,12 @@ export interface PipelineMerge {
    *   the alarm on any of them whose reviewer crashed.
    * `skip` — a stated triviality ("review skipped: docs-only"), the floor's own
    *   exemption, which is a decision and not a silence.
-   * `closing` — the PR-PER-SESSION combined line: a campaign session with exactly
-   *   ONE merge that stated a closing gate. Narrow on purpose, because this is
-   *   the only value here that widens what suppresses the alarm. The shape is
+   * `closing` — a closing gate that covers THIS merge, in one of two shapes.
+   *   Narrow on purpose, because this is the only value here that widens what
+   *   suppresses the alarm.
+   *
+   *   (1) THE PR-PER-SESSION COMBINED LINE: a campaign session with exactly
+   *   ONE merge that stated a closing gate. The shape is
    *   `claude-skills global/CLAUDE.md` mandated (see `PIPELINE_MARKERS_SOURCE`):
    *   in a single-merge session the per-merge gate and the closing gate ARE the
    *   same statement, and it states the mechanism inside itself exactly as the
@@ -589,6 +631,13 @@ export interface PipelineMerge {
    *   conditions are all required, and each removes a way of being wrong — two
    *   merges and one closing gate cannot say WHICH merge it covers, and an
    *   ad-hoc session's closing gate is not the sanctioned combined line at all.
+   *
+   *   (2) THE ENUMERATING CLOSING GATE (round-9 R9-3), which answers the first
+   *   of those two objections directly rather than by being narrow: a line that
+   *   names this PR AND a mechanism for it says which merge it covers, in the
+   *   line itself. It carries no session-shape condition for that reason. See
+   *   `PipelineMerge.gatedBy`'s `closing-enumerated` for the grammar and for
+   *   why a PR the line merely lists takes the quote but not this value.
    *
    *   IT CLEARS NO ALARM, which is worth stating because it is the only value
    *   here that widens what suppresses one. All SEVEN corpus merges that reach
@@ -609,7 +658,7 @@ export interface PipelineMerge {
    */
   floorStatedBy: "floor" | "campaign" | "skip" | "closing" | null;
   /**
-   * WHETHER A GATE WAS STATED FOR THIS MERGE AT ALL, in any of the three shapes
+   * WHETHER A GATE WAS STATED FOR THIS MERGE AT ALL, in any of the four shapes
    * the practice actually uses — the round-7 R7-4 metric, and the number the
    * round-8 target (≥80%) is set on.
    *
@@ -622,7 +671,7 @@ export interface PipelineMerge {
    * chained by `/checkpoint-handoff`, and in a single-merge session the per-merge
    * gate and the closing gate are the same statement, reasonably said once.
    *
-   * The three shapes, in the order `gatedBy` reports them — see there for what
+   * The four shapes, in the order `gatedBy` reports them — see there for what
    * each one is and why it counts.
    *
    * THE PER-MERGE COUNTERS ARE KEPT, not replaced: `campaignGateStated` and
@@ -632,7 +681,7 @@ export interface PipelineMerge {
    */
   gated: boolean;
   /**
-   * WHICH of the three shapes gated this merge, or null for none.
+   * WHICH of the four shapes gated this merge, or null for none.
    *
    * `gate` — an ASSOCIATED per-merge gate line: `gate-campaign`,
    *   `gate-review-floor` or `gate-split-check`. The mandated per-merge form,
@@ -652,11 +701,30 @@ export interface PipelineMerge {
    * `triviality` — an associated triviality line. The floor's own stated
    *   exemption is a decision about this merge, which is what a gate is.
    *
+   * `closing-enumerated` — a CLOSING gate that enumerates several PRs and names
+   *   a MECHANISM beside this one: "closing gate: acme #10 reviewed by
+   *   code-reviewer (empirical); acme #11 reviewed by a 3-angle opus-finder
+   *   fan-out". It is the STRONGER form of the per-merge line, not a weaker one
+   *   — it says what reviewed each PR, by name, in one auditable sentence — and
+   *   the ledger used to throw it away: the PR-scoped rescue admits only a line
+   *   naming exactly ONE `#N`, so a line naming four scoped to nothing and all
+   *   four merges read as ungated. Six merges in the round-9 window are this
+   *   shape (mimir `blogs/2026-09-10-shipping-pipeline-review-9.mdx`, finding 2),
+   *   counted across BOTH hosts; this laptop's corpus holds three of them
+   *   (huginn #129, muninn #531 and huginn #131 — the third recovered in fix
+   *   round 1, when the item split stopped cutting `incl.` in half).
+   *   Unlike `closing-single` it is not session-scoped and puts no bound on the
+   *   session's merge count — the enumeration says WHICH merges it covers, which
+   *   is exactly what a single closing gate in a two-merge session cannot.
+   *   The mechanism requirement is per PR, not per line: a PR the enumeration
+   *   merely lists takes the association (so the quote is on the row and the
+   *   auditor can read it) and NOT the gated verdict.
+   *
    * `ceremony-check` is NOT one of them, for the reason it is a separate kind at
    * all: "ceremony check: 11 lines of behavior" is a CHANGE-SIZE decision and
    * says nothing about whether this merge was gated.
    */
-  gatedBy: "gate" | "closing-single" | "triviality" | null;
+  gatedBy: "gate" | "closing-single" | "closing-enumerated" | "triviality" | null;
   /** A session-level fact, not an associated one — see `buildPipelineLedger`. */
   ciPaused: boolean;
   review: ReviewState;
@@ -794,18 +862,50 @@ export interface PipelineCompliance {
    */
   campaignGateStated: number;
   /**
-   * Landed merges with a gate stated in ANY of its three shapes — see
+   * Landed merges with a gate stated in ANY of its four shapes — see
    * `PipelineMerge.gated`, which is the canonical account. Counted over
    * `landed`, like every other review-side number here.
    *
    * A COUNT and not a percentage on any surface, and `gatedMerges` beside
-   * `landed` is what a tile prints. Two of the three shapes rest on
+   * `landed` is what a tile prints. Three of the four shapes rest on
    * `gate-campaign` and `gate-closing`, which are the two associable kinds with
    * NO measured precision population — see `PRECISION_BEARING_GATE_KINDS` for
    * why that bars a percentage, and note that a derived verdict cannot borrow a
    * bar its own inputs were never measured against.
    */
   gatedMerges: number;
+  /**
+   * THE FIX-ROUND VERIFY NUMBERS (round-9 R9-2), all four over the same
+   * deduplicated population and none of them per-merge.
+   *
+   * `verifyRounds` — stated verify PASSES in the window, counted per STATEMENT
+   *   rather than per row (`parseVerifyStatements`: a recap line restates
+   *   several rounds and each one is a round) and deduplicated on what the
+   *   statement says — see `verifyStatementKey`. A session recap re-emits its
+   *   verify lines and each re-emission is its own `pipeline_event` row, which
+   *   over-stated rounds by ~6% in the round-9 window.
+   * `verifySkips` — stated SKIPS ("verify pass skipped: comments only", and the
+   *   same decision wearing the pass branch's bracket), deduplicated the same
+   *   way. A separate number rather than a subtraction: a skip is a stated
+   *   decision, not a round that found nothing.
+   * `verifyWithDefectSlot` — passes whose statement states `X findings, D
+   *   defects` in the mandated adjacency (`parseVerifyStatements`).
+   * `verifyDefectRounds` — ...of which state D > 0.
+   *
+   * THE INJECTION RATE IS `verifyDefectRounds / verifyWithDefectSlot`, and it
+   * is UNDEFINED while the slot is empty — which is the number's whole point.
+   * The round-9 audit could not measure it at all: the line's first number is
+   * *findings*, a verify pass returns findings essentially always (217 of 218
+   * parsed lines), and 121 of 221 lines said neither "a defect was injected"
+   * nor "no production defect" in any form a regex reads. So the denominator
+   * here is deliberately NOT `verifyRounds`: dividing by every round would
+   * report a falling injection rate as the slot rolls out, which is the
+   * instrument measuring its own adoption.
+   */
+  verifyRounds: number;
+  verifySkips: number;
+  verifyWithDefectSlot: number;
+  verifyDefectRounds: number;
 }
 
 export interface PipelineLedger {
@@ -1242,6 +1342,38 @@ function repoAnchored(repo: string, aliases?: Map<string, string>): boolean {
 }
 
 /**
+ * Does this repo key name the DIRECTORY ABOVE a repository rather than a
+ * repository? The round-9 R9-5 residual — see `PipelineMerge.repoKeyUnresolved`.
+ *
+ * "Above" is measured against the two things the ledger can check: the session's
+ * own project, and the checkouts the operator configured in `repoPaths`. Both
+ * because either alone misses a real row — muninn #513's key is a parent of its
+ * session's project and of no configured checkout, and a merge run from a parent
+ * directory in a session working elsewhere is a parent of a configured checkout
+ * and of no project.
+ *
+ * STRICT and PATH-ONLY: an `owner/repo` coordinate is never a parent of
+ * anything (it is not a path, and `acme/x` is not "above" `acme/x-tools`), and a
+ * key EQUAL to a checkout is that checkout. The separator lives inside the
+ * prefix so `/a/b` is above `/a/b/c` and not above `/a/bc`.
+ */
+function parentOfKnownRepo(repo: string, project: string, checkouts: Set<string>): boolean {
+  if (!repo.startsWith("/")) return false;
+  // A key that IS a configured checkout is a repository, whatever sits under it
+  // (fix round 1). `example-org/meadow-api` -> `/acme/meadow-api` with
+  // `example-org/e2e` -> `/acme/meadow-api/e2e` configured beside it made the first
+  // one read as a mis-key of the second: nesting a checkout inside another is
+  // ordinary, and the operator naming a path is what settles it.
+  if (checkouts.has(repo) || repo === project) return false;
+  // `/` needs the slash it already carries, or the prefix becomes `//` and the
+  // root — the widest possible mis-key — is the one directory never flagged.
+  const prefix = repo.endsWith("/") ? repo : `${repo}/`;
+  if (project.startsWith(prefix)) return true;
+  for (const c of checkouts) if (c.startsWith(prefix)) return true;
+  return false;
+}
+
+/**
  * `config.repoPaths` as the ledger's ALIAS map: every key that names the same
  * checkout resolves to one canonical key.
  *
@@ -1250,15 +1382,69 @@ function repoAnchored(repo: string, aliases?: Map<string, string>): boolean {
  * message composed in `/Users/rune/source/work/acme-platform-e2e` in another. The
  * CHECKOUT PATH is the canonical side, because it is what the majority of rows
  * already carry and what `merge_confirm` scrapes.
+ *
+ * BOTH DIRECTIONS AND BOTH CASINGS (round-9 R9-5). Four entries per configured
+ * pair: the KEY as written (a `-R owner/repo` slug, usually) and its VALUE path
+ * — which is the merge-from-the-checkout spelling of the same repo — plus a
+ * case-folded copy of each, because GitHub coordinates are case-INSENSITIVE and
+ * a session that typed `gh -R RuneLind/claude-usage` and one that typed
+ * `runelind/claude-usage` are one repo. Without the folded copies the two
+ * spellings key two ledger rows, one holding the gates and the other the alarm
+ * — the same split `repoPaths` exists to close, one casing away.
+ *
+ * A COLLISION DROPS THE FOLDED ENTRY rather than picking a winner: two
+ * configured keys differing only by case, pointing at different checkouts, make
+ * the folded spelling ambiguous, and an ambiguous alias resolves a merge into
+ * whichever repo `Object.entries` happened to hand over last. Dropping it leaves
+ * both exact spellings resolving exactly as before. The EXACT entries are never
+ * dropped, so a collision costs only the tolerance.
  */
 export function repoAliasMap(repoPaths?: Record<string, string>): Map<string, string> {
   const aliases = new Map<string, string>();
+  const folded = new Map<string, string | null>();
+  // EVERY configured spelling registers, the already-lowercase ones included
+  // (fix round 1). The first cut returned early on `lower === spelling`, so a
+  // lowercase key never joined the collision map and `{"acme/widget",
+  // "Acme/Widget"}` was WON by the lowercase one instead of dropped — the guard
+  // was inert in exactly the collision it was written for.
+  const fold = (spelling: string, canonical: string) => {
+    const lower = spelling.toLowerCase();
+    const prior = folded.get(lower);
+    folded.set(lower, prior === undefined || prior === canonical ? canonical : null);
+  };
   for (const [key, path] of Object.entries(repoPaths ?? {})) {
     const canonical = path.replace(/\/+$/, "");
     aliases.set(key, canonical);
     aliases.set(canonical, canonical);
+    fold(key, canonical);
+    fold(canonical, canonical);
+  }
+  // The folded copies live under a PREFIXED key of their own rather than beside
+  // the exact ones, so a fold can never masquerade as an exact configured key:
+  // with `{"acme/widget": A, "Acme/Widget": B}` both exact spellings still
+  // resolve to their own value while the ambiguous FOLD resolves to nothing.
+  // `canonRepoKey` is the only reader of the prefix.
+  for (const [lower, canonical] of folded) {
+    if (canonical !== null) aliases.set(FOLDED_ALIAS_PREFIX + lower, canonical);
   }
   return aliases;
+}
+
+/** Namespace for `repoAliasMap`'s case-folded entries — see there and `canonRepoKey`. */
+const FOLDED_ALIAS_PREFIX = "\x1flc:";
+
+/**
+ * The repo key one merge row is filed under: worktree folded, alias resolved,
+ * and — failing both — resolved through the alias map's case-folded spelling.
+ *
+ * The case fold is LAST and never overrides an exact hit, so a configured key
+ * decides its own casing (see `repoAliasMap`).
+ */
+export function canonRepoKey(repo: string, aliases?: Map<string, string>): string {
+  const base = stripWorktree(repo);
+  return (
+    aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base
+  );
 }
 
 /** One deduplicated merge: everything one PR's Bash blocks said about it. */
@@ -1715,6 +1901,169 @@ export const PIPELINE_QUOTE_MAX_BYTES = 512;
 const GATE_PR_RE = /(?<![\w#])#(\d{1,5})(?![\w#])/g;
 
 /**
+ * What a closing gate names beside a PR when it is stating HOW that PR was
+ * reviewed — the mandate's `reviewed by <mechanism, incl. empirical>` slot.
+ *
+ * A POSITIVE FORM IS REQUIRED (fix round 1). The first spelling was a bare
+ * vocabulary test, so `#10 was NOT reviewed by anyone`, `#11 reviewed by
+ * nobody` and `still open — #21 needs a code-reviewer pass` all gated their
+ * merges: naming a mechanism and stating that it ran are different sentences,
+ * and the ledger reads `gatedBy` as the second.
+ *
+ * ...ON ALL THREE ALTERNATIVES, not one (fix round 2). The first cut required a
+ * positive form of `reviewed by` alone and left the other two as bare
+ * vocabulary, so `widget #21 — verify pass pending`, `— verify pass not run`
+ * and `— finder angles pending` gated their merges through the back. A
+ * mechanism NOUN now has to carry its unit AND a token saying the unit
+ * happened — `three opus-finder angles incl. empirical`, `a code-reviewer pass,`
+ * — and a `verify pass` has to carry a COUNT in front of it or a result word
+ * after it, which is how every corpus instance is written (`two verify passes`,
+ * `2 verify passes`).
+ */
+const MECH_NOUN = String.raw`(?:opus-finder|code-reviewer|finder)s?`;
+// `pass(?:es)?` and not `passes?`, which is `passe` with an optional `s` and
+// matches no English at all — the singular `a code-reviewer pass` was refused
+// by it while the plural was not.
+const MECH_UNIT =
+  String.raw`(?:angles?|pass(?:es)?|fan-?outs?|runs?|reviews?|dispatch(?:es)?)`;
+/** What a mechanism noun must be FOLLOWED by to read as one that ran. */
+const MECH_DONE = String.raw`(?:ran\b|incl\.|including\b|with\b|and\b|plus\b|\+|[,;:.)\]]|—|–|$)`;
+/** ...or PRECEDED by: a count is what turns the noun into a thing that happened. */
+const MECH_COUNT =
+  String.raw`(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several)`;
+const CLOSING_MECHANISM_RE = new RegExp(
+  String.raw`\breviewed[ \t]+by[ \t]+(?![^\n]{0,24}?\b(?:nobody|no[ \t]+one|none|nothing)\b)` +
+    String.raw`|\b${MECH_NOUN}[ \t]+${MECH_UNIT}[ \t]*${MECH_DONE}` +
+    String.raw`|\b${MECH_COUNT}[ \t]+verify[ \t]+pass(?:es)?\b` +
+    String.raw`|\bverify[ \t]+pass(?:es)?[ \t]+(?:ran|stated|closed|landed)\b`,
+  "i",
+);
+
+/**
+ * ...and the NEGATION guard in front of it, which is the other half of the same
+ * finding: a mechanism named after a denial is a denial. Asked over the text
+ * BETWEEN the `#N` and the mechanism, so `#10 was NOT reviewed by …` and `#21
+ * needs a code-reviewer pass` are refused while `#31 (PR 2/3) — reviewed by …`
+ * is not. Norwegian `ikke`/`uten` are here because the corpus has EMPLOYER-side
+ * closing gates written in it.
+ *
+ * READ OVER THE WHOLE ITEM since fix round 3, before and after the mechanism
+ * alike — `a code-reviewer pass, never ran` and `reviewed by code-reviewer? not
+ * yet` are denials whose word order the before-span could not see. What keeps
+ * that from refusing `reviewed by an opus-finder fan-out, no findings` — the
+ * ordinary way a clean review ends — is the exemption below, not a narrower
+ * span. See `itemDenies` for the order the three questions are asked in.
+ */
+const CLOSING_NEGATION_RE =
+  /\b(?:not|never|no|nobody|none|needs?|needed|pending|unreviewed|awaiting|without|ikke|uten|mangler)\b|\bstill[ \t]+open\b/i;
+
+/**
+ * A VERB negation — a denial of the mechanism itself, wherever in the item it
+ * sits. It beats the noun exemption below, which is the whole of finding 3's
+ * hard case: `two verify passes were planned, none ran` puts `none` right after
+ * a mechanism run, exactly where `no findings` sits, and means the opposite.
+ */
+const CLOSING_NEGATION_VERB_RE =
+  /\b(?:never|not)[ \t]+(?:ran|run|reviewed|done|started|yet)\b|\bnone[ \t]+(?:ran|run|reviewed)\b|\bikke\b|\buten\b|\bmangler\b|\bstill[ \t]+open\b/i;
+
+/**
+ * ...and THE ONE EXEMPTION on the after-span, enumerated exactly.
+ *
+ * THE STATE SPACE of an item that names a mechanism, and what each case does:
+ *
+ *   a VERB negation anywhere in the item      → REFUSED
+ *     (`none ran`, `never ran`, `not run`, `not yet`, `ikke`, `uten`,
+ *      `mangler`, `still open` — `CLOSING_NEGATION_VERB_RE`, asked FIRST)
+ *   any negation token BEFORE the mechanism   → REFUSED
+ *   any negation token AFTER the mechanism    → REFUSED, unless it is the word
+ *                                               `no` or `none` (a clean result:
+ *                                               `…fan-out, no findings`,
+ *                                               `…angles, none blocking`) — a
+ *                                               TOKEN test, so `no review
+ *                                               actually happened` is exempted
+ *                                               too; see the residual below
+ *   anything else                             → the mechanism stands
+ *
+ * NO OTHER RULE EXEMPTS — but the `no`/`none` exemption is over TOKENS, not
+ * over meanings, and that is a declared FAIL-OPEN residual rather than a
+ * closed state space. `reviewed by code-reviewer, no review actually happened`
+ * and `…, no reviewer was dispatched` both GATE their merge: the token after
+ * the mechanism is `no`, the exemption reads the token, and no shape rule can
+ * tell "no findings" from "no review happened". It has been so since fix round
+ * 3, it is measured at zero corpus instances, and closing it means asking what
+ * NOUN follows the `no` — an enumeration of English in the slot the word test
+ * was chosen to avoid. The follow-up issue named in the PR body carries it.
+ *
+ * A SECOND EXEMPTION EXISTED AND WAS DELETED. Fix round 4 exempted a negation
+ * inside a parenthetical, or one opening `not a`/`not the`/`ikke en`; fix
+ * round 5 removed it, because it was fail-OPEN in six measured ways: it
+ * sheltered `(pending)`, `(awaiting the empirical pass)`, `(unreviewed
+ * empirically)`, `(nobody read the fix)`, `(not really)` and `not a single
+ * pass ran`, and an UNBALANCED `(` anywhere in an item exempted everything
+ * after it. An exemption whose predicate is "is this inside brackets" cannot
+ * tell a clarification from a denial that happens to be bracketed, and the
+ * denials it let through are exactly the ones this guard exists for.
+ *
+ * THE COST IS DECLARED, not hidden: `reviewed by code-reviewer (not the
+ * fan-out)` is now DENIED. That is the fail-closed direction — a merge reads
+ * as ungated rather than gated off a sentence nobody checked — and the corpus
+ * measurement is zero: no stored closing gate carries a bracketed negation.
+ *
+ * EVERY token is asked, not the first one (fix round 4, kept): `reviewed by
+ * code-reviewer, no findings, unreviewed empirically` put the exempt `no` in
+ * front of a real denial, and a first-token read gated it.
+ *
+ * The `no`/`none` exemption is a WORD test and not a position test, because the
+ * mechanism RUN is longer than the token that matched it (`reviewed by`
+ * matches, `an opus-finder fan-out` follows) and a position test measured from
+ * the token refused exactly the shape it was written to protect.
+ */
+const CLOSING_NEG_EXEMPT_WORD_RE = /^(?:no|none)$/i;
+
+/**
+ * ONE ITEM of an enumeration: a list item, or a sentence.
+ *
+ * NEWLINES, `;`, `·` AND A SENTENCE END — an EM DASH is deliberately not a
+ * separator, because the mandated closing line joins one PR's own clauses with
+ * em dashes ("PR 2/4 — muninn #468 — reviewed by …") and splitting on them
+ * would cut every enumeration between its PR and its mechanism.
+ *
+ * THE SENTENCE SPLIT IS ABBREVIATION-SAFE, measured (fix round 1): a bare
+ * `(?<=[.!?])\s+` fires inside `incl. empirical`, which is what the corpus's
+ * own four-PR closing gate (session 343da598) is written with — it cut every
+ * item in half, stranded three of the four mechanisms and left the line reading
+ * as a non-enumeration. A sentence end only splits when what follows it opens
+ * like a new sentence.
+ */
+const enumerationSegments = (quote: string): string[] =>
+  quote.split(/\n|;|·|[.!?]["'’)\]]?[ \t]+(?=[A-Z*_\-#\d])/);
+
+/** One `#N` an enumerating closing gate names, with what the item says about it. */
+export interface EnumeratedPr {
+  pr: number;
+  /** The token immediately before the `#N` (`huginn`, `PR`), or null. */
+  repoToken: string | null;
+  /** The item states a mechanism for THIS `#N`, positively. */
+  mechanism: boolean;
+}
+
+/**
+ * THE GAP between a name and the `#N` that follows it — ONE allowance, shared
+ * by the repo-token reader and the ordinal guard (fix round 3).
+ *
+ * They had different ones: `[ \t]{0,2}` here against `[ \t]+` there, so
+ * `finding   #1` (three spaces) carried NO repo token and fell back to the
+ * session's project while the ordinal guard still refused it. The claim that
+ * the token rule SUBSUMES the ordinal guard was false for exactly that gap;
+ * with one allowance it holds by construction, and the guard stays as the rule
+ * `soleNamedPr` needs — that reader has no token rule at all.
+ */
+const NAME_GAP = String.raw`[ \t]*`;
+
+/** A repo-shaped token immediately before a `#N`. Validated by the caller. */
+const REPO_TOKEN_BEFORE_RE = new RegExp(`([A-Za-z][\\w./-]{0,30})${NAME_GAP}$`);
+
+/**
  * A word that makes the `#N` after it an ORDINAL rather than a PR — measured,
  * see `soleNamedPr`. Possessive and plural forms included because the corpus
  * shape is `round 3's own finding #1`; `round` is here as well as `finding`
@@ -1722,9 +2071,120 @@ const GATE_PR_RE = /(?<![\w#])#(\d{1,5})(?![\w#])/g;
  *
  * Declining is the safe direction whichever way a borderline word falls: a
  * declined gate is handed to pass 2, which is what placed it before this rule.
+ * Shared with `enumeratedClosingPrs`, since a finding is a finding in an
+ * enumeration too.
  */
-const ORDINAL_BEFORE_RE =
-  /\b(?:finding|item|step|issue|point|comment|note|bug|question|attempt|option|case|round|line|row)s?['’]?s?[ \t]+$/i;
+const ORDINAL_BEFORE_RE = new RegExp(
+  String.raw`\b(?:finding|item|step|issue|point|comment|note|bug|question|attempt|option|case|round|line|row)s?['’]?s?` +
+    NAME_GAP +
+    "$",
+  "i",
+);
+
+/**
+ * The PRs an ENUMERATING closing gate names, each with the token in front of it
+ * and whether the item states a mechanism for it — or null when the line is not
+ * an enumeration.
+ *
+ * A closing gate that names several PRs is the STRONGER statement and the
+ * ledger threw it away: `soleNamedPr` admits a line naming exactly ONE `#N`, on
+ * the argument that a line naming four cannot say which merge it is for. That
+ * argument is right about a line that names four PRs and one verdict, and wrong
+ * about a line that names four PRs and four mechanisms — the second says which
+ * merge each clause is for, in the clause.
+ *
+ * THE MECHANISM WINDOW ENDS AT THE NEXT `#N` (fix round 1). The first spelling
+ * read the rest of the whole segment, so a mechanism bled BACKWARDS across a
+ * comma-joined list: `landed #533 (not reviewed yet), #531 reviewed by
+ * opus-finder, #532 reviewed by code-reviewer` gated all three, #533 included.
+ * The docstring beside it claimed commas do not bleed, and the test that
+ * covered it used newline bullets, so nothing was red. The window is now the
+ * text between this `#N` and the next one, or the item's end — never beyond.
+ *
+ * ENUMERATING MEANS TWO OR MORE DISTINCT `#N` WITH A MECHANISM, which is what
+ * separates it from a handoff prompt listing PRs, a plan naming its slate, or a
+ * recap counting what landed. One PR with a mechanism is the `closing-single`
+ * shape, whose own session-shape conditions stay exactly as they were.
+ *
+ * NO BYTE-CAP GUARD, unlike `soleNamedPr`, and the asymmetry is the point.
+ * There the cap is fatal because truncation can HIDE a second `#N` and make a
+ * false "sole" claim; here truncation can only lose PRs the line named, which
+ * costs recall and cannot invent a merge. The ordinal guard is shared
+ * (`ORDINAL_BEFORE_RE`): `finding #1` is a finding in an enumeration too.
+ *
+ * WHAT IT DOES NOT DECIDE is which MERGE a `#N` is — see the pass-3 rescue in
+ * `buildPipelineLedger`, which resolves `repoToken` against the session's own
+ * merges and refuses an ambiguous bare number.
+ */
+/**
+ * Does this item DENY the mechanism it names? Asked over the WHOLE item since
+ * fix round 3 — the first spelling read only the text before the mechanism
+ * token, so `a code-reviewer pass, never ran`, `two verify passes were planned,
+ * none ran`, `three opus-finder angles, ikke empirisk` and `reviewed by
+ * code-reviewer? not yet` all gated their merges off a sentence saying they had
+ * not been reviewed.
+ *
+ * Three questions, in this order, and the order is what makes the exemption
+ * safe: a VERB negation anywhere in the item wins outright; then a negation
+ * before the mechanism; then a negation after it, unless it is the exempted
+ * `no`/`none` (see `CLOSING_NEG_EXEMPT_WORD_RE` for the whole state space).
+ */
+function itemDenies(window: string, mech: RegExpExecArray): boolean {
+  if (CLOSING_NEGATION_VERB_RE.test(window)) return true;
+  if (CLOSING_NEGATION_RE.test(window.slice(0, mech.index))) return true;
+  const after = window.slice(mech.index + mech[0].length);
+  // EVERY token, not the first: an exempt `no` in front of a real denial used
+  // to end the search and gate the merge (fix round 4).
+  const scan = new RegExp(CLOSING_NEGATION_RE.source, "gi");
+  for (let n = scan.exec(after); n; n = scan.exec(after)) {
+    if (CLOSING_NEG_EXEMPT_WORD_RE.test(n[0])) continue;
+    return true;
+  }
+  return false;
+}
+
+
+export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
+  const out: EnumeratedPr[] = [];
+  for (const seg of enumerationSegments(quote)) {
+    GATE_PR_RE.lastIndex = 0;
+    const found: { pr: number; at: number; end: number }[] = [];
+    for (let m = GATE_PR_RE.exec(seg); m; m = GATE_PR_RE.exec(seg)) {
+      if (ORDINAL_BEFORE_RE.test(seg.slice(0, m.index))) continue;
+      found.push({ pr: Number(m[1]), at: m.index, end: m.index + m[0].length });
+    }
+    for (let i = 0; i < found.length; i++) {
+      const here = found[i]!;
+      const window = seg.slice(here.end, found[i + 1]?.at ?? seg.length);
+      const mech = CLOSING_MECHANISM_RE.exec(window);
+      out.push({
+        pr: here.pr,
+        repoToken: REPO_TOKEN_BEFORE_RE.exec(seg.slice(0, here.at))?.[1] ?? null,
+        mechanism: !!mech && !itemDenies(window, mech),
+      });
+    }
+  }
+  // DISTINCT BY (token, number), not by number: a slate that lands `#21` in two
+  // repositories names two merges, and counting the number alone read that as
+  // one item and refused the whole line.
+  const key = (e: EnumeratedPr) => `${e.repoToken?.toLowerCase() ?? ""}\x1f${e.pr}`;
+  const named = new Set(out.map(key));
+  const withMechanism = new Set(out.filter((e) => e.mechanism).map(key));
+  // TWO NAMED MERGES AND AT LEAST ONE MECHANISM (fix round 2). The first cut
+  // demanded two mechanisms, which made one negated item cost the WHOLE line:
+  // `widget #21 — no CI — reviewed by code-reviewer; widget #22 — reviewed by
+  // opus-finder angles` dropped to one mechanism and returned null, so #22 lost
+  // a gate its own item states plainly.
+  //
+  // Lowering it is safe because the gate is decided PER PR further down: an item
+  // with no mechanism takes the quote and not the verdict, whatever the rest of
+  // the line says. What the threshold separates is an enumeration from a handoff
+  // list or a slate recap — lines that name several PRs and no mechanism at all
+  // — and one mechanism is enough to tell those apart. A line naming ONE PR is
+  // still not an enumeration: that is the `closing-single` shape, whose own
+  // session conditions are untouched.
+  return named.size >= 2 && withMechanism.size >= 1 ? out : null;
+}
 
 export function soleNamedPr(quote: string): number | null {
   // A head-capped quote cannot be asked whether it names ONE PR. The threshold
@@ -1748,6 +2208,511 @@ export function soleNamedPr(quote: string): number | null {
   const only = [...seen][0];
   return only === undefined ? null : only;
 }
+
+/**
+ * THE VALUE-SLOT GRAMMAR, SPELLED ONCE (fix rounds 3 and 4, and the reason it
+ * is a CLASS fix rather than another patch).
+ *
+ * The slot used to be spelled TWICE — once in the extractor's tail alternatives
+ * (`pipeline-markers.ts`) and once in `parseVerifyStatements` below — each with
+ * its own join class and its own width, kept in step by a comment. Every round
+ * re-opened a gap in one copy:
+ *
+ *   round 1  the em-dash tail, which the extractor's lookahead could backtrack
+ *            past while the parser could not;
+ *   round 2  the 20-character pre-terminator run, anchored on one end only;
+ *   round 3  the promise JOIN class missing `,`, `-`, `…`, `;` and `(`, so
+ *            `skipped, pending a decision` minted on both ends while `verify
+ *            pass skipped, pending` refused — and the two RUN widths, 20 in the
+ *            extractor against 40 in the parser, so one line minted as a PASS
+ *            and parsed as a SKIP with its tally dropped;
+ *   round 4  the round-3 composition covering the BRACKETED spelling only. The
+ *            `verify pass skipped:` branch still composed `VERIFY_LEAD` where
+ *            it needed the join class, so seven promise spellings minted on
+ *            that branch and refused on its sibling; and three pieces — the
+ *            pre-terminator emphasis run, the count's own lead, the structural
+ *            test's coverage — were still re-typed rather than composed.
+ *
+ * So every regex that reads this slot, on either end, is composed from the
+ * constants below, and `test/pipeline-markers.test.ts` asserts structurally
+ * that EVERY use of EVERY piece carries the shared spelling.
+ *
+ * THE STATE SPACE, enumerated rather than sampled:
+ *
+ *   value ∈ { COUNT, SKIP-WORD }          — nothing else opens a stated slot
+ *   gap   ∈ VERIFY_JOIN_RUN | VERIFY_LEAD — a run of at most VERIFY_JOIN_MAX
+ *                                           joiners, OR a value lead (four
+ *                                           spaces, three emphasis characters,
+ *                                           four spaces). `VERIFY_PROMISE_GAP`
+ *                                           is the union; see its own note for
+ *                                           the measured bound on each branch
+ *   next  ∈ { promise-word → REFUSE, anything else → MINT }
+ *
+ * THE RESIDUAL, admitted and pinned (`VERIFY_COUNT_RESIDUAL_ADMITTED`): a
+ * promise stated PAST the value with no join in between — `verify pass (fix
+ * round 2): 3 findings pending` — mints, because the line states a count and
+ * whether the count is final is a fact about the world rather than about the
+ * sentence.
+ */
+
+/** What ends the statement's head and opens its value slot. */
+export const VERIFY_TERMINATOR = String.raw`[:—–]`;
+
+/**
+ * EVERY punctuation or space that can join a value to its reason.
+ *
+ * EVERY WHITESPACE EXCEPT THE NEWLINE, and the two halves of that are two
+ * different corrections. `\s` (round 3) carried the newline, and a stored quote
+ * is a LINE — a newline ends the statement rather than joining it to a reason,
+ * so a refusal that crossed one read the next paragraph's first word as this
+ * statement's disposition. `[ \t]` (round 4) then overshot in the other
+ * direction: it dropped NBSP, CR, the vertical tab, the form feed and every
+ * Unicode space, so `skipped,<NBSP>pending` minted where `skipped, pending`
+ * refused. `[^\S\n]` is exactly "whitespace, but not a newline" and needs no
+ * enumeration of the space characters Unicode has or will have.
+ *
+ * A LONE `\r` IS THEREFORE A JOIN, which is unreachable rather than intended:
+ * a stored quote is one line of one JSONL record, so a bare carriage return
+ * with no newline behind it cannot occur in it. Excluding it would mean naming
+ * one more character in a class whose whole point is that it names none.
+ *
+ * A GROUP rather than one class, because a negated class cannot be unioned with
+ * a positive one. It composes and splits exactly as a class does: the
+ * structural test reads the piece up to its own `{`.
+ */
+export const VERIFY_JOIN = String.raw`(?:[^\S\n]|[*_:—–\-,;.…()/])`;
+
+/** How many joiners may sit between a value and its reason. */
+export const VERIFY_JOIN_MAX = 6;
+
+/** The join run itself — the piece both ends must carry verbatim. */
+export const VERIFY_JOIN_RUN = `${VERIFY_JOIN}{0,${VERIFY_JOIN_MAX}}`;
+
+/** The emphasis-and-space run a value may open behind. */
+export const VERIFY_LEAD = String.raw`[ \t]{0,4}[*_]{0,3}[ \t]{0,4}`;
+
+/**
+ * ...and the WHOLE gap a promise may sit behind: a join run OR a value lead.
+ *
+ * Fix round 4 composed the join run alone on the `verify pass skipped:` branch,
+ * which brought that branch into the class and NARROWED it at the same time —
+ * the lead it replaced allows eleven characters of space and emphasis, the join
+ * run six of anything. `verify pass skipped:` plus seven spaces plus `pending`,
+ * and `skipped:    **  pending`, minted on that account. The gap is the union,
+ * so it is a superset of both and can only refuse more.
+ *
+ * THE RESIDUAL, MEASURED ON THIS CODE rather than carried forward. An earlier
+ * draft of this comment called it "unchanged" and described it as punctuation
+ * joiners only; both were wrong, and the numbers are what the two branches
+ * actually do (swept on 918ad7f, and pinned in
+ * `VERIFY_PROMISE_GAP_RESIDUAL_ADMITTED`):
+ *
+ *   BARE `verify pass skipped:` — the gap is the LEAD, whose space ceiling is
+ *   4 + 4 = 8 (the eleven characters it admits need three `*`/`_` in the
+ *   middle). So a promise behind up to EIGHT spaces is refused and one behind
+ *   NINE mints.
+ *
+ *   BRACKETED `(fix round N): skipped,…` — the refusal is asked right after the
+ *   skip word, where a punctuation join has already spent one of the run's six,
+ *   and the LEAD alternative cannot start on a comma. So `skipped,` plus five
+ *   spaces is refused and `skipped,` plus SIX mints.
+ *
+ * Both are the same shape: a run has to end somewhere, and a writer who puts a
+ * promise nine spaces behind a value is not writing the mandated line. They are
+ * pinned as MINTING so that closing either one is a decision somebody makes on
+ * purpose rather than a regex drifting; see the follow-up issue named in the
+ * PR body for the enumeration that would close them.
+ */
+export const VERIFY_PROMISE_GAP = `(?:${VERIFY_JOIN_RUN}|${VERIFY_LEAD})`;
+
+/**
+ * ONE width for the run between `fix round` and the terminator — the extractor
+ * and the parser both use it, which is what the round-3 20-vs-40 drift was.
+ * The run excludes the terminators, so it cannot reach across into another
+ * statement's slot.
+ */
+export const VERIFY_RUN = String.raw`[^\n:—–]{0,40}`;
+
+/**
+ * ...and the shorter run between a pre-terminator skip word and the terminator
+ * (`(fix round 2) skipped**:`). A separate piece because it is a different
+ * position, and a shared one because round 4 found it re-typed on both ends.
+ */
+export const VERIFY_EMPH = String.raw`[ \t*_]{0,4}`;
+
+/**
+ * THE VALUE SLOT'S MANDATED OPENING — a COUNT, first, and the whole of the
+ * promise defence.
+ *
+ * IT REPLACED A STOPLIST, which was the wrong shape twice over: fail-OPEN on
+ * five real spellings it did not list, and BYPASSABLE by an em-dash tail that
+ * backtracked past the promise word before the lookahead ran. The mandate says
+ * the count comes first, so requiring one is fail-CLOSED against every spelling
+ * of a promise at once, present and future: a promise has no count. It is a
+ * PROPERTY, not an enumeration of English.
+ *
+ * Up to two short words may sit between the count and its noun — `0 NEW
+ * findings`, `2 GENUINE NEW funn`. Bounded and still required to END at the
+ * noun, so the slot must open with a DIGIT whatever the words are. Measured:
+ * one corpus line is lost without it, and no promise is admitted with it.
+ *
+ * THE PRICE, measured rather than assumed: two corpus lines state a real result
+ * without opening on the count (`running the suite surfaced 1 finding`,
+ * `dispatched a code-reviewer; 0 findings`) and stop minting. A deliberate loss
+ * — the alternative is a judgment call about which prose openings are results.
+ */
+export const VERIFY_COUNT_FIRST =
+  `${VERIFY_LEAD}` +
+  String.raw`\d{1,4}[ \t]*` +
+  String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`;
+
+/**
+ * ...and the OTHER mandated value, which a count rule alone would have thrown
+ * away: a STATED SKIP written with the round in the bracket.
+ *
+ * `verify pass (fix round 6): skipped — docs-only` and `verify pass (fix round
+ * 2) skipped: test-only pin` are the `verify pass skipped:` decision wearing the
+ * pass branch's bracket, and they are compliant statements — measured, TEN of
+ * them in the local corpus against six real promises. The word may sit on either
+ * side of the terminator, so both positions are admitted, and the parser reads
+ * such a statement as a SKIP rather than as a pass with no findings.
+ */
+export const VERIFY_SKIP_VALUE = String.raw`(?:skipped|skippet|hoppet[ \t]+over|sløyfet)\b`;
+
+/**
+ * The promise vocabulary — the one place a WORD list survives in this grammar,
+ * because a skip states a reason rather than a tally and there is no count to
+ * require of it. Everything around it is a property: the join class, the run
+ * widths and the value alternatives are all shapes.
+ */
+const VERIFY_PROMISE_WORDS =
+  String.raw`(?:pending|pågår|dispatch(?:ing|ed)|running|in[ \t]+flight|not[ \t]+yet` +
+  String.raw`|still|TBD|venter|queued|underway|awaiting)`;
+
+/**
+ * A promise word sitting behind a join run — the refusal, in ONE place, and
+ * used by BOTH branches since fix round 4.
+ *
+ * Round 3 composed it on the bracketed branch and left `verify pass skipped:`
+ * composing `VERIFY_LEAD` instead, which is `[ \t]` and emphasis and nothing
+ * else — so `skipped: (pending a decision)`, `skipped: ... pending`, `skipped:
+ * ; pending`, `skipped: - pending`, `skipped: , pending` and `skipped: /pending`
+ * minted on that branch and refused on its sibling. Seven pairs, measured.
+ */
+export const VERIFY_PROMISE_AFTER = `(?!${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b)`;
+
+/** A stated skip in the value slot, refusing a promised one. */
+export const VERIFY_SKIP_SLOT = `${VERIFY_SKIP_VALUE}${VERIFY_PROMISE_AFTER}`;
+
+/**
+ * The value slot itself: a COUNT or a SKIP word, behind an emphasis run.
+ *
+ * THE ORDER IS THE PRECEDENCE and it is load-bearing: a count wins. `verify
+ * pass (fix round 3) on the PR whose CI everyone skipped: 4 findings, 0
+ * defects` states a tally, and reading the `skipped` in its prose as the value
+ * dropped that tally on the floor.
+ */
+export const VERIFY_VALUE = `(?:${VERIFY_COUNT_FIRST}|${VERIFY_LEAD}${VERIFY_SKIP_SLOT})`;
+
+/**
+ * The pass branch's value requirement, as a lookahead: the statement's own slot
+ * opens with a count or a stated skip, or it mints nothing.
+ *
+ * The second alternative is the `(fix round 2) skipped:` spelling, where the
+ * skip word sits BEFORE the terminator — anchored to the slot, so the word has
+ * to be the last token before it rather than any token in the run.
+ */
+export const VERIFY_TERMINATED_BY_COUNT =
+  `(?=${VERIFY_RUN}${VERIFY_TERMINATOR}${VERIFY_VALUE}` +
+  `|${VERIFY_RUN}${VERIFY_SKIP_SLOT}${VERIFY_EMPH}${VERIFY_TERMINATOR})`;
+
+/**
+ * ...and the `verify pass skipped` branch's own refusal — the SAME join run,
+ * since fix round 4. It composed `VERIFY_LEAD` before, which is what put this
+ * branch outside the class.
+ */
+export const VERIFY_NOT_PROMISED =
+  `(?!${VERIFY_RUN}${VERIFY_TERMINATOR}${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b)`;
+
+/**
+ * The pieces a structural test compares across the two ends. Every one of them
+ * is checked on EVERY use, on both sides — `toContain` is not the structural
+ * test, because a side that re-types one of its two uses still contains the
+ * shared string at the other.
+ */
+export const VERIFY_GRAMMAR = {
+  terminator: VERIFY_TERMINATOR,
+  join: VERIFY_JOIN,
+  joinMax: VERIFY_JOIN_MAX,
+  joinRun: VERIFY_JOIN_RUN,
+  promiseGap: VERIFY_PROMISE_GAP,
+  run: VERIFY_RUN,
+  lead: VERIFY_LEAD,
+  emph: VERIFY_EMPH,
+  countFirst: VERIFY_COUNT_FIRST,
+  skipValue: VERIFY_SKIP_VALUE,
+  value: VERIFY_VALUE,
+  skipSlot: VERIFY_SKIP_SLOT,
+  promiseAfter: VERIFY_PROMISE_AFTER,
+  terminatedByValue: VERIFY_TERMINATED_BY_COUNT,
+  notPromised: VERIFY_NOT_PROMISED,
+} as const;
+
+/** One VERIFY STATEMENT read out of a stored `gate-verify` quote. */
+export interface VerifyStatement {
+  /** `verify pass skipped: …` rather than a tally line. */
+  skip: boolean;
+  /** The `N` of `fix round N`, when the statement states one. */
+  round: number | null;
+  /** The bracket's scope prefix (`#481`, `muninn #470`, `PR #16, `), lowercased. */
+  scope: string | null;
+  /** `X findings` / `X funn` — null only on a skip. */
+  findings: number | null;
+  /**
+   * `, D defects` — the round-9 slot, and the whole reason this parser exists.
+   * Null means the statement predates the slot or omitted it, NEVER "zero
+   * defects": the injection rate is undefined over statements carrying no slot,
+   * which is why `PipelineCompliance` counts the slot-bearing population apart.
+   */
+  defects: number | null;
+  /** The first 60 characters of what follows the counts, folded for the key. */
+  disposition: string;
+}
+
+/**
+ * ONE STATEMENT PER STATEMENT, not one per quote.
+ *
+ * A stored `gate-verify` quote is the whole matched LINE, and a line carries
+ * more than the statement that minted it. Fix round 1 measured three ways that
+ * bit:
+ *
+ *  - the findings count was read from ANYWHERE in the quote, so a host line
+ *    whose own prose states a number first (`review floor: found 4 findings, 2
+ *    defects … — verify pass (fix round 2): 0 findings, 0 defects`) parsed as
+ *    {4, 2}. 2 of the 276 corpus quotes carry a count before the phrase. The
+ *    count is now taken ONLY from the statement's own value slot;
+ *  - the pass/skip split was a free search for `verify pass skipped` over the
+ *    whole quote, so 4 corpus rows that state a PASS and mention a skip later
+ *    counted as skips (212/46 by the shipped rule against 221/37 anchored);
+ *  - a RECAP line restating several rounds (`… verify pass (fix round 1): 9
+ *    findings … verify pass (fix round 2): 6 findings …`, 7 of 276) counted as
+ *    one round wearing the first statement's numbers.
+ *
+ * So the quote is SCANNED and every statement in it is its own round. A
+ * statement that does not satisfy the minting rules — a pass whose value slot
+ * does not open with a count, a skip whose reason opens with a promise — is not
+ * returned at all, which is what keeps this parser and the extractor from
+ * drifting: anything that minted yields at least one statement here.
+ *
+ * PURE AND TOTAL: no throw, no assumed shape, `[]` for a quote that states none.
+ */
+const VERIFY_STATEMENT_RE = new RegExp(
+  String.raw`verify[ \t]+pass[ \t]*(?:` +
+    String.raw`\(([^()\n]{0,60}?)fix[ \t]+round[ \t]*(\d{1,4})?(` +
+    VERIFY_RUN +
+    `)${VERIFY_TERMINATOR}` +
+    String.raw`|(skipped)\b` +
+    VERIFY_RUN +
+    VERIFY_TERMINATOR +
+    String.raw`)`,
+  "gi",
+);
+const VERIFY_FINDINGS_FIRST_RE = new RegExp(`^${VERIFY_COUNT_FIRST}`, "i");
+const VERIFY_FINDINGS_CAP_RE = new RegExp(
+  `^${VERIFY_LEAD}(\\d{1,4})[ \\t]*` +
+    String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`,
+  "i",
+);
+/**
+ * A stated skip in the value slot, on either side of the terminator —
+ * COMPOSED FROM THE SHARED GRAMMAR, not mirrored from it (fix round 3).
+ *
+ * `_FIRST` reads the slot AFTER the terminator, behind a value lead.
+ */
+const VERIFY_SKIP_VALUE_FIRST_RE = new RegExp(`^${VERIFY_LEAD}${VERIFY_SKIP_VALUE}`, "i");
+/**
+ * ...and `_TAIL` reads the slot BEFORE it, behind the skip word's own
+ * pre-terminator run (`VERIFY_EMPH`) and anchored to the run's end, so the word
+ * has to be the last token rather than any token in the run.
+ */
+const VERIFY_SKIP_VALUE_TAIL_RE = new RegExp(`${VERIFY_SKIP_VALUE}${VERIFY_EMPH}$`, "i");
+/**
+ * The defect slot, taken ONLY from the token that follows the findings count.
+ *
+ * A free search would take `no defects were injected` at its word wherever it
+ * sat in the disposition, and `verifyDefectRounds / verifyWithDefectSlot` is a
+ * rate about a STATED slot. The separator class carries the em and en dash
+ * beside the comma and semicolon (fix round 1): the mandate writes a comma, and
+ * a punctuation drift to `4 findings — 1 defect` would otherwise zero
+ * `verifyWithDefectSlot` without anything going red.
+ */
+const VERIFY_DEFECTS_AFTER_RE =
+  /^[ \t]*[,;—–][ \t]*(\d{1,4})[ \t]*(?:defects?|defekt(?:er)?)\b/i;
+/**
+ * THE SAME GAP on both branches (fix rounds 4 and 5). This one reads the slot
+ * after a terminator — the `verify pass skipped:` branch — and composed
+ * `VERIFY_LEAD` until round 4, which is what put that branch outside the class:
+ * seven promise spellings parsed as stated skips while the bracketed sibling
+ * refused them.
+ *
+ * BYTE-IDENTICAL TO `VERIFY_PROMISE_AFTER_RE` since round 5, when both moved
+ * onto `VERIFY_PROMISE_GAP`. Kept as two names because the two CALL SITES read
+ * differently — this one is asked at the head of a value slot, the other after
+ * a skip word that may sit before the terminator — and a single name would make
+ * the next change to one of them silently a change to both. Collapsing them is
+ * in the follow-up issue named in the PR body, not in this round: this round
+ * adds no production code.
+ */
+const VERIFY_PROMISE_FIRST_RE = new RegExp(`^${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b`, "i");
+/**
+ * ...and the promise sitting behind the same GAP, which is the same union the
+ * extractor's `VERIFY_PROMISE_AFTER` refuses on — one spelling, two readers.
+ *
+ * BYTE-IDENTICAL TO `VERIFY_PROMISE_FIRST_RE` since round 5; see there for why
+ * the two names are kept and where they are collapsed.
+ */
+const VERIFY_PROMISE_AFTER_RE = new RegExp(
+  `^${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b`,
+  "i",
+);
+
+/**
+ * The parser's compiled sources, for the structural test that asks whether both
+ * ends still COMPOSE the shared grammar rather than re-typing it.
+ */
+export const VERIFY_PARSER_SOURCES = {
+  statement: VERIFY_STATEMENT_RE.source,
+  countFirst: VERIFY_FINDINGS_FIRST_RE.source,
+  countCapture: VERIFY_FINDINGS_CAP_RE.source,
+  skipFirst: VERIFY_SKIP_VALUE_FIRST_RE.source,
+  skipTail: VERIFY_SKIP_VALUE_TAIL_RE.source,
+  promiseFirst: VERIFY_PROMISE_FIRST_RE.source,
+  promiseAfter: VERIFY_PROMISE_AFTER_RE.source,
+} as const;
+
+export function parseVerifyStatements(quote: string): VerifyStatement[] {
+  const out: VerifyStatement[] = [];
+  VERIFY_STATEMENT_RE.lastIndex = 0;
+  const starts: number[] = [];
+  const raw: RegExpExecArray[] = [];
+  for (let m = VERIFY_STATEMENT_RE.exec(quote); m; m = VERIFY_STATEMENT_RE.exec(quote)) {
+    starts.push(m.index);
+    raw.push(m);
+  }
+  for (let i = 0; i < raw.length; i++) {
+    const m = raw[i]!;
+    // Bounded by the NEXT statement, so a recap's dispositions cannot bleed.
+    const rest = quote.slice(m.index + m[0].length, starts[i + 1] ?? quote.length);
+    if (m[4]) {
+      if (VERIFY_PROMISE_FIRST_RE.test(rest)) continue;
+      out.push({
+        skip: true,
+        round: null,
+        scope: null,
+        findings: null,
+        defects: null,
+        disposition: foldDisposition(rest),
+      });
+      continue;
+    }
+    const scope = m[1] ? m[1].trim().toLowerCase() || null : null;
+    const round = m[2] ? Number(m[2]) : null;
+    // THE VALUE DECIDES, AND A COUNT WINS (`VERIFY_VALUE`'s own order). A skip
+    // word in the statement's PROSE is not the statement's value: `verify pass
+    // (fix round 3) on the PR whose CI everyone skipped: 4 findings, 0 defects`
+    // states a tally, and reading that `skipped` as the value dropped it.
+    const counted = VERIFY_FINDINGS_FIRST_RE.test(rest);
+    if (!counted) {
+      // A STATED SKIP wearing the pass branch's bracket, on either side of the
+      // terminator — a decision, not a tally, and not a pass with no findings.
+      // Its reason gets the same promise refusal the `verify pass skipped:`
+      // spelling gets: one rule for the kind, not two.
+      const head = VERIFY_SKIP_VALUE_FIRST_RE.exec(rest);
+      const tail = !head && VERIFY_SKIP_VALUE_TAIL_RE.test(m[3] ?? "");
+      if (head || tail) {
+        const reason = head ? rest.slice(head[0].length) : rest;
+        // THE TERNARY IS A NO-OP since fix round 5: the two regexes are
+        // byte-identical, both composed from `VERIFY_PROMISE_GAP`. It is left
+        // standing because the two CALL SITES are different questions and the
+        // next change to one of them should not be a silent change to both;
+        // collapsing the pair is the follow-up issue, not this round.
+        if (head ? VERIFY_PROMISE_AFTER_RE.test(reason) : VERIFY_PROMISE_FIRST_RE.test(reason)) {
+          continue;
+        }
+        out.push({
+          skip: true,
+          round,
+          scope,
+          findings: null,
+          defects: null,
+          disposition: foldDisposition(reason),
+        });
+      }
+      continue;
+    }
+    const f = VERIFY_FINDINGS_CAP_RE.exec(rest)!;
+    const afterFindings = rest.slice(f[0].length);
+    const d = VERIFY_DEFECTS_AFTER_RE.exec(afterFindings);
+    out.push({
+      skip: false,
+      round,
+      scope,
+      findings: Number(f[1]),
+      defects: d ? Number(d[1]) : null,
+      disposition: foldDisposition(d ? afterFindings.slice(d[0].length) : afterFindings),
+    });
+  }
+  return out;
+}
+
+/**
+ * What a restatement is allowed to reword: whitespace, case, and the markdown
+ * at EITHER end — a recap re-emits the line as a bold bullet, so the trailing
+ * `**` moves as readily as the leading `- **` does.
+ */
+const foldDisposition = (text: string): string =>
+  text
+    .replace(/\s+/g, " ")
+    .replace(/^[\s*\-_>#]+/, "")
+    .replace(/[\s*_>#]+$/, "")
+    .slice(0, 60)
+    .toLowerCase();
+
+/**
+ * The dedup key for ONE verify statement.
+ *
+ * A session recap restates its verify lines and each restatement is its own
+ * `pipeline_event` row — 13 of them in the round-9 window, ~6% over-statement
+ * (mimir `blogs/2026-09-10-shipping-pipeline-review-9.mdx`, finding 3).
+ *
+ * KEYED ON WHAT THE STATEMENT SAYS, not on the first 60 characters of its line,
+ * and fix round 1 is why. That first spelling folded two DIFFERENT PRs' rounds
+ * in one campaign session — `**verify pass (fix round 1): 5 findings, 0 defects
+ * — …` is byte-identical across two PRs once the slot rolls out, which is the
+ * ORDINARY shape, and folding them SHRINKS the denominator and INFLATES the
+ * injection rate. That is the opposite of the under-count the first docstring
+ * claimed, and its supporting measurement was wrong too: 60 characters reaches
+ * past the count in 212 of 219 corpus quotes that open with the phrase, not
+ * "every corpus spelling", and 15 of 276 quotes do not open with the phrase at
+ * all.
+ *
+ * So the key is the statement's own content — session, PR scope, round number,
+ * pass-or-skip, both counts, and the folded disposition. THE RESIDUAL IS
+ * DECLARED: two genuinely distinct rounds that state the same scope, the same
+ * round number, the same counts AND the same first 60 characters of disposition
+ * still fold. That is a real restatement in every case the corpus has, and the
+ * fold is the under-count direction, which is the safe one for a denominator.
+ */
+const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): string =>
+  [
+    sessionId ?? "",
+    s.scope ?? "",
+    s.round ?? "",
+    s.skip ? "skip" : "pass",
+    s.findings ?? "",
+    s.defects ?? "",
+    s.disposition,
+  ].join("\x1f");
 
 /**
  * Build the ledger.
@@ -1777,14 +2742,19 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     sinceIso,
   } = input;
 
-  // The canonical repo key: a `/.claude/worktrees/<id>` copy folded onto the
-  // checkout it belongs to (the same rule project attribution uses), then the
-  // configured aliases. Applied before ANY keying, `merge_confirm`'s included.
-  const canon = (repo: string) => {
-    const base = stripWorktree(repo);
-    return repoAliases?.get(base) ?? base;
-  };
+  // The canonical repo key — `canonRepoKey`: a `/.claude/worktrees/<id>` copy
+  // folded onto the checkout it belongs to (the same rule project attribution
+  // uses), then the configured aliases, exact spelling first and case-folded
+  // after. Applied before ANY keying, `merge_confirm`'s included.
+  const canon = (repo: string) => canonRepoKey(repo, repoAliases);
   const anchored = (repo: string) => repoAnchored(repo, repoAliases);
+  // The configured checkouts, for the mis-key check — the VALUES of the alias
+  // map, which are canonical paths by construction (`repoAliasMap`). Built once
+  // per ledger rather than per row: the map holds up to four entries per
+  // configured repo and `repoKeyUnresolved` is asked on every merge.
+  const knownCheckouts = new Set(
+    [...(repoAliases?.values() ?? [])].filter((p) => p.startsWith("/")),
+  );
   const confirmByKey = new Map<string, LedgerConfirm>();
   for (const c of confirms) confirmByKey.set(`${canon(c.project)}\x1f${c.prNumber}`, c);
 
@@ -1931,6 +2901,115 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       for (const [m, pick] of [...scoped].sort((a, b) => a[0] - b[0])) place(m, pick.gi, pick.delta);
     }
 
+    // PASS 3 — THE ENUMERATION, for `gate-closing` alone (round-9 R9-3).
+    //
+    // A closing gate that names several PRs and a MECHANISM for each is the
+    // strongest per-merge statement the practice makes, and passes 1 and 2 both
+    // throw it away: the clock hands it to whichever merge is nearest, and the
+    // name rescue refuses it outright because it names more than one `#N`.
+    //
+    // IT IS THE ONE ASSOCIATION THAT IS NOT ONE-TO-ONE, deliberately: the event
+    // is placed on EVERY merge of the session it names, because that is what the
+    // line says. `soleNamedPr`'s one-gate-one-merge rule exists to stop an
+    // ambiguous line being handed to an arbitrary merge; an enumeration is the
+    // opposite of ambiguous, so the rule it needs is a grammar
+    // (`enumeratedClosingPrs`) rather than a cardinality.
+    //
+    // ...BUT A `#N` IS NOT A MERGE, and the first cut of this pass treated it as
+    // one. It matched `prNumber` alone, with no repo comparison: a session that
+    // merges huginn #129, muninn #129 and huginn #130 under a gate naming
+    // `huginn #129` and `#130` gated MUNINN #129 `closing-enumerated`, gave it
+    // `floorStatedBy: "closing"` and CLEARED ITS SILENTLY-UNREVIEWED ALARM off a
+    // sentence about another repository. Three corpus sessions already merge one
+    // number under two repo keys, and both live enumerating sessions are
+    // multi-repo. So a named `#N` is resolved to a (repo, PR) pair first:
+    //
+    //   * an item that CARRIES a repo-shaped token resolves through the
+    //     session's own repo keys, their last path segments, or a
+    //     `config.repoPaths` spelling — all matched case-insensitively — and
+    //     through NOTHING ELSE. An unrecognised token associates to nothing
+    //     (fix round 2): treating it as "names none" and falling back to the
+    //     session's project is how a gate about `gadget #21` gated `widget #21`,
+    //     which is the BLOCKER's own shape one step further out;
+    //   * only an item with NO repo token at all uses the SESSION'S OWN project;
+    //   * and nothing at all when the token is a name two of the session's
+    //     merges share, or when the resolved (repo, PR) pair does not match
+    //     EXACTLY ONE merge. An ambiguous bare number associates to nothing,
+    //     which is the promise `docs/api.md` makes about a multi-PR line.
+    //
+    // STRICTLY ADDITIVE like pass 2: holes only, no move, no strand — an event
+    // consumed by pass 1 is still read here (it was never exclusive to the merge
+    // that took it), and a merge that already holds a `gate-closing` keeps the
+    // one it holds. That one case is the only place the row's QUOTE and its
+    // `gatedBy` can cite different lines: the mechanism is a fact about the
+    // session's enumeration whichever closing gate the clock put on the row, and
+    // both are the session's own statements about this merge.
+    //
+    // The name index is built ONCE per session. `AMBIGUOUS_REPO` is the sentinel
+    // for a short name two of this session's merges answer to (a `huginn` and a
+    // `huginn` worktree that did not fold, say): a token that lands on it names
+    // no repo this pass may pick.
+    const AMBIGUOUS_REPO = "\x1fambiguous";
+    const repoByName = new Map<string, string>();
+    const learn = (name: string, repo: string) => {
+      const k = name.toLowerCase();
+      if (!k) return;
+      const prior = repoByName.get(k);
+      repoByName.set(k, prior === undefined || prior === repo ? repo : AMBIGUOUS_REPO);
+    };
+    for (const r of rows) {
+      learn(r.repo, r.repo);
+      learn(r.repo.slice(r.repo.lastIndexOf("/") + 1), r.repo);
+    }
+    for (const [spelling, canonical] of repoAliases ?? []) {
+      const known = rows.some((r) => r.repo === canonical);
+      if (!known) continue;
+      learn(spelling.startsWith(FOLDED_ALIAS_PREFIX) ? spelling.slice(FOLDED_ALIAS_PREFIX.length) : spelling, canonical);
+      learn(spelling.slice(spelling.lastIndexOf("/") + 1), canonical);
+    }
+
+    const closingEnumerated = new Set<number>();
+    for (const gate of b.gates) {
+      if (gate.kind !== "gate-closing") continue;
+      const named = enumeratedClosingPrs(gate.quote);
+      if (!named) continue;
+      const sessionRepo = canon(gate.project);
+      for (const entry of named) {
+        // AN UNRECOGNISED TOKEN IS NOT "NAMES NONE" (fix round 2). The first cut
+        // resolved `token ?? sessionRepo`, which made a repo-shaped token this
+        // session does not know indistinguishable from an item that names no
+        // repo at all — so a gate naming `gadget #21` in a session that merged
+        // `widget #21` gated widget, off a sentence about another repository.
+        // That is the BLOCKER's own shape, half-closed. An item that CARRIES a
+        // token resolves through the session's repos or the configured aliases
+        // or not at all; only an item with NO token may fall back to the
+        // session's own project.
+        let repo: string;
+        if (entry.repoToken) {
+          const token = repoByName.get(entry.repoToken.toLowerCase());
+          if (token === undefined || token === AMBIGUOUS_REPO) continue;
+          repo = token;
+        } else {
+          repo = sessionRepo;
+        }
+        const hits = rows.flatMap((r, i) => (r.prNumber === entry.pr && r.repo === repo ? [i] : []));
+        if (hits.length !== 1) continue;
+        const m = hits[0]!;
+        if (!assigned[m]!["gate-closing"]) {
+          const delta = (msOf(gate.timestamp) - msOf(rows[m]!.ev.timestamp)) / 1000;
+          assigned[m]!["gate-closing"] = {
+            kind: "gate-closing",
+            quote: gate.quote,
+            // An unparseable timestamp reads as 0 rather than `NaN s`, for the
+            // reason pass 2 gives: the association was made on the NAME.
+            deltaSec: Number.isFinite(delta) ? Math.round(delta) : 0,
+            campaignIndex: null,
+          };
+        }
+        if (entry.mechanism) closingEnumerated.add(m);
+      }
+    }
+
     // --- typed-review association --------------------------------------------
     // Same machinery, its own window, and BEFORE the merge only. A session fact
     // here — "someone typed /code-review at some point today" — would clear the
@@ -1949,11 +3028,46 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     const closingStated = b.gates.some((g) => g.kind === "gate-closing");
     const soleMergeOfSession = rows.length === 1;
     const isCampaignSession = sessionId !== null && campaignSessions.has(sessionId);
-    // MODE. The campaign MARKER is primary per merge; the skill span is only the
-    // fallback for a session that stated no campaign line at all. A session that
-    // ran a campaign and then merged something ad-hoc would otherwise have every
-    // one of its merges stamped `campaign` by the span.
     const hasCampaignMarker = b.gates.some((g) => g.kind === "gate-campaign");
+    /**
+     * The session DECLARED itself a campaign — a `gate-campaign` line anywhere
+     * in it, or a `/fable-orchestrate` span. Both are session facts; neither
+     * says anything about an individual merge.
+     */
+    const campaignDeclared = isCampaignSession || hasCampaignMarker;
+    /**
+     * MODE, and it is now a SESSION property (round-9 R9-3).
+     *
+     * It used to be decided per merge — `hasCampaignMarker ? !!campaignGate :
+     * isCampaignSession` — so a merge in a campaign session that stated no
+     * campaign line of its OWN was reported as an `ad-hoc` merge. The reason
+     * that was written, and it is a real one: a session that runs a campaign in
+     * the morning and merges something unrelated in the afternoon would
+     * otherwise have the afternoon's merge stamped `campaign` by the span.
+     *
+     * THAT REASON IS ANSWERED RATHER THAN DELETED, on the asymmetry between the
+     * two errors. `mode` is a DENOMINATOR — `campaignLanded` is what the
+     * campaign-gate rate is divided by — so the per-merge fallback moved
+     * precisely the campaign merges that skipped their gate OUT of the campaign
+     * column and INTO the ad-hoc one. It removed the misses from the numerator's
+     * own population: measured over the round-9 window, campaign gating reads
+     * 10/27 by that denominator and 10/34 by this one, with seven merges (a
+     * four-PR vimeo session that stated its line only on the last merge, and
+     * three more) reported as ad-hoc violations of a rule that is not about
+     * ad-hoc merges. A metric that quietly excludes its own failures is worse
+     * than a metric with a few strangers in it.
+     *
+     * And the stranger costs little, in the direction that matters: an
+     * afternoon ad-hoc merge inside a campaign session now lands in the campaign
+     * denominator as a merge with no campaign line — a MISS. The old rule's
+     * error direction was the flattering one; this rule's is the strict one.
+     *
+     * A CLOSING GATE COUNTS AS A CAMPAIGN MARKER here, because that is the
+     * PR-per-session campaign's own line and such a session states nothing else.
+     * It is NOT allowed to feed `closingCovers` below — see there.
+     */
+    const campaignSessionMode: "campaign" | "ad-hoc" =
+      campaignDeclared || closingStated ? "campaign" : "ad-hoc";
 
     // --- review association --------------------------------------------------
     // By PR NUMBER first — the launch prompt names one in 147 of 152 real briefs
@@ -2068,19 +3182,27 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // only on the long form scores every compliant campaign merge a violation.
       // A launch that produced no verdict never counts: its presence must not
       // suppress the alarm.
-      // MODE, hoisted: both the closing-gate floor form and the gated verdict are
-      // rules about CAMPAIGN sessions, so it has to be read before either.
-      const mode: "campaign" | "ad-hoc" =
-        (hasCampaignMarker ? !!campaignGate : isCampaignSession) ? "campaign" : "ad-hoc";
+      const mode = campaignSessionMode;
       // The PR-per-session combined line — see `PipelineMerge.floorStatedBy`.
-      const closingCovers = soleMergeOfSession && mode === "campaign" && closingStated;
+      //
+      // ON `campaignDeclared`, NOT ON `mode`, and the difference is the whole
+      // guard: `mode` now counts a closing gate as a campaign marker, so keying
+      // this on it would let a closing gate prove the campaign that qualifies
+      // that same closing gate to suppress the alarm. The third of the three
+      // conditions this shape rests on — "an ad-hoc session's closing gate is
+      // not the sanctioned combined line" — is exactly that circle, so the
+      // campaign has to be declared by something else.
+      const closingCovers = soleMergeOfSession && campaignDeclared && closingStated;
+      // ...and the enumeration, which names its own mechanism per PR and so
+      // needs no session shape at all. See `PipelineMerge.gatedBy`.
+      const closingEnumeratedCovers = closingEnumerated.has(i);
       const floorStatedBy = exempt
         ? "skip"
         : gatesFor["gate-review-floor"]
           ? "floor"
           : campaignGate
             ? "campaign"
-            : closingCovers
+            : closingCovers || closingEnumeratedCovers
               ? "closing"
               : null;
       // THE GATED VERDICT (R7-4). Three shapes, tried in the order they are
@@ -2092,11 +3214,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         ? "gate"
         : closingCovers
           ? "closing-single"
-          : exempt
-            ? "triviality"
-            : null;
+          : closingEnumeratedCovers
+            ? "closing-enumerated"
+            : exempt
+              ? "triviality"
+              : null;
       out.push({
         repo: row.repo,
+        repoKeyUnresolved: parentOfKnownRepo(row.repo, e.project, knownCheckouts),
         prNumber: row.prNumber,
         sessionId,
         sessionTitle: (sessionId && sessionTitles?.get(sessionId)) || null,
@@ -2127,7 +3252,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   return {
     merges: reported,
     campaigns: campaignCards(reported, gates, sessionTitles),
-    compliance: complianceOf(reported, splitCompliance),
+    compliance: complianceOf(reported, splitCompliance, input.verifyEvents ?? []),
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
     afterPenalty: PIPELINE_AFTER_PENALTY,
     markersVersion: input.markersVersion ?? null,
@@ -2238,7 +3363,34 @@ function campaignCards(
 function complianceOf(
   merges: PipelineMerge[],
   splitCompliance: Map<string, { past2nd: boolean; stated: boolean }>,
+  verifyEvents: LedgerVerifyEvent[],
 ): PipelineCompliance {
+  // The verify numbers, deduplicated ONCE so all four are counted over the same
+  // population — see `PipelineCompliance.verifyRounds`. A restated line is the
+  // same statement, whether it restates a pass or a skip, so the dedup is
+  // applied to both halves rather than to the one the recommendation named.
+  const seenVerify = new Set<string>();
+  let verifyRounds = 0;
+  let verifySkips = 0;
+  let verifyWithDefectSlot = 0;
+  let verifyDefectRounds = 0;
+  for (const e of verifyEvents) {
+    // PER STATEMENT, not per row: a recap line restates several rounds and each
+    // one is a round — see `parseVerifyStatements`.
+    for (const st of parseVerifyStatements(e.quote)) {
+      const key = verifyStatementKey(e.sessionId, st);
+      if (seenVerify.has(key)) continue;
+      seenVerify.add(key);
+      if (st.skip) {
+        verifySkips++;
+        continue;
+      }
+      verifyRounds++;
+      if (st.defects === null) continue;
+      verifyWithDefectSlot++;
+      if (st.defects > 0) verifyDefectRounds++;
+    }
+  }
   // Only sessions that put a merge in the REPORTED window are scored; the map
   // itself is built from each session's whole history, so a session that reached
   // its 2nd PR before the window still counts as having reached it.
@@ -2283,6 +3435,10 @@ function complianceOf(
       (m) => m.mode === "campaign" && !!m.gates["gate-campaign"],
     ).length,
     gatedMerges: landedRows.filter((m) => m.gated).length,
+    verifyRounds,
+    verifySkips,
+    verifyWithDefectSlot,
+    verifyDefectRounds,
   };
 }
 
@@ -2398,7 +3554,7 @@ export function renderPipelineMarkdown(
   // as it stands rather than widened here — the page has no floor tile for it to
   // disagree with, and this row's series runs back through five audit rounds.)
   row(
-    "Review floor stated (long form, campaign line, or single-PR closing gate)",
+    "Review floor stated (long form, campaign line, or closing gate)",
     c.reviewFloorStated,
     c.landed,
     " landed",
@@ -2443,14 +3599,38 @@ export function renderPipelineMarkdown(
   );
   // ...and the R7-4 verdict BESIDE the two per-merge counters above, never
   // instead of them: those are the series rounds 5..7 are compared on. See
-  // `PipelineMerge.gated` for the three shapes this folds, and `coverageCount`
+  // `PipelineMerge.gated` for the four shapes this folds, and `coverageCount`
   // for why folding them makes it a count on every surface.
   row(
-    "Gated (per-merge line, single-PR campaign closing gate, or triviality)",
+    "Gated (per-merge line, campaign closing gate, or triviality)",
     c.gatedMerges,
     c.landed,
     " landed",
     coverageCount(c.gatedMerges, c.landed),
+  );
+  // THE FIX-ROUND VERIFY ROWS (round-9 R9-2). Not per-merge and not over
+  // `landed`: a verify pass is a fact about a fix ROUND, and a round is not a
+  // merge. Deduplicated per (session, first 60 chars) — see
+  // `PipelineCompliance.verifyRounds` — so a session recap restating its lines
+  // does not inflate the denominator the injection rate divides by.
+  out.push(`| Verify passes stated (fix rounds) | ${c.verifyRounds} | | |`);
+  out.push(`| ...verify passes stated as SKIPPED | ${c.verifySkips} | | |`);
+  // A COUNT, never a share, and for a stronger reason than the precision bar:
+  // the rate is undefined until the lines carry the slot. Printing `0/0` as
+  // "0%" would report a clean injection rate over a corpus that said nothing.
+  row(
+    "...stating the defect slot (`X findings, D defects`)",
+    c.verifyWithDefectSlot,
+    c.verifyRounds,
+    " rounds",
+    coverageCount(c.verifyWithDefectSlot, c.verifyRounds),
+  );
+  row(
+    "**Injected a defect** (D > 0, over the slot-bearing rounds)",
+    c.verifyDefectRounds,
+    c.verifyWithDefectSlot,
+    " with a slot",
+    coverageCount(c.verifyDefectRounds, c.verifyWithDefectSlot),
   );
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");

@@ -41,6 +41,7 @@ import {
   type LedgerEvent,
   type LedgerInput,
   type LedgerReview,
+  type LedgerVerifyEvent,
   PIPELINE_ASSOC_WINDOW_SEC,
   repoAliasMap,
 } from "./pipeline-ledger";
@@ -4358,6 +4359,33 @@ export class SqliteStore
         WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
     );
 
+    // The fix-round VERIFY statements, read straight off `pipeline_event` and
+    // bounded by the REPORTED window alone — see `LedgerInput.verifyEvents`.
+    // Neither of the two scopes above applies: `gate-verify` is not in
+    // `pipeline_gate_event` (it is never associated with a merge), and session
+    // membership would drop every fix round whose PR lands in the NEXT session,
+    // which is the PR-per-session campaign's ordinary shape. `sinceIso` and not
+    // `contextFrom`, because nothing here is context for an association: the
+    // count is of statements made inside the window the report is about.
+    //
+    // A SCAN, and deliberately not a new index: `pipeline_event` is one row per
+    // marker in a main transcript and holds 2,310 rows in production
+    // (2026-09-10), where this query reads 276 of them in **0.67 ms** — the
+    // whole-table scan is cheaper than the index it would need on
+    // `(kind, timestamp)`, against a table that grows by a handful of rows a
+    // day. `ORDER BY timestamp` is for the READER, not for the dedup: statements
+    // that share a key are identical in every field the key carries, so which
+    // copy survives cannot change a count. (The first spelling of this comment
+    // said the ordering settled the parsed tally, which was unreachable — the
+    // key holds both counts.) It is kept so a replayed report reads the same
+    // way twice.
+    const verifyEvents = this.db
+      .query(
+        `SELECT session_id AS sessionId, quote FROM pipeline_event
+          WHERE kind = 'gate-verify' AND timestamp >= ?1 ORDER BY timestamp`,
+      )
+      .all(sinceIso) as LedgerVerifyEvent[];
+
     // Reviewer launches, LEFT-joined to their verdicts: a launch with no
     // `review_run` is the "launched, no verdict" state and must survive the join
     // (an INNER join here would delete exactly the reviews that crashed, which
@@ -4483,6 +4511,7 @@ export class SqliteStore
       ]),
       repoAliases: repoAliasMap(opts.repoPaths),
       sessionTitles,
+      verifyEvents,
       markersVersion: {
         events: floor("pipeline_event"),
         runs: floor("review_run"),
