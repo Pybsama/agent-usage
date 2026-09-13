@@ -12,8 +12,8 @@
   INSTALL THIS ON THE SOURCE MACHINE (the Mac Pro), NOT the mini.
 
   It runs /usr/bin/rsync directly — no bun and no repo checkout required here.
-  The flags mirror the old pull exactly: `-az --delete` (see src/config.ts
-  rsyncArgs), so the mini's mirror of this host stays byte-for-byte in sync,
+  The flags mirror the old pull: `-az --delete` (see src/config.ts
+  rsyncArgs), plus a dead-link `--timeout` (see below), so the mini's mirror of this host stays byte-for-byte in sync,
   including deletions.
 
   One-time setup on the Mac Pro:
@@ -81,7 +81,15 @@
        itself reads. Hence the sweep on the first line: the glob is safe because
        the prefix is ours and the directory is not a shared temp dir, and it can
        only ever match orphans — this script holds at most one such file and
-       creates it after the sweep. -->
+       creates it after the sweep.
+
+       Dead-link guards: launchd never starts a tick while the previous one runs,
+       so a push that hangs stops ALL syncing. Measured 2026-09-13: the link
+       dropped mid-push and rsync sat idle for 2h44m. ServerAlive* is the
+       guard: ssh drops a silent link ~60-75 s after it goes quiet. On a dead
+       link --timeout=120 is NOT enough alone: openrsync logs the timeout but
+       still waits for its ssh child to exit. It only helps on a live link
+       with a stalled remote rsync. -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
@@ -91,8 +99,8 @@
       S=/Users/rune/.claude/.usage-push-stamp
       if [ -f "$S" ] &amp;&amp; [ -z "$(find /Users/rune/.claude/projects -newer "$S" -print -quit 2>/dev/null)" ]; then exit 0; fi
       T=$(mktemp /Users/rune/.claude/.usage-push-stamp.XXXXXX) || exit 1
-      if /usr/bin/rsync -az --delete \
-          -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes" \
+      if /usr/bin/rsync -az --delete --timeout=120 \
+          -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes" \
           /Users/rune/.claude/projects/ \
           rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/remote/macpro/; then
         mv "$T" "$S"

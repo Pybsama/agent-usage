@@ -301,8 +301,9 @@ automatically. Retire the pull job (`com.rune.claude-usage-sync`) on the
 dashboard host; its `sshTarget` in the config becomes unused (only the `root` is
 read for ingest).
 
-The push is the exact mirror of the pull — `rsync -az --delete
-~/.claude/projects/ <dashUser>@<dashIP>:<repo>/data/remote/<host>/` — installed
+The push mirrors the pull — `rsync -az --delete
+~/.claude/projects/ <dashUser>@<dashIP>:<repo>/data/remote/<host>/`, plus ssh
+keepalives and `--timeout` so a dead link cannot hang the job — installed
 as a LaunchAgent **on the source machine**:
 `deploy/com.rune.claude-usage-push.plist` (its header has the full one-time key +
 Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
