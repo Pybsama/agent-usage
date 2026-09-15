@@ -6,6 +6,11 @@
     "moduleResolution": "bundler",
     "types": ["bun-types"],
     "allowImportingTsExtensions": true,
+    // deploy/opencode-wiki-stamp.js is plain JS on purpose — it is copied into
+    // ~/.config/opencode/plugins/ and loaded by opencode, not built here. Its
+    // test imports it, so tsc has to be allowed to resolve a .js module.
+    // `checkJs` stays off: the file is linted by its test, not by tsc.
+    "allowJs": true,
     "verbatimModuleSyntax": true,
     "noEmit": true,
     "strict": true,
