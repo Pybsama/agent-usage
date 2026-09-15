@@ -570,6 +570,9 @@ function ingest(argv: string[]): void {
   // from the same file — two loads could not disagree today, but the base is the
   // sort of thing that must be provably the same one.
   const cfg = configForWrites(config, noConfig);
+  // Before `openStore`, like the two root guards below it — see
+  // `assertOpencodeSource`.
+  assertOpencodeSource(cfg);
   const roots = resolveRoots(cfg, rest);
 
   // `--relink` clears every main-transcript cursor, and the re-read that follows
@@ -615,7 +618,7 @@ function ingest(argv: string[]): void {
   console.log(
     `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
   );
-  console.log(opencodeLine(cfg, counts, opencodeTotal));
+  console.log(opencodeLine(opencodeSource(cfg), counts, opencodeTotal));
 }
 
 /**
@@ -626,11 +629,11 @@ function ingest(argv: string[]): void {
  * whether the ingest worked.
  */
 export function opencodeLine(
-  cfg: SyncConfig | null,
+  source: { path: string; host: string } | null,
   counts: IngestCounts,
   total: number,
 ): string {
-  const path = opencodeDbPath(cfg);
+  const path = source?.path;
   if (!path) return "opencode: no database configured (config.opencodeDb)";
   // `!== null`, not truthiness — the same test `makeIngestLogger` makes. The two
   // readers of this field disagreeing is how an empty reason would have printed
@@ -640,7 +643,14 @@ export function opencodeLine(
   if (counts.opencodeSkipped !== null) {
     return `opencode: SKIPPED — ${counts.opencodeSkipped}`;
   }
-  return `opencode message rows: ${num(total)} total, ${num(counts.opencode)} new (${path})`;
+  // THE HOST TOO, on all three verbs. It is a decision the config makes now
+  // rather than a property of this machine (see `opencodeSource`), so the line
+  // an operator reads to check the ingest worked has to say which label the rows
+  // landed under — otherwise the only way to find out is to query the database.
+  return (
+    `opencode message rows: ${num(total)} total, ${num(counts.opencode)} new ` +
+    `(${path} as host ${source!.host})`
+  );
 }
 
 /**
@@ -681,6 +691,100 @@ export function opencodeHostLabel(
 }
 
 /**
+ * The opencode database this machine ingests and the host its rows belong to,
+ * or null when the key is absent.
+ *
+ * THE ONE HELPER BOTH INGEST SEAMS TAKE — `ingestSources` (the `ingest`/`sync`
+ * verbs) and `runServe`'s `startServer` options (the tick that runs on the
+ * dashboard host under launchd). They used to resolve the path and the label
+ * separately, from `opencodeDbPath` and `opencodeHostLabel`, which is correct
+ * only while the database is the ingesting machine's OWN: `opencodeHostLabel`
+ * answers "which of this config's labels names THIS machine", and on the mini
+ * that is `mini`. Point the mini at a snapshot pushed from the laptop and every
+ * opencode session would be filed under the machine that has never run
+ * opencode — the 2026-07-07 shape, in a column no total can show is wrong.
+ *
+ * So the OBJECT spelling of `opencodeDb` carries the label with the path and
+ * this returns them together; the BARE STRING keeps `opencodeHostLabel` exactly
+ * as it was, which is what makes the laptop's live config mean today what it
+ * meant yesterday.
+ *
+ * THE OBJECT FORM'S `host` GOES THROUGH `hostAliases` TOO, which is the map
+ * whose whole job is raw machine name -> dashboard label. The string form has
+ * always done it (`opencodeHostLabel`), and the object form refusing
+ * `example-laptop` while the string form accepted it steered an operator toward
+ * inventing a second `remotes[]` entry for a machine that already had one.
+ *
+ * REFUSES AN UNKNOWN LABEL rather than storing under it. `SqliteStore` would
+ * refuse the row anyway (`knownHosts` is a write-time assertion), so the choice
+ * here is only between failing at config resolution with the label named and
+ * failing on the first row with a store error. It THROWS, and every CLI verb
+ * turns that into one line and exit 1 before opening anything —
+ * `assertOpencodeSource`. TWO REFUSALS, not one, because two different things
+ * can be wrong: the label is unknown and no alias touches it, or an alias
+ * resolved it onto a TARGET that is unknown. See the throw.
+ */
+export function opencodeSource(
+  cfg: SyncConfig | null | undefined,
+): { path: string; host: string } | null {
+  const v = cfg?.opencodeDb;
+  if (!v) return null;
+  if (typeof v === "string") return { path: v, host: opencodeHostLabel(cfg) };
+  const known = knownHostsFromConfig(cfg!);
+  const aliased = cfg!.hostAliases?.[v.host];
+  const host = aliased ?? v.host;
+  if (!known.includes(host)) {
+    // TWO CHECKS CAN FAIL HERE AND THE MESSAGE SAYS WHICH ONE DID. The single
+    // sentence this replaces reported the RAW label, listed that same label
+    // among the ones it accepts, and asserted "hostAliases maps it to nothing"
+    // — three claims at once, none of them true — whenever the alias existed
+    // and its TARGET was the unknown one. Reproduced on `localHost:
+    // example-laptop` with `hostAliases: { example-laptop: macpro }` and no
+    // remotes, which is one edit away from this machine's own config.
+    const labels = `this config's host labels (${known.join(", ")})`;
+    throw new Error(
+      aliased
+        ? `config.opencodeDb.host ${JSON.stringify(v.host)} resolves through ` +
+            `hostAliases to ${JSON.stringify(aliased)}, which is not one of ${labels}. ` +
+            `Rows would be refused by the store on the first write; add that machine ` +
+            `to remotes[], point the hostAliases entry at a label this config knows, ` +
+            `or fix the label.`
+        : `config.opencodeDb.host ${JSON.stringify(v.host)} is not one of ${labels}, ` +
+            `and hostAliases does not map it. Rows would be refused by the store on ` +
+            `the first write; add the machine to remotes[], add a hostAliases entry, ` +
+            `or fix the label.`,
+    );
+  }
+  return { path: v.path, host };
+}
+
+/**
+ * Turn a `config.opencodeDb` this process could never store a row from into ONE
+ * line and exit 1, BEFORE anything opens a database.
+ *
+ * WHY THE PLACEMENT IS THE FIX. `opencodeSource` threw from inside the serve
+ * options, which the store open already precedes: under the serve LaunchAgent's
+ * KeepAlive that is a stack trace every few seconds from a process that has just
+ * migrated a schema on its way past — the shape `assertNarrowRoots` already
+ * refuses one guard above. A config typo is an operational failure and gets an
+ * operational diagnostic.
+ *
+ * `exit` is a parameter so the RULE can be driven by a test without the test
+ * process exiting.
+ */
+export function assertOpencodeSource(
+  cfg: SyncConfig | null | undefined,
+  exit: (code: number) => never = process.exit as (code: number) => never,
+): void {
+  try {
+    opencodeSource(cfg);
+  } catch (err) {
+    console.error((err as Error).message);
+    exit(1);
+  }
+}
+
+/**
  * The sources one ingest pass reads, built from ONE config — so `ingest`,
  * `sync` and `serve` cannot disagree about what a source is.
  */
@@ -688,12 +792,12 @@ function ingestSources(
   cfg: SyncConfig | null,
   roots: Array<string | RootConfig>,
 ): IngestSources {
-  const opencodeDb = opencodeDbPath(cfg);
+  const opencode = opencodeSource(cfg);
   return {
     roots,
     codexSessionsDir: codexRootDir(cfg),
-    opencodeDbPath: opencodeDb,
-    opencodeHost: opencodeHostLabel(cfg),
+    opencodeDbPath: opencode?.path ?? null,
+    opencodeHost: opencode?.host,
   };
 }
 
@@ -1006,7 +1110,24 @@ export function parseServeArgs(argv: string[]): {
   return { db, dbExplicit, config, noConfig, port, host, interval, roots };
 }
 
-async function serve(argv: string[]): Promise<void> {
+/**
+ * The two process-level things a verb does that a test cannot let it do.
+ *
+ * Defaulted to the real ones, so every caller but a test is unchanged. `serve`
+ * takes them because it is the verb that runs under launchd: its failure modes
+ * are a KeepAlive loop and a wrong `opencodeHost`, and both are only provable
+ * by driving the verb itself. A source-text grep is not — one reflow escapes it,
+ * measured: the headline defect of this PR was reintroduced with `make test`
+ * green.
+ */
+export interface VerbDeps {
+  startServer?: typeof startServer;
+  exit?: (code: number) => never;
+}
+
+export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> {
+  const boot = deps.startServer ?? startServer;
+  const exit = deps.exit ?? (process.exit as (code: number) => never);
   const { db, dbExplicit, config, noConfig, port, host, interval, roots: rootArgs } =
     parseServeArgs(argv);
   // Loaded FIRST: the store needs the config's baseDir before it migrates, and
@@ -1029,6 +1150,9 @@ async function serve(argv: string[]): Promise<void> {
   // receipt. `--no-config` is now the way to say it on purpose. See
   // `configForWrites` for the absent-vs-invalid split.
   const cfg = configForWrites(config, noConfig);
+  // Before `openStore` — see `assertOpencodeSource`. This is the verb whose
+  // failure mode the placement is about: a KeepAlive loop under launchd.
+  assertOpencodeSource(cfg, exit);
   const roots = resolveRoots(cfg, rootArgs);
   assertAbsoluteRoots(cfg, roots);
   assertNarrowRoots(cfg, roots);
@@ -1041,7 +1165,9 @@ async function serve(argv: string[]): Promise<void> {
   const fableWeeklyOffsetUSD = cfg?.fableWeeklyOffsetUSD;
   const weeklyWindowStartISO = cfg?.weeklyWindowStartISO;
 
-  const running = await startServer({
+  const opencodeSourceForServe = opencodeSource(cfg);
+
+  const running = await boot({
     store,
     port,
     host,
@@ -1058,8 +1184,11 @@ async function serve(argv: string[]): Promise<void> {
     codexSessionsDir: codexRootDir(cfg),
     // The local opencode database, absent everywhere but the machine that runs
     // opencode (see `SyncConfig.opencodeDb`), and its rows' host label.
-    opencodeDbPath: opencodeDbPath(cfg),
-    opencodeHost: opencodeHostLabel(cfg),
+    // ONE helper for both — see `opencodeSource`. The serve tick is the ingest
+    // that runs on the dashboard host, so this is the seam where a snapshot
+    // pushed from another machine would otherwise be filed under the mini.
+    opencodeDbPath: opencodeSourceForServe?.path ?? null,
+    ...(opencodeSourceForServe ? { opencodeHost: opencodeSourceForServe.host } : {}),
     // Maps the raw `hostname -s` each live heartbeat carries onto this
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).
@@ -1120,9 +1249,13 @@ async function serve(argv: string[]): Promise<void> {
   // this is where an operator finds out WHICH sources this process is reading,
   // and "no opencode database configured" is a fact worth being able to read
   // rather than infer from a missing line.
+  // ...and the HOST, which is now a decision the config makes rather than a
+  // property of this machine: the snapshot ingested here can belong to another
+  // one, and the boot line is where an operator sees which label it landed
+  // under without querying the database.
   console.log(
-    opencodeDbPath(cfg)
-      ? `Ingesting opencode usage from ${opencodeDbPath(cfg)}`
+    opencodeSourceForServe
+      ? `Ingesting opencode usage from ${opencodeSourceForServe.path} as host ${opencodeSourceForServe.host}`
       : "Not ingesting opencode usage (no config.opencodeDb)",
   );
 
@@ -1160,6 +1293,10 @@ function sync(argv: string[]): void {
     process.exit(1);
   }
   const cfg = requireConfig(config ?? defaultConfigPath());
+  // Before the rsync too, for the same reason the root guard below is: this verb
+  // pulls gigabytes before it opens anything, and a config it was never going to
+  // accept should cost nothing. See `assertOpencodeSource`.
+  assertOpencodeSource(cfg);
   // Before the rsync, not before the store: `sync` pulls gigabytes and THEN
   // opens the database, so a root it was never going to accept should cost
   // nothing. (Its roots are the config's, already absolute — this is the
@@ -1202,7 +1339,7 @@ function sync(argv: string[]): void {
   console.log(
     `Codex native rows: ${num(codex.sessions)} sessions, ${num(codex.turns)} turns`,
   );
-  console.log(opencodeLine(cfg, counts, opencodeTotal));
+  console.log(opencodeLine(opencodeSource(cfg), counts, opencodeTotal));
 }
 
 function main(): void {

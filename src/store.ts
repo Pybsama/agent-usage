@@ -43,9 +43,15 @@ import {
   type LedgerReview,
   type LedgerVerifyEvent,
   PIPELINE_ASSOC_WINDOW_SEC,
+  canonRepoKey,
   repoAliasMap,
 } from "./pipeline-ledger";
 import { PLAN_IMPLEMENTER_AGENT_TYPES, type PlanPathRow } from "./plans";
+import type {
+  SessionFileOp,
+  SessionFileRow,
+  SessionJiraRow,
+} from "./session-files";
 import type {
   AgentLinkStore,
   AgentTypeStore,
@@ -54,6 +60,7 @@ import type {
   PipelineEventStore,
   ReviewRunStore,
   RowStore,
+  SessionFileStore,
   SessionMetaStore,
   TagStore,
   TextStore,
@@ -362,6 +369,95 @@ CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp, provide
 -- retires the 60 s TTL the /metrics route had to wrap the query in (server.ts),
 -- and /metrics calls it fresh on every scrape.
 CREATE INDEX IF NOT EXISTS idx_messages_host_timestamp ON messages(host, timestamp, provider);
+`;
+
+/**
+ * The two tables PR 1 of the wiki-provenance slate adds, spelled ONCE so
+ * `SCHEMA` (a fresh database) and migration 12 (an existing one) cannot create
+ * two different shapes. Same idiom as `TOTALS_VIEWS_SQL` / `HOT_INDEXES_SQL`.
+ *
+ * `session_files` — which files a session touched, structured. The tokenized
+ * `paths` row in `message_text` remains exactly as it was (`src/plans.ts` reads
+ * it); this is written BESIDE it, from the same entries, and differs on the two
+ * points that make a JOIN possible: the path is kept verbatim rather than
+ * normalized for snippets, and sidechains are KEPT with the agent that made
+ * them. See `src/session-files.ts` for the extractor and for what the `bash` op
+ * is for.
+ *
+ * THE KEY IS (session_id, path, op) AND `agent_id` IS NOT IN IT. One session
+ * can touch one path under one op from both the main loop and a subagent; those
+ * collapse into one row whose `agent_id` is the FIRST NON-NULL one seen, which
+ * is the subagent when there is one. So the column answers "was a subagent
+ * involved in this touch", not "this was the only actor" — and that is the
+ * question the join exists for (an implementer subagent writing a wiki page
+ * leaves no trace at all today). A wider key would answer both, at the cost of
+ * a row shape the backfill and the routes would each have to fold back down.
+ *
+ * `n` IS NOT A SUM. See `upsertSessionFile` for the whole rule; the short form
+ * is that a whole-file replay must not double it.
+ *
+ * INDEXES. `path` is the join column for GET /api/files (a point lookup for
+ * ?path=, a range scan for ?root=, which is why it leads); `session_id` is the
+ * PK's own leading column and needs none. `session_jira` mirrors it on `key`.
+ *
+ * BOTH ARE `WITHOUT ROWID`, which is a size decision and a measured one. On a
+ * rowid table the PRIMARY KEY buys a second b-tree — `sqlite_autoindex_session_
+ * files_1` — holding the whole key again beside the table.
+ *
+ * THE SAVING IS ~14.5 MB AND THE METHOD IS PART OF THE NUMBER, because this
+ * measurement has no meaning without one. The figure that stood here (12.9 MB)
+ * paired an as-BUILT `WITHOUT ROWID` pair — filled in upsert order by a real
+ * backfill, so its pages are half-full — against a rowid REPLAY, which is two
+ * different experiments. Re-measured 2026-09-15 as a LIKE-FOR-LIKE rebuild:
+ * both schemas created empty at `page_size` 4096, filled from the SAME 90,834 +
+ * 18,596 rows of a completed backfill in PK order, secondary indexes built
+ * after, `VACUUM`, `dbstat` summed per b-tree:
+ *
+ *     rowid           session_files 20.9 MiB + autoindex 13.3 MiB + path index 12.8 MiB
+ *                     session_jira   1.0 MiB + autoindex  1.0 MiB + key  index  1.0 MiB  = 50.10 MiB
+ *     WITHOUT ROWID   session_files 20.7 MiB +                     path index 13.0 MiB
+ *                     session_jira   1.0 MiB +                     key  index  1.0 MiB  = 35.56 MiB
+ *
+ * — 14.54 MiB, 29% of the footprint, for no change in any query, and it is the
+ * two PK autoindexes almost exactly. Insertion order and `VACUUM` move the
+ * absolute figures and not the gap: the same rebuild with the indexes created
+ * FIRST and no `VACUUM` measures 38.99 against 53.29 MiB, a 14.30 MiB saving. The
+ * deployed tables are the as-built shape (42.69 MiB after the backfill measured
+ * below), and `docs/ingest.md` quotes the as-built b-tree total of the run it
+ * describes; this comment quotes the like-for-like comparison. All figures
+ * are MiB (`dbstat` bytes / 2^20).
+ *
+ * The secondary indexes barely move because their row locator becomes the PK
+ * and the PK's columns are already in them: `idx_session_files_path` is
+ * `(path, session_id)` against a `(session_id, path, op)` key, so only `op` is
+ * new. Both tables' rows are ~240 bytes, well inside a 4 KiB page, which is the
+ * shape `WITHOUT ROWID` is for. This is decided HERE rather than left as a
+ * follow-up because migration 12 is new in the same PR: there is no deployed
+ * table to rewrite, so the choice costs one line today and a table rebuild ever
+ * after.
+ */
+const SESSION_FILES_SQL = `
+CREATE TABLE IF NOT EXISTS session_files (
+  session_id TEXT    NOT NULL,
+  provider   TEXT    NOT NULL,
+  host       TEXT    NOT NULL,
+  agent_id   TEXT,
+  path       TEXT    NOT NULL,
+  op         TEXT    NOT NULL,
+  first_ts   TEXT    NOT NULL,
+  last_ts    TEXT    NOT NULL,
+  n          INTEGER NOT NULL,
+  PRIMARY KEY (session_id, path, op)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_session_files_path ON session_files(path, session_id);
+
+CREATE TABLE IF NOT EXISTS session_jira (
+  session_id TEXT    NOT NULL,
+  key        TEXT    NOT NULL,
+  refs       INTEGER NOT NULL,
+  PRIMARY KEY (session_id, key)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_session_jira_key ON session_jira(key, session_id);
 `;
 
 // NO BACKTICKS ANYWHERE IN `SCHEMA`, comments included: it is a template
@@ -732,6 +828,8 @@ CREATE TABLE IF NOT EXISTS merge_confirm (
   PRIMARY KEY (project, pr_number)
 );
 
+${SESSION_FILES_SQL}
+
 -- The two shipping-pipeline ledger views. They are THIN on purpose: everything
 -- relational that SQL can express lives here, and the one rule it cannot --
 -- associating a gate with a merge, which is a global nearest-first assignment
@@ -985,6 +1083,53 @@ export interface SessionTranscriptFiles {
    * session's rows predate `source_file`.
    */
   anySourceFile: string | null;
+}
+
+/** The `session_files` column list, spelled once for the three reads of it. */
+const SESSION_FILE_COLS =
+  "session_id, provider, host, agent_id, path, op, first_ts, last_ts, n";
+
+/** One `session_files` row as SQLite hands it back (snake_case columns). */
+interface SessionFileSqlRow {
+  session_id: string;
+  provider: string;
+  host: string;
+  agent_id: string | null;
+  path: string;
+  op: string;
+  first_ts: string;
+  last_ts: string;
+  n: number;
+}
+
+/**
+ * The enrichment every session-provenance route attaches to a session id, so a
+ * reader makes ONE call per page rather than one per session.
+ *
+ * `costUSD` is `sessionDetail`'s own arithmetic — see `sessionFacts`.
+ */
+export interface SessionFacts {
+  sessionId: string;
+  title: string | null;
+  provider: string;
+  hosts: string[];
+  first: string;
+  last: string;
+  costUSD: number;
+  messages: number;
+}
+
+/** One merge a session performed, folded per (session, repo, pr_number). */
+export interface SessionMergeRow {
+  sessionId: string;
+  repo: string;
+  prNumber: number | null;
+  /** The merge EVENT's timestamp — see `mergesForSessions` for why not confirmed_at. */
+  mergedAt: string;
+  /** From `merge_confirm`; null means UNCONFIRMED, never "no subject". */
+  subject: string | null;
+  /** The merge command's own tool_result said it merged. */
+  mergeOk: boolean;
 }
 
 /** Per-model token/cost split for the project detail view. */
@@ -1809,6 +1954,8 @@ export class SqliteStore
   private readonly upsertOpencodeSessionMetaStmt;
   private readonly updateOpencodeSessionTitleStmt;
   private readonly upsertTextStmt;
+  private readonly upsertSessionFileStmt;
+  private readonly upsertSessionJiraStmt;
   private readonly upsertPipelineEventStmt;
   private readonly upsertReviewRunStmt;
   private readonly upsertMergeConfirmStmt;
@@ -2033,6 +2180,66 @@ export class SqliteStore
        VALUES ($session_id, $uuid, $kind, $project, $host, $timestamp, $text)
        ON CONFLICT (uuid, kind) DO NOTHING`,
     ));
+    // WIDEN-THE-SPAN, TAKE-THE-LARGER-COUNT. The three aggregate columns each
+    // have their own conflict rule and `n`'s is the one worth reading twice:
+    //
+    //   first_ts / last_ts — MIN and MAX. A span only ever widens, so an
+    //     increment that arrives out of order (a rescan-from-0 after a file was
+    //     replaced) cannot narrow it.
+    //
+    //   n — MAX, NOT `n + excluded.n`. The offer is an aggregate over ONE READ
+    //     (see `SessionFileAggregate`), and the same read happens more than
+    //     once: the one-shot backfill replays whole files the live ingest has
+    //     already walked incrementally, and a resumed or forked session replays
+    //     earlier entries into a new transcript. Summing would double every
+    //     count the first time the backfill runs and again on every --force
+    //     re-run, which makes the column an artefact of how often somebody ran a
+    //     script. MAX is idempotent under both replays, and what it costs is
+    //     stated where the column is read: n is EXACT after a whole-file
+    //     backfill and a LOWER BOUND on a purely incremental ingest, where each
+    //     tick offers only its own increment's occurrences.
+    //
+    //   agent_id — COALESCE, first non-null wins. See `SESSION_FILES_SQL` for
+    //     why the column is not in the key and what it therefore means.
+    //
+    // provider / host take the newest read's values, the same newest-wins rule
+    // `upsert` applies to `messages.host`.
+    //
+    // ...AND THE `WHERE` GUARD SKIPS A WRITE THAT WOULD CHANGE NOTHING, which is
+    // the same guard `upsertLinkStmt` carries and it is load-bearing twice here.
+    // A whole-file re-read re-offers every row of that file: without it each one
+    // dirties the page, so the one-shot backfill's second pass would rewrite the
+    // whole table to the values already in it — and `changes()` would report
+    // those rewrites, which is exactly how the script counts what it wrote. The
+    // resumability claim is "a re-run writes NOTHING", and this is what makes it
+    // measurable rather than merely true of the stored values.
+    this.upsertSessionFileStmt = this.own(this.db.query(
+      `INSERT INTO session_files
+         (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES
+         ($session_id, $provider, $host, $agent_id, $path, $op, $first_ts, $last_ts, $n)
+       ON CONFLICT (session_id, path, op) DO UPDATE SET
+         provider = excluded.provider,
+         host = excluded.host,
+         agent_id = COALESCE(session_files.agent_id, excluded.agent_id),
+         first_ts = MIN(session_files.first_ts, excluded.first_ts),
+         last_ts = MAX(session_files.last_ts, excluded.last_ts),
+         n = MAX(session_files.n, excluded.n)
+       WHERE excluded.first_ts < session_files.first_ts
+          OR excluded.last_ts > session_files.last_ts
+          OR excluded.n > session_files.n
+          OR (session_files.agent_id IS NULL AND excluded.agent_id IS NOT NULL)
+          OR excluded.provider <> session_files.provider
+          OR excluded.host <> session_files.host`,
+    ));
+    // `refs` follows `n`'s rule and for the same reason — see above.
+    this.upsertSessionJiraStmt = this.own(this.db.query(
+      `INSERT INTO session_jira (session_id, key, refs)
+       VALUES ($session_id, $key, $refs)
+       ON CONFLICT (session_id, key) DO UPDATE SET
+         refs = MAX(session_jira.refs, excluded.refs)
+       WHERE excluded.refs > session_jira.refs`,
+    ));
     // Insert-if-absent per marker occurrence — the same DO NOTHING shape as the
     // text sink, and targeted at the conflict rather than a blanket INSERT OR
     // IGNORE for the same reason: a NOT NULL violation from a broken extractor
@@ -2205,6 +2412,12 @@ export class SqliteStore
       name: "relabel-mini-host",
       phase: "post-schema",
       run: (s) => s.migrateMiniHostLabel(),
+    },
+    {
+      version: 12,
+      name: "session-files",
+      phase: "post-schema",
+      run: (s) => s.migrateSessionFiles(),
     },
   ];
 
@@ -2672,6 +2885,38 @@ export class SqliteStore
         watermark INTEGER NOT NULL
       );
     `);
+    return true;
+  }
+
+  /**
+   * Twelfth upgrade — `session_files` and `session_jira` on an existing
+   * database.
+   *
+   * THE SAME TEXT `SCHEMA` RUNS, not a copy of it: both execute
+   * `SESSION_FILES_SQL`, so a fresh database and a migrated one cannot end up
+   * with different column orders, a missing index, or a PK that differs by a
+   * column. That is the shape every earlier table-creating migration here has
+   * (see `migrateOpencodeIngestState`, which predates the constant and inlines
+   * its two columns because it has no second spelling to agree with).
+   *
+   * BOTH TABLES ARE `WITHOUT ROWID` — see `SESSION_FILES_SQL` for the 14.5 MB
+   * that buys, the method that number is only meaningful with, and why this
+   * migration being new is what makes it free.
+   *
+   * CREATES NOTHING ELSE AND BACKFILLS NOTHING. Both tables come up EMPTY, and
+   * they stay nearly empty until `scripts/backfill-session-files.ts` is run by
+   * hand: the ingest is incremental, so a machine whose cursors are all at EOF
+   * offers no historical entry to either sink. That is the same split
+   * `pipeline_event` and `message_text` live under and it is why those two have
+   * one-shot backfill scripts of their own — see the Makefile target
+   * `backfill-session-files`, and run `make backup` before it.
+   *
+   * POST-schema, for `migrateOpencodeIngestState`'s reason: nothing here reads
+   * a table `SCHEMA` creates, and `assertMigrationOrder` forbids a pre-schema
+   * step after a post-schema one.
+   */
+  private migrateSessionFiles(): boolean {
+    this.db.exec(SESSION_FILES_SQL);
     return true;
   }
 
@@ -3620,6 +3865,350 @@ export class SqliteStore
       $host: rec.host ?? this.host,
       $timestamp: rec.timestamp,
       $text: rec.text,
+    });
+  }
+
+  // --- the session-provenance reads (GET /api/files, /api/jira, ...) ----------
+
+  /**
+   * The (session, op) rows for ONE exact path, newest touch first.
+   *
+   * A POINT LOOKUP on `idx_session_files_path`, which is why none of the four
+   * provenance routes is cached: the fold routes behind `FOLD_CACHE_MS` are
+   * whole-corpus GROUP BYs with no time bound, and these are indexed seeks over
+   * a handful of rows. Measured on the production corpus in the PR that added
+   * them; a TTL over a caller-supplied path would also be an unbounded key
+   * space, which is the thing `FOLD_CACHE_MAX` exists to bound.
+   */
+  sessionFilesForPath(path: string, limit: number, offset = 0): SessionFileRow[] {
+    return this.readSessionFileRows(
+      `SELECT ${SESSION_FILE_COLS} FROM session_files
+        WHERE path = ?
+        ORDER BY last_ts DESC LIMIT ? OFFSET ?`,
+      [path, limit, offset],
+    );
+  }
+
+  /**
+   * `[prefix, upperBound)` — the half-open range that contains every path under
+   * a directory prefix, SPELLED ONCE for the two readers of it.
+   *
+   * THE BOUND IS A RANGE, NOT A `LIKE`. `path >= prefix AND path < upper` is a
+   * range scan on `idx_session_files_path`; `LIKE prefix || '%'` is not, because
+   * the index's collation is BINARY and LIKE's default is not. The upper bound
+   * increments the prefix's last UTF-16 CODE UNIT (SQLite compares TEXT byte by
+   * byte over UTF-8, and JavaScript indexes UTF-16 — the two agree on ordering,
+   * which is all this needs) rather than appending a high character, so a path
+   * whose next character is a supplementary one — a leading surrogate, 0xD800
+   * and up — is still inside the range.
+   *
+   * AN EMPTY PREFIX THROWS. `"".charCodeAt(-1)` is `NaN` and
+   * `String.fromCharCode(NaN)` is U+0000, so the range became
+   * `path >= "" AND path < "\u0000"` — which matches NOTHING and reads to the
+   * caller as "no session has touched anything under this root". A caller that
+   * gets here has a bug; a silent empty answer is the one thing this must not
+   * hand it.
+   */
+  private static prefixRange(prefix: string): [string, string] {
+    if (!prefix) {
+      throw new Error("sessionFiles: an empty path prefix has no range (see prefixRange)");
+    }
+    const upper =
+      prefix.slice(0, -1) + String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1);
+    return [prefix, upper];
+  }
+
+  /**
+   * Every (session, path, op) row under a directory PREFIX — the bulk form the
+   * backfill of a whole wiki reads. See `prefixRange` for the bound.
+   */
+  sessionFilesUnderRoot(prefix: string, limit: number, offset: number): SessionFileRow[] {
+    const [lo, hi] = SqliteStore.prefixRange(prefix);
+    return this.readSessionFileRows(
+      `SELECT ${SESSION_FILE_COLS} FROM session_files
+        WHERE path >= ? AND path < ?
+        ORDER BY path, session_id, op LIMIT ? OFFSET ?`,
+      [lo, hi, limit, offset],
+    );
+  }
+
+  /** Total rows under a prefix, so a paginated read can say how much it capped. */
+  sessionFilesUnderRootCount(prefix: string): number {
+    const [lo, hi] = SqliteStore.prefixRange(prefix);
+    return (
+      this.db
+        .query("SELECT COUNT(*) AS n FROM session_files WHERE path >= ? AND path < ?")
+        .get(lo, hi) as { n: number }
+    ).n;
+  }
+
+  private readSessionFileRows(sql: string, params: unknown[]): SessionFileRow[] {
+    return (this.db.query(sql).all(...(params as never[])) as SessionFileSqlRow[]).map((r) => ({
+      sessionId: r.session_id,
+      provider: r.provider,
+      host: r.host,
+      agentId: r.agent_id,
+      path: r.path,
+      op: r.op as SessionFileOp,
+      firstTs: r.first_ts,
+      lastTs: r.last_ts,
+      n: r.n,
+    }));
+  }
+
+  /** The sessions that referenced one Jira key, with their reference counts. */
+  sessionsForJira(key: string, limit: number): Array<{ sessionId: string; refs: number }> {
+    return (
+      this.db
+        .query(
+          `SELECT session_id AS sessionId, refs FROM session_jira
+            WHERE key = ? ORDER BY refs DESC, session_id LIMIT ?`,
+        )
+        .all(key, limit) as Array<{ sessionId: string; refs: number }>
+    );
+  }
+
+  /**
+   * Title / provider / host / span / cost for a set of session ids, in ONE
+   * query per fact.
+   *
+   * COST IS `costForTokens` PER MODEL, folded — the identical arithmetic
+   * `sessionDetail` does for the drill-down, which is what makes the alignment
+   * contract checkable: `/api/files` and `/api/session?id=` must agree to the
+   * cent for the same session. Any shortcut here (a single SUM priced at one
+   * model) would break that silently, because both numbers would still look
+   * like dollars.
+   *
+   * PROVIDER-BLIND, `sessionDetail`'s ruling: these routes answer about whatever
+   * session was asked for.
+   */
+  sessionFacts(ids: readonly string[]): Map<string, SessionFacts> {
+    const out = new Map<string, SessionFacts>();
+    if (!ids.length) return out;
+    const holes = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT session_id AS k, model, provider,
+                MIN(timestamp) AS first, MAX(timestamp) AS last,
+                GROUP_CONCAT(DISTINCT host) AS hosts,
+                ${TOKEN_SUM_SQL}
+           FROM messages WHERE session_id IN (${holes})
+          GROUP BY session_id, model, provider`,
+      )
+      .all(...(ids as never[])) as Array<
+      GroupRow & { provider: string; first: string; last: string; hosts: string | null }
+    >;
+    for (const r of rows) {
+      let f = out.get(r.k);
+      if (!f) {
+        out.set(
+          r.k,
+          (f = {
+            sessionId: r.k,
+            title: null,
+            provider: r.provider,
+            hosts: [],
+            first: r.first,
+            last: r.last,
+            costUSD: 0,
+            messages: 0,
+          }),
+        );
+      }
+      f.costUSD += costForTokens(r.model, r);
+      f.messages += r.messages;
+      if (r.first < f.first) f.first = r.first;
+      if (r.last > f.last) f.last = r.last;
+      for (const h of (r.hosts ?? "").split(",")) if (h && !f.hosts.includes(h)) f.hosts.push(h);
+    }
+    for (const r of this.db
+      .query(`SELECT session_id AS k, title FROM session_meta WHERE session_id IN (${holes})`)
+      .all(...(ids as never[])) as Array<{ k: string; title: string }>) {
+      const f = out.get(r.k);
+      if (f) f.title = r.title;
+    }
+    return out;
+  }
+
+  /**
+   * The merge-shaped events of a set of sessions, with the git confirmation
+   * where one exists.
+   *
+   * TWO ROWS PER PR IS THE NORMAL SHAPE, not a defect: `pipeline_merge_event`
+   * carries both the `squash-composed` that wrote the message and the
+   * `merge-cmd` that ran, and the ledger's own `dedupeMerges` folds them in
+   * code. This mirrors that fold's OUTER key — one row per (session, CANONICAL
+   * repo, pr_number) — without its inner tool_use_id stage.
+   *
+   * THAT STAGE CANNOT CHANGE `mergeOk` AND IT CAN CHANGE BOTH `repo` AND THE
+   * ROW COUNT. Three claims; an earlier version of this comment asserted all
+   * three could not change. Two can.
+   * `dedupeMerges` does not canonicalize the column: it DERIVES a repo —
+   * `blockRepo(cmd, comp, anchored)`, explicit-over-fallback across the two
+   * events of ONE block, then `reconcileRepos`, which folds two BLOCKS of one
+   * merge that named two repos — where this canonicalizes `e.repo` per event
+   * and keys on the result. So a merge whose halves named different repos is
+   * ONE ledger row spelled with the explicit repo and TWO rows here.
+   *
+   * MEASURED, not derived: session `05c4a046-…`, PR 2 — the `squash-composed`
+   * block stood in `…/muninn`, the `merge-cmd` block `cd`-ed to `…/mimir`, and
+   * they carry different `tool_use_id`s. `/api/pipeline` reports 2 merges for
+   * that session (mimir#2, mimir#3); this route reports 3 — muninn#2
+   * with `mergeOk: false`, mimir#2 with `mergeOk: true`, mimir#3. Both answers
+   * are honest about what they are: the ledger's is a judgement about which
+   * repo a merge was AIMED at, and this is one row per (session, canonical
+   * repo, PR) as recorded. A caller joining the two must join on PR and
+   * session, never on `repo`. `docs/api.md` says so at `/api/merges`.
+   *
+   * `mergeOk` is the one field the block stage provably cannot move: it ORs
+   * within a block and across blocks, and this ORs over the group.
+   *
+   * THE REPO KEY IS CANONICALIZED FIRST, through `canonRepoKey` and the same
+   * `repoAliasMap` the ledger builds from `config.repoPaths`. The raw column is
+   * not a repo identity: one real merge is recorded under a checkout PATH in the
+   * composition's Bash block and under the GitHub COORDINATE in the command's,
+   * and keying on it split PR 313 of `meadow-e2e-tests` into two rows — one
+   * confirmed with no url, one unconfirmed with one (measured on the corpus,
+   * session `0773d604-8a88-4504-92e2-e91a9efd9aa6`). `merge_confirm.project`
+   * is canonicalized on the same rule, which is why the confirmation is joined
+   * in code rather than in SQL.
+   *
+   * `mergedAt` IS THE EVENT'S OWN `timestamp`, not `merge_confirm.confirmed_at`:
+   * the latter is when the refresher last SCRAPED the repo, which for a merge
+   * from last month is today. The view exposes no merged-at of its own.
+   *
+   * `subject` comes from `merge_confirm` and is NULL for an unconfirmed merge —
+   * a composition whose `gh pr merge` left no confirmation in git yet. Null
+   * means "not confirmed", never "no subject".
+   */
+  mergesForSessions(
+    ids: readonly string[],
+    aliases?: ReadonlyMap<string, string>,
+  ): SessionMergeRow[] {
+    if (!ids.length) return [];
+    const holes = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .query(
+        `SELECT e.session_id AS sessionId, e.repo AS repo, e.pr_number AS prNumber,
+                e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
+                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk
+           FROM pipeline_merge_event e
+          WHERE e.session_id IN (${holes})
+          ORDER BY e.timestamp`,
+      )
+      .all(...(ids as never[])) as Array<{
+      sessionId: string;
+      repo: string;
+      prNumber: number | null;
+      mergedAt: string;
+      uuid: string;
+      seq: number;
+      toolUseId: string | null;
+      mergeOk: number;
+    }>;
+    if (!rows.length) return [];
+    const canon = (repo: string) => canonRepoKey(repo, aliases as Map<string, string> | undefined);
+
+    // The confirmations, keyed on `canon(project)` — `buildPipelineLedger`'s
+    // `confirmByKey` exactly. A SQL join cannot do this: the canonicalization is
+    // a JavaScript function, and joining on the raw column is what made a
+    // confirm written under `org/repo` invisible to an event written under the
+    // checkout path.
+    const prs = [...new Set(rows.map((r) => r.prNumber).filter((n): n is number => n !== null))];
+    const subjectByKey = new Map<string, string | null>();
+    if (prs.length) {
+      const confirmHoles = prs.map(() => "?").join(", ");
+      for (const c of this.db
+        .query(
+          `SELECT project, pr_number AS prNumber, subject FROM merge_confirm
+            WHERE pr_number IN (${confirmHoles})`,
+        )
+        .all(...(prs as never[])) as Array<{
+        project: string;
+        prNumber: number;
+        subject: string | null;
+      }>) {
+        subjectByKey.set(`${canon(c.project)}\u0000${c.prNumber}`, c.subject);
+      }
+    }
+
+    const byKey = new Map<string, SessionMergeRow>();
+    for (const r of rows) {
+      const repo = canon(r.repo);
+      // The BLOCK key `dedupeMerges` falls back to when a merge carries no PR
+      // number, so two unrelated bare merges in one session cannot collapse into
+      // one row claiming to be both.
+      const blockKey = r.toolUseId
+        ? `id\u0000${r.toolUseId}`
+        : `uuid\u0000${r.uuid}\u0000${r.seq}`;
+      const key = `${r.sessionId}\u0000${repo}\u0000${r.prNumber ?? blockKey}`;
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, {
+          sessionId: r.sessionId,
+          repo,
+          prNumber: r.prNumber,
+          mergedAt: r.mergedAt,
+          subject:
+            r.prNumber === null
+              ? null
+              : (subjectByKey.get(`${repo}\u0000${r.prNumber}`) ?? null),
+          mergeOk: !!r.mergeOk,
+        });
+        continue;
+      }
+      // `mergeOk` UNIONS, which is what the ledger computes for the same key:
+      // `dedupeMerges` ORs within a tool_use block (`list.some`) and ORs again
+      // across blocks (`prev.mergeOk || row.mergeOk`), so its per-block
+      // precedence stage cannot change the answer for this field. The EARLIEST
+      // timestamp is kept (the rows arrive ordered), so a PR's `mergedAt` is
+      // when the session started merging it. `subject` is a property of
+      // (repo, pr) and is already set from the confirm map.
+      prev.mergeOk = prev.mergeOk || !!r.mergeOk;
+    }
+    return [...byKey.values()];
+  }
+
+  // --- SessionFileStore -------------------------------------------------------
+
+  /**
+   * Store one folded (session, path, op) touch.
+   *
+   * THE ROW IS AN AGGREGATE OVER ONE READ, never over one entry — the caller
+   * folds first (`SessionFileAggregate`) and offers the fold. The conflict
+   * rules, and `n`'s in particular, are spelled on the prepared statement in
+   * the constructor; do not read this method without reading them.
+   *
+   * NO host allow-list check, for `upsertText`'s reason: the guard on `upsert`
+   * exists because `messages.host` corruption is invisible in every total and
+   * rides into Prometheus, while this table is a derived, re-buildable index
+   * whose honest cost for a wrong label is a mis-filtered join. So a label this
+   * store would refuse on a `messages` row is WRITTEN here — which is safe only
+   * because the two always travel together: every caller that writes a
+   * `session_files` row writes `messages` rows from the same source in the same
+   * pass, and the guard on those is what refuses the label. `OpencodeDbConfig`
+   * says this the other way round.
+   */
+  upsertSessionFile(row: SessionFileRow): void {
+    this.upsertSessionFileStmt.run({
+      $session_id: row.sessionId,
+      $provider: row.provider,
+      $host: row.host || this.host,
+      $agent_id: row.agentId,
+      $path: row.path,
+      $op: row.op,
+      $first_ts: row.firstTs,
+      $last_ts: row.lastTs,
+      $n: row.n,
+    });
+  }
+
+  /** Store one folded (session, Jira key) reference. See `upsertSessionFile`. */
+  upsertSessionJira(row: SessionJiraRow): void {
+    this.upsertSessionJiraStmt.run({
+      $session_id: row.sessionId,
+      $key: row.key,
+      $refs: row.refs,
     });
   }
 

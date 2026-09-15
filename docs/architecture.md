@@ -13,6 +13,7 @@
 | `src/group.ts` | Folder/repo/name grouping for the dashboard Projects tree |
 | `src/parse.ts` | One JSONL line → a `UsageRow` (or null) |
 | `src/scan.ts` | Recursive incremental scanner + dedup |
+| `src/session-files.ts` | The **provenance extractor**: which files a session touched (`session_files`) and which Jira issues it named (`session_jira`), from the same `tool_use` blocks `parse.ts` tokenizes for search — but with sidechains KEPT (and their `agent_id`) and the path kept verbatim, because a search snippet and a join want opposite things. Owns the `bash` op's marker list (redirections, `tee`, `sed -i`, `mv`/`cp` destinations), which is best effort by construction. Pure; the write sites are `scan.ts`, `opencode-scan.ts` and `scripts/backfill-session-files.ts` — see [api](./api.md#the-provenance-routes) |
 | `src/codex-ingest.ts` | Codex rollout scanner: explicit turn association, cumulative-snapshot deltas and reset epochs |
 | `src/codex-types.ts` | Prompt-free durable Codex session/turn/accounting records |
 | `src/opencode-ingest.ts` | Read-only **reader** for opencode's own SQLite store → `UsageRow[]` tagged `provider: "opencode"`, plus every root session's current title (read unconditionally: a title edit does not bump `message.time_updated`). Owns no tables and writes nothing; the watermark (`time_updated`, applied with a one-hour backwards overlap) is carried in its API. What writes is `src/opencode-scan.ts` — see [ingest](./ingest.md#opencode-reader) |

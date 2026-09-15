@@ -1,6 +1,6 @@
 # `deploy/` — which service job goes on which host, and how it is updated
 
-Four LaunchAgent plists and one systemd user unit live here. They are **not**
+Five LaunchAgent plists and one systemd user unit live here. They are **not**
 interchangeable and there is no target that installs all of them: three are
 templates rendered from this checkout — and two of those three, the serve plist
 and the serve unit, are the *same* job spelled for the two platforms, so exactly
@@ -13,6 +13,7 @@ on a machine the dashboard's Makefile never runs on.
 | `claude-usage-serve.service` | a **Linux** dashboard host — the systemd counterpart of the plist above | `__BUN__`, `__REPO__`, `__HOST__`, `__CONFIG_ARGS__` | yes | `make install-serve` **on Linux** |
 | `com.rune.claude-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
 | `com.rune.claude-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
+| `com.rune.claude-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | none — hardcoded paths | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
 | `com.rune.claude-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
 
 The serve job is **one job with two spellings**, not two jobs: `make

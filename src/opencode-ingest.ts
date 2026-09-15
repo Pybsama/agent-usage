@@ -27,11 +27,22 @@
 // ways a row can become visible already at or behind the watermark a previous
 // pass took.
 //
-// OPENCODE IS LOCAL-ONLY BY RULING. This database exists on the machine that
-// ran opencode and is never synced to the dashboard host, so `host` is a
-// parameter (the ingesting machine's label) rather than something derived from
-// a remote root, and `isProjectRoot` can safely be the real filesystem
-// predicate: the repositories these rows name are on THIS disk.
+// WHOSE DATABASE THIS IS. It belongs to the machine that ran opencode, so `host`
+// is a parameter rather than something derived from a remote root, and
+// `isProjectRoot` is the real filesystem predicate.
+//
+// It used to be LOCAL-ONLY BY RULING — never synced to the dashboard host.
+// RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup` snapshot
+// of the opencode database IS now pushed to the dashboard host by
+// `deploy/com.rune.claude-usage-push-opencode.plist`, and
+// `config.opencodeDb`'s object form `{ path, host }` is what files its rows
+// under the machine that RAN opencode rather than the one ingesting them. The
+// consequence for this module is narrow and worth stating: on a host
+// ingesting somebody else's snapshot, `host` names a machine this process is
+// not running on, and `isProjectRoot` is answering about repositories that
+// may not be on this disk at all (a path that is not a project root there
+// keys as itself, which is the same answer the Claude side's remote-tree
+// heuristic gives).
 
 import { Database } from "bun:sqlite";
 import { homedir } from "node:os";
@@ -39,6 +50,13 @@ import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { UsageRow } from "./parse";
 import { normalizeProject, type IsProjectRoot } from "./project";
+import {
+  bashWriteTargets,
+  jiraKeysInText,
+  type SessionFileOp,
+  type SessionFileTouch,
+  type SessionJiraTouch,
+} from "./session-files";
 import { gitProjectRoot } from "./projectroot";
 
 /** `messages.provider` value every row this reader emits carries. */
@@ -415,8 +433,15 @@ function rootSessionId(sessionId: string, byId: Map<string, SessionRow>): string
   }
 }
 
+/**
+ * A non-empty string, TRIMMED — the same treatment `sessionFilesFromEntry`
+ * gives a Claude `file_path`, so one padded path is not a second row beside its
+ * own clean spelling.
+ */
 function str(v: unknown): string | null {
-  return typeof v === "string" && v ? v : null;
+  if (typeof v !== "string") return null;
+  const t = v.trim();
+  return t ? t : null;
 }
 
 function num(v: unknown): number {
@@ -620,4 +645,205 @@ export function readOpencodeUsage(
   }
 
   return { rows, watermark: Math.max(since, maxUpdated), titles };
+}
+
+// ------------------------------------------------- the structured file touches
+
+/**
+ * The opencode half of `session_files` / `session_jira` — the same facts
+ * `src/session-files.ts` extracts from a Claude transcript, read out of the
+ * `part` blobs instead.
+ *
+ * A SECOND READ RATHER THAN A WIDER `readOpencodeUsage`, deliberately. That
+ * function's two queries share one deferred transaction because the watermark
+ * and the rows it stamps must come from one snapshot; this read stamps nothing
+ * and its rows are idempotent under replay (see
+ * `SqliteStore.upsertSessionFile`), so it needs no share of that snapshot — and
+ * folding it in would have changed the result type of the one function every
+ * existing opencode test drives.
+ *
+ * WHAT THE BLOBS ACTUALLY CARRY, counted read-only on the live database
+ * (2026-09-15, `OPENCODE_PART_SHAPES_MEASURED`): `bash` 5,376 parts, of which
+ * 5,374 carry `state.input.command`; `read` 3,223 and `edit` 525 and `write`
+ * 150, all carrying `state.input.filePath`; and `apply_patch` 51, which carries
+ * NO `state.input.filePath` at all — 50 of them carry
+ * `state.metadata.files[]`, whose entries hold an absolute `filePath` beside a
+ * repo-relative `relativePath`. The patch text's own header is the relative
+ * spelling (`*** Add File: scripts/anonymize.py`), so the metadata array is the
+ * only place an absolute path exists and it is what this pins; a row keyed on
+ * the relative spelling would never match a `?path=` query.
+ *
+ * `state.status === 'error'` parts are SKIPPED (8 edit, 4 bash, 1 apply_patch
+ * on the same read): a tool call that failed did not touch the file, and a
+ * provenance join that counts attempts answers "this session wrote the page"
+ * for a session whose write was refused.
+ */
+export const OPENCODE_PART_SHAPES_MEASURED = "2026-09-15";
+
+/** opencode tool name -> the op it means, for the tools that name a file. */
+export const OPENCODE_TOOL_OPS: Record<string, SessionFileOp> = {
+  read: "read",
+  edit: "write",
+  write: "write",
+  apply_patch: "write",
+};
+
+/**
+ * The windowed part read, spelled once so a test can EXPLAIN it.
+ *
+ * The same malformed-blob guard `readOpencodeUsage` uses, and for the same
+ * measured reason: SQLite's json_extract RAISES on a truncated blob rather than
+ * returning NULL, so one of them in a database we do not own would abort every
+ * future read.
+ *
+ * `message` LEADS, and `CROSS JOIN` is what makes it lead. Written the obvious
+ * way round — `FROM part p JOIN message m` — SQLite plans `SCAN p` and applies
+ * the `time_updated` window AFTER the join, so every serve tick puts all 30,652
+ * parts (98 MB of blobs) through `json_extract` even when the window is empty.
+ * Measured on the live database, 7 runs: **62.3 ms** for an empty window
+ * against **0.3 ms** for this plan, and an unchanged 82 ms for a full read,
+ * which is the one case that genuinely has to touch every part. `CROSS JOIN`
+ * is SQLite's documented way to pin a join order; a plain `JOIN` with the
+ * tables swapped is re-ordered straight back (measured — a MATERIALIZED CTE was
+ * flattened too). `test/session-files.test.ts` pins the PLAN, because the cost
+ * is invisible in every result.
+ */
+export const OPENCODE_TOUCHES_SQL = `SELECT p.session_id, p.data, m.time_created
+         FROM message m CROSS JOIN part p ON p.message_id = m.id
+        WHERE m.time_updated > ?
+          AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
+                           '$.type') IN ('tool', 'text')`;
+
+/** What one `readOpencodeTouches` pass found. */
+export interface OpencodeTouches {
+  files: SessionFileTouch[];
+  jira: SessionJiraTouch[];
+}
+
+/**
+ * Read the tool and text parts opencode wrote past `sinceTimeUpdated` and turn
+ * them into file touches and Jira references.
+ *
+ * SCOPED BY THE MESSAGE WATERMARK, the same clock and the same overlap
+ * `readOpencodeUsage` uses, so a caught-up pass reads almost nothing and a
+ * first pass reads everything. Streamed with `iterate()` rather than `all()`:
+ * on a full read this walks every tool part in the database (66 MB of blobs on
+ * the live one) and materializing them all would be the whole file in memory.
+ *
+ * SESSIONS ARE FILED UNDER THEIR ROOT, and `agentId` is the child session id
+ * when the part's own session is not that root — the identical rule
+ * `readOpencodeUsage` applies to a usage row, so a touch and the tokens it cost
+ * land under one session id.
+ */
+export function readOpencodeTouches(
+  dbPath: string,
+  opts: { host: string; sinceTimeUpdated?: number },
+): OpencodeTouches {
+  const since = opts.sinceTimeUpdated ?? 0;
+  const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
+  const db = openOpencodeDb(dbPath);
+  const files: SessionFileTouch[] = [];
+  const jira: SessionJiraTouch[] = [];
+  try {
+    const sessions = db
+      .query("SELECT id, parent_id, directory, title FROM session")
+      .all() as SessionRow[];
+    const byId = new Map<string, SessionRow>(sessions.map((s) => [s.id, s]));
+    const walk = db.prepare(OPENCODE_TOUCHES_SQL);
+    try {
+      for (const r of walk.iterate(effectiveSince) as Iterable<{
+        session_id: string;
+        data: string;
+        time_created: number;
+      }>) {
+        let data: any;
+        try {
+          data = JSON.parse(r.data);
+        } catch {
+          // One corrupt blob is one missing touch, not a failed pass — the same
+          // skip-do-not-throw policy the usage reader applies.
+          continue;
+        }
+        const root = rootSessionId(r.session_id, byId);
+        // ONE REFERENCE PER KEY PER PART, which is the unit the Claude half
+        // counts in (`jiraKeysFromEntry` folds an entry through a Set). `refs`
+        // is compared across providers on `/api/jira`, so the two sides have to
+        // be counting the same thing: a bash call naming its ticket in
+        // `command` and again in `description` is one part mentioning one
+        // ticket, not two references.
+        const partKeys = new Set<string>();
+        if (data?.type === "text") {
+          for (const key of jiraKeysInText(typeof data.text === "string" ? data.text : "")) {
+            partKeys.add(key);
+          }
+          for (const key of partKeys) jira.push({ sessionId: root, key });
+          continue;
+        }
+        const state = data?.state ?? {};
+        // Jira keys from the tool's own input — a branch name in a bash command
+        // is often a session's only mention of its ticket. Read BEFORE the error
+        // skip below: a failed `git checkout -b MEADOW-8045` still says which
+        // ticket the session was working on.
+        if (state?.input && typeof state.input === "object") {
+          for (const v of Object.values(state.input)) {
+            if (typeof v !== "string") continue;
+            for (const key of jiraKeysInText(v)) partKeys.add(key);
+          }
+        }
+        for (const key of partKeys) jira.push({ sessionId: root, key });
+        if (state?.status === "error") continue;
+        const ms = timestampMs(state?.time?.start) ?? timestampMs(r.time_created);
+        if (ms === null) continue;
+        const base = {
+          sessionId: root,
+          provider: OPENCODE_PROVIDER,
+          host: opts.host,
+          agentId: root === r.session_id ? null : r.session_id,
+          timestamp: new Date(ms).toISOString(),
+        };
+        const tool = typeof data?.tool === "string" ? data.tool : "";
+        const op = OPENCODE_TOOL_OPS[tool];
+        if (op) {
+          const direct = str(state?.input?.filePath);
+          if (direct) {
+            files.push({ ...base, path: direct, op });
+          } else {
+            // apply_patch's shape — see `OPENCODE_PART_SHAPES_MEASURED`. Each
+            // entry carries a `type`, and two of them are not "this file was
+            // written at this path": a `delete` did the opposite, and a `move`
+            // names the OLD path in `filePath` and the new one in `movePath`.
+            // Counted on the live database (51 apply_patch parts): `update`,
+            // `add` and `delete` occur, `move` does not — that branch is
+            // written from the tool's shape rather than from a row, and is
+            // declared as such in the PR body.
+            const meta = state?.metadata?.files;
+            if (Array.isArray(meta)) {
+              for (const f of meta) {
+                const type = str(f?.type);
+                if (type === "delete") continue;
+                const p = type === "move" ? (str(f?.movePath) ?? str(f?.filePath)) : str(f?.filePath);
+                if (p) files.push({ ...base, path: p, op });
+              }
+            }
+          }
+          continue;
+        }
+        if (tool === "bash") {
+          const command = str(state?.input?.command);
+          if (!command) continue;
+          // The session's own directory is the cwd a relative redirection is
+          // written against; opencode carries no per-call cwd.
+          const cwd = str(byId.get(r.session_id)?.directory ?? null);
+          for (const path of bashWriteTargets(command, cwd)) {
+            files.push({ ...base, path, op: "bash" });
+          }
+        }
+      }
+    } finally {
+      walk.finalize();
+    }
+  } finally {
+    db.close();
+  }
+  return { files, jira };
 }

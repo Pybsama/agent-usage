@@ -491,9 +491,10 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
   if (!sources.opencodeHost) {
     throw new Error(
       "runIngest: opencodeDbPath was given without opencodeHost. The host label " +
-        "for opencode rows is the machine THIS process runs on and cannot be " +
-        "guessed from the store — build the sources with main.ts's " +
-        "`opencodeHostLabel(cfg)`.",
+        "for opencode rows is a decision the CONFIG makes — the machine that RAN " +
+        "opencode, which is not necessarily this one — and cannot be guessed " +
+        "from the store. Build the sources with main.ts's `opencodeSource(cfg)`, " +
+        "which returns the path and the label together.",
     );
   }
   const oc = ingestOpencode(store, sources.opencodeDbPath, {
@@ -1178,6 +1179,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     eventBucket,
     attachBases,
     ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+    // ...and the coordinate map beside it: `/api/merges` resolves PR links
+    // server-side through the same pair the plan surfaces use.
+    ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
     planIndex,
     planRollup,
     applyDerived,

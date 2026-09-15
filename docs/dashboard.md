@@ -1180,10 +1180,16 @@ applies; the phone header is unchanged at 90px.
 `providersPresent` — which providers this database actually holds rows for, a
 fact about the machine rather than about the request — and the switch is drawn
 only when it names something other than `claude`, in the header bar and in the
-phone sheet alike. On the dashboard host that is permanently just `claude`:
-opencode is macpro-local by ruling and nothing rsyncs a non-Claude row, so the
-control there was one click to an all-zero dashboard that survived a reload with
-nothing on the page saying why. A stored `overviewProvider` naming a corpus this
+phone sheet alike. On a host that holds only Claude rows the control was one click to an all-zero
+dashboard that survived a reload with nothing on the page saying why. (The
+dashboard host used to be such a host permanently — opencode was macpro-local
+by ruling. RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup`
+snapshot of the opencode database IS now pushed to the dashboard host by
+`deploy/com.rune.claude-usage-push-opencode.plist`, and `config.opencodeDb`'s
+object form `{ path, host }` is what files its rows under the machine that RAN
+opencode rather than the one ingesting them. So the switch is drawn there
+once that key is set.)
+A stored `overviewProvider` naming a corpus this
 machine does not hold falls back to `claude` and reloads, once, when the batch
 that can refute it lands — which is the only moment it can be refuted, since the
 batch is issued under that preference. **The project page asks the same question

@@ -1,0 +1,230 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job: PUSH this machine's opencode database to the dashboard host.
+
+  THE SECOND PUSH JOB, beside com.rune.claude-usage-push. Same machine, same
+  direction and the same reason for the direction: MDM compliance forbids an
+  SSH server on the MacBook Pro, so the mini cannot pull and this machine pushes.
+  What it carries is different enough that bolting it onto the transcript job
+  would have broken one of them:
+
+    * A SNAPSHOT, NOT THE LIVE FILE. `sqlite3 ... ".backup"` first, and the copy
+      is what rsync sends. A live SQLite database copied without its `-wal` is
+      MALFORMED on arrival — the committed transactions sitting in the WAL are
+      simply missing from the main file, which is not a corruption SQLite reports
+      until something reads a page that moved.
+
+    * ...AND THEN `PRAGMA journal_mode=DELETE` ON THE SNAPSHOT, which is not
+      cosmetic and is the step that makes the whole job useful. `.backup`
+      inherits the source's journal mode, so the copy's header says WAL while no
+      `-wal`/`-shm` is shipped beside it — and the mini opens this file READ-ONLY
+      (src/opencode-ingest.ts `openOpencodeDb`, deliberately, since it is
+      somebody else's database). A read-only open of a WAL database needs to
+      create the `-shm` and may not, so it fails with a bare "unable to open
+      database file" and `ingestOpencode` reports a skipped pass FOREVER.
+      Measured on the real snapshot: read-only open fails before the flip and
+      succeeds after it, in 4 ms, with no change to the file's size. A rollback
+      -journal database needs no sidecar to be read.
+
+    * ITS OWN MTIME GUARD, over `opencode.db` AND `opencode.db-wal` rather than
+      over the main file alone. A WAL database's main file changes only at a
+      checkpoint, so a guard on `opencode.db` alone would sit still through a
+      whole day of work. The `-shm` is excluded on purpose — this job's own
+      read-only snapshot bumps it, so including it made the guard a no-op (see
+      the ProgramArguments comment).
+
+    * ITS OWN INTERVAL, 15 minutes rather than 60 seconds, and that is the pair
+      the two constraints leave. The transcript job exits 0 when nothing changed,
+      so chaining this behind it would skip every push on a day of opencode-only
+      work — opencode writes no Claude transcripts. And in front of it, a
+      minutely tick would snapshot ~450 MB sixty times an hour.
+
+    * ITS OWN `--timeout`, 300 s against the transcript job's 120. That job sends
+      a delta of a text tree, where 120 s of silence on the wire is already a
+      dead link; this one sends a whole 450 MB file, where a slow Tailscale leg
+      can legitimately go quiet for longer. 300 s is still a third of the 900 s
+      interval, so a timed-out push cannot overlap the next tick.
+
+    * NO --delete. The destination is a directory that exists for this one file;
+      `--delete` is the transcript push's mirror semantics, and the ingest roots
+      it mirrors are exactly the dirs this must NOT land in (see the path below).
+
+  MEASURED END TO END on the source machine, 2026-09-15, against the live
+  452,734,976-byte database:
+    * .backup            0.54 s  ->  452,861,952 B snapshot
+    * journal_mode flip  0.004 s ->  same size, readable read-only
+    * rsync -az, first   4.7 s   ->  81 MB on the wire (the gzip'd whole file)
+    * rsync -az, steady  3.9 s   ->  4.3 MB on the wire after a 4 MB append
+                                     (delta transfer, speedup 103x)
+  So a cold whole-file transfer fits the 15-minute interval about 190 times over
+  (900 / 4.7) — TWO orders of magnitude, not the three an earlier draft of this
+  header claimed — and the row-filtered export (session/message/part past a
+  watermark) that would otherwise be the follow-up is not needed FOR THE WIRE.
+
+  WHAT IT DOES COST IS LOCAL WRITES, and that, not the wire, is the honest
+  argument for building the export. Every tick that fires writes a full ~452 MB
+  copy to this laptop's SSD before rsync reads a byte of it: 96 ticks in a day
+  of continuous opencode use is ~43 GB/day of writes, all of it to a temp file
+  deleted seconds later. The mtime guard is what keeps that number honest — on
+  a day with no opencode work it is zero — but on an active day it is the real
+  price of the whole-file design, and the export would remove it.
+
+  INSTALL THIS ON THE SOURCE MACHINE (the Mac Pro), NOT the mini.
+
+  PRECONDITION: THE DASHBOARD HOST MUST ALREADY RUN THIS VERSION. The landing
+  path is consumed through `opencodeDb`'s OBJECT form, and a `{ path, host }`
+  object against the code on `origin/main` fails `parseConfig` with
+  `config.opencodeDb must be a string` — which, under the mini's serve
+  LaunchAgent, is a KeepAlive loop. So: deploy and `make restart` the mini
+  FIRST, then set the config there, then install this. Same order in
+  docs/cross-machine.md.
+
+  THE LANDING PATH IS NOT AN INGEST ROOT, and that is a correctness requirement
+  rather than tidiness. `remotes[].root` dirs are mirrored with `--delete` by the
+  transcript jobs, and `data/` itself holds the production database. So this
+  lands in data/opencode/, which is neither, and which joins `storableRoots` on
+  the mini through `config.opencodeDb` alone.
+
+  It reuses the transcript push's KEY and its dead-link guards verbatim
+  (ServerAlive*/ConnectTimeout/BatchMode — see that plist's header for the
+  2h44m hang they were added for), so setup here is only steps 5-6 below.
+
+  One-time setup on the Mac Pro:
+    1-4. Already done by com.rune.claude-usage-push — the same key, the same
+         authorized_keys entry, the same seeded host key.
+    5. Make the landing dir on the MINI:
+         ssh rune@100.64.0.10 mkdir -p /Users/rune/source/private/claude-usage/data/opencode
+    6. On the MINI, point the config at it WITH THE HOST LABEL:
+         "opencodeDb": { "path": "data/opencode/macpro.db", "host": "macpro" }
+       The object form is what files the rows under the machine that RAN
+       opencode; a bare string would file them under the mini (see
+       src/config.ts's opencodeDb and main.ts's opencodeSource).
+
+  Install (per-user LaunchAgent, on the Mac Pro). THERE IS NO make TARGET FOR
+  THIS, for com.rune.claude-usage-push's reason: this machine has no checkout and
+  no bun, which is also why the paths below are hardcoded rather than
+  __PLACEHOLDER__s.
+    mkdir -p ~/Library/Logs/claude-usage
+    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push-opencode.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push-opencode.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push-opencode   # run once now
+  Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md).
+
+  Logs: ~/Library/Logs/claude-usage/claude-usage-push-opencode.{out,err}.log
+  Uninstall:
+    launchctl bootout gui/$(id -u)/com.rune.claude-usage-push-opencode
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rune.claude-usage-push-opencode</string>
+
+  <!-- The sweep, the guard, the snapshot and the push, in that order.
+
+       THE SWEEP CLEARS BOTH TEMPORARIES, not just the stamp. SIGKILL or a power
+       loss between the `mktemp` and the `trap` leaves a ~452 MB
+       `.usage-push-snap.??????` — and, after the journal flip, its `-wal`/`-shm`
+       — in opencode's own data directory, where nothing else would ever remove
+       it: one orphan per hard kill, forever, on a laptop. The `*` suffix is what
+       reaches those sidecars.
+
+       THE GUARD IS OVER THE MAIN FILE AND THE WAL, AND DELIBERATELY NOT THE
+       SHM. `-newer` on the main database alone would be quiet for hours: a WAL
+       database's main file is only written at a checkpoint, and everything
+       opencode has done since the last one lives in `opencode.db-wal`. But
+       `opencode.db*` — the obvious spelling, and the one this shipped with until
+       it was run — also matches `opencode.db-shm`, which THIS JOB'S OWN
+       read-only `.backup` bumps: measured, a `?mode=ro` open updates the shm's
+       mtime and leaves the other two alone, so the glob made every tick look
+       like a change and the guard never once fired. Those two names, and
+       `-print -quit` stops at the first hit. `-maxdepth 1` because `$D` also
+       holds opencode's own `snapshot/` and `storage/` trees — tens of thousands
+       of files this guard has no opinion about, walked on every tick without it.
+
+       THE STAMP is created BEFORE the snapshot and only moved into place on
+       success, so writes that land mid-push are picked up by the next tick and
+       a failed push (mini asleep/offline) retries. It is mktemp'd NEXT TO its
+       destination so the `mv` is a real rename on one filesystem, for
+       com.rune.claude-usage-push's reason. The stamp BASENAME and the sweep glob
+       are BYTE-IDENTICAL to that job's; what keeps the two from clearing each
+       other is the DIRECTORY — that one works in ~/.claude, this one in
+       ~/.local/share/opencode, and neither sweep names the other's path.
+
+       THE SNAPSHOT IS READ-ONLY on the source (`?mode=ro`), so a bug here cannot
+       damage opencode's own database, and it goes to a temp file that is removed
+       on every exit path — a failed transfer must not leave 450 MB behind on a
+       laptop. The `journal_mode=DELETE` flip that follows is a WRITE, and it is
+       a write to that temp copy and never to opencode's own file. It leaves a
+       `-shm` beside the temp, so the trap removes the sidecars too.
+
+       THE `immutable=1` RETRY exists because `?mode=ro` is exactly what fails
+       when opencode has exited cleanly and removed its `-wal`/`-shm`: measured
+       here, `unable to open database file` (SQLITE_CANTOPEN, 14) on a WAL
+       database with no sidecars, where `immutable=1` opens the same file and
+       backs it up.
+
+       ...AND IT IS GATED ON THOSE SIDECARS BEING ABSENT, which is the whole
+       safety argument rather than a nicety. `immutable=1` asserts to SQLite
+       that the file cannot change and returns TORN READS when it does, and a
+       torn snapshot is not a failure this job would notice: it gets the
+       journal flip, gets rsynced, and gets ingested. Retrying on ANY first-open
+       failure — SQLITE_BUSY, ENOSPC, a damaged header — is therefore a silent
+       corruption path dressed as a fallback, and the comment that used to stand
+       here pre-classified its own stderr line as benign. The sidecars being
+       absent is the one state that PROVES opencode is not running; every other
+       failure exits non-zero with the stamp unmoved, so the next tick retries
+       the whole push and nothing half-read reaches the dashboard host.
+
+       NO --delete: see the header. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>
+      D=/Users/rune/.local/share/opencode
+      rm -f $D/.usage-push-stamp.?????? $D/.usage-push-snap.??????*
+      S=$D/.usage-push-stamp
+      if [ -f "$S" ] &amp;&amp; [ -z "$(find "$D" -maxdepth 1 \( -name 'opencode.db' -o -name 'opencode.db-wal' \) -newer "$S" -print -quit 2>/dev/null)" ]; then exit 0; fi
+      T=$(mktemp $D/.usage-push-stamp.XXXXXX) || exit 1
+      SNAP=$(mktemp $D/.usage-push-snap.XXXXXX) || { rm -f "$T"; exit 1; }
+      trap 'rm -f "$SNAP" "$SNAP-wal" "$SNAP-shm"' EXIT
+      if ! /usr/bin/sqlite3 "file:$D/opencode.db?mode=ro" ".backup '$SNAP'"; then
+        if [ -e "$D/opencode.db-shm" ] || [ -e "$D/opencode.db-wal" ]; then
+          echo "read-only snapshot failed with the -wal/-shm sidecars present: NOT retrying immutable=1, which returns torn reads on a live WAL database. Nothing pushed, stamp unmoved, next tick retries." 1>&amp;2
+          rm -f "$T"; exit 1
+        fi
+        echo "read-only open failed and the -wal/-shm are absent; retrying immutable=1 (opencode exited and removed them)" 1>&amp;2
+        if ! /usr/bin/sqlite3 "file:$D/opencode.db?immutable=1" ".backup '$SNAP'"; then
+          rm -f "$T"; exit 1
+        fi
+      fi
+      if ! /usr/bin/sqlite3 "$SNAP" 'PRAGMA journal_mode=DELETE;' > /dev/null; then
+        rm -f "$T"; exit 1
+      fi
+      if /usr/bin/rsync -az --timeout=300 \
+          -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes" \
+          "$SNAP" \
+          rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/opencode/macpro.db; then
+        mv "$T" "$S"
+      else
+        rm -f "$T"; exit 1
+      fi
+    </string>
+  </array>
+
+  <!-- Every 15 minutes. See the header for why neither 60 s nor "after the
+       transcript push" is the right cadence for a 450 MB snapshot. -->
+  <key>StartInterval</key>
+  <integer>900</integer>
+
+  <!-- Also run once at load / login. -->
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push-opencode.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push-opencode.err.log</string>
+</dict>
+</plist>

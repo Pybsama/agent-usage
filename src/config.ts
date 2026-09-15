@@ -66,6 +66,24 @@ export function defaultConfigPath(
 }
 
 /** One remote machine to pull transcripts from. */
+/**
+ * The explicit spelling of `SyncConfig.opencodeDb` — a database this machine
+ * ingests on ANOTHER machine's behalf, with that machine's label.
+ *
+ * `host` must be a label `knownHostsFromConfig` already accepts — or a raw
+ * machine name `hostAliases` maps onto one. `opencodeSource` (src/main.ts)
+ * refuses anything else before a row is built, and every CLI verb calls it
+ * before opening a database (`assertOpencodeSource`). The store is the backstop
+ * and only a partial one: its allow-list guards `messages` rows, not
+ * `session_files` ones — see `SqliteStore.upsertSessionFile`.
+ */
+export interface OpencodeDbConfig {
+  /** Absolute after `loadConfig`, resolved against the config file's directory. */
+  path: string;
+  /** The label the rows are filed under — the machine that RAN opencode. */
+  host: string;
+}
+
 export interface RemoteConfig {
   /** Host label attributed to this machine's rows (e.g. "macpro"). */
   host: string;
@@ -114,14 +132,32 @@ export interface SyncConfig {
    * after load. **No default**, unlike `localRoot` and `codexRoot`: an absent
    * key means this machine ingests no opencode usage at all.
    *
-   * That asymmetry is the point. opencode is macpro-local by ruling — the
-   * database is never rsynced, and the mini (which serves the dashboard) must
-   * never grow a row with `provider <> 'claude'`. A default path would make the
-   * source opt-OUT: the mini's config, which is the same file shape, would start
-   * reading an opencode database the day one appeared there. Naming the path is
-   * the opt-in.
+   * That asymmetry is the point: a default path would make the source opt-OUT,
+   * and the mini's config — the same file shape — would start reading an
+   * opencode database the day one appeared there. Naming the path is the opt-in.
+   *
+   * TWO SPELLINGS, and the object form is what retracts this key's old ruling.
+   * It used to say opencode was macpro-local forever: the database was never
+   * rsynced and the mini must never grow a row with `provider <> 'claude'`. It
+   * now is rsynced — one `.backup` snapshot pushed by a LaunchAgent of its own
+   * (`deploy/com.rune.claude-usage-push-opencode.plist`), because MDM forbids
+   * an SSH server on the laptop so the mini cannot pull — and the dashboard host
+   * serves both corpora.
+   *
+   *   "opencodeDb": "/Users/rune/.local/share/opencode/opencode.db"
+   *   "opencodeDb": { "path": "data/opencode/macpro.db", "host": "macpro" }
+   *
+   * The BARE STRING is unchanged in every respect, including which host its rows
+   * are filed under: `opencodeHostLabel(cfg)` resolves that, and on the laptop's
+   * own live config it resolves to the laptop. The OBJECT form makes the host
+   * explicit, which is the only thing that can be right on a machine ingesting
+   * somebody else's snapshot — the ingesting machine's label is precisely the
+   * wrong answer there, and it is the answer every other code path would give.
+   * `host` is validated against `knownHostsFromConfig` at the point of use
+   * (`opencodeSource`, src/main.ts), not here, because this parser has no
+   * business resolving `shortHostname()`.
    */
-  opencodeDb?: string;
+  opencodeDb?: string | OpencodeDbConfig;
   /**
    * The monthly allowance, in this dashboard's list-price dollars, that the
    * subscription behind opencode's rows meters model usage against — a GitHub
@@ -405,8 +441,39 @@ export function parseConfig(text: string): SyncConfig {
   if (o.codexRoot !== undefined && typeof o.codexRoot !== "string") {
     throw new Error("config.codexRoot must be a string");
   }
-  if (o.opencodeDb !== undefined && typeof o.opencodeDb !== "string") {
-    throw new Error("config.opencodeDb must be a string");
+  if (o.opencodeDb !== undefined) {
+    const v = o.opencodeDb;
+    if (typeof v === "string") {
+      // The v1 spelling, unchanged — EXCEPT that an empty one is a typo and not
+      // a spelling of "off". It passed this branch and then read as "no database
+      // configured" everywhere downstream, so a config that meant to name one
+      // ingested nothing and said nothing. Omitting the key is how you opt out.
+      if (!v) {
+        throw new Error(
+          "config.opencodeDb must be a non-empty string — omit the key to ingest no opencode",
+        );
+      }
+    } else if (v && typeof v === "object" && !Array.isArray(v)) {
+      const rec = v as Record<string, unknown>;
+      if (typeof rec.path !== "string" || !rec.path) {
+        throw new Error("config.opencodeDb.path must be a non-empty string");
+      }
+      if (typeof rec.host !== "string" || !rec.host) {
+        throw new Error("config.opencodeDb.host must be a non-empty string");
+      }
+      // NAMED KEYS ONLY. An unknown key here is a typo for `host` or `path` —
+      // `hosts`, `label`, `db` — and silently ignoring it means the snapshot is
+      // ingested under the wrong machine's label with nothing to say so.
+      for (const k of Object.keys(rec)) {
+        if (k !== "path" && k !== "host") {
+          throw new Error(`config.opencodeDb has no key ${JSON.stringify(k)} (expected path, host)`);
+        }
+      }
+    } else {
+      throw new Error(
+        "config.opencodeDb must be a string or an object { path, host }",
+      );
+    }
   }
   if (
     o.opencodeMonthlyBudgetUSD !== undefined &&
@@ -671,7 +738,7 @@ export function parseConfig(text: string): SyncConfig {
     db: o.db as string | undefined,
     localRoot: o.localRoot as string | undefined,
     codexRoot: o.codexRoot as string | undefined,
-    opencodeDb: o.opencodeDb as string | undefined,
+    opencodeDb: o.opencodeDb as string | OpencodeDbConfig | undefined,
     opencodeMonthlyBudgetUSD: o.opencodeMonthlyBudgetUSD as number | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
@@ -716,7 +783,15 @@ export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
     db: cfg.db === undefined ? undefined : abs(cfg.db),
     localRoot: cfg.localRoot === undefined ? undefined : abs(cfg.localRoot),
     codexRoot: cfg.codexRoot === undefined ? undefined : abs(cfg.codexRoot),
-    opencodeDb: cfg.opencodeDb === undefined ? undefined : abs(cfg.opencodeDb),
+    // BOTH SPELLINGS, and the object form is the one that needs it: its path is
+    // the deployed `data/opencode/macpro.db`, written relative to the config
+    // file exactly like `db` and `localRoot` are.
+    opencodeDb:
+      cfg.opencodeDb === undefined
+        ? undefined
+        : typeof cfg.opencodeDb === "string"
+          ? abs(cfg.opencodeDb)
+          : { ...cfg.opencodeDb, path: abs(cfg.opencodeDb.path) },
     planDir: cfg.planDir === undefined ? undefined : abs(cfg.planDir),
     remotes: cfg.remotes.map((r) => ({
       ...r,
@@ -763,7 +838,9 @@ export function localRootDir(cfg: SyncConfig): string {
  * for why a default would turn an opt-in source into an opt-out one.
  */
 export function opencodeDbPath(cfg?: SyncConfig | null): string | null {
-  return cfg?.opencodeDb ?? null;
+  const v = cfg?.opencodeDb;
+  if (!v) return null;
+  return typeof v === "string" ? v : v.path;
 }
 
 /** The local Codex rollout root for a config (default `~/.codex/sessions`). */

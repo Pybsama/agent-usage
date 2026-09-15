@@ -42,6 +42,7 @@ import {
   makeIngestLogger,
   opencodeHostLabel,
   opencodeLine,
+  opencodeSource,
   openStore,
   parseArgs,
   parseServeArgs,
@@ -1460,13 +1461,13 @@ describe("serveIngestLogger (the total the unattended verb prints)", () => {
 describe("opencodeLine (the CLI's one opencode line)", () => {
   const cfgWithDb = () =>
     absolutizeConfig(
-      parseConfig(JSON.stringify({ opencodeDb: "/srv/opencode.db", remotes: [] }))!,
+      parseConfig(JSON.stringify({ opencodeDb: "/srv/opencode.db", localHost: "mini", remotes: [] }))!,
       "/srv/claude-usage.json",
     );
 
   test("names the reason when the pass was skipped", () => {
     expect(
-      opencodeLine(cfgWithDb(), { claude: 0, opencode: 0, opencodeSkipped: "boom" }, 0),
+      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 0, opencodeSkipped: "boom" }, 0),
     ).toBe("opencode: SKIPPED — boom");
   });
 
@@ -1477,7 +1478,7 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     // now, and `ingestOpencode` coerces an empty reason at the throw site — this
     // pins the reader half, which is the half a future empty string would reach.
     const line = opencodeLine(
-      cfgWithDb(),
+      opencodeSource(cfgWithDb()),
       { claude: 0, opencode: 0, opencodeSkipped: "" },
       99,
     );
@@ -1491,9 +1492,12 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     ).toBe("opencode: no database configured (config.opencodeDb)");
   });
 
-  test("a pass that ran prints the totals and the path", () => {
+  test("a pass that ran prints the totals, the path AND the host label", () => {
+    // The label is a decision the config makes now, not a property of this
+    // machine (`opencodeSource`), so the line has to name it: on the dashboard
+    // host the rows can belong to the OTHER machine.
     expect(
-      opencodeLine(cfgWithDb(), { claude: 0, opencode: 12, opencodeSkipped: null }, 5723),
-    ).toBe("opencode message rows: 5,723 total, 12 new (/srv/opencode.db)");
+      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 12, opencodeSkipped: null }, 5723),
+    ).toBe("opencode message rows: 5,723 total, 12 new (/srv/opencode.db as host mini)");
   });
 });

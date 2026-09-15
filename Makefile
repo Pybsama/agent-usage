@@ -685,3 +685,21 @@ backfill-search: ## Populate message_text + the FTS index from the transcript tr
 backfill-pipeline: ## Populate pipeline_event + review_run from the transcript trees (`make backup` first; ARGS=--force for a new marker kind, ARGS="--force --rebuild" after a marker rule change)
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json $(ARGS)
+
+# The one-shot session-provenance backfill: same kind of thing a third time, and
+# the same `--config` reason — the host label per root, plus the opencode
+# database and ITS host label, which only a config can name.
+#
+# NO `--force` HERE, and that is the one way this target differs from the two
+# above. A re-run is the RESUME mechanism rather than a re-walk to be guarded:
+# both sinks widen a span and take the larger count, so re-offering a file that
+# is already in the table writes exactly what is there. `ARGS=--limit 200` bounds
+# a first run to the 200 oldest files, which is how you measure the cost before
+# paying it. The script's header has the rest.
+#
+# ORDER: deploy the code that creates the two tables, then
+# `make backup && make backfill-session-files`.
+.PHONY: backfill-session-files
+backfill-session-files: ## Populate session_files + session_jira from the transcript trees and the opencode DB (`make backup` first; ARGS="--limit 200" to bound a first run)
+	$(require-bun)
+	@$(BUN) run $(REPO)/scripts/backfill-session-files.ts --config $(REPO)/claude-usage.json $(ARGS)

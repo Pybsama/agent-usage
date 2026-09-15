@@ -1,0 +1,2276 @@
+// PR 1 of the wiki-provenance slate: `session_files` + `session_jira`, from
+// both providers, through both ingest seams, out of the four routes and back in
+// through the one-shot backfill.
+//
+// EVERY FIXTURE HERE IS BUILT IN PROCESS. The two committed opencode fixtures
+// (`test/fixtures/opencode/*.sql`) are deliberately not reused for the Jira half
+// — `test/opencode-ingest.test.ts`'s hygiene check REFUSES any issue-key-shaped
+// token in them, which is the right rule for a file that mirrors a real
+// database's shape and the wrong one for a test whose subject is issue keys.
+//
+// Host labels are `mini` / `macpro` throughout, the two `messages.host` must
+// stay (see the store's `knownHosts` guard and CLAUDE.md).
+
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, parseConfig, type SyncConfig } from "../src/config";
+import { opencodeLine, opencodeSource, serve } from "../src/main";
+import {
+  OPENCODE_TOOL_OPS,
+  OPENCODE_TOUCHES_SQL,
+  readOpencodeTouches,
+} from "../src/opencode-ingest";
+import { ingestOpencode } from "../src/opencode-scan";
+import type { ParseContext } from "../src/parse";
+import { makeScanner, UsageScanner } from "../src/scan";
+import { startServer, type RunningServer } from "../src/server";
+import {
+  bashWriteTargets,
+  jiraKeysFromEntry,
+  jiraKeysInText,
+  JIRA_KEY_PREFIXES,
+  SessionFileAggregate,
+  sessionFilesFromEntry,
+} from "../src/session-files";
+import { SqliteStore } from "../src/store";
+import { FILES_PATH_LIMIT, JIRA_SESSIONS_LIMIT, SESSION_IDS_MAX } from "../src/routes";
+import { backfill, countTargets, parseLimit } from "../scripts/backfill-session-files";
+
+let dir: string;
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), "claude-usage-session-files-"));
+});
+afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+const CWD = "/repo/example";
+const ctx = (sourceFile: string): ParseContext => ({
+  sourceFile,
+  isProjectRoot: (p: string) => p === CWD,
+  fallbackProject: CWD,
+  host: "macpro",
+});
+
+/** One assistant entry carrying the given tool_use blocks. */
+function assistantEntry(
+  blocks: Array<{ name: string; input: Record<string, unknown> }>,
+  extra: Record<string, unknown> = {},
+): unknown {
+  return {
+    type: "assistant",
+    uuid: `u-${Math.random().toString(36).slice(2)}`,
+    sessionId: "s-main",
+    timestamp: "2026-09-15T10:00:00.000Z",
+    cwd: CWD,
+    message: {
+      role: "assistant",
+      content: blocks.map((b) => ({ type: "tool_use", id: "t1", name: b.name, input: b.input })),
+    },
+    ...extra,
+  };
+}
+
+// ---------------------------------------------------------------- the extractor
+
+describe("sessionFilesFromEntry: the ops, and the sidechain the search corpus drops", () => {
+  test("Read is a read, Edit and Write are writes, and the path is kept VERBATIM", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([
+        { name: "Read", input: { file_path: "/repo/example/docs/a-page.md" } },
+        { name: "Edit", input: { file_path: "/repo/example/docs/a-page.md" } },
+        { name: "Write", input: { file_path: "/repo/example/docs/b_page.mdx" } },
+      ]),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows.map((r) => [r.op, r.path])).toEqual([
+      ["read", "/repo/example/docs/a-page.md"],
+      ["write", "/repo/example/docs/a-page.md"],
+      ["write", "/repo/example/docs/b_page.mdx"],
+    ]);
+    // THE POINT OF THE TABLE, against `toolPathsFromEntry`'s normalization:
+    // that extractor turns `/`, `.`, `-` and `_` into spaces for the snippet, so
+    // its text can never be matched against a real path.
+    expect(rows.every((r) => !r.path.includes(" "))).toBe(true);
+    expect(rows.every((r) => r.provider === "claude" && r.host === "macpro")).toBe(true);
+  });
+
+  test("a SIDECHAIN write yields a row, and it carries the agent id", () => {
+    // The blind spot this table exists to close: `toolPathsFromEntry` returns
+    // null for this entry, so an implementer subagent writing a wiki page leaves
+    // no trace at all in the search corpus.
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "Write", input: { file_path: "/repo/example/docs/from-agent.md" } }], {
+        isSidechain: true,
+        agentId: "a0123456789abcdef",
+      }),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.agentId).toBe("a0123456789abcdef");
+    expect(rows[0]!.op).toBe("write");
+  });
+
+  test("a subagent TRANSCRIPT takes its agent id from the path, like rowFromEntry", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "Write", input: { file_path: "/repo/example/docs/x.md" } }]),
+      ctx("/t/projects/p/subagents/agent-a0123456789abcdef.jsonl"),
+    );
+    expect(rows[0]!.agentId).toBe("a0123456789abcdef");
+  });
+
+  test("the main loop's own row carries a null agent id", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "Read", input: { file_path: "/repo/example/x.ts" } }]),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows[0]!.agentId).toBeNull();
+  });
+
+  test("isMeta, a non-assistant entry and a session-less entry all yield nothing", () => {
+    const c = ctx("/t/s-main.jsonl");
+    expect(
+      sessionFilesFromEntry(
+        assistantEntry([{ name: "Read", input: { file_path: "/x" } }], { isMeta: true }),
+        c,
+      ),
+    ).toEqual([]);
+    expect(
+      sessionFilesFromEntry({ type: "user", message: { role: "user" }, sessionId: "s" }, c),
+    ).toEqual([]);
+    expect(
+      sessionFilesFromEntry(
+        assistantEntry([{ name: "Read", input: { file_path: "/x" } }], { sessionId: undefined }),
+        c,
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("bashWriteTargets: the pinned marker list", () => {
+  const targets = (cmd: string, cwd: string | null = null) => bashWriteTargets(cmd, cwd);
+
+  test("the five shapes that carry their destination in the argv", () => {
+    expect(targets("echo hi > /repo/example/out.txt")).toEqual(["/repo/example/out.txt"]);
+    expect(targets("echo hi >> /repo/example/out.txt")).toEqual(["/repo/example/out.txt"]);
+    // No space around the operator — the shape a whitespace split would miss.
+    expect(targets("echo hi>/repo/example/out.txt")).toEqual(["/repo/example/out.txt"]);
+    expect(targets("cat x | tee /repo/example/a.md /repo/example/b.md")).toEqual([
+      "/repo/example/a.md",
+      "/repo/example/b.md",
+    ]);
+    expect(targets("sed -i '' s/a/b/ /repo/example/page.md")).toEqual(["/repo/example/page.md"]);
+    expect(targets("mv /tmp/draft.md /repo/example/page.md")).toEqual(["/repo/example/page.md"]);
+    expect(targets("cp /tmp/draft.md /repo/example/page.md")).toEqual(["/repo/example/page.md"]);
+  });
+
+  test("an fd-prefixed redirect is a file, `2>&1` is not, and /dev/null is not", () => {
+    expect(targets("make test 2> /repo/example/err.log")).toEqual(["/repo/example/err.log"]);
+    expect(targets("make test > /repo/example/out.log 2>&1")).toEqual([
+      "/repo/example/out.log",
+    ]);
+    expect(targets("make test 2>&1")).toEqual([]);
+    expect(targets("make test > /dev/null")).toEqual([]);
+  });
+
+  test("what it REFUSES to resolve: shell syntax it does not expand", () => {
+    // Stored as a literal `$TMP/out.txt` a query can never match, which is worse
+    // than no row at all — see `unusableTarget`.
+    expect(targets("echo hi > $TMP/out.txt")).toEqual([]);
+    expect(targets("echo hi > $(mktemp)")).toEqual([]);
+    expect(targets("cp a.md /repo/example/*.md")).toEqual([]);
+    // `sed` without -i edits nothing, and `mv -t DIR` names its destination as a
+    // flag argument, so the last positional is a SOURCE.
+    expect(targets("sed s/a/b/ /repo/example/page.md")).toEqual([]);
+    expect(targets("mv -t /repo/example/dst /repo/example/src.md")).toEqual([]);
+    // The DESIGNED false negative: a program that opens a file itself.
+    expect(targets("python3 write_page.py")).toEqual([]);
+  });
+
+  test("the false positives a full corpus replay produced, each one now refused", () => {
+    // Every case here was MEASURED on a replay of the 31,886-file corpus, not
+    // imagined: they are the top of the `op = 'bash'` noise list.
+    // A DIRECTORY is not a page — 36 rows claimed the root was written.
+    expect(targets("echo x > /")).toEqual([]);
+    expect(targets("mv /tmp/a /")).toEqual([]);
+    expect(targets("mv /tmp/x.md /repo/example/docs/")).toEqual([]);
+    // A `sed` SCRIPT filed as a file, because `sed -i` was used with no file
+    // operand at all inside a pipeline.
+    expect(targets(`sed -i "" "s/- /## /"`, CWD)).toEqual([]);
+    // Fragments the tokenizer walked off the end of a script into.
+    expect(targets("cat a | sed -e 's/foo/bar/g)'", CWD)).toEqual([]);
+    expect(targets("cat a | sed -i 's/foo/bar/g,'", CWD)).toEqual([]);
+    // ...and the delimiter set is narrow ON PURPOSE, so a real file whose name
+    // starts with a letter and a dash survives.
+    expect(targets(`sed -i "" "s/a/b/" s-notes.md`, CWD)).toEqual([
+      "/repo/example/s-notes.md",
+    ]);
+  });
+
+  test("`tee` must be the COMMAND, not an argument of something else", () => {
+    expect(targets("echo tee /repo/example/not-a-target.md")).toEqual([]);
+    expect(targets("cat x | tee /repo/example/real.md")).toEqual(["/repo/example/real.md"]);
+    // ...and a path-qualified spelling is the same program.
+    expect(targets("/usr/bin/tee /repo/example/real.md")).toEqual(["/repo/example/real.md"]);
+  });
+
+  test("quoting is unwrapped one level", () => {
+    expect(targets('echo hi > "/repo/example/a page.md"')).toEqual(["/repo/example/a page.md"]);
+    expect(targets("echo hi > '/repo/example/a page.md'")).toEqual(["/repo/example/a page.md"]);
+  });
+
+  test("a relative target resolves against cwd, and is kept AS WRITTEN without one", () => {
+    expect(targets("echo hi > docs/page.md", CWD)).toEqual(["/repo/example/docs/page.md"]);
+    // No cwd on the entry: an honest half-answer a prefix query will not match,
+    // rather than a path resolved against THIS process's working directory.
+    expect(targets("echo hi > docs/page.md")).toEqual(["docs/page.md"]);
+  });
+
+  test("a Bash tool_use becomes a `bash` row, resolved against the entry's cwd", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "Bash", input: { command: "cat draft > docs/page.md" } }]),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows.map((r) => [r.op, r.path])).toEqual([["bash", "/repo/example/docs/page.md"]]);
+  });
+
+  test("the scan bound keeps a heredoc's payload out of the tokenizer", () => {
+    const cmd = `cat > /repo/example/page.md <<'EOF'\n${"x".repeat(20_000)}\nEOF`;
+    expect(targets(cmd)).toEqual(["/repo/example/page.md"]);
+  });
+});
+
+describe("the Jira half", () => {
+  test("the prefix constant is what decides, and the generic shape is not", () => {
+    expect([...JIRA_KEY_PREFIXES]).toEqual(["MEADOW", "TESTLOOP", "SMOKE"]);
+    expect(jiraKeysInText("fixing MEADOW-8045 and TESTLOOP-12 and SMOKE-3")).toEqual([
+      "MEADOW-8045",
+      "TESTLOOP-12",
+      "SMOKE-3",
+    ]);
+    // Everything the generic `[A-Z][A-Z0-9]+-[0-9]+` would have swept in.
+    expect(jiraKeysInText("UTF-8 SHA-1 GPT-4 PR-3 HTTP-2 ABC-123")).toEqual([]);
+    // Anchored on a non-key character at both ends.
+    expect(jiraKeysInText("XMEADOW-1")).toEqual([]);
+    expect(jiraKeysInText("MEADOW-80451")).toEqual(["MEADOW-80451"]);
+    expect(jiraKeysInText("(MEADOW-8045)")).toEqual(["MEADOW-8045"]);
+  });
+
+  test("a key inside a Bash BRANCH NAME counts — often a session's only mention", () => {
+    const refs = jiraKeysFromEntry(
+      assistantEntry([
+        { name: "Bash", input: { command: "git checkout -b MEADOW-8045-avklaring" } },
+      ]),
+    );
+    expect(refs).toEqual([{ sessionId: "s-main", key: "MEADOW-8045" }]);
+  });
+
+  test("user prose and assistant prose both count; a tool RESULT turn does not", () => {
+    const user = {
+      type: "user",
+      sessionId: "s-main",
+      message: { role: "user", content: [{ type: "text", text: "start on MEADOW-1" }] },
+    };
+    expect(jiraKeysFromEntry(user)).toEqual([{ sessionId: "s-main", key: "MEADOW-1" }]);
+    const bare = { type: "user", sessionId: "s-main", message: { role: "user", content: "MEADOW-2 please" } };
+    expect(jiraKeysFromEntry(bare)).toEqual([{ sessionId: "s-main", key: "MEADOW-2" }]);
+    const result = {
+      type: "user",
+      sessionId: "s-main",
+      message: { role: "user", content: [{ type: "tool_result", content: "MEADOW-3 in the output" }] },
+    };
+    expect(jiraKeysFromEntry(result)).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------------- the store
+
+function store(name = "usage.db"): SqliteStore {
+  return new SqliteStore(join(dir, name), {
+    host: "macpro",
+    knownHosts: ["mini", "macpro"],
+  });
+}
+
+const FILE_ROW = {
+  sessionId: "s1",
+  provider: "claude",
+  host: "macpro",
+  agentId: null as string | null,
+  path: "/repo/example/page.md",
+  op: "write" as const,
+  firstTs: "2026-09-15T10:00:00.000Z",
+  lastTs: "2026-09-15T10:05:00.000Z",
+  n: 3,
+};
+
+describe("the sink's conflict rules", () => {
+  test("re-offering the same fold is a NO-OP, which is the resume mechanism", () => {
+    const s = store();
+    s.upsertSessionFile(FILE_ROW);
+    s.upsertSessionFile(FILE_ROW);
+    s.upsertSessionFile(FILE_ROW);
+    const rows = s.sessionFilesForPath(FILE_ROW.path, 10);
+    expect(rows).toHaveLength(1);
+    // MAX, not SUM: a whole-file backfill replays what the incremental ingest
+    // already read, and a summed count would be an artefact of how often a
+    // script was run.
+    expect(rows[0]!.n).toBe(3);
+    s.close();
+  });
+
+  test("the span only widens, the count only grows, the first non-null agent stays", () => {
+    const s = store();
+    s.upsertSessionFile({ ...FILE_ROW, agentId: "a0123456789abcdef" });
+    s.upsertSessionFile({
+      ...FILE_ROW,
+      agentId: null,
+      firstTs: "2026-09-15T09:00:00.000Z",
+      lastTs: "2026-09-15T10:02:00.000Z",
+      n: 1,
+    });
+    const [row] = s.sessionFilesForPath(FILE_ROW.path, 10);
+    expect(row!.firstTs).toBe("2026-09-15T09:00:00.000Z");
+    expect(row!.lastTs).toBe("2026-09-15T10:05:00.000Z");
+    expect(row!.n).toBe(3);
+    // The subagent attribution survives a later main-loop touch of the same
+    // (session, path, op) — the column answers "was an agent involved".
+    expect(row!.agentId).toBe("a0123456789abcdef");
+    s.close();
+  });
+
+  test("session_jira follows the same rule", () => {
+    const s = store();
+    s.upsertSessionJira({ sessionId: "s1", key: "MEADOW-1", refs: 4 });
+    s.upsertSessionJira({ sessionId: "s1", key: "MEADOW-1", refs: 4 });
+    s.upsertSessionJira({ sessionId: "s1", key: "MEADOW-1", refs: 1 });
+    expect(s.sessionsForJira("MEADOW-1", 10)).toEqual([{ sessionId: "s1", refs: 4 }]);
+    s.close();
+  });
+
+  test("a ?root= prefix is a RANGE, and it does not spill into a sibling directory", () => {
+    const s = store();
+    for (const p of [
+      "/repo/example/docs/a.md",
+      "/repo/example/docs/b.md",
+      "/repo/example/docs-other/c.md",
+      "/repo/example/src/x.ts",
+    ]) {
+      s.upsertSessionFile({ ...FILE_ROW, path: p });
+    }
+    const under = s.sessionFilesUnderRoot("/repo/example/docs/", 100, 0);
+    expect(under.map((r) => r.path)).toEqual([
+      "/repo/example/docs/a.md",
+      "/repo/example/docs/b.md",
+    ]);
+    expect(s.sessionFilesUnderRootCount("/repo/example/docs/")).toBe(2);
+    // The upper bound increments the prefix's last BYTE, so a path whose next
+    // character is outside the BMP is still inside the range.
+    s.upsertSessionFile({ ...FILE_ROW, path: "/repo/example/docs/\u{1F600}.md" });
+    expect(s.sessionFilesUnderRootCount("/repo/example/docs/")).toBe(3);
+    s.close();
+  });
+});
+
+// ------------------------------------------------- the Claude scan, end to end
+
+/** A transcript tree with a main loop and a subagent that writes a page. */
+function writeTranscripts(root: string): void {
+  const proj = join(root, "-repo-example");
+  mkdirSync(join(proj, "subagents"), { recursive: true });
+  const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+  const usage = {
+    id: "msg_0123456789012345678901234",
+    usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0 },
+    model: "claude-opus-4-8",
+  };
+  writeFileSync(
+    join(proj, "s-main.jsonl"),
+    line({
+      type: "user",
+      uuid: "u0",
+      sessionId: "s-main",
+      timestamp: "2026-09-15T09:59:00.000Z",
+      cwd: CWD,
+      message: { role: "user", content: "write the page for MEADOW-8045" },
+    }) +
+      line({
+        type: "assistant",
+        uuid: "u1",
+        sessionId: "s-main",
+        timestamp: "2026-09-15T10:00:00.000Z",
+        cwd: CWD,
+        requestId: "req_1",
+        message: {
+          ...usage,
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t1", name: "Read", input: { file_path: `${CWD}/docs/page.md` } },
+            {
+              type: "tool_use",
+              id: "t2",
+              name: "Bash",
+              input: { command: "git checkout -b MEADOW-8045-page && echo x > docs/note.md" },
+            },
+          ],
+        },
+      }),
+  );
+  writeFileSync(
+    join(proj, "subagents", "agent-a0123456789abcdef.jsonl"),
+    line({
+      type: "assistant",
+      uuid: "u2",
+      sessionId: "s-main",
+      timestamp: "2026-09-15T10:01:00.000Z",
+      cwd: CWD,
+      isSidechain: true,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "t3", name: "Write", input: { file_path: `${CWD}/docs/page.md` } },
+        ],
+      },
+    }),
+  );
+}
+
+describe("the Claude scan writes both tables from every file, subagents included", () => {
+  test("one scan, and the subagent's write is a row with its agent id", () => {
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const s = store();
+    makeScanner(s).scan([{ dir: root, host: "macpro" }]);
+
+    const page = s.sessionFilesForPath(`${CWD}/docs/page.md`, 10);
+    expect(page.map((r) => [r.op, r.agentId]).sort()).toEqual([
+      ["read", null],
+      ["write", "a0123456789abcdef"],
+    ]);
+    // THE SEARCH CORPUS STILL EXCLUDES THAT FILE, which is what makes the two
+    // tables different answers rather than a duplicate.
+    const paths = s.db
+      .query("SELECT COUNT(*) AS n FROM message_text WHERE kind = 'paths'")
+      .get() as { n: number };
+    expect(paths.n).toBe(1);
+
+    // The write-shaped half of a compound Bash command.
+    expect(s.sessionFilesForPath(`${CWD}/docs/note.md`, 10).map((r) => r.op)).toEqual(["bash"]);
+
+    // ...and the ticket, from the branch name AND the typed prompt.
+    expect(s.sessionsForJira("MEADOW-8045", 10)).toEqual([{ sessionId: "s-main", refs: 2 }]);
+    s.close();
+  });
+
+  test("a second scan of an unchanged tree changes nothing", () => {
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const s = store();
+    makeScanner(s).scan([{ dir: root, host: "macpro" }]);
+    const first = countTargets(s);
+    makeScanner(s).scan([{ dir: root, host: "macpro" }]);
+    expect(countTargets(s)).toEqual(first);
+    s.close();
+  });
+});
+
+// ------------------------------------------------------------ the opencode half
+
+/** A minimal opencode database, built in process. See the file header. */
+function writeOpencodeDb(path: string): void {
+  const db = new Database(path, { create: true });
+  db.exec(`
+    CREATE TABLE session (
+      id text PRIMARY KEY, project_id text, parent_id text, slug text,
+      directory text NOT NULL, title text, version text,
+      time_created integer NOT NULL, time_updated integer NOT NULL);
+    CREATE TABLE message (
+      id text PRIMARY KEY, session_id text NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+    CREATE TABLE part (
+      id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL,
+      time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+  `);
+  const sess = db.query(
+    "INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES (?,?,?,?,?,?,?,?,?)",
+  );
+  sess.run("ses_root", "prj", null, "root", CWD, "Root session", "0", 1788163200000, 1788163300000);
+  sess.run("ses_child", "prj", "ses_root", "child", CWD, "Child", "0", 1788163200000, 1788163300000);
+  const msg = db.query(
+    "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
+  );
+  const assistant = JSON.stringify({
+    role: "assistant",
+    providerID: "anthropic",
+    modelID: "claude-opus-4.8",
+    path: { cwd: CWD, root: CWD },
+    tokens: { input: 1, output: 1, cache: { read: 0, write: 0 } },
+    time: { created: 1788163201000 },
+  });
+  msg.run("msg_a", "ses_root", 1788163201000, 1788163201000, assistant);
+  msg.run("msg_b", "ses_child", 1788163202000, 1788163202000, assistant);
+  const part = db.query(
+    "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)",
+  );
+  const tool = (tool: string, state: unknown) => JSON.stringify({ type: "tool", tool, state });
+  part.run("p1", "msg_a", "ses_root", 1788163201000, 1788163201000,
+    tool("edit", {
+      status: "completed",
+      input: { filePath: `${CWD}/docs/page.md` },
+      time: { start: 1788163201000 },
+    }));
+  // The one that must be SKIPPED: a failed call did not touch the file.
+  part.run("p2", "msg_a", "ses_root", 1788163201100, 1788163201100,
+    tool("edit", {
+      status: "error",
+      input: { filePath: `${CWD}/docs/refused.md` },
+      error: "Tool execution aborted",
+      time: { start: 1788163201100 },
+    }));
+  // apply_patch: a RELATIVE header in the patch text, an ABSOLUTE metadata path.
+  part.run("p3", "msg_a", "ses_root", 1788163201200, 1788163201200,
+    tool("apply_patch", {
+      status: "completed",
+      input: { patchText: "*** Begin Patch\n*** Add File: scripts/anonymize.py\n*** End Patch" },
+      metadata: {
+        files: [{ filePath: `${CWD}/scripts/anonymize.py`, relativePath: "scripts/anonymize.py" }],
+      },
+      time: { start: 1788163201200 },
+    }));
+  part.run("p4", "msg_a", "ses_root", 1788163201300, 1788163201300,
+    tool("bash", {
+      status: "completed",
+      input: { command: "git checkout -b MEADOW-8045-page && echo x >> docs/note.md" },
+      time: { start: 1788163201300 },
+    }));
+  // A CHILD session's write — filed under the root, with the child as agent.
+  part.run("p5", "msg_b", "ses_child", 1788163202000, 1788163202000,
+    tool("write", {
+      status: "completed",
+      input: { filePath: `${CWD}/docs/from-child.md` },
+      time: { start: 1788163202000 },
+    }));
+  part.run("p6", "msg_b", "ses_child", 1788163202100, 1788163202100,
+    JSON.stringify({ type: "text", text: "closing out TESTLOOP-7" }));
+  db.close();
+}
+
+describe("the opencode half", () => {
+  test("every shape the live database actually carries", () => {
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const { files, jira } = readOpencodeTouches(oc, { host: "macpro" });
+
+    const byPath = new Map(files.map((f) => [f.path, f]));
+    expect([...byPath.keys()].sort()).toEqual([
+      `${CWD}/docs/from-child.md`,
+      `${CWD}/docs/note.md`,
+      `${CWD}/docs/page.md`,
+      `${CWD}/scripts/anonymize.py`,
+    ]);
+    expect(byPath.get(`${CWD}/docs/page.md`)!.op).toBe("write");
+    // `state.status: "error"` is skipped: the write was refused.
+    expect(byPath.has(`${CWD}/docs/refused.md`)).toBe(false);
+    // apply_patch pins the ABSOLUTE metadata path, not the patch header's
+    // relative spelling — the relative one would match no ?path= query.
+    expect(byPath.get(`${CWD}/scripts/anonymize.py`)!.op).toBe("write");
+    // A write-shaped bash command, from this provider too.
+    expect(byPath.get(`${CWD}/docs/note.md`)!.op).toBe("bash");
+    // Everything files under the ROOT session; the child is the agent.
+    expect(files.every((f) => f.sessionId === "ses_root")).toBe(true);
+    expect(byPath.get(`${CWD}/docs/from-child.md`)!.agentId).toBe("ses_child");
+    expect(byPath.get(`${CWD}/docs/page.md`)!.agentId).toBeNull();
+    expect(files.every((f) => f.provider === "opencode" && f.host === "macpro")).toBe(true);
+
+    expect(jira.map((j) => j.key).sort()).toEqual(["MEADOW-8045", "TESTLOOP-7"]);
+    expect(jira.every((j) => j.sessionId === "ses_root")).toBe(true);
+  });
+
+  test("ingestOpencode writes them, and a source with no `part` table costs the usage half nothing", () => {
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = store();
+    const warn: string[] = [];
+    const res = ingestOpencode(s, oc, {
+      host: "macpro",
+      isProjectRoot: (p) => p === CWD,
+      warn: (l) => warn.push(l),
+    });
+    expect(res.skipped).toBeNull();
+    expect(res.touches).toBeGreaterThan(0);
+    expect(warn).toEqual([]);
+    expect(s.sessionFilesForPath(`${CWD}/docs/page.md`, 10)).toHaveLength(1);
+
+    // Now a database with no `part` table at all: the usage rows still land and
+    // the failure is a warn, not a throw.
+    const bare = join(dir, "bare.db");
+    const db = new Database(bare, { create: true });
+    db.exec(`
+      CREATE TABLE session (id text PRIMARY KEY, parent_id text, directory text, title text);
+      CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created integer,
+                            time_updated integer, data text);
+    `);
+    db.close();
+    const s2 = store("bare-usage.db");
+    const warn2: string[] = [];
+    const res2 = ingestOpencode(s2, bare, { host: "macpro", warn: (l) => warn2.push(l) });
+    expect(res2.skipped).toBeNull();
+    expect(res2.touches).toBe(0);
+    expect(warn2.join(" ")).toContain("file-touch read failed");
+    s.close();
+    s2.close();
+  });
+});
+
+// ------------------------------------------------- the host label, at the tick
+
+describe("opencodeSource: which machine an opencode snapshot's rows belong to", () => {
+  const miniCfg = (opencodeDb: unknown): SyncConfig =>
+    parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        remotes: [{ host: "macpro", sshTarget: "rune@macpro:/Users/rune/.claude/projects/" }],
+        opencodeDb,
+      }),
+    );
+
+  test("the object form pins the host; the bare string keeps opencodeHostLabel", () => {
+    expect(opencodeSource(miniCfg({ path: "/data/opencode/macpro.db", host: "macpro" }))).toEqual({
+      path: "/data/opencode/macpro.db",
+      host: "macpro",
+    });
+    // The v1 spelling on a mini-shaped config resolves to the label that names
+    // THIS machine, which is exactly why the object form had to exist.
+    expect(opencodeSource(miniCfg("/data/opencode/macpro.db"))).toEqual({
+      path: "/data/opencode/macpro.db",
+      host: "mini",
+    });
+    expect(opencodeSource(parseConfig("{}"))).toBeNull();
+  });
+
+  test("a host label the config does not know is REFUSED, not stored", () => {
+    expect(() => opencodeSource(miniCfg({ path: "/x.db", host: "laptop" }))).toThrow(
+      /not one of this config's host labels/,
+    );
+  });
+
+  test("parseConfig rejects a malformed object and a typo'd key", () => {
+    expect(() => parseConfig(JSON.stringify({ opencodeDb: { path: "/x.db" } }))).toThrow(
+      /opencodeDb\.host/,
+    );
+    expect(() => parseConfig(JSON.stringify({ opencodeDb: { host: "macpro" } }))).toThrow(
+      /opencodeDb\.path/,
+    );
+    expect(() =>
+      parseConfig(JSON.stringify({ opencodeDb: { path: "/x.db", host: "macpro", hosts: "x" } })),
+    ).toThrow(/has no key "hosts"/);
+    expect(() => parseConfig(JSON.stringify({ opencodeDb: 7 }))).toThrow(/string or an object/);
+  });
+
+  test("THE TICK: a mini-shaped config files the snapshot under macpro", async () => {
+    // Pinned at `startServer`'s own ingest — the tick that runs on the dashboard
+    // host under launchd — rather than at `ingestSources`, because serve is the
+    // seam where the ingesting machine's label would otherwise win.
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = new SqliteStore(join(dir, "serve.db"), {
+      host: "mini",
+      knownHosts: ["mini", "macpro"],
+    });
+    const src = opencodeSource(miniCfg({ path: oc, host: "macpro" }))!;
+    let running: RunningServer | null = null;
+    try {
+      running = await startServer({
+        store: s,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        heartbeatPath: null,
+        intervalMinutes: 0,
+        opencodeDbPath: src.path,
+        opencodeHost: src.host,
+      });
+      const hosts = s.db
+        .query("SELECT DISTINCT host FROM messages WHERE provider = 'opencode'")
+        .all() as { host: string }[];
+      expect(hosts).toEqual([{ host: "macpro" }]);
+      // ...and the provenance rows the same tick wrote.
+      const fileHosts = s.db
+        .query("SELECT DISTINCT host FROM session_files")
+        .all() as { host: string }[];
+      expect(fileHosts).toEqual([{ host: "macpro" }]);
+    } finally {
+      running?.stop();
+      s.close();
+    }
+  });
+
+  test("THE TICK: the string form still files under the running host", async () => {
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = new SqliteStore(join(dir, "serve-string.db"), {
+      host: "mini",
+      knownHosts: ["mini", "macpro"],
+    });
+    const src = opencodeSource(miniCfg(oc))!;
+    let running: RunningServer | null = null;
+    try {
+      running = await startServer({
+        store: s,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [],
+        heartbeatPath: null,
+        intervalMinutes: 0,
+        opencodeDbPath: src.path,
+        opencodeHost: src.host,
+      });
+      expect(
+        s.db.query("SELECT DISTINCT host FROM messages WHERE provider = 'opencode'").all(),
+      ).toEqual([{ host: "mini" }]);
+    } finally {
+      running?.stop();
+      s.close();
+    }
+  });
+
+  // The source-text grep that used to stand here is GONE. It asserted that
+  // `src/main.ts` contained three literal strings, which a one-line reflow
+  // escapes — proven by reintroducing this PR's headline defect with `make test`
+  // green. `fix round 1 — a bad opencodeDb refuses BEFORE the store opens`
+  // drives `serve` itself with an injected `startServer` instead.
+});
+
+// ------------------------------------------------------------------ the routes
+
+describe("the four provenance routes", () => {
+  let running: RunningServer;
+  let base: string;
+  let s: SqliteStore;
+
+  beforeEach(async () => {
+    s = store("routes.db");
+    // Two sessions with real usage rows, so `cost` is `sessionDetail`'s own.
+    const row = (sessionId: string, messageId: string, ts: string) =>
+      s.upsert({
+        dedupKey: `${messageId} r`,
+        messageId,
+        requestId: "r",
+        timestamp: ts,
+        model: "claude-opus-4-8",
+        project: CWD,
+        host: "macpro",
+        sessionId,
+        sourceFile: `/t/${sessionId}.jsonl`,
+        input: 1000,
+        output: 500,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      });
+    row("s1", "msg_0123456789012345678901", "2026-09-15T10:00:00.000Z");
+    row("s2", "msg_0123456789012345678902", "2026-09-15T11:00:00.000Z");
+    s.upsertSessionMeta({ sessionId: "s1", title: "wrote the page", createdAt: "2026-09-15T09:00:00.000Z" });
+
+    s.upsertSessionFile({ ...FILE_ROW, sessionId: "s1", path: `${CWD}/docs/page.md`, op: "write" });
+    s.upsertSessionFile({ ...FILE_ROW, sessionId: "s2", path: `${CWD}/docs/page.md`, op: "read", n: 1 });
+    s.upsertSessionFile({ ...FILE_ROW, sessionId: "s2", path: `${CWD}/docs/other.md`, op: "bash", n: 1 });
+    s.upsertSessionJira({ sessionId: "s1", key: "MEADOW-8045", refs: 3 });
+    s.upsertSessionJira({ sessionId: "s2", key: "MEADOW-8045", refs: 1 });
+
+    // Two merge-shaped events for ONE PR in one session — the normal shape —
+    // plus a second repo with no `repoUrls` entry.
+    const ev = (
+      sessionId: string,
+      kind: string,
+      repo: string,
+      prNumber: number | null,
+      uuid: string,
+      ts: string,
+    ) =>
+      s.upsertPipelineEvent({
+        host: "macpro",
+        sessionId,
+        uuid,
+        toolUseId: `tu-${uuid}`,
+        seq: 0,
+        timestamp: ts,
+        project: CWD,
+        kind: kind as never,
+        prNumber,
+        repo,
+        quote: "gh pr merge",
+        markersVersion: 1,
+      });
+    ev("s1", "squash-composed", "RuneLind/muninn", 548, "e1", "2026-09-15T10:10:00.000Z");
+    ev("s1", "merge-cmd", "RuneLind/muninn", 548, "e2", "2026-09-15T10:11:00.000Z");
+    ev("s2", "merge-cmd", "/repo/unmapped", 7, "e3", "2026-09-15T11:10:00.000Z");
+    s.upsertMergeConfirm({
+      project: "RuneLind/muninn",
+      prNumber: 548,
+      sha: "deadbeef",
+      subject: "Clear every npm finding",
+      confirmedAt: "2026-09-20T00:00:00.000Z",
+    });
+
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+      repoUrls: { "RuneLind/muninn": "RuneLind/muninn" },
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+
+  test("GET /api/files?path= returns the sessions with cost, and the ops beside them", async () => {
+    const { body } = await get(`/api/files?path=${encodeURIComponent(`${CWD}/docs/page.md`)}`);
+    expect(body.path).toBe(`${CWD}/docs/page.md`);
+    expect(body.truncated).toBe(false);
+    const byId = new Map<string, any>(body.sessions.map((x: any) => [x.sessionId, x]));
+    expect([...byId.keys()].sort()).toEqual(["s1", "s2"]);
+    expect(byId.get("s1").title).toBe("wrote the page");
+    expect(byId.get("s1").ops).toEqual([
+      { op: "write", agentId: null, firstTs: FILE_ROW.firstTs, lastTs: FILE_ROW.lastTs, n: 3 },
+    ]);
+    expect(byId.get("s2").ops[0].op).toBe("read");
+
+    // THE ALIGNMENT CONTRACT (acceptance item 2): the cost this route reports
+    // for a session is the number the drill-down reports for it.
+    const detail = await get("/api/session?id=s1");
+    const drilldown = detail.body.models.reduce((a: number, m: any) => a + m.costUSD, 0);
+    expect(byId.get("s1").cost).toBeCloseTo(drilldown, 12);
+    expect(byId.get("s1").cost).toBeGreaterThan(0);
+  });
+
+  test("GET /api/files?root= sweeps a whole tree and reports its total", async () => {
+    const { body } = await get(`/api/files?root=${encodeURIComponent(`${CWD}/docs`)}`);
+    expect(body.root).toBe(`${CWD}/docs`);
+    expect(body.total).toBe(3);
+    expect(body.offset).toBe(0);
+    expect(body.sessions).toHaveLength(3);
+    // A trailing slash is the same request.
+    const slashed = await get(`/api/files?root=${encodeURIComponent(`${CWD}/docs/`)}`);
+    expect(slashed.body.total).toBe(3);
+  });
+
+  test("GET /api/files refuses both forms and neither", async () => {
+    expect((await get("/api/files")).status).toBe(400);
+    expect((await get("/api/files?path=/a&root=/b")).status).toBe(400);
+  });
+
+  test("GET /api/jira? returns the sessions and the issue's total cost", async () => {
+    const { body } = await get("/api/jira?key=MEADOW-8045");
+    expect(body.key).toBe("MEADOW-8045");
+    expect(body.sessions.map((x: any) => [x.sessionId, x.refs])).toEqual([
+      ["s1", 3],
+      ["s2", 1],
+    ]);
+    const sum = body.sessions.reduce((a: number, x: any) => a + x.cost, 0);
+    expect(body.totalCost).toBeCloseTo(sum, 12);
+    expect(body.totalCost).toBeGreaterThan(0);
+    expect((await get("/api/jira")).status).toBe(400);
+    expect((await get("/api/jira?key=NOPE-1")).body.sessions).toEqual([]);
+  });
+
+  test("GET /api/sessions-by-id returns an unknown id as `missing`, not an error", async () => {
+    const { status, body } = await get("/api/sessions-by-id?ids=s1,nope,s2");
+    expect(status).toBe(200);
+    expect(body.sessions.map((x: any) => x.sessionId)).toEqual(["s1", "nope", "s2"]);
+    expect(body.sessions[1]).toEqual({ sessionId: "nope", missing: true });
+    expect(body.sessions[0].cost).toBeGreaterThan(0);
+    expect((await get("/api/sessions-by-id")).status).toBe(400);
+  });
+
+  test("GET /api/merges dedupes the two rows per PR, links the mapped repo, and nulls the rest", async () => {
+    const { body } = await get("/api/merges?sessions=s1,s2");
+    expect(body.merges).toHaveLength(2);
+    const [mapped] = body.merges.filter((m: any) => m.sessionId === "s1");
+    expect(mapped).toEqual({
+      sessionId: "s1",
+      repo: "RuneLind/muninn",
+      prNumber: 548,
+      url: "https://github.com/RuneLind/muninn/pull/548",
+      subject: "Clear every npm finding",
+      // The EVENT's timestamp, not merge_confirm's `confirmed_at` (2026-09-20),
+      // which is when the refresher last scraped the repo.
+      mergedAt: "2026-09-15T10:10:00.000Z",
+      mergeOk: false,
+    });
+    const [unmapped] = body.merges.filter((m: any) => m.sessionId === "s2");
+    // No `repoUrls` entry: a null link, never a guessed coordinate. And no
+    // confirmation: a null subject, which means UNCONFIRMED.
+    expect(unmapped.url).toBeNull();
+    expect(unmapped.subject).toBeNull();
+    expect((await get("/api/merges")).status).toBe(400);
+    expect((await get("/api/merges?sessions=nope")).body.merges).toEqual([]);
+  });
+});
+
+// ----------------------------------------------------------------- the backfill
+
+describe("the one-shot backfill", () => {
+  test("--limit parses, and rejects what is not a positive integer", () => {
+    expect(parseLimit(["--config", "x", "--limit", "200"])).toEqual({
+      limit: 200,
+      opencode: false,
+      rest: ["--config", "x"],
+    });
+    expect(parseLimit(["--limit=5"]).limit).toBe(5);
+    expect(() => parseLimit(["--limit", "0"])).toThrow(/positive integer/);
+    expect(() => parseLimit(["--limit", "x"])).toThrow(/positive integer/);
+    expect(() => parseLimit(["--limit"])).toThrow(/positive integer/);
+  });
+
+  test("RESUMABILITY: two runs over one tree leave identical counts", () => {
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = store("backfill.db");
+    const roots = [{ dir: root, host: "macpro" }];
+    const opencode = { path: oc, host: "macpro" };
+
+    const first = backfill(s, roots, { opencode });
+    const afterFirst = countTargets(s);
+    expect(afterFirst.files).toBeGreaterThan(0);
+    expect(afterFirst.jira).toBeGreaterThan(0);
+    expect(first.filesWritten).toBe(afterFirst.files);
+
+    const second = backfill(s, roots, { opencode });
+    expect(countTargets(s)).toEqual(afterFirst);
+    // ...and the second run wrote NOTHING, which is the stronger claim: the
+    // counts could match while every row was rewritten with a doubled `n`.
+    expect(second.filesWritten).toBe(0);
+    expect(second.jiraWritten).toBe(0);
+    expect(second.filesOffered).toBe(first.filesOffered);
+
+    const rows = s.db
+      .query("SELECT path, op, n FROM session_files ORDER BY path, op")
+      .all() as { path: string; op: string; n: number }[];
+    // Every count is still the first run's, not twice it.
+    expect(rows.every((r) => r.n >= 1 && r.n <= 3)).toBe(true);
+    s.close();
+  });
+
+  test("--limit bounds the walk, and a later unbounded run completes it", () => {
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const s = store("limited.db");
+    const roots = [{ dir: root, host: "macpro" }];
+    const bounded = backfill(s, roots, { limit: 1 });
+    expect(bounded.files).toBe(1);
+    const partial = countTargets(s);
+    const full = backfill(s, roots, {});
+    expect(full.files).toBe(2);
+    expect(countTargets(s).files).toBeGreaterThan(partial.files);
+    s.close();
+  });
+
+  test("a live ingest and a backfill agree about the same tree", () => {
+    // The claim the shared extractor is FOR: a backfilled row and a scanned row
+    // cannot differ, because both come from `sessionFilesFromEntry`.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const scanned = store("scanned.db");
+    makeScanner(scanned).scan([{ dir: root, host: "macpro" }]);
+    const filled = store("filled.db");
+    backfill(filled, [{ dir: root, host: "macpro" }], {});
+    const dump = (s: SqliteStore) =>
+      s.db
+        .query("SELECT session_id, path, op, agent_id, first_ts, last_ts, n FROM session_files ORDER BY path, op")
+        .all();
+    expect(dump(filled)).toEqual(dump(scanned));
+    scanned.close();
+    filled.close();
+  });
+});
+
+// ------------------------------------------------------------- the aggregation
+
+describe("SessionFileAggregate: the per-read fold", () => {
+  test("folds repeats into one row, widens the span and keeps the agent", () => {
+    const agg = new SessionFileAggregate();
+    const base = {
+      sessionId: "s",
+      provider: "claude",
+      host: "macpro",
+      path: "/p",
+      op: "write" as const,
+    };
+    agg.addFile({ ...base, agentId: null, timestamp: "2026-09-15T10:00:00.000Z" });
+    agg.addFile({ ...base, agentId: "a1", timestamp: "2026-09-15T09:00:00.000Z" });
+    agg.addFile({ ...base, agentId: null, timestamp: "2026-09-15T11:00:00.000Z" });
+    expect(agg.fileRows()).toEqual([
+      {
+        ...base,
+        agentId: "a1",
+        firstTs: "2026-09-15T09:00:00.000Z",
+        lastTs: "2026-09-15T11:00:00.000Z",
+        n: 3,
+      },
+    ]);
+    agg.addJira({ sessionId: "s", key: "MEADOW-1" });
+    agg.addJira({ sessionId: "s", key: "MEADOW-1" });
+    expect(agg.jiraRows()).toEqual([{ sessionId: "s", key: "MEADOW-1", refs: 2 }]);
+    expect(agg.size).toBe(2);
+  });
+});
+
+// ===========================================================================
+// FIX ROUND 1. Everything below pins a defect the review of a0286c8 found; the
+// section is kept together so the round's evidence is readable as one block.
+// ===========================================================================
+
+describe("fix round 1 — the bash extractor's cwd", () => {
+  const targets = (cmd: string, cwd: string | null = null) => bashWriteTargets(cmd, cwd);
+
+  test("a `cd` earlier in the command moves the cwd a later relative target resolves against", () => {
+    // MEASURED: 101 of 294 redirect targets on the corpus sit in a command that
+    // `cd`s first, and the entry's own cwd filed them under the wrong worktree.
+    expect(targets("cd /other/repo && echo x > docs/page.md", CWD)).toEqual([
+      "/other/repo/docs/page.md",
+    ]);
+    expect(targets("cd /other/repo; echo x > docs/page.md", CWD)).toEqual([
+      "/other/repo/docs/page.md",
+    ]);
+    // ...and the segments BEFORE the cd still resolve against the entry's cwd.
+    expect(targets("echo a > first.md && cd /other/repo && echo b > second.md", CWD)).toEqual([
+      "/repo/example/first.md",
+      "/other/repo/second.md",
+    ]);
+  });
+
+  test("a cd this cannot resolve REFUSES the relative targets after it", () => {
+    // A relative cd, an unexpanded one, and a bare `cd` (the home directory)
+    // all leave the cwd unknown. Storing `<entry cwd>/docs/page.md` then is a
+    // path that names a real file somebody else's session wrote.
+    expect(targets("cd sub && echo x > docs/page.md", CWD)).toEqual([]);
+    expect(targets("cd $REPO && echo x > docs/page.md", CWD)).toEqual([]);
+    expect(targets("cd && echo x > docs/page.md", CWD)).toEqual([]);
+    expect(targets("cd - && echo x > docs/page.md", CWD)).toEqual([]);
+    // An ABSOLUTE target is unaffected — it needs no cwd.
+    expect(targets("cd sub && echo x > /abs/page.md", CWD)).toEqual(["/abs/page.md"]);
+  });
+});
+
+describe("fix round 1 — what counts as a redirect", () => {
+  const targets = (cmd: string, cwd: string | null = null) => bashWriteTargets(cmd, cwd);
+
+  test("only a redirect OPERATOR redirects, not any word that ends in `>`", () => {
+    // `t.endsWith(">")` filed the word after a quoted `>` as written. MEASURED
+    // on the corpus as rows for `…/med`, `…/cmd`, `…/list` and `…/=`.
+    expect(targets('grep "^>" README.md', CWD)).toEqual([]);
+    expect(targets('echo "a -> b" cmd', CWD)).toEqual([]);
+    expect(targets("echo \\> notes.md", CWD)).toEqual([]);
+    // ...while the real operator still redirects.
+    expect(targets("grep x README.md > out.md", CWD)).toEqual(["/repo/example/out.md"]);
+  });
+
+  test("`>|` is a redirection", () => {
+    expect(targets("echo x >| /repo/example/page.md")).toEqual(["/repo/example/page.md"]);
+  });
+
+  test("punctuation and `~` are not paths this may resolve", () => {
+    // `~` is neither expanded nor refused today: 115 corpus rows read
+    // `<cwd>/~/source/…/log.md`, a path that exists nowhere.
+    expect(targets("echo x > ~/source/notes.md", CWD)).toEqual([]);
+    expect(targets("echo x > ~", CWD)).toEqual([]);
+    // Single-character junk a tokenizer walked into.
+    expect(targets("echo x > =", CWD)).toEqual([]);
+    expect(targets("echo x > ›", CWD)).toEqual([]);
+    expect(targets("echo x > .", CWD)).toEqual([]);
+    expect(targets("echo x > ..", CWD)).toEqual([]);
+  });
+});
+
+describe("fix round 1 — the mv/cp and sed operand rules", () => {
+  const targets = (cmd: string, cwd: string | null = null) => bashWriteTargets(cmd, cwd);
+
+  test("a mv/cp with more than two operands, or a recursive one, names a DIRECTORY", () => {
+    // Three operands means the last one is a directory whatever it is spelled
+    // like, and `-r` means it is one even with two.
+    expect(targets("mv /tmp/a.md /tmp/b.md /repo/example/docs", CWD)).toEqual([]);
+    expect(targets("cp -r /tmp/tree /repo/example/docs", CWD)).toEqual([]);
+    expect(targets("cp -R /tmp/tree /repo/example/docs", CWD)).toEqual([]);
+    // Two operands and no recursion is still the shape that carries a file.
+    expect(targets("mv -v /tmp/a.md /repo/example/page.md", CWD)).toEqual([
+      "/repo/example/page.md",
+    ]);
+  });
+
+  test("`sed -i` with several file operands records EVERY one of them", () => {
+    expect(targets(`sed -i "" "s/a/b/" one.md two.md`, CWD)).toEqual([
+      "/repo/example/one.md",
+      "/repo/example/two.md",
+    ]);
+    expect(targets(`sed -i -e "s/a/b/" one.md two.md`, CWD)).toEqual([
+      "/repo/example/one.md",
+      "/repo/example/two.md",
+    ]);
+  });
+});
+
+describe("fix round 1 — a heredoc body is payload, not command text", () => {
+  const targets = (cmd: string, cwd: string | null = null) => bashWriteTargets(cmd, cwd);
+
+  test("a SMALL heredoc's body is skipped — the 8 KB scan bound is not what does it", () => {
+    // The existing bound test uses a 20 KB payload, so it passes on the cap
+    // alone. This one fits inside the cap: without a heredoc-aware tokenizer the
+    // body's own `>` files a row, and its apostrophe opens a quote that swallows
+    // the rest of the command.
+    const cmd =
+      `cat > /repo/example/page.md <<'EOF'\n` +
+      `don't run: echo boom > /repo/example/OOPS.md\n` +
+      `EOF\n` +
+      `echo done > /repo/example/after.md`;
+    expect(targets(cmd, CWD)).toEqual(["/repo/example/page.md", "/repo/example/after.md"]);
+  });
+
+  test("the redirect BESIDE a heredoc on the same line still counts", () => {
+    const cmd = `cat <<EOF > /repo/example/page.md\nbody > /tmp/no.md\nEOF`;
+    expect(targets(cmd, CWD)).toEqual(["/repo/example/page.md"]);
+  });
+});
+
+describe("fix round 1 — the Claude tool inputs", () => {
+  test("NotebookEdit reads `notebook_path`, which is the parameter it has", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "NotebookEdit", input: { notebook_path: "/repo/example/nb.ipynb" } }]),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows.map((r) => [r.op, r.path])).toEqual([["write", "/repo/example/nb.ipynb"]]);
+  });
+
+  test("a RELATIVE file_path resolves against the entry's cwd, like the bash op", () => {
+    const rows = sessionFilesFromEntry(
+      assistantEntry([{ name: "Write", input: { file_path: "docs/page.md" } }]),
+      ctx("/t/s-main.jsonl"),
+    );
+    expect(rows.map((r) => r.path)).toEqual(["/repo/example/docs/page.md"]);
+  });
+});
+
+describe("fix round 1 — the Jira key shape", () => {
+  test("a key is matched case-insensitively and STORED uppercase", () => {
+    // `meadow-8045` is the kode-wiki's own tag spelling and yielded nothing.
+    expect(jiraKeysInText("ferdig med meadow-8045")).toEqual(["MEADOW-8045"]);
+    expect(jiraKeysInText("Meadow-8045 and MEADOW-8045")).toEqual(["MEADOW-8045"]);
+  });
+
+  test("the boundaries are alphanumeric on both sides", () => {
+    expect(jiraKeysInText("xMEADOW-2")).toEqual([]);
+    expect(jiraKeysInText("MEADOW-5a")).toEqual([]);
+    expect(jiraKeysInText("branch MEADOW-8045-fix")).toEqual(["MEADOW-8045"]);
+    expect(jiraKeysInText("(MEADOW-3)")).toEqual(["MEADOW-3"]);
+  });
+
+  test("a key NESTED in a tool input is found, not only a top-level string", () => {
+    const rows = jiraKeysFromEntry(
+      assistantEntry([
+        { name: "Task", input: { prompt: { brief: "fix meadow-99" }, files: ["MEADOW-100.md"] } },
+      ]),
+    );
+    expect(rows.map((r) => r.key).sort()).toEqual(["MEADOW-100", "MEADOW-99"]);
+  });
+});
+
+describe("fix round 1 — the opencode part reader", () => {
+  /** An opencode database with the live one's INDEXES, so a plan test is honest. */
+  function writeFixDb(path: string, parts: Array<[string, unknown]>): void {
+    const db = new Database(path, { create: true });
+    db.exec(`
+      CREATE TABLE session (
+        id text PRIMARY KEY, project_id text, parent_id text, slug text,
+        directory text NOT NULL, title text, version text,
+        time_created integer NOT NULL, time_updated integer NOT NULL);
+      CREATE TABLE message (
+        id text PRIMARY KEY, session_id text NOT NULL,
+        time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+      CREATE TABLE part (
+        id text PRIMARY KEY, message_id text NOT NULL, session_id text NOT NULL,
+        time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+      CREATE INDEX part_message_id_id_idx ON part (message_id, id);
+      CREATE INDEX message_session_time_created_id_idx ON message (session_id, time_created, id);
+    `);
+    db.query(
+      "INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES (?,?,?,?,?,?,?,?,?)",
+    ).run("ses_root", "prj", null, "root", CWD, "Root", "0", 1788163200000, 1788163300000);
+    db.query(
+      "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
+    ).run("msg_a", "ses_root", 1788163201000, 1788163201000, JSON.stringify({ role: "assistant" }));
+    const part = db.query(
+      "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)",
+    );
+    let i = 0;
+    for (const [_name, data] of parts) {
+      part.run(`p${i++}`, "msg_a", "ses_root", 1788163201000, 1788163201000, JSON.stringify(data));
+    }
+    db.close();
+  }
+  const tool = (name: string, state: unknown) => ({ type: "tool", tool: name, state });
+
+  test("`patch` is not an opencode tool, so it records nothing", () => {
+    // The registered set is apply_patch/edit/glob/grep/lsp/plan_exit/question/
+    // read/skill/todowrite/webfetch/write. `patch` was never in it, and an entry
+    // for a tool that does not exist reads as coverage this does not have.
+    const oc = join(dir, "patch.db");
+    writeFixDb(oc, [
+      ["patch", tool("patch", { status: "completed", input: { filePath: `${CWD}/ghost.md` } })],
+    ]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).files).toEqual([]);
+    expect(OPENCODE_TOOL_OPS.patch).toBeUndefined();
+  });
+
+  test("apply_patch: a DELETE is not a write, and a MOVE files the new path", () => {
+    const oc = join(dir, "patch2.db");
+    writeFixDb(oc, [
+      [
+        "apply_patch",
+        tool("apply_patch", {
+          status: "completed",
+          time: { start: 1788163201000 },
+          metadata: {
+            files: [
+              { filePath: `${CWD}/gone.md`, type: "delete" },
+              { filePath: `${CWD}/old.md`, movePath: `${CWD}/new.md`, type: "move" },
+              { filePath: `${CWD}/kept.md`, type: "update" },
+            ],
+          },
+        }),
+      ],
+    ]);
+    const { files } = readOpencodeTouches(oc, { host: "macpro" });
+    expect(files.map((f) => f.path).sort()).toEqual([`${CWD}/kept.md`, `${CWD}/new.md`]);
+  });
+
+  test("one part contributes one Jira reference per key, like one Claude entry does", () => {
+    // `refs` has to mean the same thing on both sides or the number is not
+    // comparable: the Claude half dedupes per ENTRY (a Set), and this pushed one
+    // touch per input FIELD, so a bash call naming its ticket in the command and
+    // in the description counted two.
+    const oc = join(dir, "jira.db");
+    writeFixDb(oc, [
+      [
+        "bash",
+        tool("bash", {
+          status: "completed",
+          time: { start: 1788163201000 },
+          input: {
+            command: "git checkout -b MEADOW-77-fix",
+            description: "MEADOW-77 branch for MEADOW-77",
+          },
+        }),
+      ],
+    ]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).jira).toEqual([
+      { sessionId: "ses_root", key: "MEADOW-77" },
+    ]);
+  });
+
+  test("a padded filePath is trimmed, like the Claude side trims", () => {
+    const oc = join(dir, "pad.db");
+    writeFixDb(oc, [
+      [
+        "write",
+        tool("write", {
+          status: "completed",
+          time: { start: 1788163201000 },
+          input: { filePath: `  ${CWD}/padded.md  ` },
+        }),
+      ],
+    ]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).files.map((f) => f.path)).toEqual([
+      `${CWD}/padded.md`,
+    ]);
+  });
+
+  test("the windowed read SEEKS the part table instead of scanning every blob", () => {
+    // MEASURED on the live 30,652-part database: the old plan was `SCAN p` with
+    // the `m.time_updated > ?` window applied AFTER the join, so every serve
+    // tick put 98 MB of blobs through `json_extract` even when the window was
+    // empty — 62.3 ms against 0.3 ms for the windowed plan.
+    const oc = join(dir, "plan.db");
+    writeFixDb(oc, []);
+    const db = new Database(oc, { readonly: true });
+    const plan = (db.query(`EXPLAIN QUERY PLAN ${OPENCODE_TOUCHES_SQL}`).all(0) as Array<{
+      detail: string;
+    }>).map((r) => r.detail);
+    db.close();
+    expect(plan.join(" | ")).toContain("SEARCH p USING INDEX part_message_id_id_idx");
+    expect(plan.some((d) => /^SCAN p\b/.test(d))).toBe(false);
+  });
+});
+
+describe("fix round 1 — /api/merges keys a merge the way the ledger keys it", () => {
+  let running: RunningServer;
+  let base: string;
+  let s: SqliteStore;
+  const CHECKOUT = "/repo/checkout/e2e";
+
+  const ev = (
+    kind: string,
+    repo: string,
+    prNumber: number | null,
+    uuid: string,
+    toolUseId: string,
+    ts: string,
+  ) =>
+    s.upsertPipelineEvent({
+      host: "macpro",
+      sessionId: "s1",
+      uuid,
+      toolUseId,
+      seq: 0,
+      timestamp: ts,
+      project: CWD,
+      kind: kind as never,
+      prNumber,
+      repo,
+      quote: "gh pr merge",
+      markersVersion: 1,
+    });
+
+  beforeEach(async () => {
+    s = store("merge-canon.db");
+    // The corpus's own shape (session 0773d604…, PR 313): the composition names
+    // the CHECKOUT PATH and the command names the GitHub COORDINATE, and only
+    // the command is confirmed.
+    ev("squash-composed", CHECKOUT, 313, "e1", "tu-1", "2026-07-31T12:21:41.959Z");
+    ev("merge-cmd", "org/e2e", 313, "e2", "tu-2", "2026-07-31T13:59:58.892Z");
+    ev("merge-ok", "org/e2e", 313, "e3", "tu-2", "2026-07-31T13:59:59.000Z");
+    s.upsertMergeConfirm({
+      project: "org/e2e",
+      prNumber: 313,
+      sha: "cafe",
+      subject: "Land the e2e suite",
+      confirmedAt: "2026-09-15T00:00:00.000Z",
+    });
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+      repoPaths: { "org/e2e": CHECKOUT },
+      repoUrls: { "org/e2e": "org/e2e" },
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+
+  test("two spellings of ONE repo fold into one row, with the url and the confirmation", async () => {
+    const { body } = await get("/api/merges?sessions=s1");
+    expect(body.merges).toHaveLength(1);
+    expect(body.merges[0]).toEqual({
+      sessionId: "s1",
+      // The CANONICAL key — `stripWorktree` then the `repoPaths` alias map,
+      // which is what `buildPipelineLedger` files the same merge under.
+      repo: CHECKOUT,
+      prNumber: 313,
+      url: "https://github.com/org/e2e/pull/313",
+      // The confirmation is keyed on `canon(project)` too, so a confirm written
+      // under the coordinate reaches an event written under the path.
+      subject: "Land the e2e suite",
+      mergedAt: "2026-07-31T12:21:41.959Z",
+      mergeOk: true,
+    });
+  });
+
+  test("a WORKTREE copy of the checkout is the same repo", async () => {
+    ev(
+      "merge-cmd",
+      `${CHECKOUT}/.claude/worktrees/agent-7`,
+      313,
+      "e4",
+      "tu-4",
+      "2026-07-31T14:10:00.000Z",
+    );
+    const { body } = await get("/api/merges?sessions=s1");
+    expect(body.merges).toHaveLength(1);
+    expect(body.merges[0].repo).toBe(CHECKOUT);
+  });
+
+  test("two merges with NO pr number stay two rows", () => {
+    const s2 = store("merge-bare.db");
+    const bare = (uuid: string, toolUseId: string, ts: string) =>
+      s2.upsertPipelineEvent({
+        host: "macpro",
+        sessionId: "s9",
+        uuid,
+        toolUseId,
+        seq: 0,
+        timestamp: ts,
+        project: CWD,
+        kind: "merge-cmd" as never,
+        prNumber: null,
+        repo: CHECKOUT,
+        quote: "gh pr merge",
+        markersVersion: 1,
+      });
+    bare("b1", "tu-b1", "2026-07-31T10:00:00.000Z");
+    bare("b2", "tu-b2", "2026-07-31T11:00:00.000Z");
+    // `dedupeMerges` falls back to the BLOCK key when `pr_number` is null, so
+    // two unrelated merges cannot collapse into one row that claims to be both.
+    expect(s2.mergesForSessions(["s9"])).toHaveLength(2);
+    s2.close();
+  });
+
+  test("/api/merges and /api/sessions-by-id say when they capped the id list", async () => {
+    const { body } = await get("/api/merges?sessions=s1");
+    expect(body.limit).toBe(SESSION_IDS_MAX);
+    expect(body.truncated).toBe(false);
+    const many = Array.from({ length: SESSION_IDS_MAX + 5 }, (_, i) => `x${i}`).join(",");
+    expect((await get(`/api/merges?sessions=${many}`)).body.truncated).toBe(true);
+    const byId = await get(`/api/sessions-by-id?ids=${many}`);
+    expect(byId.body.truncated).toBe(true);
+    expect(byId.body.sessions).toHaveLength(SESSION_IDS_MAX);
+  });
+});
+
+describe("fix round 1 — the provenance routes' remaining edges", () => {
+  let running: RunningServer;
+  let base: string;
+  let s: SqliteStore;
+
+  beforeEach(async () => {
+    s = store("routes-edges.db");
+    for (let i = 0; i < 5; i++) {
+      s.upsertSessionFile({
+        ...FILE_ROW,
+        sessionId: `s${i}`,
+        n: 1,
+        firstTs: `2026-09-15T10:0${i}:00.000Z`,
+        lastTs: `2026-09-15T10:0${i}:00.000Z`,
+      });
+    }
+    s.upsertSessionJira({ sessionId: "s0", key: "MEADOW-8045", refs: 2 });
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+
+  test("/api/files?path= HONOURS offset — it was parsed and thrown away", async () => {
+    const p = encodeURIComponent(FILE_ROW.path);
+    const all = await get(`/api/files?path=${p}`);
+    expect(all.body.sessions).toHaveLength(5);
+    expect(all.body.offset).toBe(0);
+    const skipped = await get(`/api/files?path=${p}&offset=2`);
+    expect(skipped.body.offset).toBe(2);
+    expect(skipped.body.sessions).toHaveLength(3);
+    // `last_ts DESC`, so an offset drops the NEWEST touches first.
+    expect(skipped.body.sessions.map((x: any) => x.sessionId)).toEqual(["s2", "s1", "s0"]);
+  });
+
+  test("a session with no messages left is flagged `missing`, not costed at 0", async () => {
+    const files = await get(`/api/files?path=${encodeURIComponent(FILE_ROW.path)}`);
+    expect(files.body.sessions.every((x: any) => x.missing === true)).toBe(true);
+    const jira = await get("/api/jira?key=MEADOW-8045");
+    expect(jira.body.sessions[0].missing).toBe(true);
+    // ...and a fabricated 0 does not enter the accounting total.
+    expect(jira.body.totalCost).toBe(0);
+    expect(jira.body.costedSessions).toBe(0);
+  });
+
+  test("/api/jira normalizes the key and refuses what is not one", async () => {
+    // The kode-wiki's own tag spelling reaches the same rows as the uppercase
+    // one — the table stores uppercase.
+    const lower = await get("/api/jira?key=meadow-8045");
+    expect(lower.body.key).toBe("MEADOW-8045");
+    expect(lower.body.sessions.map((x: any) => x.sessionId)).toEqual(["s0"]);
+    expect((await get("/api/jira?key=%20meadow-8045%20")).body.key).toBe("MEADOW-8045");
+    // Not a key shape at all: a 400 rather than an empty answer that reads as
+    // "this issue cost nothing".
+    expect((await get("/api/jira?key=not+a+key")).status).toBe(400);
+    expect((await get("/api/jira?key=MEADOW")).status).toBe(400);
+    expect((await get("/api/jira?key=-5")).status).toBe(400);
+  });
+
+  test("/api/jira reports its own cap rather than under-reporting totalCost in silence", async () => {
+    const s2 = store("jira-cap.db");
+    for (let i = 0; i <= JIRA_SESSIONS_LIMIT; i++) {
+      s2.upsertSessionJira({ sessionId: `j${i}`, key: "MEADOW-1", refs: 1 });
+    }
+    const r = await startServer({
+      store: s2,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/jira?key=MEADOW-1`);
+      const body = (await res.json()) as any;
+      expect(body.limit).toBe(JIRA_SESSIONS_LIMIT);
+      expect(body.truncated).toBe(true);
+      expect(body.sessions).toHaveLength(JIRA_SESSIONS_LIMIT);
+    } finally {
+      r.stop();
+      s2.close();
+    }
+  });
+
+  test("an empty root prefix is a bug, not a query that matches nothing", () => {
+    // String.fromCharCode(NaN) made the upper bound U+0000, so the range matched
+    // nothing and the caller read "no session touched anything".
+    expect(() => s.sessionFilesUnderRoot("", 10, 0)).toThrow(/prefix/i);
+    expect(() => s.sessionFilesUnderRootCount("")).toThrow(/prefix/i);
+  });
+});
+
+describe("fix round 1 — a bad opencodeDb refuses BEFORE the store opens", () => {
+  /** A mini-shaped deployment written to disk, so `serve` loads it for real. */
+  function writeCfg(opencodeDb: unknown): { cfgPath: string; dbPath: string } {
+    const home = join(dir, "home");
+    mkdirSync(home, { recursive: true });
+    const cfgPath = join(dir, "claude-usage.json");
+    // NO `hostAliases` here on purpose: `opencodeHostLabel` resolves the machine
+    // the test runs on through that map, so a config carrying one would make the
+    // string-form assertion below say `macpro` on the laptop and `mini` on the
+    // mini. With none, neither machine's raw hostname is a known label and both
+    // fall back to `localHost`.
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        localHost: "mini",
+        localRoot: home,
+        remotes: [{ host: "macpro", sshTarget: "macpro:.claude/projects/", root: join(dir, "rem") }],
+        opencodeDb,
+      }),
+    );
+    return { cfgPath, dbPath: join(dir, "never-opened.db") };
+  }
+
+  class Exited extends Error {
+    constructor(readonly code: number) {
+      super(`exit ${code}`);
+    }
+  }
+  const exit = ((code: number) => {
+    throw new Exited(code);
+  }) as (code: number) => never;
+
+  test("an unknown host label is ONE line and exit 1, with no database opened", async () => {
+    const { cfgPath, dbPath } = writeCfg({ path: join(dir, "oc.db"), host: "laptop" });
+    const errs: string[] = [];
+    const realError = console.error;
+    console.error = (...a: unknown[]) => void errs.push(a.join(" "));
+    let code: number | null = null;
+    try {
+      await serve(["--config", cfgPath, "--db", dbPath, "--port", "0"], {
+        exit,
+        startServer: (() => {
+          throw new Error("startServer must not be reached");
+        }) as never,
+      });
+    } catch (e) {
+      if (e instanceof Exited) code = e.code;
+      else throw e;
+    } finally {
+      console.error = realError;
+    }
+    expect(code).toBe(1);
+    // A DIRECTED LINE, not a stack trace: under the serve LaunchAgent a throw is
+    // a KeepAlive loop printing a stack every few seconds — the exact shape
+    // `assertNarrowRoots` exists to keep out.
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toContain("config.opencodeDb.host");
+    expect(errs[0]).toContain("hostAliases");
+    expect(errs[0]).not.toContain("\n");
+    // ...and the refusal happens before ANY database is opened, so a pod that
+    // crash-loops on this has not migrated a schema on the way past.
+    expect(existsSync(dbPath)).toBe(false);
+  });
+
+  test("a RAW machine name resolves through hostAliases, like the string form does", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        hostAliases: { "example-laptop": "macpro" },
+        remotes: [{ host: "macpro", sshTarget: "macpro:x/" }],
+        opencodeDb: { path: "/x.db", host: "example-laptop" },
+      }),
+    );
+    // The string form has always resolved the raw hostname through this map;
+    // the object form refused it and steered the operator toward inventing a
+    // `remotes[]` entry for a machine that already has one.
+    expect(opencodeSource(cfg)).toEqual({ path: "/x.db", host: "macpro" });
+  });
+
+  test("`serve` hands startServer the RESOLVED source, both spellings", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = (async (o: Record<string, unknown>) => {
+      seen.push(o);
+      (o.store as SqliteStore).close();
+      return { url: "http://127.0.0.1:0", port: 0, stop: () => {} };
+    }) as never;
+    const oc = join(dir, "oc.db");
+    writeFileSync(oc, "");
+
+    const objCfg = writeCfg({ path: oc, host: "macpro" });
+    await serve(["--config", objCfg.cfgPath, "--db", join(dir, "a.db"), "--port", "0"], {
+      exit,
+      startServer: fake,
+    });
+    expect(seen[0]!.opencodeDbPath).toBe(oc);
+    expect(seen[0]!.opencodeHost).toBe("macpro");
+
+    rmSync(objCfg.cfgPath);
+    const strCfg = writeCfg(oc);
+    await serve(["--config", strCfg.cfgPath, "--db", join(dir, "b.db"), "--port", "0"], {
+      exit,
+      startServer: fake,
+    });
+    // The bare string keeps `opencodeHostLabel` — on this config that is the
+    // label of the machine RUNNING the ingest, which is what the object form
+    // exists to override.
+    expect(seen[1]!.opencodeHost).toBe("mini");
+  });
+
+  test("the opencode line names the host on every verb, not just the path", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        remotes: [{ host: "macpro", sshTarget: "macpro:x/" }],
+        opencodeDb: { path: "/srv/macpro.db", host: "macpro" },
+      }),
+    );
+    expect(
+      opencodeLine(opencodeSource(cfg), { claude: 0, opencode: 3, opencodeSkipped: null }, 12),
+    ).toBe("opencode message rows: 12 total, 3 new (/srv/macpro.db as host macpro)");
+  });
+});
+
+describe("fix round 1 — the opencodeDb config shapes", () => {
+  test("the object form's path is absolutized against the CONFIG FILE's directory", () => {
+    // The deployed operator step writes a RELATIVE path
+    // (`data/opencode/macpro.db`), so this is the only thing between it and a
+    // path resolved against whichever directory launchd happened to start in.
+    const cfgDir = join(dir, "deploy");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "claude-usage.json");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        localHost: "mini",
+        remotes: [{ host: "macpro", sshTarget: "macpro:x/" }],
+        opencodeDb: { path: "data/opencode/macpro.db", host: "macpro" },
+      }),
+    );
+    const cfg = loadConfig(cfgPath)!;
+    expect(typeof cfg.opencodeDb).toBe("object");
+    expect((cfg.opencodeDb as { path: string }).path).toBe(
+      join(cfgDir, "data/opencode/macpro.db"),
+    );
+    expect(opencodeSource(cfg)!.path).toBe(join(cfgDir, "data/opencode/macpro.db"));
+  });
+
+  test("an EMPTY opencodeDb is refused, not silently no-opencode", () => {
+    // `""` passed the string branch and then read as "no database configured",
+    // so a config that meant to name one ingested nothing and said nothing.
+    expect(() => parseConfig(JSON.stringify({ opencodeDb: "" }))).toThrow(/opencodeDb/);
+  });
+});
+
+describe("fix round 1 — the sinks, the migration and the backfill's bounds", () => {
+  test("the two SESSION-FILE SINKS agree field for field on one tree", () => {
+    // The Map sink's docblock claimed "the differential test compares the two
+    // sinks' output directly". No such test existed — the one that did compares
+    // two SQLITE stores (a scan against a backfill), which never runs the Map
+    // sink at all. This is that test.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    // A SECOND FILE RE-OFFERING ONE KEY, so the conflict rules are in play and
+    // not just the insert path: the two sinks fold per read, so a (session,
+    // path, op) that appears in two files reaches each sink twice. Without this
+    // the `n` rule — MAX on both sides, never a sum — is never exercised and
+    // this test cannot tell the two sinks apart on the field most likely to
+    // drift.
+    writeFileSync(
+      join(root, "-repo-example", "s-main-again.jsonl"),
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "u9",
+        sessionId: "s-main",
+        timestamp: "2026-09-15T10:30:00.000Z",
+        cwd: CWD,
+        requestId: "req_9",
+        message: {
+          id: "msg_0123456789012345678999",
+          usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 0 },
+          model: "claude-opus-4-8",
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "t9", name: "Read", input: { file_path: `${CWD}/docs/page.md` } },
+          ],
+        },
+      })}\n`,
+    );
+    const sqlite = store("sink-sqlite.db");
+    makeScanner(sqlite).scan([{ dir: root, host: "macpro" }]);
+    const inMemory = new UsageScanner();
+    inMemory.scan([{ dir: root, host: "macpro" }]);
+
+    const fromSqlite = (
+      sqlite.db
+        .query(
+          `SELECT session_id, provider, host, agent_id, path, op, first_ts, last_ts, n
+             FROM session_files ORDER BY session_id, path, op`,
+        )
+        .all() as Array<Record<string, unknown>>
+    ).map((r) => ({
+      sessionId: r.session_id,
+      provider: r.provider,
+      host: r.host,
+      agentId: r.agent_id,
+      path: r.path,
+      op: r.op,
+      firstTs: r.first_ts,
+      lastTs: r.last_ts,
+      n: r.n,
+    }));
+    const fromMap = [...inMemory.sessionFiles.values()].sort((a, b) =>
+      `${a.sessionId}${a.path}${a.op}` < `${b.sessionId}${b.path}${b.op}` ? -1 : 1,
+    );
+    expect(fromMap.length).toBeGreaterThan(0);
+    expect(fromMap).toEqual(fromSqlite as never);
+
+    const jiraSqlite = sqlite.db
+      .query("SELECT session_id AS sessionId, key, refs FROM session_jira ORDER BY session_id, key")
+      .all();
+    const jiraMap = [...inMemory.sessionJira.values()].sort((a, b) =>
+      `${a.sessionId}${a.key}` < `${b.sessionId}${b.key}` ? -1 : 1,
+    );
+    expect(jiraMap).toEqual(jiraSqlite as never);
+    sqlite.close();
+  });
+
+  test("a sink that THROWS costs one file's provenance, not the file forever", () => {
+    // The opencode half already catches here; the Claude half did not, so a
+    // throwing sink left the cursor unset and the same file was re-read on every
+    // tick for the rest of time.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const s = store("throwing-sink.db");
+    const warn: string[] = [];
+    const scanner = makeScanner(s, undefined, undefined, {
+      warn: (l) => warn.push(l),
+      sessionFiles: {
+        upsertSessionFile() {
+          throw new Error("disk full");
+        },
+        upsertSessionJira() {
+          throw new Error("disk full");
+        },
+      },
+    });
+    scanner.scan([{ dir: root, host: "macpro" }]);
+    // The usage rows landed...
+    expect(s.count()).toBeGreaterThan(0);
+    // ...the cursors moved, so the next tick reads appended bytes only...
+    expect((s.db.query("SELECT COUNT(*) AS n FROM cursors").get() as { n: number }).n)
+      .toBeGreaterThan(0);
+    // ...and the failure is on the record.
+    expect(warn.join(" ")).toContain("disk full");
+    s.close();
+  });
+
+  test("both provenance tables are WITHOUT ROWID, on a fresh DB and a migrated one", () => {
+    // 12.9 MB of the corpus footprint, measured — see `SESSION_FILES_SQL`. The
+    // pin is behavioural rather than a SQL-text grep: a WITHOUT ROWID table has
+    // no `rowid` column to select.
+    const fresh = store("without-rowid.db");
+    for (const t of ["session_files", "session_jira"]) {
+      expect(() => fresh.db.query(`SELECT rowid FROM ${t} LIMIT 1`).all()).toThrow(/rowid/i);
+    }
+    fresh.close();
+  });
+
+  test("migration 12 adds the two tables to a database at 11 and touches no cursor", () => {
+    // WHAT THIS PINS is the version advance and the cursor survival, not the
+    // `CREATE TABLE` itself: `SCHEMA` runs on every open before any post-schema
+    // step and carries the same `SESSION_FILES_SQL`, so the tables would exist
+    // even if this migration's body did nothing. The advance is what
+    // `assertSchemaCurrent` and the backfill's gate read, and the cursors are
+    // what a migration must never clear (2026-07-07).
+    const path = join(dir, "migrate12.db");
+    const first = new SqliteStore(path, { host: "macpro", knownHosts: ["mini", "macpro"] });
+    first.set("/t/a.jsonl", { offset: 10, size: 10, mtimeMs: 1 });
+    first.close();
+    // Wind it back to the state a deployed database is in before this PR.
+    const raw = new Database(path);
+    raw.exec("DROP TABLE session_files; DROP TABLE session_jira; PRAGMA user_version = 11;");
+    raw.close();
+
+    const migrated = new SqliteStore(path, { host: "macpro", knownHosts: ["mini", "macpro"] });
+    expect(
+      (migrated.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(12);
+    expect(countTargets(migrated)).toEqual({ files: 0, jira: 0 });
+    // The cursors are the thing a migration must never clear: clearing them
+    // replays all of history through every sink, host relabelling included.
+    expect(migrated.db.query("SELECT file, offset FROM cursors").all()).toEqual([
+      { file: "/t/a.jsonl", offset: 10 },
+    ]);
+    migrated.close();
+  });
+
+  test("--limit bounds the OPENCODE half too, and says that it did", () => {
+    // 81% of a `--limit 300` run's rows came from the opencode read, which
+    // `--limit` did not bound at all: the flag exists so a first run can be
+    // watched, and it was watching an unbounded one.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = store("limit-oc.db");
+    const bounded = backfill(s, [{ dir: root, host: "macpro" }], {
+      limit: 1,
+      opencode: { path: oc, host: "macpro" },
+    });
+    expect(bounded.opencodeFiles).toBeNull();
+    expect(bounded.opencodeSkipped).toContain("--limit");
+
+    const asked = backfill(s, [{ dir: root, host: "macpro" }], {
+      limit: 1,
+      opencode: { path: oc, host: "macpro" },
+      opencodeUnderLimit: true,
+    });
+    expect(asked.opencodeSkipped).toBeNull();
+    expect(asked.opencodeFiles).toBeGreaterThan(0);
+    s.close();
+  });
+
+  test("the summary counts opencode rows ONCE, in the same unit as the rest", () => {
+    // They were added into `filesOffered`/`jiraOffered` AND printed again as a
+    // third number that is their SUM — so the line said 100 + 20 + 120.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = store("summary-oc.db");
+    const transcriptOnly = backfill(s, [{ dir: root, host: "macpro" }], {});
+    const s2 = store("summary-oc2.db");
+    const withOpencode = backfill(s2, [{ dir: root, host: "macpro" }], {
+      opencode: { path: oc, host: "macpro" },
+    });
+    expect(withOpencode.filesOffered).toBe(transcriptOnly.filesOffered);
+    expect(withOpencode.jiraOffered).toBe(transcriptOnly.jiraOffered);
+    // THE EXACT COUNTS, not `> 0`: the claim is about the UNIT each number is
+    // in, and `agg.fileRows().length` -> `agg.size` (files plus Jira, the very
+    // conflation this test is named for) survived the loose assertion.
+    expect(withOpencode.opencodeFiles).toBe(4);
+    expect(withOpencode.opencodeJira).toBe(2);
+    s.close();
+    s2.close();
+  });
+
+  test("--opencode is a flag of this script, parsed beside --limit", () => {
+    expect(parseLimit(["--config", "x", "--limit", "200", "--opencode"])).toEqual({
+      limit: 200,
+      opencode: true,
+      rest: ["--config", "x"],
+    });
+  });
+});
+
+describe("fix round 1 — the untested branches", () => {
+  test("an fd prefix is eaten by the redirect, not filed as a file called `2`", () => {
+    expect(bashWriteTargets("cat x | tee out.md 2> err.log", CWD)).toEqual([
+      "/repo/example/out.md",
+      "/repo/example/err.log",
+    ]);
+    expect(bashWriteTargets("cat x | tee out.md 2> err.log", CWD)).not.toContain(
+      "/repo/example/2",
+    );
+  });
+
+  test("/api/files?path= says when it capped, and the cap is FILES_PATH_LIMIT", async () => {
+    const s = store("path-cap.db");
+    for (let i = 0; i <= FILES_PATH_LIMIT; i++) {
+      s.upsertSessionFile({ ...FILE_ROW, sessionId: `c${i}`, n: 1 });
+    }
+    const r = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    try {
+      const res = await fetch(
+        `http://127.0.0.1:${r.port}/api/files?path=${encodeURIComponent(FILE_ROW.path)}`,
+      );
+      const body = (await res.json()) as any;
+      // The VALUE too, not only "whatever the constant says": read back through
+      // the constant alone, this assertion survives the cap being widened to the
+      // `?root=` one, which is the mistake it exists to catch.
+      expect(FILES_PATH_LIMIT).toBe(500);
+      expect(body.limit).toBe(FILES_PATH_LIMIT);
+      expect(body.truncated).toBe(true);
+      expect(body.sessions).toHaveLength(FILES_PATH_LIMIT);
+    } finally {
+      r.stop();
+      s.close();
+    }
+  });
+
+  test("the facts block carries the provider and EVERY host a session ran on", async () => {
+    const s = store("facts.db");
+    const row = (messageId: string, host: string) =>
+      s.upsert({
+        dedupKey: `${messageId} r`,
+        messageId,
+        requestId: "r",
+        timestamp: "2026-09-15T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: CWD,
+        host,
+        sessionId: "multi",
+        sourceFile: "/t/multi.jsonl",
+        input: 100,
+        output: 50,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      });
+    row("msg_0123456789012345678911", "macpro");
+    row("msg_0123456789012345678912", "mini");
+    const r = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/sessions-by-id?ids=multi`);
+      const body = (await res.json()) as any;
+      const [f] = body.sessions;
+      expect(f.provider).toBe("claude");
+      expect([...f.hosts].sort()).toEqual(["macpro", "mini"]);
+      // `host` is the first of them — a scalar for a caller that wants one.
+      expect(f.hosts).toContain(f.host);
+      expect(f.messages).toBe(2);
+    } finally {
+      r.stop();
+      s.close();
+    }
+  });
+});
+
+// ===========================================================================
+// FIX ROUND 2, and the LAST one. Everything below pins a defect the independent
+// verify pass of fix round 1 reported against a2b14e2. The section is kept
+// together so the round's evidence is readable as one block.
+// ===========================================================================
+
+describe("fix round 2 — the opencodeDb refusal says WHICH of the two checks failed", () => {
+  test("an unknown label no alias touches: the label, the known set, and no alias claim", () => {
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "mini",
+        remotes: [{ host: "macpro", sshTarget: "rune@macpro:/Users/rune/.claude/projects/" }],
+        opencodeDb: { path: "/x.db", host: "laptop" },
+      }),
+    );
+    let msg = "";
+    try {
+      opencodeSource(cfg);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toContain('config.opencodeDb.host "laptop" is not one of this config\'s host labels');
+    expect(msg).toContain("(mini, macpro)");
+    expect(msg).toContain("hostAliases does not map it");
+    // The OTHER message must not be what an unaliased label gets.
+    expect(msg).not.toContain("resolves through hostAliases");
+  });
+
+  test("an alias whose TARGET is unknown reports the RESOLVED host, not the raw label", () => {
+    // Reproduced by the verify pass of a2b14e2: `localHost: example-laptop`,
+    // `hostAliases: { example-laptop: macpro }`, no remotes. The old message
+    // named the RAW label, listed that same label among the ones it accepts,
+    // and said hostAliases mapped it to nothing — three claims that cannot all
+    // be true at once, and none of which names the actual failure (the alias
+    // TARGET is not a label this config knows).
+    const cfg = parseConfig(
+      JSON.stringify({
+        localHost: "example-laptop",
+        remotes: [],
+        hostAliases: { "example-laptop": "macpro" },
+        opencodeDb: { path: "/x.db", host: "example-laptop" },
+      }),
+    );
+    let msg = "";
+    try {
+      opencodeSource(cfg);
+    } catch (e) {
+      msg = (e as Error).message;
+    }
+    expect(msg).toContain('"example-laptop" resolves through hostAliases to "macpro"');
+    expect(msg).toContain("is not one of this config's host labels");
+    expect(msg).not.toContain("maps it to nothing");
+    // The RAW label is not what is missing: it IS `localHost`, so it is in the
+    // accepted set the message prints. Reporting it as the unknown one BESIDE a
+    // list that contains it is what made the old line self-contradicting.
+    expect(msg).not.toContain('"example-laptop" is not one of');
+    expect(msg).toContain('to "macpro", which is not one of');
+  });
+});
+
+describe("fix round 2 — /api/merges ORs mergeOk across rows in BOTH directions", () => {
+  test("a LATER row with merge_ok 0 does not clear an earlier confirmed merge", () => {
+    // `prev.mergeOk = prev.mergeOk || !!r.mergeOk` rewritten to
+    // `= !!r.mergeOk` passed the whole suite: on this corpus the
+    // `squash-composed` (merge_ok 0) always sorts BEFORE the `merge-cmd`
+    // (merge_ok 1), so last-wins and OR agree everywhere. A re-run of
+    // `gh pr merge` on an already-merged PR is the shape that tells them
+    // apart — a later command with its own tool_use_id and no merge-ok.
+    const s = store("merge-or.db");
+    const ev = (kind: string, uuid: string, toolUseId: string, ts: string) =>
+      s.upsertPipelineEvent({
+        host: "macpro",
+        sessionId: "sOr",
+        uuid,
+        toolUseId,
+        seq: 0,
+        timestamp: ts,
+        project: CWD,
+        kind: kind as never,
+        prNumber: 207,
+        repo: "org/repo",
+        quote: "gh pr merge",
+        markersVersion: 1,
+      });
+    ev("merge-cmd", "m1", "tu-ok", "2026-09-15T10:00:00.000Z");
+    ev("merge-ok", "m2", "tu-ok", "2026-09-15T10:00:01.000Z");
+    // ...and then the re-run, LATER, which never got a merge-ok of its own.
+    ev("merge-cmd", "m3", "tu-late", "2026-09-15T11:00:00.000Z");
+
+    const raw = s.db
+      .query(
+        `SELECT timestamp, merge_ok AS mergeOk FROM pipeline_merge_event
+          WHERE session_id = 'sOr' ORDER BY timestamp`,
+      )
+      .all() as Array<{ timestamp: string; mergeOk: number }>;
+    // The fixture is only evidence while the LAST row is the unconfirmed one.
+    expect(raw.map((r) => r.mergeOk)).toEqual([1, 0]);
+
+    const merges = s.mergesForSessions(["sOr"]);
+    expect(merges).toHaveLength(1);
+    expect(merges[0]!.mergeOk).toBe(true);
+    s.close();
+  });
+});
+
+describe("fix round 2 — the cd tracker's whole state space", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+
+  test("ABSOLUTE cd moves the base; RELATIVE, bare, `cd -`, `$VAR` and `~` refuse it", () => {
+    expect(targets("cd /other/repo && echo x > docs/page.md")).toEqual([
+      "/other/repo/docs/page.md",
+    ]);
+    expect(targets("cd sub && echo x > docs/page.md")).toEqual([]);
+    expect(targets("cd && echo x > docs/page.md")).toEqual([]);
+    expect(targets("cd - && echo x > docs/page.md")).toEqual([]);
+    expect(targets("cd $REPO && echo x > docs/page.md")).toEqual([]);
+    // `~` is neither expanded nor resolved anywhere in this module.
+    expect(targets("cd ~ && echo x > docs/page.md")).toEqual([]);
+    expect(targets("cd ~/source/mimir && echo x > docs/page.md")).toEqual([]);
+  });
+
+  test("a SUBSHELL and a BRACE GROUP lose the cwd instead of mis-resolving it", () => {
+    // MEASURED by the verify pass: all four of these resolved against the
+    // ENTRY's cwd and filed `/repo/example/page.md` — a path some other
+    // session really wrote, which is the one failure this module must not have.
+    expect(targets("( cd /other && echo x > page.md )")).toEqual([]);
+    expect(targets("(cd /other && echo x > page.md)")).toEqual([]);
+    expect(targets("{ cd /other; echo x > page.md; }")).toEqual([]);
+    // An ABSOLUTE target needs no cwd and survives.
+    expect(targets("( cd /other && echo x > /abs/page.md )")).toEqual(["/abs/page.md"]);
+  });
+
+  test("`pushd`/`popd` move a cwd this cannot follow", () => {
+    expect(targets("pushd /other && echo x > page.md")).toEqual([]);
+    expect(targets("cd /other && popd && echo x > page.md")).toEqual([]);
+  });
+
+  test("an ASSIGNMENT prefix hiding a `cd` loses the cwd", () => {
+    expect(targets("FOO=1 cd /other && echo x > page.md")).toEqual([]);
+    expect(targets("FOO=1 BAR=2 cd /other && echo x > page.md")).toEqual([]);
+    // An assignment prefix on anything else is not a cwd change at all, and the
+    // second segment is what proves it: a rule that lost the cwd on ANY
+    // assignment prefix still resolves the FIRST target (the move is applied at
+    // the end of the simple command, after its redirections).
+    expect(targets("FOO=1 echo x > page.md && echo y > next.md")).toEqual([
+      "/repo/example/page.md",
+      "/repo/example/next.md",
+    ]);
+  });
+
+  test("a redirect ON the cd segment resolves against the PRE-cd cwd", () => {
+    // The shell opens a simple command's redirections BEFORE it runs the
+    // command, so `log.txt` here is written in the directory the shell is
+    // standing in when it reads the line, not in `/other`.
+    expect(targets("cd /other > log.txt")).toEqual(["/repo/example/log.txt"]);
+    expect(targets("cd /other > log.txt && echo x > page.md")).toEqual([
+      "/repo/example/log.txt",
+      "/other/page.md",
+    ]);
+  });
+
+  test("a `cd` reached through `||` may never have run, so it loses the cwd", () => {
+    expect(targets("test -d /other || cd /fallback; echo x > page.md")).toEqual([]);
+    // A `cd` after `&&` DID run whenever anything after it runs at all.
+    expect(targets("test -d /other && cd /other && echo x > page.md")).toEqual([
+      "/other/page.md",
+    ]);
+  });
+
+  test("a later ABSOLUTE cd recovers a cwd an earlier construct lost", () => {
+    expect(targets("( cd /a ) ; cd /b && echo x > page.md")).toEqual(["/b/page.md"]);
+  });
+});
+
+describe("fix round 2 — what `=`, `<` and `>` mean in a target position", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+
+  test("a filename CONTAINING `=` is a filename", () => {
+    // Round 1 put `<>=` into TARGET_PUNCTUATION, which refuses any token
+    // carrying one. `=` is not shell syntax in a path position, so a real
+    // report file was silently dropped and the drop was undeclared.
+    expect(targets("echo x > report=2026.md")).toEqual(["/repo/example/report=2026.md"]);
+    expect(targets("tee report=2026.md")).toEqual(["/repo/example/report=2026.md"]);
+  });
+
+  test("a target that is ONLY punctuation is refused, `=`, `<` and `>` included", () => {
+    expect(targets("echo x > =")).toEqual([]);
+    expect(targets(`echo x > "<"`)).toEqual([]);
+    expect(targets(`echo x > ">"`)).toEqual([]);
+    expect(targets(`echo x > "=="`)).toEqual([]);
+    expect(targets("echo x > ›")).toEqual([]);
+    expect(targets("echo x > ..")).toEqual([]);
+    // ...and a non-Latin filename is NOT punctuation.
+    expect(targets("echo x > 日本語")).toEqual(["/repo/example/日本語"]);
+  });
+});
+
+describe("fix round 2 — the push job retries immutable=1 only when it is SAFE", () => {
+  const body = readFileSync(
+    join(import.meta.dir, "../deploy/com.rune.claude-usage-push-opencode.plist"),
+    "utf8",
+  )
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+
+  test("the retry is gated on the -wal/-shm being ABSENT", () => {
+    // `immutable=1` asserts to SQLite that the file cannot change. On a LIVE
+    // WAL database that is false and the read is torn — and the snapshot would
+    // then be rsynced and ingested with one stderr line the old comment
+    // pre-classified as benign. The sidecars being absent is the state that
+    // PROVES opencode is not running, and it is the only state that may retry.
+    expect(body).toContain('if [ -e "$D/opencode.db-shm" ] || [ -e "$D/opencode.db-wal" ]; then');
+    const guard = body.indexOf('if [ -e "$D/opencode.db-shm" ]');
+    const retry = body.indexOf('?immutable=1" ".backup');
+    expect(guard).toBeGreaterThan(-1);
+    expect(retry).toBeGreaterThan(guard);
+  });
+
+  test("any other first-open failure exits non-zero with the stamp unmoved", () => {
+    // The stamp temp `$T` is removed and `$S` is never written, so the next
+    // tick sees the same un-pushed change and retries the whole push.
+    // The rm+exit is the line immediately after the refusal, so the assertion
+    // cannot be satisfied by the retry's OWN failure branch further down.
+    expect(body).toMatch(/sidecars present[^\n]*\n\s*rm -f "\$T"; exit 1\n/);
+    // The stamp only moves into place on a successful rsync, and that is the
+    // one `mv "$T" "$S"` in the file.
+    expect(body.match(/mv "\$T" "\$S"/g)).toHaveLength(1);
+  });
+});
+
+describe("fix round 2 — the backfill summary's opencode counts are EXACT", () => {
+  test("opencodeFiles counts FILE rows, not files plus Jira", () => {
+    // `agg.fileRows().length` -> `agg.size` survived the round-1 test, which
+    // asserted only `toBeGreaterThan(0)` on a number whose whole point is the
+    // unit it is in.
+    const root = join(dir, "projects");
+    writeTranscripts(root);
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const s = store("exact-oc.db");
+    const r = backfill(s, [{ dir: root, host: "macpro" }], { opencode: { path: oc, host: "macpro" } });
+
+    const direct = readOpencodeTouches(oc, { host: "macpro" });
+    const agg = new SessionFileAggregate();
+    for (const f of direct.files) agg.addFile(f);
+    for (const j of direct.jira) agg.addJira(j);
+    expect(r.opencodeFiles).toBe(agg.fileRows().length);
+    expect(r.opencodeJira).toBe(agg.jiraRows().length);
+    // The fixture's own numbers, so neither side can drift into agreement:
+    // four file rows (edit, apply_patch, a bash redirect, a child write) and
+    // two keys (MEADOW-8045 from the bash command, TESTLOOP-7 from a text part).
+    expect(r.opencodeFiles).toBe(4);
+    expect(r.opencodeJira).toBe(2);
+    expect(agg.size).toBe(6);
+    s.close();
+  });
+});
+
+describe("fix round 2 — an opencode `bash` part DOES contribute bash rows", () => {
+  test("state.input.command runs through the same tokenizer, with the session's directory", () => {
+    // The verify pass reported this path as dead. It is not: `bash` is absent
+    // from OPENCODE_TOOL_OPS on purpose, so the tool falls THROUGH the
+    // filePath branch into `bashWriteTargets`. Pinned here on a relative
+    // target, which is the half that proves the cwd came from `session.directory`
+    // and not from this process.
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    const { files } = readOpencodeTouches(oc, { host: "macpro" });
+    const bash = files.filter((f) => f.op === "bash");
+    expect(bash.map((f) => f.path)).toEqual([`${CWD}/docs/note.md`]);
+    expect(OPENCODE_TOOL_OPS.bash).toBeUndefined();
+  });
+});

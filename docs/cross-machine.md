@@ -40,22 +40,44 @@ cp claude-usage.example.json claude-usage.json
 - `codexRoot` — this machine's Codex rollout tree (default:
   `~/.codex/sessions`). Codex rollouts are local-only in the current sync
   contract; `remotes[]` still mirrors Claude transcript trees.
-- `opencodeDb` (optional, **no default**) — this machine's opencode database
-  (`~/.local/share/opencode/opencode.db`). opencode usage is **never synced**:
-  the database is read where it lives, its rows land in that machine's own
-  `data/usage.db`, and no `remotes[]` entry, rsync arm or service unit carries
-  them anywhere. Omit the key and no opencode row is ever written, which is what
-  every host but the one running opencode should do — and
-  `claude-usage.example.json` deliberately does **not** ship the key, for the
-  same reason it ships no `notifyCommand`: the documented setup is to copy the
-  example, and a host that copied a path into it would start ingesting opencode
-  the day such a file appeared. **Naming the path is the opt-in.**
-  The rows' `host` is the label of the machine running the ingest, resolved by
+- `opencodeDb` (optional, **no default**) — the opencode database this machine
+  ingests. **Two spellings**, and the second one retracts what this key used to
+  say:
+
+  ```json
+  "opencodeDb": "/Users/rune/.local/share/opencode/opencode.db"
+  "opencodeDb": { "path": "data/opencode/macpro.db", "host": "macpro" }
+  ```
+
+  The **bare string** is unchanged in every respect. The database is read where
+  it lives, its rows land in that machine's own `data/usage.db`, and the rows'
+  `host` is the label of the machine running the ingest, resolved by
   `opencodeHostLabel` — *not* `localHost`, which on a producer host names the
-  dashboard machine; see [ingest](./ingest.md#which-host-an-opencode-row-is-filed-under).
-  A consequence worth knowing on such a host: its dashboard shows the **local**
-  Claude rows only, so it is the opencode view while the dashboard host stays the
-  Claude view — do not read its Claude totals as the account total.
+  dashboard machine; see
+  [ingest](./ingest.md#which-host-an-opencode-row-is-filed-under).
+
+  The **object form** makes the host explicit, and it exists because the old
+  ruling — "opencode usage is never synced, and the dashboard host must never
+  grow a row with `provider <> 'claude'`" — no longer holds. A snapshot IS now
+  pushed (see [Push mode](#push-mode-when-the-source-cant-run-sshd-eg-mdm)),
+  and on the machine ingesting somebody else's snapshot the ingesting machine's
+  label is precisely the wrong answer: every opencode session would be filed
+  under the host that has never run opencode. `host` must be one of this config's
+  own labels (`localHost` plus every `remotes[].host`) or the boot **refuses**,
+  because the store would refuse the row anyway and failing at config resolution
+  names the label.
+
+  Omit the key entirely and no opencode row is ever written, which is still what
+  every host but those two should do — and `claude-usage.example.json`
+  deliberately does **not** ship the key, for the same reason it ships no
+  `notifyCommand`: the documented setup is to copy the example, and a host that
+  copied a path into it would start ingesting opencode the day such a file
+  appeared. **Naming the path is the opt-in.**
+
+  A consequence worth knowing on a producer host that ALSO sets this: its
+  dashboard shows the **local** Claude rows only, so it is the opencode view
+  while the dashboard host stays the Claude view — do not read its Claude totals
+  as the account total.
 - `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
   weekly gauge** (see [rate limits](./rate-limits.md#the-separate-fable-weekly-limit)): `$` at Anthropic's 100%. Omit to hide that gauge.
 - `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model
@@ -309,6 +331,65 @@ as a LaunchAgent **on the source machine**:
 Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
 needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
 
+**A second push job carries the opencode database** —
+`deploy/com.rune.claude-usage-push-opencode.plist`, installed the same way on the
+same machine, reusing the same key and the same dead-link guards. It is separate
+rather than bolted onto the transcript job because the two disagree on every
+parameter that matters:
+
+* It pushes a **`.backup` snapshot**, not the live file: a WAL database copied
+  without its `-wal` arrives malformed. It then runs `PRAGMA journal_mode=DELETE`
+  on that snapshot, which is not cosmetic — `.backup` inherits the source's
+  journal mode, the dashboard host opens this file READ-ONLY, and a read-only
+  open of a WAL database with no `-shm` beside it fails outright. Without the
+  flip the mini reports a skipped opencode pass forever.
+* Its mtime guard is over `opencode.db` **and `opencode.db-wal`**, and
+  deliberately not `-shm`: the main file only changes at a checkpoint, while the
+  job's own read-only snapshot bumps the `-shm` (measured), which would make
+  every tick look like a change.
+* **15 minutes**, not 60 seconds. The transcript job exits 0 when nothing
+  changed, so chaining this behind it would skip every push on a day of
+  opencode-only work; in front of it, a minutely tick would snapshot ~450 MB
+  sixty times an hour.
+* **No `--delete`**, and it lands in `data/opencode/` — a directory that is
+  neither `data/` nor a `remotes[].root`, because those are mirrored with
+  `--delete` and `data/` holds the production database.
+
+Measured end to end on the source machine (2026-09-15) against the live 452 MB
+database: `.backup` 0.54 s, the journal-mode flip 4 ms, first `rsync -az` 4.7 s
+(81 MB on the wire), steady-state 3.9 s and 4.3 MB after a 4 MB append (delta
+transfer, 103x speedup). A cold whole-file transfer fits the 900 s interval about
+190 times over, so the row-filtered export is not needed **for the wire**.
+
+**What it does cost is local writes.** Every tick that fires writes a full
+~452 MB snapshot to the source machine's SSD before rsync reads a byte of it: 96
+ticks in a day of continuous opencode use is **~43 GB/day of writes**, to a temp
+file deleted seconds later. The mtime guard keeps that honest — a day with no
+opencode work costs nothing — but on an active day it is the real price of the
+whole-file design, and it is the argument for building the row-filtered export,
+not the transfer time.
+
+**Order matters, and getting it wrong is a KeepAlive loop.** The dashboard host
+must already be running the code that understands `opencodeDb`'s object form: a
+`{ path, host }` object against older code fails `parseConfig` with
+`config.opencodeDb must be a string`, and under the serve LaunchAgent that is a
+crash every few seconds. So:
+
+1. On the **mini**: pull and `make restart` (this also runs migration 12).
+2. On the **mini**: point the config at what will land —
+   `"opencodeDb": { "path": "data/opencode/macpro.db", "host": "macpro" }` — and
+   `make restart` again. The boot line names the path and the host label. **The
+   file does not have to exist yet**, which is what keeps this step ahead of the
+   next one instead of behind it: a path with nothing at it degrades to one line
+   per tick, `opencode: SKIPPED — no opencode database at <path>`, and the
+   Claude ingest is untouched (`ingestOpencode` never throws for a source-side
+   problem). The line stops once the first snapshot lands.
+3. On the **Mac Pro**: install the push LaunchAgent.
+
+`host` may be a label from `localHost`/`remotes[]`, or a raw machine name that
+`hostAliases` maps onto one. Anything else is refused at startup with one line
+and exit 1, before any database is opened.
+
 ## Remote project attribution
 
 Project attribution normally uses each entry's `cwd` mapped up to the nearest
@@ -407,7 +488,7 @@ host keeps that host.
 > installs nothing — use [`scripts/ensure-serve.sh`](../scripts/ensure-serve.sh)
 > and its `SessionStart` hook instead.
 
-Four LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
+Five LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
 `__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
 `__LOGDIR__` (`~/Library/Logs/claude-usage`), plus — on the **serve** plist,
 which is the only one that listens — `__HOST__` (the bind address) and the

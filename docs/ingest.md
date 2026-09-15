@@ -109,11 +109,19 @@ rollout root, and the only one that is off by default: it runs only where
 `claude-usage.json` names an `opencodeDb`. There is deliberately **no default
 path** — an absent key means this machine ingests no opencode usage at all.
 
-opencode is **machine-local by ruling**: the database lives on the machine that
-ran opencode and is never synced, so `host` is a parameter (the label of the
-machine running the ingest — see below) and the `.git` project-root predicate is
-the real filesystem. The dashboard host never grows a row with
-`provider <> 'claude'`; see `docs/cross-machine.md`.
+The database lives on the machine that ran opencode, so `host` is a parameter
+rather than something derived from a remote root, and the `.git` project-root
+predicate is the real filesystem.
+
+It used to be **machine-local by ruling** — never synced, and the dashboard
+host never growing a row with `provider <> 'claude'`. RULING RETRACTED (PR:
+session provenance, 2026-09-15): a `.backup` snapshot of the opencode database
+IS now pushed to the dashboard host by `deploy/com.rune.claude-usage-push-opencode.plist`, and `config.opencodeDb`'s object form `{ path, host }` is
+what files its rows under the machine that RAN opencode rather than the one
+ingesting them. The label therefore comes from `opencodeSource(cfg)`, which
+answers `opencodeHostLabel` for the bare-string spelling and the config's own
+`host` for the object one; see `docs/cross-machine.md`.
+
 
 #### Which host an opencode row is filed under
 
@@ -636,6 +644,122 @@ adding **~298 MB** to a 201 MB database. Exhaustively, from `dbstat`: 183 MB
 table + 87 MB FTS index + 14.8 MB for the `UNIQUE(uuid, kind)` autoindex +
 13.3 MB for `idx_message_text_session`. The two b-trees are 28 MB between them —
 roughly a tenth of the total, and the part a "table + index" summary hides.
+
+### Session provenance (`session_files` + `session_jira`)
+
+Two tables that answer "which sessions touched this file, and what did that
+cost" — the join the tokenized `paths` row in `message_text` cannot serve.
+Extractor: `src/session-files.ts`, written from the same `tool_use` blocks
+`toolPathsFromEntry` reads, at the same two write sites
+(`src/scan.ts` for Claude, `src/opencode-scan.ts` for opencode). The `paths` row
+is unchanged; these are written BESIDE it.
+
+Two deliberate inversions of the search extractor, and they are why a second
+extractor exists at all:
+
+* **Sidechains are KEPT**, with the `agent_id` that says whose they were. The
+  search corpus drops them wholesale (a subagent's chatter must not surface when
+  you search your own prompts), so a campaign that dispatches an implementer to
+  write a wiki page leaves **no path row at all** today. Measured on a full
+  replay of the 31,902-file corpus: **52,955 of 90,473 rows (59%) carry an
+  `agent_id`** — that is the size of the blind spot.
+* **The path is kept VERBATIM.** `toolPathsFromEntry` turns `/`, `.`, `-` and `_`
+  into spaces so a rendered snippet is readable, which makes its text
+  unmatchable against a real path.
+
+`op` is one of three. `read` is a `Read`; `write` is an `Edit`/`Write`/
+`MultiEdit`/`NotebookEdit` (`edit`/`write`/`apply_patch` on the opencode side —
+an `apply_patch` entry of type `delete` is not a write and a `move` files the
+NEW path); `bash` is the **target of a write-shaped shell command** — a
+`>`/`>>`/`>|` redirection, a `tee`, a `sed -i`, an `mv`/`cp` destination. That
+list is a pinned marker list and the op is **best effort by construction**: this
+does not run a shell, so a `$VAR`, a glob or a program that opens a file itself
+yields nothing. What it buys is a NEGATIVE signal — a page a session may have
+written through a shell is a page whose provenance cannot be trusted, and a
+downstream recall measurement excludes it rather than scoring it wrong. False
+negatives are the designed failure direction; the refusals (directory targets,
+unexpanded shell syntax, `~`, a `sed` script with no file operand, an `mv`/`cp`
+with more than two operands or `-r`) were each measured as false positives on
+the corpus replay before they were added.
+
+**A relative target resolves against the COMMAND's cwd, not the entry's.** A
+`cd /elsewhere && … > docs/page.md` moves the base, and a `cd` this cannot follow
+— relative, `$VAR`, bare, `cd -` — refuses every relative target after it rather
+than filing one under a directory the command has left. Measured: 101 of 294
+redirect targets on the corpus sit in a command that `cd`s first. The tokenizer
+also **skips heredoc bodies** (`<<WORD` … terminator): a written page's own text
+is payload, and leaving it in put its `>` and its apostrophes through the
+tokenizer.
+
+`session_jira` is extracted in the SAME replay, from user prose, assistant prose
+and every string in a `tool_use` input — a `git checkout -b MEADOW-8045-fix` is
+often a session's only mention of its ticket. **Not from `message_text`**, which
+would have been cheaper: that table starts on 2026-03-18 and covers a quarter of
+the corpus, so the join would answer "this issue cost nothing" for every older
+session. Keys are restricted to a pinned prefix constant (`JIRA_KEY_PREFIXES`)
+because the generic `[A-Z][A-Z0-9]+-[0-9]+` shape matches `UTF-8`, `SHA-1`,
+`GPT-4` and every uppercase constant a transcript quotes. Matching is
+**case-insensitive with alphanumeric boundaries on both sides** and every key is
+STORED uppercase, so the kode-wiki's own `meadow-8045` spelling counts while
+`xMEADOW-2` and `MEADOW-5a` do not. Tool inputs are walked to a depth of 8, so
+a key inside a dispatched subagent brief counts too. **Not extracted**: a key
+that appears only in a `tool_result` body or a `thinking` block — measured at 10
+of 29 sessions mentioning a key only in tool output, and out of scope here.
+
+**`n` and `refs` are not sums.** The offer is an aggregate over ONE READ
+(`SessionFileAggregate`) and the conflict rule takes the LARGER of the stored and
+the offered count, because the same read happens more than once: the one-shot
+backfill replays whole files the live ingest already walked incrementally, and a
+resumed session replays earlier entries into a new transcript. Summing would make
+the column an artefact of how often a script was run. So `n` is EXACT after a
+whole-file backfill and a LOWER BOUND on a purely incremental ingest. The upsert
+also carries a `WHERE` guard that skips a write changing nothing, which is what
+makes "a re-run writes NOTHING" measurable rather than merely true of the values.
+
+The key is `(session_id, path, op)` and `agent_id` is NOT in it: one session can
+touch one path under one op from both the main loop and a subagent, and those
+collapse into one row whose `agent_id` is the first non-null one seen. The column
+answers "was a subagent involved", not "this was the only actor".
+
+**Backfill:** `make backup && make backfill-session-files`
+(`scripts/backfill-session-files.ts`), for the reason both earlier backfills give
+— cursors are per file and shared by every sink, so on an already-ingested
+machine these two read zero historical bytes forever. It walks the trees itself
+and touches no cursor, and a re-run is the RESUME mechanism rather than something
+to guard with `--force`. `ARGS="--limit 200"` bounds a first run.
+
+`--limit N` bounds the TRANSCRIPT walk only; the opencode read is
+whole-database by construction, so `--limit` **skips** it (81% of a `--limit 300`
+run's rows came from there) and `--opencode` asks for it anyway.
+
+**Measured on the full corpus (2026-09-15),** against a `.backup` copy of the
+production database: 31,902 files plus the opencode database → **90,473
+`session_files` rows** (87,219 Claude, 3,254 opencode) and **18,596
+`session_jira` rows** over 3,180 distinct keys, in **34.0 s**. Op split: 58,847
+`read`, 21,394 `write`, 10,232 `bash`. From `dbstat`, with both tables
+`WITHOUT ROWID`: **24.3 MB** for `session_files` + **15.1 MB** for its path
+index, **1.1 MB** + **1.1 MB** for `session_jira` — **41.5 MB** of b-tree, on a
+database that grew 399.1 MB → 421.8 MB. `freelist_count` is **0**: there are no
+free pages for a `VACUUM` to reclaim, and the gap over the b-trees is the other
+tables' own growth. (What `WITHOUT ROWID` buys is measured separately and
+like-for-like — both schemas filled from the same rows in PK order, then
+`VACUUM`ed — at **35.56 MiB against 50.10 MiB**, a **14.5 MiB** saving that is the
+two PK autoindexes almost exactly. It is not the difference between 41.5 MB (as built, this run) and
+a rowid replay: an as-built table and a rebuilt one are two experiments. Method
+and both variants: `SESSION_FILES_SQL`.) A second
+full run offered the same rows and wrote **0**. Ceiling: ~1.3 KB of b-tree per
+transcript file, so ~83 MB at double this corpus.
+
+The ingest tick's added cost, A/B against `origin/main` over a 200-file / 162 MB
+tree, three runs each interleaved: median **1,151 / 1,222 ms** before and
+**1,318 / 1,300 ms** after — **~+120 ms per 200 files cold**, and that is the
+worst case, because the production tick reads only appended bytes. The opencode
+half's per-tick cost is measured separately against the live 30,652-part
+database, because it is paid on EVERY tick whether or not anything changed:
+**1.4 ms** for a caught-up window (against 8.2 ms for the usage read at the same
+watermark), and 322 ms for a full read. Before the windowed join it was
+**59.9 ms** caught-up — the plan was `SCAN p` with the window applied after the
+join, so 98 MB of blobs went through `json_extract` on every idle tick.
 
 ### Shipping-pipeline markers (`pipeline_event` + `review_run`)
 

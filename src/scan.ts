@@ -45,6 +45,13 @@ import {
   type ReviewRun,
 } from "./pipeline-markers";
 import { remoteProjectRoot, stripWorktree, type IsProjectRoot } from "./project";
+import {
+  jiraKeysFromEntry,
+  SessionFileAggregate,
+  sessionFilesFromEntry,
+  type SessionFileRow,
+  type SessionJiraRow,
+} from "./session-files";
 // The filesystem half of the same vocabulary, split off so `project.ts` can stay
 // a browser-safe leaf — see `projectroot.ts`.
 import { gitProjectRoot } from "./projectroot";
@@ -170,6 +177,25 @@ export interface TextStore {
 }
 
 /**
+ * Pluggable sink for the structured file-touch and Jira-key rows
+ * (`src/session-files.ts`).
+ *
+ * TWO METHODS ON ONE SINK because they are produced by one pass over one entry
+ * and written under one transaction; splitting them would let a scanner be
+ * built with a store for one and the in-memory default for the other, which is
+ * exactly the half-wired shape `makeScanner`'s `Required<...>` annotation exists
+ * to prevent.
+ *
+ * THE ROWS ARE AGGREGATES OVER ONE READ, not one entry — the scanner folds a
+ * whole read through `SessionFileAggregate` and flushes at the end. See
+ * `SqliteStore.upsertSessionFile` for the conflict rules that makes replay safe.
+ */
+export interface SessionFileStore {
+  upsertSessionFile(row: SessionFileRow): void;
+  upsertSessionJira(row: SessionJiraRow): void;
+}
+
+/**
  * Pluggable sink for shipping-pipeline marker events (`PipelineEvent`). Keyed on
  * (uuid, kind, toolUseId, seq) and INSERT-IF-ABSENT, for the reason every sink
  * here is idempotent — a file that shrank or whose mtime regressed is re-read
@@ -199,6 +225,16 @@ export interface ScannerOptions {
   /** Predicate for project-root detection; defaults to a `.git` check. */
   isProjectRoot?: IsProjectRoot;
   /**
+   * Where a soft sink failure is reported. Defaults to `console.warn`.
+   *
+   * ONE SINK HAS A SOFT FAILURE and it is the provenance one — see the write in
+   * `readFile`. Every other sink here holds numbers the dashboard is made of;
+   * this one holds a derived, re-buildable index with a backfill script behind
+   * it, so the honest cost of a failed write is a hole somebody refills, and
+   * taking the cursor advance down with it would re-read the same file forever.
+   */
+  warn?: (line: string) => void;
+  /**
    * Run a `remote: true` root's cwd pre-pass even when the cursor gate is shut,
    * once per root per PROCESS, because the memo behind it is cold — see the
    * gate in `scan`. Defaults to FALSE, and only the serve tick turns it on.
@@ -227,6 +263,8 @@ export interface ScannerOptions {
   sessionMeta?: SessionMetaStore;
   /** Searchable-text backend; defaults to in-memory. */
   text?: TextStore;
+  /** Structured file-touch + Jira-key backend; defaults to in-memory. */
+  sessionFiles?: SessionFileStore;
   /** Pipeline marker-event backend; defaults to in-memory. */
   pipelineEvents?: PipelineEventStore;
   /** Reviewer-verdict backend; defaults to in-memory. */
@@ -365,6 +403,43 @@ class MapTextStore implements TextStore {
 }
 
 /**
+ * In-memory session-file backend (default).
+ *
+ * FIELD FOR FIELD with `SqliteStore.upsertSessionFile`'s conflict rules —
+ * widen the span, take the LARGER count, keep the first non-null agent — because
+ * the differential test compares the two sinks' output directly and a sum here
+ * against a MAX there would show up as a corpus-wide `n` disagreement.
+ */
+class MapSessionFileStore implements SessionFileStore {
+  constructor(
+    private readonly files: Map<string, SessionFileRow>,
+    private readonly jira: Map<string, SessionJiraRow>,
+  ) {}
+  upsertSessionFile(row: SessionFileRow) {
+    const key = `${row.sessionId}\u0000${row.path}\u0000${row.op}`;
+    const prev = this.files.get(key);
+    if (!prev) {
+      this.files.set(key, { ...row });
+      return;
+    }
+    this.files.set(key, {
+      ...prev,
+      provider: row.provider,
+      host: row.host,
+      agentId: prev.agentId ?? row.agentId,
+      firstTs: row.firstTs < prev.firstTs ? row.firstTs : prev.firstTs,
+      lastTs: row.lastTs > prev.lastTs ? row.lastTs : prev.lastTs,
+      n: Math.max(prev.n, row.n),
+    });
+  }
+  upsertSessionJira(row: SessionJiraRow) {
+    const key = `${row.sessionId}\u0000${row.key}`;
+    const prev = this.jira.get(key);
+    this.jira.set(key, prev ? { ...prev, refs: Math.max(prev.refs, row.refs) } : { ...row });
+  }
+}
+
+/**
  * In-memory pipeline-event backend (default): insert-if-absent per
  * (uuid, kind, toolUseId, seq), matching the SQLite side's
  * ON CONFLICT ... DO NOTHING field for field.
@@ -411,6 +486,10 @@ export class UsageScanner {
   readonly sessionMeta = new Map<string, SessionMeta>();
   /** `<uuid> <kind>` -> searchable text for the default in-memory backend. */
   readonly messageText = new Map<string, MessageTextRecord>();
+  /** In-memory `session_files`, keyed (sessionId, path, op) — see `MapSessionFileStore`. */
+  readonly sessionFiles = new Map<string, SessionFileRow>();
+  /** In-memory `session_jira`, keyed (sessionId, key). */
+  readonly sessionJira = new Map<string, SessionJiraRow>();
   /** `<uuid> <kind> <toolUseId> <seq>` -> pipeline marker event, in-memory. */
   readonly pipelineEvents = new Map<string, PipelineEvent>();
   /** agentId -> reviewer verdict for the default in-memory backend. */
@@ -452,10 +531,12 @@ export class UsageScanner {
   private readonly tagStore: TagStore;
   private readonly sessionMetaStore: SessionMetaStore;
   private readonly textStore: TextStore;
+  private readonly sessionFileStore: SessionFileStore;
   private readonly pipelineEventStore: PipelineEventStore;
   private readonly reviewRunStore: ReviewRunStore;
   private readonly isProjectRoot: IsProjectRoot;
   private readonly primeStartCwds: boolean;
+  private readonly warn: (line: string) => void;
 
   constructor(opts: ScannerOptions = {}) {
     this.isProjectRoot = opts.isProjectRoot ?? gitProjectRoot;
@@ -469,9 +550,12 @@ export class UsageScanner {
     this.sessionMetaStore =
       opts.sessionMeta ?? new MapSessionMetaStore(this.sessionMeta);
     this.textStore = opts.text ?? new MapTextStore(this.messageText);
+    this.sessionFileStore =
+      opts.sessionFiles ?? new MapSessionFileStore(this.sessionFiles, this.sessionJira);
     this.pipelineEventStore =
       opts.pipelineEvents ?? new MapPipelineEventStore(this.pipelineEvents);
     this.reviewRunStore = opts.reviewRuns ?? new MapReviewRunStore(this.reviewRuns);
+    this.warn = opts.warn ?? ((line: string) => console.warn(line));
   }
 
   /**
@@ -618,6 +702,17 @@ export class UsageScanner {
     // increment that lands between the command and its result does.
     const pipeline = newPipelineScanState();
 
+    // The structured file-touch and Jira-key rows for THIS read, folded here and
+    // flushed once below. Per-read rather than per-entry because that is the
+    // unit the sink's `n`/`refs` columns are defined in — see
+    // `SessionFileAggregate` and `SqliteStore.upsertSessionFile`.
+    //
+    // NOT gated on `searchable`, unlike the text sink one block down, and that
+    // inversion is the whole point of the table: a subagent transcript is
+    // exactly where an implementer's file writes live, and the search corpus
+    // excludes those files wholesale. See `src/session-files.ts`.
+    const touched = new SessionFileAggregate();
+
     // Skill spans open at the resume point. A rescan-from-0 starts empty; an
     // append-resume restores the set saved with the cursor, so a turn that
     // spans several incremental scans keeps tagging. Insertion order is kept
@@ -675,6 +770,10 @@ export class UsageScanner {
         }
       }
 
+      // ...and the STRUCTURED half of the same facts, from every file.
+      for (const touch of sessionFilesFromEntry(entry, ctx)) touched.addFile(touch);
+      for (const ref of jiraKeysFromEntry(entry)) touched.addJira(ref);
+
       // The two pipeline sinks. Both are cheap to reach and expensive to enter:
       // the extractors gate on entry type and block type before any phrase regex
       // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
@@ -729,6 +828,24 @@ export class UsageScanner {
       }
     }
 
+    // BEFORE the cursor, like every other sink's write in this loop: a crash
+    // between the two must leave the cursor behind the data, never ahead of it.
+    //
+    // ...AND CAUGHT, which the other sinks' writes are not, and which is the
+    // identical policy `ingestOpencode` states for the identical rows: the usage
+    // half is what the dashboard's numbers are made of and it has succeeded by
+    // here, while these two tables are a derived index with a backfill script
+    // behind them. Letting a throw here skip the cursor write would re-read the
+    // same file on every tick for the rest of the process's life, which turns
+    // one file's missing provenance into an ingest that never catches up.
+    try {
+      for (const row of touched.fileRows()) this.sessionFileStore.upsertSessionFile(row);
+      for (const row of touched.jiraRows()) this.sessionFileStore.upsertSessionJira(row);
+    } catch (err) {
+      const reason = (err instanceof Error ? err.message : String(err)) || "unknown error";
+      this.warn(`[scan] session provenance not written for ${file}: ${reason}`);
+    }
+
     this.cursorStore.set(file, {
       offset: persistOffset,
       size,
@@ -756,6 +873,7 @@ export type IngestStore = CursorStore &
   TagStore &
   SessionMetaStore &
   TextStore &
+  SessionFileStore &
   PipelineEventStore &
   ReviewRunStore;
 
@@ -787,9 +905,11 @@ export function makeScanner(
   store: IngestStore,
   isProjectRoot?: IsProjectRoot,
   primeStartCwds?: boolean,
+  /** Sink or channel overrides, for a test that needs ONE of them to misbehave. */
+  overrides?: Partial<ScannerOptions>,
 ): UsageScanner {
   const sinks: Required<
-    Omit<ScannerOptions, "isProjectRoot" | "primeStartCwds">
+    Omit<ScannerOptions, "isProjectRoot" | "primeStartCwds" | "warn">
   > = {
     cursors: store,
     rows: store,
@@ -798,13 +918,14 @@ export function makeScanner(
     tags: store,
     sessionMeta: store,
     text: store,
+    sessionFiles: store,
     pipelineEvents: store,
     reviewRuns: store,
   };
   // `isProjectRoot: undefined` is what the constructor's `?? gitProjectRoot`
   // already expects, so the default needs no branch here; `primeStartCwds:
   // undefined` reads the same way against its `?? false`.
-  return new UsageScanner({ ...sinks, isProjectRoot, primeStartCwds });
+  return new UsageScanner({ ...sinks, isProjectRoot, primeStartCwds, ...overrides });
 }
 
 /**

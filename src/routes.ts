@@ -73,7 +73,7 @@ import {
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import { buildOpencodeBudget } from "./opencode-budget";
-import type { LiveAgent, MetricsRow, SqliteStore } from "./store";
+import type { LiveAgent, MetricsRow, SessionFacts, SqliteStore } from "./store";
 import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT } from "./store";
 import {
   DEFAULT_PROVIDER,
@@ -116,7 +116,9 @@ import type { ReaperReports } from "./reaper";
 import type { LivePlanIndex } from "./planlive";
 import { campaignCardData, type LivePlanStrip } from "./plans";
 import {
+  canonicalRepoUrls,
   filterPlansSince,
+  planPrUrl,
   PLANS_DEFAULT_DAYS,
   PLANS_MAX_DAYS,
   type PlanRollupIndex,
@@ -174,6 +176,7 @@ import {
   PIPELINE_PRECISION_BAR_MET,
   PIPELINE_RULES_STANDARDIZED,
   PIPELINE_RULES_STANDARDIZED_DATE,
+  repoAliasMap,
 } from "./pipeline-ledger";
 import {
   capQuery,
@@ -372,6 +375,25 @@ export function seriesBucketMinutes(windowMinutes: number): number {
 const SERIES_BUCKET_MAX_SPAN_MINUTES = 10080; // 7 days
 const SERIES_MAX_COLUMNS = 1000;
 
+// --- the provenance routes' caps, at module scope so a test names the constant
+// rather than restating the number (`test/session-files.test.ts`).
+
+/** Rows one `?root=` page may return before the caller must paginate. */
+export const FILES_ROOT_LIMIT = 2_000;
+/** Rows a single `?path=` may return — a page with more than this has a bug behind it. */
+export const FILES_PATH_LIMIT = 500;
+/**
+ * Sessions one `/api/jira` answer may name.
+ *
+ * ITS OWN CONSTANT, not `FILES_ROOT_LIMIT`, although the numbers agree today.
+ * This one bounds an ACCOUNTING total: past it, `totalCost` is the cost of the
+ * 2,000 sessions that fit, and the two caps moving independently is exactly
+ * what a shared constant would hide.
+ */
+export const JIRA_SESSIONS_LIMIT = 2_000;
+/** Ids one `/api/sessions-by-id` or `/api/merges` call may name. */
+export const SESSION_IDS_MAX = 200;
+
 /**
  * THE OVERVIEW SWITCH'S `?provider=`, parsed once for the eleven routes it
  * re-points.
@@ -561,6 +583,16 @@ export interface ServerContext {
    */
   readonly repoPaths?: Record<string, string>;
   /**
+   * `config.repoUrls` — repo key → `owner/repo`, the ONLY source of a PR link.
+   * `GET /api/merges` resolves links server-side through the SAME
+   * `canonicalRepoUrls` / `planPrUrl` pair the plan surfaces use, rather than
+   * handing the raw map to a caller who would have to re-implement the
+   * canonicalization (`stripWorktree`, then the `repoPaths` alias map) and would
+   * get it subtly wrong. A repo with no entry yields `url: null`; a coordinate
+   * is never guessed from a checkout path.
+   */
+  readonly repoUrls?: Record<string, string>;
+  /**
    * The warm plan index (`config.planDir`), refreshed on the ingest tick and
    * read once per live session. Always present as an OBJECT — a server with no
    * `planDir` gets an inert one whose every lookup is null — so no route has to
@@ -667,6 +699,27 @@ export type RouteEntry = Partial<Record<"GET" | "POST", RouteHandler>> & {
 };
 
 export type RouteTable = Map<string, RouteEntry>;
+
+/** One (page, session) entry of `GET /api/files`. See the provenance API block. */
+interface FilesGroup {
+  path: string;
+  sessionId: string;
+  title: string | null;
+  provider: string | null;
+  host: string | null;
+  hosts: string[];
+  first: string | null;
+  last: string | null;
+  cost: number;
+  messages: number;
+  ops: Array<{
+    op: string;
+    agentId: string | null;
+    firstTs: string;
+    lastTs: string;
+    n: number;
+  }>;
+}
 
 /**
  * One live subagent with the verdict `/api/live` reached about it — running, or
@@ -791,6 +844,16 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // `rate()` over it would be meaningless. Bounded by construction — the key is
   // `ev.event`, and `parseHookEvent` admits only `HOOK_EVENTS` + `Reaped`.
   const eventsShed = new Map<string, number>();
+  // `config.repoUrls`, canonicalized ONCE for the process — config does not
+  // change under a running server, and `canonicalRepoUrls` is the same two
+  // steps in the same order the ledger keys a merge with. See
+  // `ServerContext.repoUrls`.
+  const mergeRepoUrls = canonicalRepoUrls(ctx.repoUrls, ctx.repoPaths);
+  // ...and the alias map itself, for `mergesForSessions`. The store canonicalizes
+  // every merge's repo key with it BEFORE the dedupe key, the confirmation join
+  // and this url lookup, which is the order `buildPipelineLedger` applies. Built
+  // once for the same reason: config does not change under a running server.
+  const mergeRepoAliases = repoAliasMap(ctx.repoPaths);
   // Bound under the name the `/` handler already used — see `makeRoutes`' note
   // about the bodies being unchanged.
   const INDEX_HTML = ctx.indexHtml;
@@ -1198,6 +1261,270 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       }
     },
   });
+  // ---------------------------------------------------------- the provenance API
+  //
+  // FOUR ROUTES, ONE ENRICHMENT. Every one of them answers with the same
+  // per-session block — title, provider, host, span, cost — because the caller
+  // is a wiki page asking "who wrote me and what did it cost", and a shape that
+  // returned bare session ids would make that one request per session. See
+  // `SqliteStore.sessionFacts`, whose cost arithmetic is `sessionDetail`'s own
+  // so `/api/files` and `/api/session?id=` cannot disagree about a session.
+  //
+  // NONE OF THEM IS CACHED, and that is a decision rather than an omission.
+  // The six folds behind `FOLD_CACHE_MS` are whole-corpus GROUP BYs with no
+  // time bound; these are indexed seeks — a point lookup on
+  // `idx_session_files_path`, a range scan under it, a point lookup on
+  // `idx_session_jira_key`, and an `IN (...)` on `messages.session_id` /
+  // `pipeline_event.session_id`, which are SECONDARY indexes and not the PK of
+  // either table — each bounded by a clamped limit. A TTL would also be keyed on a caller-supplied path or id
+  // list, which is the unbounded key space `FOLD_CACHE_MAX` exists to bound,
+  // and a tick-warmed index (the `LivePlanIndex` shape) would have to hold the
+  // whole table to answer an arbitrary path. No git and no subprocess runs in
+  // any of them.
+
+  /** One session's answer on the three session-listing routes. */
+  const factsBlock = (id: string, facts: Map<string, SessionFacts>) => {
+    const f = facts.get(id);
+    if (!f) return null;
+    return {
+      sessionId: f.sessionId,
+      title: f.title,
+      provider: f.provider,
+      host: f.hosts[0] ?? null,
+      hosts: f.hosts,
+      first: f.first,
+      last: f.last,
+      cost: f.costUSD,
+      messages: f.messages,
+    };
+  };
+
+  /**
+   * `?sessions=a,b,c` / `?ids=a,b,c`, split, trimmed, deduped and capped — and
+   * the cap is REPORTED. A caller holding 300 ids got 200 answers and nothing
+   * saying the other 100 were dropped, which on `/api/merges` reads as "those
+   * sessions merged nothing".
+   *
+   * A SECOND, LOWER BOUND is not ours, and it is measured IN BYTES because
+   * that is the unit it is in: the server's HEADER BLOCK — the request line
+   * (`GET`, the path, the query, the HTTP version) PLUS every request header —
+   * is capped at 16 KiB (16,384 bytes); at or past it the reply is an
+   * empty-bodied 431 before any handler runs. Bisected on this build over a raw
+   * socket with minimal headers: a 16,352-byte request line answers 200 and
+   * 16,353 answers 431, and adding a ~2 KB header at a passing line flips it
+   * to 431. So the usable query shrinks by whatever a proxy adds
+   * (`X-Forwarded-For`, `Cookie`, `Authorization`), and an id COUNT is not the
+   * unit at all. The cap here is reached long before that, so `truncated` is
+   * the signal for any list a caller should be sending. Documented in
+   * `docs/api.md`.
+   */
+  const idList = (raw: string | null): { ids: string[]; truncated: boolean } => {
+    const ids = [...new Set((raw ?? "").split(",").map((v) => v.trim()).filter(Boolean))];
+    return { ids: ids.slice(0, SESSION_IDS_MAX), truncated: ids.length > SESSION_IDS_MAX };
+  };
+
+  /**
+   * A Jira key as the table stores it — trimmed and UPPERCASE — or null when
+   * the caller did not send a key shape at all.
+   *
+   * NORMALIZED RATHER THAN MATCHED VERBATIM: `meadow-8045` is the kode-wiki's
+   * own tag spelling and a reader pastes it straight into this route, where it
+   * used to answer an empty list. A REFUSAL for anything that is not a key
+   * shape, for the same reason: on an accounting surface, "no sessions, $0" is
+   * an answer, and it must not be what a typo returns.
+   */
+  const jiraKey = (raw: string | null): string | null => {
+    const key = (raw ?? "").trim().toUpperCase();
+    return /^[A-Z][A-Z0-9]*-[0-9]+$/.test(key) ? key : null;
+  };
+
+  /** A `?root=` value as a directory prefix — always one trailing slash. */
+  const rootPrefix = (root: string): string => (root.endsWith("/") ? root : `${root}/`);
+
+  table.set("/api/files", {
+    GET: async (req, q) => {
+      // TWO FORMS ON ONE ROUTE because they answer one question at two
+      // granularities and share their whole response shape: `?path=` is one
+      // page's provenance, `?root=` is a whole wiki's in one sweep (what a
+      // backfill reads). EXACTLY ONE of them, so a request naming both cannot
+      // silently get the answer to the other.
+      const path = q.get("path");
+      const root = q.get("root");
+      if (!!path === !!root) {
+        return json({ error: "exactly one of path= or root= is required" }, 400);
+      }
+      const offset = clampInt(q.get("offset"), 0, 0, 10_000_000);
+      // HONOURED ON BOTH FORMS. `?path=` parsed `offset` and then ignored it,
+      // so a page with more than `FILES_PATH_LIMIT` touches had no second page
+      // at all — the caller could see `truncated: true` and had no way to read
+      // the rest.
+      const rows = path
+        ? store.sessionFilesForPath(path, FILES_PATH_LIMIT, offset)
+        : store.sessionFilesUnderRoot(rootPrefix(root!), FILES_ROOT_LIMIT, offset);
+      // Grouped per (path, session) so the caller reads one entry per page per
+      // session with the ops beside it — the ops are the point: a `bash` row is
+      // what says "this page's provenance cannot be trusted" (see
+      // `src/session-files.ts`).
+      const facts = store.sessionFacts([...new Set(rows.map((r) => r.sessionId))]);
+      const groups = new Map<string, FilesGroup>();
+      for (const r of rows) {
+        const key = JSON.stringify([r.path, r.sessionId]);
+        let g = groups.get(key);
+        if (!g) {
+          // The fallback is for a session_files row whose `messages` rows are
+          // gone (a reaped transcript): the touch is still evidence the page was
+          // written, and dropping it would answer "nobody wrote this page".
+          groups.set(
+            key,
+            (g = {
+              path: r.path,
+              ...(factsBlock(r.sessionId, facts) ?? {
+                sessionId: r.sessionId,
+                title: null,
+                provider: r.provider,
+                host: r.host,
+                hosts: [r.host],
+                first: r.firstTs,
+                last: r.lastTs,
+                cost: 0,
+                messages: 0,
+                // FLAGGED, because `cost: 0` is a fabrication here: the touch
+                // survived and the usage rows did not, so the honest reading is
+                // "unknown", and a client summing these gets a total that is
+                // silently short. The three session-listing routes flag it the
+                // same way.
+                missing: true,
+              }),
+              ops: [],
+            }),
+          );
+        }
+        g.ops.push({
+          op: r.op,
+          agentId: r.agentId,
+          firstTs: r.firstTs,
+          lastTs: r.lastTs,
+          n: r.n,
+        });
+      }
+      return json({
+        ...(path ? { path } : { root }),
+        sessions: [...groups.values()],
+        // TRUNCATION IS REPORTED, never silent: a wiki backfill that read 2,000
+        // of 5,000 rows and was told nothing would file 3,000 pages as
+        // never-written.
+        ...(path
+          ? {
+              // `sessionFilesForPath` orders by `last_ts DESC`, so a capped read
+              // keeps the NEWEST touches and an `offset` walks backwards in
+              // time: the oldest provenance is what falls off the end.
+              truncated: rows.length >= FILES_PATH_LIMIT,
+              limit: FILES_PATH_LIMIT,
+              offset,
+            }
+          : {
+              // ROW-DENOMINATED, all three, while `sessions` is grouped by
+              // (path, session): one page can hold up to three rows (read,
+              // write, bash), so `sessions.length` is normally smaller than
+              // `rows` and a caller that paged by it would skip rows. Page with
+              // `offset + limit` and stop when `offset >= total`.
+              total: store.sessionFilesUnderRootCount(rootPrefix(root!)),
+              rows: rows.length,
+              limit: FILES_ROOT_LIMIT,
+              offset,
+            }),
+      });
+    },
+  });
+
+  table.set("/api/jira", {
+    GET: async (req, q) => {
+      const raw = q.get("key");
+      if (!raw) return json({ error: "key is required" }, 400);
+      const key = jiraKey(raw);
+      if (!key) {
+        return json({ error: "key must be an issue key, e.g. MEADOW-8045" }, 400);
+      }
+      const rows = store.sessionsForJira(key, JIRA_SESSIONS_LIMIT);
+      const facts = store.sessionFacts(rows.map((r) => r.sessionId));
+      const sessions = rows.map((r) => ({
+        ...(factsBlock(r.sessionId, facts) ?? {
+          sessionId: r.sessionId,
+          title: null,
+          provider: null,
+          host: null,
+          hosts: [],
+          first: null,
+          last: null,
+          cost: 0,
+          messages: 0,
+          missing: true,
+        }),
+        refs: r.refs,
+      }));
+      const costed = sessions.filter((x) => !("missing" in x && x.missing));
+      return json({
+        key,
+        sessions,
+        // The whole point of the table: an issue's cost with no page in the loop.
+        // A REAPED session contributes nothing to it and is not counted as a $0
+        // one either — `costedSessions` is the denominator that says how much of
+        // the list the total is actually over.
+        totalCost: costed.reduce((a, b) => a + (b.cost ?? 0), 0),
+        costedSessions: costed.length,
+        // AND THE CAP IS REPORTED. Past it the total is the cost of the first
+        // 2,000 sessions and nothing said so — on an accounting surface that is
+        // a wrong number, not a partial one.
+        truncated: rows.length >= JIRA_SESSIONS_LIMIT,
+        limit: JIRA_SESSIONS_LIMIT,
+      });
+    },
+  });
+
+  table.set("/api/sessions-by-id", {
+    GET: async (req, q) => {
+      const { ids, truncated } = idList(q.get("ids"));
+      if (!ids.length) return json({ error: "ids is required" }, 400);
+      const facts = store.sessionFacts(ids);
+      // AN UNKNOWN ID IS A ROW, NOT AN ERROR. The caller is a page holding a
+      // list of session ids it read somewhere else; one of them having been
+      // reaped must not cost it the answer for the other nineteen.
+      return json({
+        sessions: ids.map((id) => factsBlock(id, facts) ?? { sessionId: id, missing: true }),
+        limit: SESSION_IDS_MAX,
+        truncated,
+      });
+    },
+  });
+
+  table.set("/api/merges", {
+    GET: async (req, q) => {
+      const { ids, truncated } = idList(q.get("sessions"));
+      if (!ids.length) return json({ error: "sessions is required" }, 400);
+      // NO WINDOW CLAMP, unlike `/api/pipeline`'s 90 days. That route reads a
+      // whole ledger and the clamp bounds the scan; this one is already bounded
+      // by the session ids it was given, and a provenance answer that silently
+      // dropped a merge because it happened four months ago would be worse than
+      // no answer.
+      return json({
+        limit: SESSION_IDS_MAX,
+        truncated,
+        merges: store.mergesForSessions(ids, mergeRepoAliases).map((m) => ({
+          sessionId: m.sessionId,
+          repo: m.repo,
+          prNumber: m.prNumber,
+          // Resolved HERE, through the ledger's own canonicalization — see
+          // `ServerContext.repoUrls`. Null for a repo with no entry, never a
+          // guess.
+          url: planPrUrl(mergeRepoUrls, m.repo, m.prNumber),
+          subject: m.subject,
+          mergedAt: m.mergedAt,
+          mergeOk: m.mergeOk,
+        })),
+      });
+    },
+  });
+
   table.set("/api/session", {
     GET: async (req, q) => {
       // Full drill-down for one session (model/hour/tag/agent slices). 400 on a

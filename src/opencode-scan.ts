@@ -6,21 +6,29 @@
 // dashboard DB anywhere near it. Everything that needs a `SqliteStore` — the
 // cursor, the row upsert, the titles, the failure policy — lives here.
 //
-// OPENCODE IS LOCAL-ONLY BY RULING: the database exists on the machine that ran
-// opencode, nothing rsyncs it, and the dashboard host never sees a row with
-// `provider <> 'claude'`. That is why the host label names THIS machine rather
-// than being derived from a remote root (`opencodeHostLabel` in `main.ts` picks
-// it, and it is NOT simply the config's `localHost` — see there), and why a
-// configured-but-unreadable database is a warning rather than a fault: it must
-// not be able to take the Claude ingest down with it.
+// WHOSE DATABASE THIS IS. It used to be LOCAL-ONLY BY RULING: nothing rsynced
+// it and the dashboard host never saw a row with `provider <> 'claude'`.
+// RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup` snapshot
+// of the opencode database IS now pushed to the dashboard host by
+// `deploy/com.rune.claude-usage-push-opencode.plist`, and
+// `config.opencodeDb`'s object form `{ path, host }` is what files its rows
+// under the machine that RAN opencode rather than the one ingesting them. So
+// the label comes from `opencodeSource(cfg)` in `main.ts` — which still
+// answers `opencodeHostLabel` for the bare-string spelling, and the config's
+// own `host` for the object one. What has not changed is the failure policy:
+// a configured-but-unreadable database is a warning rather than a fault,
+// because it must not be able to take the Claude ingest down with it.
+
 
 import { existsSync } from "node:fs";
 import { capSessionTitle, SESSION_TITLE_MAX } from "./parse";
 import {
   OPENCODE_PROVIDER,
+  readOpencodeTouches,
   readOpencodeUsage,
   type OpencodeReadOptions,
 } from "./opencode-ingest";
+import { SessionFileAggregate } from "./session-files";
 import type { SqliteStore } from "./store";
 
 /** What one opencode pass did. */
@@ -33,6 +41,12 @@ export interface OpencodeIngestResult {
   added: number;
   /** Rows the reader emitted this pass (>= `added`; see the overlap window). */
   read: number;
+  /**
+   * `session_files` + `session_jira` rows this pass offered — 0 both when there
+   * were none and when the read failed (a warn says which). Not "written": the
+   * sink is replay-safe, so an offer is routinely a no-op.
+   */
+  touches: number;
   /**
    * Root-session titles this pass MOVED. Zero on a pass where opencode has not
    * retitled anything, however many titles were read: both writes carry a
@@ -53,7 +67,7 @@ export interface OpencodeIngestResult {
 
 /** A pass that did nothing, and why. */
 function skip(reason: string): OpencodeIngestResult {
-  return { added: 0, read: 0, titles: 0, watermark: null, skipped: reason };
+  return { added: 0, read: 0, titles: 0, touches: 0, watermark: null, skipped: reason };
 }
 
 /**
@@ -181,12 +195,40 @@ export function ingestOpencode(
       : store.updateOpencodeSessionTitle(t.sessionId, title);
   }
 
+  // The structured file-touch and Jira rows, from the SAME window (`since`, not
+  // `result.watermark` — the watermark has already moved past the rows this pass
+  // read). See `readOpencodeTouches`.
+  //
+  // ITS OWN try/catch, and this is the one place in this function where a soft
+  // failure is caught after the rows are already written. The usage half is what
+  // the dashboard's numbers are made of and it has succeeded by here; a
+  // provenance index that could not be read is a hole in a derived table the
+  // backfill script refills, and taking the watermark advance down with it would
+  // make the usage rows be re-read forever.
+  let touches = 0;
+  try {
+    const t = readOpencodeTouches(dbPath, {
+      host: opts.host,
+      ...(since === null ? {} : { sinceTimeUpdated: since }),
+    });
+    const agg = new SessionFileAggregate();
+    for (const f of t.files) agg.addFile(f);
+    for (const j of t.jira) agg.addJira(j);
+    for (const row of agg.fileRows()) store.upsertSessionFile(row);
+    for (const row of agg.jiraRows()) store.upsertSessionJira(row);
+    touches = agg.size;
+  } catch (err) {
+    const reason = (err instanceof Error ? err.message : String(err)) || "unknown error";
+    warn(`[opencode] file-touch read failed (usage rows are unaffected): ${reason}`);
+  }
+
   // LAST, and only on a pass that got this far — see `setOpencodeWatermark`.
   store.setOpencodeWatermark(dbPath, result.watermark);
   return {
     added,
     read: result.rows.length,
     titles,
+    touches,
     watermark: result.watermark,
     skipped: null,
   };
