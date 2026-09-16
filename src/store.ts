@@ -1117,6 +1117,40 @@ export interface SessionFacts {
   last: string;
   costUSD: number;
   messages: number;
+  /**
+   * The session's TOP PRICED model — the one carrying the most of `costUSD`.
+   *
+   * Cost, not message count: the question a provenance surface asks is "what
+   * wrote this", and one opus turn outweighs fifty haiku ones. TIES ARE BROKEN
+   * BY NAME, ascending, so the answer is a function of the rows rather than of
+   * the order SQLite happened to return them — an all-unpriced session is $0
+   * across every model and would otherwise report whichever row arrived first.
+   * BY CODEPOINT, not `localeCompare`: that comparison is ICU collation, so its
+   * answer depends on the server's locale — it orders `a` before `B` where a
+   * codepoint compare orders `B` first — and a fact route must not report a
+   * different model because the process was started with a different `LANG`.
+   * Null only for a session with no `messages` rows at all, which every caller
+   * already reports as `missing`.
+   */
+  model: string | null;
+  /**
+   * What this session spent BELOW the main loop — every message carrying an
+   * `agent_id`, summed with the same per-model arithmetic as `costUSD`.
+   *
+   * "Delegated", not "review": every dispatch counts, implementers included. A
+   * PART of `costUSD` and never a second total — EXCEPT where the part is the
+   * whole, which is a real shape and not a hypothetical: a session none of whose
+   * ingested rows is a main-loop row reports `delegatedCostUSD === costUSD`.
+   * Measured on the production corpus (2026-09-16): 123 sessions, all of them
+   * `claude`, whose only ingested source files are `subagents/agent-*.jsonl` —
+   * the main-loop transcript of such a session was never ingested here. So a
+   * client may render this as a share of `cost` but must not ASSERT it is a
+   * strict one.
+   *
+   * A session that dispatched nothing reports 0, which is the true answer and
+   * not a missing one.
+   */
+  delegatedCostUSD: number;
 }
 
 /** One merge a session performed, folded per (session, repo, pr_number). */
@@ -1130,6 +1164,16 @@ export interface SessionMergeRow {
   subject: string | null;
   /** The merge command's own tool_result said it merged. */
   mergeOk: boolean;
+  /**
+   * WHICH MARKER KIND this folded row was built from, `PipelineMerge.via`'s
+   * precedence: `merge-cmd` when any event of the group is one, and
+   * `squash-composed` only when none is.
+   *
+   * Not in any response — it is how `?prs=` picks ONE row per (session, PR)
+   * when a merge was recorded under two repo spellings: the command that RAN is
+   * a better answer to "who merged this PR" than the message that was composed.
+   */
+  via: "merge-cmd" | "squash-composed";
 }
 
 /** Per-model token/cost split for the project detail view. */
@@ -3981,6 +4025,24 @@ export class SqliteStore
    *
    * PROVIDER-BLIND, `sessionDetail`'s ruling: these routes answer about whatever
    * session was asked for.
+   *
+   * `agent_id` IS IN THE GROUP BY, and that is what `delegatedCostUSD` costs:
+   * the row count per session is multiplied by its number of distinct agents
+   * plus one (the main loop's NULL), so a heavily-delegating campaign session
+   * fans one row per model into a dozen. It stays an INDEXED SEEK either way —
+   * the `IN (...)` on `messages.session_id` is unchanged and the extra grouping
+   * key is applied to the rows that seek already returned — which is the
+   * argument the provenance-route header makes. MEASURED on the production
+   * corpus (2026-09-16, 390,642 message rows): 200 random sessions went 205 rows
+   * / 1.3 ms to 258 rows / 1.6 ms, and the three sessions of a real wiki page
+   * 4 rows / 0.5 ms to 21 rows / 0.6 ms. The worst case is the 200 HEAVIEST
+   * sessions of the corpus asked for at once — 346 rows / 111 ms to 4,923 rows
+   * / 141 ms — a shape no provenance caller has, since a page names the sessions
+   * that wrote it rather than the busiest sessions there are.
+   *
+   * Every derived number is a SUM over those rows, and `costForTokens` is linear
+   * in the token counts, so splitting a group cannot move the total: the
+   * alignment contract with `sessionDetail` holds unchanged, and a test pins it.
    */
   sessionFacts(ids: readonly string[]): Map<string, SessionFacts> {
     const out = new Map<string, SessionFacts>();
@@ -3988,16 +4050,24 @@ export class SqliteStore
     const holes = ids.map(() => "?").join(", ");
     const rows = this.db
       .query(
-        `SELECT session_id AS k, model, provider,
+        `SELECT session_id AS k, model, provider, agent_id AS agentId,
                 MIN(timestamp) AS first, MAX(timestamp) AS last,
                 GROUP_CONCAT(DISTINCT host) AS hosts,
                 ${TOKEN_SUM_SQL}
            FROM messages WHERE session_id IN (${holes})
-          GROUP BY session_id, model, provider`,
+          GROUP BY session_id, model, provider, agent_id`,
       )
       .all(...(ids as never[])) as Array<
-      GroupRow & { provider: string; first: string; last: string; hosts: string | null }
+      GroupRow & {
+        provider: string;
+        agentId: string | null;
+        first: string;
+        last: string;
+        hosts: string | null;
+      }
     >;
+    /** session -> model -> that model's share of the session's cost. */
+    const byModel = new Map<string, Map<string, number>>();
     for (const r of rows) {
       let f = out.get(r.k);
       if (!f) {
@@ -4012,14 +4082,33 @@ export class SqliteStore
             last: r.last,
             costUSD: 0,
             messages: 0,
+            model: null,
+            delegatedCostUSD: 0,
           }),
         );
       }
-      f.costUSD += costForTokens(r.model, r);
+      const cost = costForTokens(r.model, r);
+      f.costUSD += cost;
+      // Below the main loop — `agent_id IS NULL` is the main loop's own rows.
+      if (r.agentId !== null) f.delegatedCostUSD += cost;
+      let models = byModel.get(r.k);
+      if (!models) byModel.set(r.k, (models = new Map()));
+      models.set(r.model, (models.get(r.model) ?? 0) + cost);
       f.messages += r.messages;
       if (r.first < f.first) f.first = r.first;
       if (r.last > f.last) f.last = r.last;
       for (const h of (r.hosts ?? "").split(",")) if (h && !f.hosts.includes(h)) f.hosts.push(h);
+    }
+    for (const [k, models] of byModel) {
+      const f = out.get(k);
+      // Most expensive first, then by CODEPOINT — see `SessionFacts.model` for
+      // why the tie-break is neither row order nor `localeCompare`.
+      if (f) {
+        f.model =
+          [...models].sort(
+            (a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0),
+          )[0]?.[0] ?? null;
+      }
     }
     for (const r of this.db
       .query(`SELECT session_id AS k, title FROM session_meta WHERE session_id IN (${holes})`)
@@ -4091,7 +4180,7 @@ export class SqliteStore
       .query(
         `SELECT e.session_id AS sessionId, e.repo AS repo, e.pr_number AS prNumber,
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
-                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk
+                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk, e.kind AS kind
            FROM pipeline_merge_event e
           WHERE e.session_id IN (${holes})
           ORDER BY e.timestamp`,
@@ -4105,6 +4194,7 @@ export class SqliteStore
       seq: number;
       toolUseId: string | null;
       mergeOk: number;
+      kind: string;
     }>;
     if (!rows.length) return [];
     const canon = (repo: string) => canonRepoKey(repo, aliases as Map<string, string> | undefined);
@@ -4154,6 +4244,7 @@ export class SqliteStore
               ? null
               : (subjectByKey.get(`${repo}\u0000${r.prNumber}`) ?? null),
           mergeOk: !!r.mergeOk,
+          via: r.kind === "merge-cmd" ? "merge-cmd" : "squash-composed",
         });
         continue;
       }
@@ -4165,8 +4256,50 @@ export class SqliteStore
       // when the session started merging it. `subject` is a property of
       // (repo, pr) and is already set from the confirm map.
       prev.mergeOk = prev.mergeOk || !!r.mergeOk;
+      // `via` takes `dedupeMerges`' precedence, for the same reason: the command
+      // that RAN outranks the message that was composed, whichever arrived
+      // first — see `SessionMergeRow.via`.
+      if (r.kind === "merge-cmd") prev.via = "merge-cmd";
     }
     return [...byKey.values()];
+  }
+
+  /**
+   * THE CANDIDATE SESSIONS for `GET /api/merges?prs=`: every session that
+   * recorded a merge event carrying one of these PR NUMBERS, in ANY repo.
+   *
+   * THE REPO IS NOT A FILTER HERE, deliberately, and fix round 1 is why. The
+   * first cut matched `(canonical repo, pr_number)` against the stored column
+   * and answered with the rows that matched — which reported `RuneLind/muninn#2`
+   * for a session that composed a squash message standing in `muninn` and ran
+   * `gh pr merge` in `mimir`, a PR that never existed. Only the LEDGER knows
+   * which repo a merge was AIMED at (`blockRepo` + `reconcileRepos`), so the
+   * repo half of the question is answered there, over these sessions; this
+   * query's only job is to bound which sessions the ledger is built over.
+   *
+   * THE VIEW, never the base table: `pipeline_event` also holds `gate-campaign`
+   * rows whose `pr_number` is a campaign INDEX ("PR 3/6") and not a PR at all,
+   * and matching those would make a session that merged nothing of the sort a
+   * candidate for "who merged PR 3".
+   *
+   * `session_id IS NOT NULL` for the reason `pipeline_gate_event` drops the same
+   * rows: an event that cannot be attributed to a session answers nothing a
+   * provenance caller asked, and `SessionMergeRow.sessionId` has no spelling for
+   * it.
+   */
+  sessionsMergingPrs(prNumbers: readonly number[]): string[] {
+    if (!prNumbers.length) return [];
+    const prs = [...new Set(prNumbers)];
+    const holes = prs.map(() => "?").join(", ");
+    return (
+      this.db
+        .query(
+          `SELECT DISTINCT e.session_id AS s FROM pipeline_merge_event e
+            WHERE e.pr_number IN (${holes}) AND e.session_id IS NOT NULL
+            ORDER BY s`,
+        )
+        .all(...(prs as never[])) as Array<{ s: string }>
+    ).map((r) => r.s);
   }
 
   // --- SessionFileStore -------------------------------------------------------
@@ -4901,14 +5034,11 @@ export class SqliteStore
   pipelineLedgerInput(sinceIso: string, opts: { repoPaths?: Record<string, string> } = {}): LedgerInput {
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
     const contextFrom = new Date(Date.parse(sinceIso) - windowMs).toISOString();
-    const evCols =
-      `host, session_id AS sessionId, uuid, tool_use_id AS toolUseId, seq, ` +
-      `timestamp, project, kind, pr_number AS prNumber, repo, quote`;
 
-    // The sessions that merged something in the window. Everything below is
-    // read by membership of THIS list and nothing else — see the note above.
-    // Bound as literal `?` holes rather than interpolated, because the list
-    // comes out of the DB but the SQL is still SQL.
+    // The sessions that merged something in the window. Everything the session
+    // half reads is read by membership of THIS list and nothing else — see the
+    // note above. Bound as literal `?` holes rather than interpolated, because
+    // the list comes out of the DB but the SQL is still SQL.
     //
     // The bound worth knowing: one hole per session, against the 65,535 holes
     // this build binds (Bun's 16-bit arity, not SQLite's `MAX_VARIABLE_NUMBER`,
@@ -4925,32 +5055,10 @@ export class SqliteStore
         )
         .all(contextFrom) as { s: string }[]
     ).map((r) => r.s);
-    const holes = sessionIds.map(() => "?").join(", ");
-    const bySession = <T>(sql: string, extra: unknown[] = []): T[] =>
-      sessionIds.length
-        ? (this.db.query(sql).all(...([...extra, ...sessionIds] as never[])) as T[])
-        : [];
-
-    const merges = bySession<LedgerEvent>(
-      `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
-        WHERE session_id IN (${holes}) ORDER BY timestamp`,
-    );
-    const gates = bySession<LedgerEvent>(
-      `SELECT ${evCols} FROM pipeline_gate_event
-        WHERE session_id IN (${holes}) ORDER BY timestamp`,
-    );
-    // The typed `/code-review`, read straight from `pipeline_event` rather than
-    // through `pipeline_gate_event`: it is not a gate, it has its own window,
-    // and the view's "only in a session that merged something" defense is
-    // already satisfied by the session list above.
-    const reviewTyped = bySession<LedgerEvent>(
-      `SELECT ${evCols} FROM pipeline_event
-        WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
-    );
 
     // The fix-round VERIFY statements, read straight off `pipeline_event` and
     // bounded by the REPORTED window alone — see `LedgerInput.verifyEvents`.
-    // Neither of the two scopes above applies: `gate-verify` is not in
+    // Neither of the session-half's two scopes applies: `gate-verify` is not in
     // `pipeline_gate_event` (it is never associated with a merge), and session
     // membership would drop every fix round whose PR lands in the NEXT session,
     // which is the PR-per-session campaign's ordinary shape. `sinceIso` and not
@@ -4974,6 +5082,90 @@ export class SqliteStore
           WHERE kind = 'gate-verify' AND timestamp >= ?1 ORDER BY timestamp`,
       )
       .all(sinceIso) as LedgerVerifyEvent[];
+
+    // The age of the rows this report is about to be built from — see
+    // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
+    // 2026-06 row extracted by v1 says nothing about whether the audited week
+    // needs a rebuild, and a caveat that never clears is a caveat nobody reads.
+    // COALESCE, because a row written before the column existed is stale by
+    // definition and MIN would otherwise skip it.
+    const floor = (table: string): number | null =>
+      (
+        this.db
+          .query(
+            `SELECT MIN(COALESCE(markers_version, 0)) AS v FROM ${table}
+              WHERE timestamp >= ?1`,
+          )
+          .get(contextFrom) as { v: number | null }
+      ).v;
+
+    return {
+      ...this.ledgerInputForSessions(sessionIds, opts),
+      verifyEvents,
+      markersVersion: {
+        events: floor("pipeline_event"),
+        runs: floor("review_run"),
+        current: PIPELINE_MARKERS_VERSION,
+      },
+      sinceIso,
+    };
+  }
+
+  /**
+   * The same input over an EXPLICIT set of sessions, with no window at all —
+   * what `GET /api/merges` builds its gate verdicts from.
+   *
+   * The session half of `pipelineLedgerInput`, lifted out unchanged: that method
+   * picks its sessions with a time query and this one is handed them, and from
+   * there both read every merge, gate, typed review, reviewer launch and title
+   * of those sessions WHOLE. That is the same scope, reached two ways, which is
+   * the point — a merge's gate verdict must not depend on which route asked.
+   *
+   * WHAT IT DELIBERATELY LEAVES OUT is everything a WINDOW defines: `sinceIso`
+   * (so `buildPipelineLedger` reports every merge of these sessions rather than
+   * a slice), `verifyEvents` (a fix-round statement is not a fact about a merge,
+   * and its scope is the reported window) and `markersVersion` (the age of the
+   * rows a REPORT covers). A caller wanting a compliance report wants
+   * `pipelineLedgerInput`; a caller wanting one merge's gate wants this.
+   */
+  ledgerInputForSessions(
+    sessionIds: readonly string[],
+    opts: {
+      repoPaths?: Record<string, string>;
+      /**
+       * `repoAliasMap(repoPaths)`, already built — what a caller that holds the
+       * map passes so a per-request rebuild is not a third copy of the same
+       * two-pass fold. Must be built from the SAME `repoPaths`; a caller with
+       * only one of the two passes the one it has.
+       */
+      repoAliases?: Map<string, string>;
+    } = {},
+  ): LedgerInput {
+    const evCols =
+      `host, session_id AS sessionId, uuid, tool_use_id AS toolUseId, seq, ` +
+      `timestamp, project, kind, pr_number AS prNumber, repo, quote`;
+    const holes = sessionIds.map(() => "?").join(", ");
+    const bySession = <T>(sql: string, extra: unknown[] = []): T[] =>
+      sessionIds.length
+        ? (this.db.query(sql).all(...([...extra, ...sessionIds] as never[])) as T[])
+        : [];
+
+    const merges = bySession<LedgerEvent>(
+      `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
+        WHERE session_id IN (${holes}) ORDER BY timestamp`,
+    );
+    const gates = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_gate_event
+        WHERE session_id IN (${holes}) ORDER BY timestamp`,
+    );
+    // The typed `/code-review`, read straight from `pipeline_event` rather than
+    // through `pipeline_gate_event`: it is not a gate, it has its own window,
+    // and the view's "only in a session that merged something" defense is
+    // already satisfied by the session list above.
+    const reviewTyped = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_event
+        WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
+    );
 
     // Reviewer launches, LEFT-joined to their verdicts: a launch with no
     // `review_run` is the "launched, no verdict" state and must survive the join
@@ -5070,23 +5262,7 @@ export class SqliteStore
 
     // Through `sessionTitles`, not a second copy of its SQL: the two were
     // byte-identical, and one definition is what keeps them that way.
-    const sessionTitles = this.sessionTitles(sessionIds);
-
-    // The age of the rows this report is about to be built from — see
-    // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
-    // 2026-06 row extracted by v1 says nothing about whether the audited week
-    // needs a rebuild, and a caveat that never clears is a caveat nobody reads.
-    // COALESCE, because a row written before the column existed is stale by
-    // definition and MIN would otherwise skip it.
-    const floor = (table: string): number | null =>
-      (
-        this.db
-          .query(
-            `SELECT MIN(COALESCE(markers_version, 0)) AS v FROM ${table}
-              WHERE timestamp >= ?1`,
-          )
-          .get(contextFrom) as { v: number | null }
-      ).v;
+    const sessionTitles = this.sessionTitles([...sessionIds]);
 
     return {
       merges,
@@ -5098,15 +5274,8 @@ export class SqliteStore
         ...sessionsTagged(CAMPAIGN_SKILL),
         ...sessionsWithCampaignMarker,
       ]),
-      repoAliases: repoAliasMap(opts.repoPaths),
+      repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
       sessionTitles,
-      verifyEvents,
-      markersVersion: {
-        events: floor("pipeline_event"),
-        runs: floor("review_run"),
-        current: PIPELINE_MARKERS_VERSION,
-      },
-      sinceIso,
     };
   }
 

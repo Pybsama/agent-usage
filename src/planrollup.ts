@@ -131,7 +131,7 @@ export const PLAN_ROLLUP_BUDGET_MS = 1_450;
 // -------------------------------------------------------------- the PR links
 
 /** `owner/repo`, which is the only thing a GitHub PR URL can be built from. */
-const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+export const OWNER_REPO_RE = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 
 /**
  * `config.repoUrls`, keyed **exactly the way the ledger keys a MERGE**.

@@ -73,7 +73,13 @@ import {
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import { buildOpencodeBudget } from "./opencode-budget";
-import type { LiveAgent, MetricsRow, SessionFacts, SqliteStore } from "./store";
+import type {
+  LiveAgent,
+  MetricsRow,
+  SessionFacts,
+  SessionMergeRow,
+  SqliteStore,
+} from "./store";
 import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT } from "./store";
 import {
   DEFAULT_PROVIDER,
@@ -118,6 +124,7 @@ import { campaignCardData, type LivePlanStrip } from "./plans";
 import {
   canonicalRepoUrls,
   filterPlansSince,
+  OWNER_REPO_RE,
   planPrUrl,
   PLANS_DEFAULT_DAYS,
   PLANS_MAX_DAYS,
@@ -169,6 +176,7 @@ import {
   buildPipelineLedger,
   markersVersionCaveat,
   parsePipelineSince,
+  type PipelineMerge,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
   PIPELINE_DEFAULT_DAYS,
@@ -1264,11 +1272,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // ---------------------------------------------------------- the provenance API
   //
   // FOUR ROUTES, ONE ENRICHMENT. Every one of them answers with the same
-  // per-session block — title, provider, host, span, cost — because the caller
-  // is a wiki page asking "who wrote me and what did it cost", and a shape that
-  // returned bare session ids would make that one request per session. See
-  // `SqliteStore.sessionFacts`, whose cost arithmetic is `sessionDetail`'s own
-  // so `/api/files` and `/api/session?id=` cannot disagree about a session.
+  // per-session block — title, provider, host, span, cost, top model, delegated
+  // cost — because the caller is a wiki page asking "who wrote me and what did
+  // it cost", and a shape that returned bare session ids would make that one
+  // request per session. See `SqliteStore.sessionFacts`, whose cost arithmetic
+  // is `sessionDetail`'s own so `/api/files` and `/api/session?id=` cannot
+  // disagree about a session.
   //
   // NONE OF THEM IS CACHED, and that is a decision rather than an omission.
   // The six folds behind `FOLD_CACHE_MS` are whole-corpus GROUP BYs with no
@@ -1281,6 +1290,28 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // and a tick-warmed index (the `LivePlanIndex` shape) would have to hold the
   // whole table to answer an arbitrary path. No git and no subprocess runs in
   // any of them.
+  //
+  // TWO OF THEM ADD A READ THAT IS NOT A SEEK, and both are measured rather
+  // than assumed (2026-09-16, production corpus: 2,852 `pipeline_event` rows,
+  // 153 merge sessions, 238 merges rows). `/api/merges?prs=` SCANS
+  // `pipeline_event` filtered to a bounded `pr_number` list, which is why no
+  // index was added for it; the `gate` block then builds the shipping-pipeline
+  // ledger over the sessions that scan named. END TO END over HTTP, median of
+  // 7: one coordinate 1.0 ms, a full 200 coordinates 4.8 ms, and `?sessions=`
+  // with all 153 merge sessions 11.0 ms.
+  //
+  // The ledger's reads are bounded by that session list WITH ONE EXCEPTION:
+  // `ledgerInputForSessions` reads ALL of `merge_confirm` per request — it is
+  // the ledger's own confirm map and a confirmation is keyed by (repo, PR)
+  // rather than by session. It is bounded by the corpus's CONFIRMED merges (0
+  // rows on this laptop, which runs no confirm refresher; one row per confirmed
+  // merge where one runs), and the figures above include whatever it costs.
+  //
+  // WHAT A `?prs=` COORDINATE COSTS is the number of sessions that merged that
+  // PR NUMBER in any repo, not the number of rows returned — see
+  // `mergesForCoordinates` for why the candidate set cannot be narrowed by repo
+  // in SQL. Measured over the corpus, the widest PR number reaches 2 sessions
+  // (#182, #179, #109, #1), so the ledger builds are the small ones above.
 
   /** One session's answer on the three session-listing routes. */
   const factsBlock = (id: string, facts: Map<string, SessionFacts>) => {
@@ -1296,6 +1327,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       last: f.last,
       cost: f.costUSD,
       messages: f.messages,
+      // The two facts a provenance chain reads beside the cost: WHAT ran, and
+      // how much of the spend was below the main loop. Both on every non-missing
+      // row of all three session-listing routes — see `SessionFacts`.
+      model: f.model,
+      delegatedCost: f.delegatedCostUSD,
     };
   };
 
@@ -1497,30 +1533,327 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     },
   });
 
+  /**
+   * `owner/repo#n` — the one shape a `?prs=` coordinate may take.
+   *
+   * `[1-9]\d*` and not `\d+`: `#0` is not a PR number and `#042` is not PR 42.
+   * The first cut accepted both and answered the second as 42, which is a
+   * different question than the one asked (fix round 1).
+   */
+  const PR_COORDINATE_RE = /^([^/\s#]+\/[^/\s#]+)#([1-9]\d*)$/;
+
+  /** Every `owner/repo` the config NAMES, case-folded — `unmapped`'s first half. */
+  const configuredCoordinates = new Set(
+    [...mergeRepoUrls.values()].filter((v) => OWNER_REPO_RE.test(v)).map((v) => v.toLowerCase()),
+  );
+
+  /**
+   * The GitHub coordinate a repo KEY stands for, or null when nothing names one.
+   *
+   * FORWARD, never reversed, and fix round 1 is the whole reason. The first cut
+   * read `repoUrls` BACKWARDS — coordinate to key — and matched the stored
+   * `repo` column against the result. That column is a raw per-event spelling:
+   * a session that composed PR 2's squash message standing in `muninn` and ran
+   * `gh pr merge` after a `cd` to `mimir` has a `muninn` row for PR 2, so
+   * `?prs=RuneLind/muninn#2` answered with a session, a `…/muninn/pull/2` link
+   * and a gate — about a PR that never existed. Which repo a merge was AIMED at
+   * is a judgement only the ledger makes (`blockRepo` + `reconcileRepos`), so
+   * the mapping runs over the LEDGER's reconciled rows and in the one direction
+   * that has no fold to undo.
+   *
+   * Two sources, in order: the configured `repoUrls` value (the map `planPrUrl`
+   * reads), and failing that the key ITSELF when it already has the
+   * `owner/repo` shape — a merge recorded under a coordinate the config does
+   * not name is still a merge of that coordinate, which is the case that
+   * dropped `acme/widget#42`'s confirmed row when only the reverse map was
+   * consulted. A checkout path is never turned into a coordinate: `planPrUrl`'s
+   * rule, that a plausible-looking link to somebody else's repository is the
+   * worst output an audit surface can have.
+   */
+  const coordinateOf = (repo: string): string | null => {
+    const configured = mergeRepoUrls.get(repo);
+    if (configured && OWNER_REPO_RE.test(configured)) return configured;
+    return OWNER_REPO_RE.test(repo) ? repo : null;
+  };
+
+  /**
+   * The shipping-pipeline ledger over EXACTLY these sessions, plus the join both
+   * forms of `/api/merges` read it through.
+   *
+   * A CROSS-KEYED JOIN, not an additive field, and the key is `(sessionId,
+   * prNumber)` — never the repo. `docs/api.md` says why at `/api/merges`: this
+   * route canonicalizes the raw event column per event while the ledger DERIVES
+   * a repo per Bash block (`blockRepo`) and then folds two blocks of one merge
+   * that named two repos (`reconcileRepos`), so the two spell repos differently
+   * and count rows differently BY CONSTRUCTION — measured, session
+   * `05c4a046-…`: 2 ledger rows against 3 rows here. Joining on the repo would
+   * drop exactly the rows the reconciliation moved.
+   *
+   * The repo is used for ONE thing: telling apart a session that merged
+   * `muninn#12` and `mimir#12`. With a single ledger candidate for the PR it is
+   * not consulted at all, which is what lets a reconciled row still reach its
+   * merges twin.
+   *
+   * THE LEDGER IS BUILT OVER EXACTLY THESE SESSIONS, never over a time window:
+   * `store.ledgerInputForSessions` reads their whole history and
+   * `buildPipelineLedger` reports all of it, because a `sinceIso` would silently
+   * drop a merge for being old — the same reason this route has no window clamp.
+   * `gated`/`gatedBy` depend on the session's MODE (a campaign's closing gate can
+   * cover its sole merge), so reusing that input is the only way to get the
+   * verdict `/api/pipeline` shows rather than a second, disagreeing assignment.
+   */
+  const gateJoin = (sessionIds: readonly string[]) => {
+    const ledgerMerges = sessionIds.length
+      ? buildPipelineLedger(
+          // The alias map this route already built, not a fourth rebuild of it:
+          // `repoAliasMap` is a pure function of `repoPaths`, which does not
+          // change under a running server.
+          store.ledgerInputForSessions(sessionIds, {
+            repoPaths: ctx.repoPaths,
+            repoAliases: mergeRepoAliases,
+          }),
+        ).merges
+      : [];
+    const byPr = new Map<string, PipelineMerge[]>();
+    for (const m of ledgerMerges) {
+      if (!m.sessionId || m.prNumber === null) continue;
+      const key = `${m.sessionId}\u0000${m.prNumber}`;
+      const list = byPr.get(key);
+      if (list) list.push(m);
+      else byPr.set(key, [m]);
+    }
+    /** The ledger row this merges row is the twin of, or null for none. */
+    const twin = (m: SessionMergeRow): PipelineMerge | null => {
+      if (m.prNumber === null) return null;
+      const candidates = byPr.get(`${m.sessionId}\u0000${m.prNumber}`) ?? [];
+      return (
+        (candidates.length === 1 ? candidates[0] : candidates.find((c) => c.repo === m.repo)) ??
+        null
+      );
+    };
+    return { ledgerMerges, twin };
+  };
+
+  /**
+   * One merges row, with the gate its ledger twin assigns it.
+   *
+   * `gate` IS ONE UNION with three shapes, and `null` is not the same as
+   * unmatched:
+   *   * `null` — the row has no PR number (a bare `gh pr merge`). A deliberate
+   *     simplification: `buildPipelineLedger` DOES associate gates to bare merges
+   *     through its block-key fallback, and this route leaves that data out until
+   *     a surface needs it.
+   *   * `{ matched: false }` — a PR-numbered row no ledger row claimed, so a
+   *     client renders "gate not matched" rather than nothing at all.
+   *   * `{ matched: true, gated, gatedBy, gates }` — the ledger's own verdict.
+   */
+  const mergeRow = (m: SessionMergeRow, hit: PipelineMerge | null) => ({
+    sessionId: m.sessionId,
+    repo: m.repo,
+    prNumber: m.prNumber,
+    // Resolved HERE, through the ledger's own canonicalization — see
+    // `ServerContext.repoUrls`. Null for a repo with no entry, never a
+    // guess.
+    url: planPrUrl(mergeRepoUrls, m.repo, m.prNumber),
+    subject: m.subject,
+    mergedAt: m.mergedAt,
+    mergeOk: m.mergeOk,
+    gate:
+      m.prNumber === null
+        ? null
+        : hit
+          ? { matched: true as const, gated: hit.gated, gatedBy: hit.gatedBy, gates: hit.gates }
+          : { matched: false as const },
+    // DECIDED SERVER-SIDE, so a client says "no gate data before <date>"
+    // instead of rendering a merge from before the gate phrases existed as
+    // unreviewed. The constant is an INSTANT (Europe/Oslo midnight, 22:00Z the
+    // day before), which is why this compares against it rather than building
+    // one out of a bare date.
+    preStandardization: m.mergedAt < PIPELINE_RULES_STANDARDIZED,
+  });
+
+  /** `?sessions=`: every merge of the sessions asked for, each with its gate. */
+  const mergesForSessions = (ids: string[]) => {
+    const rows = store.mergesForSessions(ids, mergeRepoAliases);
+    const { twin } = gateJoin([...new Set(rows.map((r) => r.sessionId))]);
+    return rows.map((m) => mergeRow(m, twin(m)));
+  };
+
+  /**
+   * `?prs=`: the merges these GitHub coordinates name, found through the ledger.
+   *
+   * TWO THINGS ARE CALLED A COORDINATE, so this comment names them apart. A
+   * REQUEST value is `owner/repo#n` — a repo coordinate AND a PR number, which
+   * `PR_COORDINATE_RE` splits into `w.coordinate` and `w.prNumber`. Everywhere
+   * below, a bare "coordinate" is the REPO half, `owner/repo`: what
+   * `coordinateOf` returns and what `unmapped` is about.
+   *
+   * THREE STEPS, and the middle one is the fix. (1) The CANDIDATES are every
+   * session with a merge event carrying one of the PR numbers, in any repo —
+   * `store.sessionsMergingPrs`, which does not look at the repo column at all.
+   * (2) The ledger is built ONCE over them, and each of its reconciled rows is
+   * mapped FORWARD to a repo coordinate (`coordinateOf`) and compared to the
+   * request case-insensitively — so the repo half of the answer is the ledger's
+   * own judgement rather than a raw event's spelling. (3) The rows returned are
+   * the `?sessions=` rows those matched ledger rows are the twins of, so both
+   * forms answer with the same row for the same merge.
+   *
+   * ONE ROW PER (session, MATCHED REPO COORDINATE, PR NUMBER) — the coordinate
+   * is the one step (2) mapped the row's ledger twin to, never the row's own
+   * raw `repo` column; and the PR number is in the key because one session can
+   * merge two PRs of the SAME repo (`acme/widget#11` and `acme/widget#12`),
+   * which share a session and a coordinate and are still two merges. The two
+   * spellings of ONE merge share a ledger row and so share a coordinate, and
+   * still collapse into one answer: the `merge-cmd` row is preferred over a
+   * `squash-composed` one, because the command that RAN answers "who merged
+   * this PR" better than the message that was composed, with `mergeOk` then
+   * repo codepoint breaking the remaining ties so the answer is a function of
+   * the rows and not of their arrival order.
+   *
+   * Keying on (session, PR) instead made the answer a function of the BATCH (fix
+   * round 2). Two repos mint `#12` independently, so one session can merge
+   * `acme/widget#12` and `acme/notes#12` — two commands, which `reconcileRepos`
+   * declines to fold, so two ledger rows and two coordinates. Asked one at a
+   * time each resolved; asked together they collided on `(session, 12)` and
+   * `prefer`'s repo tie-break dropped one of two real merges. Keying on the raw
+   * repo instead is the other wrong answer: it splits the two spellings of one
+   * merge back into two rows, which is the phantom this form exists to remove.
+   *
+   * `unmapped` is a coordinate this box knows nothing about: neither a
+   * configured `repoUrls` value nor a coordinate any candidate session's ledger
+   * rows name. It is NOT "no merges found" — a configured repo with no merge of
+   * that PR answers with an empty list — and it is not an error, because a
+   * caller sending five coordinates must keep the four that resolved.
+   */
+  const mergesForCoordinates = (
+    wanted: ReadonlyArray<{ raw: string; coordinate: string; prNumber: number }>,
+  ) => {
+    const sessionIds = store.sessionsMergingPrs(wanted.map((w) => w.prNumber));
+    const { ledgerMerges, twin } = gateJoin(sessionIds);
+    const asked = new Set(
+      wanted.map((w) => `${w.coordinate.toLowerCase()}\u0000${w.prNumber}`),
+    );
+    /** Every coordinate the candidates' ledger rows name — `unmapped`'s other half. */
+    const named = new Set<string>();
+    /**
+     * Each matched ledger row WITH the coordinate it matched — the key the
+     * answer is grouped by. Carried from here rather than recomputed at the
+     * grouping site so the two can never drift apart.
+     */
+    const matched = new Map<PipelineMerge, string>();
+    for (const m of ledgerMerges) {
+      const coordinate = coordinateOf(m.repo)?.toLowerCase();
+      if (!coordinate) continue;
+      named.add(coordinate);
+      if (m.sessionId && m.prNumber !== null && asked.has(`${coordinate}\u0000${m.prNumber}`)) {
+        matched.set(m, coordinate);
+      }
+    }
+    const best = new Map<string, { row: SessionMergeRow; hit: PipelineMerge }>();
+    for (const row of store.mergesForSessions(sessionIds, mergeRepoAliases)) {
+      const hit = twin(row);
+      if (!hit) continue;
+      const coordinate = matched.get(hit);
+      if (coordinate === undefined) continue;
+      const key = `${row.sessionId}\u0000${coordinate}\u0000${row.prNumber}`;
+      const prev = best.get(key);
+      if (!prev || prefer(row, prev.row) === row) best.set(key, { row, hit });
+    }
+    return {
+      merges: [...best.values()]
+        .sort(
+          (a, b) =>
+            cmp(a.row.mergedAt, b.row.mergedAt) ||
+            cmp(a.row.sessionId, b.row.sessionId) ||
+            cmp(a.row.repo, b.row.repo),
+        )
+        .map(({ row, hit }) => mergeRow(row, hit)),
+      unmapped: wanted
+        .filter(
+          (w) =>
+            !configuredCoordinates.has(w.coordinate.toLowerCase()) &&
+            !named.has(w.coordinate.toLowerCase()),
+        )
+        .map((w) => w.raw),
+    };
+  };
+
+  /** Codepoint order — never `localeCompare`, whose answer moves with the locale. */
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+
+  /** Which of two merges rows for one (session, PR) `?prs=` answers with. */
+  const prefer = (a: SessionMergeRow, b: SessionMergeRow): SessionMergeRow => {
+    const score = (m: SessionMergeRow) => (m.via === "merge-cmd" ? 0 : 2) + (m.mergeOk ? 0 : 1);
+    const d = score(a) - score(b);
+    return d !== 0 ? (d < 0 ? a : b) : cmp(a.repo, b.repo) <= 0 ? a : b;
+  };
+
   table.set("/api/merges", {
     GET: async (req, q) => {
-      const { ids, truncated } = idList(q.get("sessions"));
-      if (!ids.length) return json({ error: "sessions is required" }, 400);
+      // TWO FORMS ON ONE ROUTE, `/api/files`' rule: they answer one question
+      // from two directions — "what did these sessions merge" and "who merged
+      // this PR" — and share their whole response shape. EXACTLY ONE of them, so
+      // a request naming both cannot silently get the answer to the other.
+      //
+      // BY PRESENCE, not by truthiness (fix round 1): `?sessions=x&prs=` names
+      // both forms, and a `!!` test read the empty one as absent and answered
+      // with the `?sessions=` answer — the exact silent-wrong-answer this check
+      // exists to refuse. An empty value is a named form; it is refused below,
+      // by the message for its OWN form, which is a different mistake to fix
+      // than naming two.
+      const sessions = q.get("sessions");
+      const prs = q.get("prs");
+      if ((sessions !== null) === (prs !== null)) {
+        return json({ error: "exactly one of sessions= or prs= is required" }, 400);
+      }
       // NO WINDOW CLAMP, unlike `/api/pipeline`'s 90 days. That route reads a
       // whole ledger and the clamp bounds the scan; this one is already bounded
-      // by the session ids it was given, and a provenance answer that silently
-      // dropped a merge because it happened four months ago would be worse than
-      // no answer.
-      return json({
+      // by the session ids or coordinates it was given, and a provenance answer
+      // that silently dropped a merge because it happened four months ago would
+      // be worse than no answer.
+      //
+      // The envelope's two standardization fields are on BOTH forms: a client
+      // rendering a row's `preStandardization` has to be able to name the date
+      // it is about.
+      const envelope = {
         limit: SESSION_IDS_MAX,
+        rulesStandardized: PIPELINE_RULES_STANDARDIZED,
+        rulesStandardizedDate: PIPELINE_RULES_STANDARDIZED_DATE,
+      };
+      if (sessions !== null) {
+        const { ids, truncated } = idList(sessions);
+        if (!ids.length) return json({ error: "sessions is required" }, 400);
+        return json({ ...envelope, truncated, merges: mergesForSessions(ids) });
+      }
+      // THE SAME CAP AS `?sessions=`, and for the same reason — see `idList`,
+      // whose 16 KiB header-block note applies verbatim to a list of
+      // coordinates, which are longer than session ids rather than shorter.
+      const { ids: coordinates, truncated } = idList(prs);
+      if (!coordinates.length) return json({ error: "prs is required" }, 400);
+      const wanted: Array<{ raw: string; coordinate: string; prNumber: number }> = [];
+      for (const raw of coordinates) {
+        const m = PR_COORDINATE_RE.exec(raw);
+        // A malformed coordinate fails the WHOLE request, `jiraKey`'s rule: on
+        // an accounting surface a typo must not come back as "this PR merged
+        // nothing". A well-formed coordinate nothing names is `unmapped`.
+        if (!m) {
+          return json(
+            {
+              error: `"${raw}" is not a PR coordinate — the form is owner/repo#number, e.g. RuneLind/muninn#553`,
+            },
+            400,
+          );
+        }
+        wanted.push({ raw, coordinate: m[1]!, prNumber: Number(m[2]) });
+      }
+      const { merges, unmapped } = mergesForCoordinates(wanted);
+      return json({
+        ...envelope,
         truncated,
-        merges: store.mergesForSessions(ids, mergeRepoAliases).map((m) => ({
-          sessionId: m.sessionId,
-          repo: m.repo,
-          prNumber: m.prNumber,
-          // Resolved HERE, through the ledger's own canonicalization — see
-          // `ServerContext.repoUrls`. Null for a repo with no entry, never a
-          // guess.
-          url: planPrUrl(mergeRepoUrls, m.repo, m.prNumber),
-          subject: m.subject,
-          mergedAt: m.mergedAt,
-          mergeOk: m.mergeOk,
-        })),
+        // NOT an error and not an empty answer for the whole request: a caller
+        // holding five coordinates must keep the four that resolved.
+        unmapped,
+        merges,
       });
     },
   });
