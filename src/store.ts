@@ -45,6 +45,7 @@ import {
   PIPELINE_ASSOC_WINDOW_SEC,
   canonRepoKey,
   repoAliasMap,
+  repoFoldRoots,
 } from "./pipeline-ledger";
 import { PLAN_IMPLEMENTER_AGENT_TYPES, type PlanPathRow } from "./plans";
 import type {
@@ -4153,7 +4154,12 @@ export class SqliteStore
    * within a block and across blocks, and this ORs over the group.
    *
    * THE REPO KEY IS CANONICALIZED FIRST, through `canonRepoKey` and the same
-   * `repoAliasMap` the ledger builds from `config.repoPaths`. The raw column is
+   * `repoAliasMap` the ledger builds from `config.repoPaths` — and, since fix
+   * round 1, through the same `repoFoldRoots` too, so a `<checkout>-wt-<name>`
+   * sibling folds here as it folds there. The comment below has claimed parity
+   * with `buildPipelineLedger`'s `confirmByKey` since the alias map arrived; the
+   * sibling fold shipped on one side only, and `/api/merges` showed one merge
+   * of claude-usage #207 as two rows for it. The raw column is
    * not a repo identity: one real merge is recorded under a checkout PATH in the
    * composition's Bash block and under the GitHub COORDINATE in the command's,
    * and keying on it split PR 313 of `meadow-e2e-tests` into two rows — one
@@ -4178,7 +4184,8 @@ export class SqliteStore
     const holes = ids.map(() => "?").join(", ");
     const rows = this.db
       .query(
-        `SELECT e.session_id AS sessionId, e.repo AS repo, e.pr_number AS prNumber,
+        `SELECT e.session_id AS sessionId, e.repo AS repo, e.project AS project,
+                e.pr_number AS prNumber,
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
                 e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk, e.kind AS kind
            FROM pipeline_merge_event e
@@ -4188,6 +4195,7 @@ export class SqliteStore
       .all(...(ids as never[])) as Array<{
       sessionId: string;
       repo: string;
+      project: string;
       prNumber: number | null;
       mergedAt: string;
       uuid: string;
@@ -4197,7 +4205,12 @@ export class SqliteStore
       kind: string;
     }>;
     if (!rows.length) return [];
-    const canon = (repo: string) => canonRepoKey(repo, aliases as Map<string, string> | undefined);
+    const foldRoots = repoFoldRoots(
+      aliases,
+      rows.map((r) => r.project),
+    );
+    const canon = (repo: string) =>
+      canonRepoKey(repo, aliases as Map<string, string> | undefined, foldRoots);
 
     // The confirmations, keyed on `canon(project)` — `buildPipelineLedger`'s
     // `confirmByKey` exactly. A SQL join cannot do this: the canonicalization is
@@ -5031,7 +5044,10 @@ export class SqliteStore
    * scrape ran, not when the PR merged, so it cannot be filtered by the window
    * without dropping confirmations of in-window merges.
    */
-  pipelineLedgerInput(sinceIso: string, opts: { repoPaths?: Record<string, string> } = {}): LedgerInput {
+  pipelineLedgerInput(
+    sinceIso: string,
+    opts: { repoPaths?: Record<string, string>; repoUrls?: Record<string, string> } = {},
+  ): LedgerInput {
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
     const contextFrom = new Date(Date.parse(sinceIso) - windowMs).toISOString();
 
@@ -5070,16 +5086,22 @@ export class SqliteStore
     // (2026-09-10), where this query reads 276 of them in **0.67 ms** — the
     // whole-table scan is cheaper than the index it would need on
     // `(kind, timestamp)`, against a table that grows by a handful of rows a
-    // day. `ORDER BY timestamp` is for the READER, not for the dedup: statements
-    // that share a key are identical in every field the key carries, so which
-    // copy survives cannot change a count. (The first spelling of this comment
-    // said the ordering settled the parsed tally, which was unreachable — the
-    // key holds both counts.) It is kept so a replayed report reads the same
-    // way twice.
+    // day. `ORDER BY` WAS for the reader alone; since markers v13 it is
+    // load-bearing (round-10 R10-5): the dedup takes the LAST statement of a
+    // key, so which one is last is this ordering, and dropping the clause would
+    // make the counts depend on SQLite's row order.
+    //
+    // A TOTAL ORDER, and not `timestamp` alone (fix round 1): a recap restates
+    // several rounds inside ONE assistant turn, so the duplicate and the
+    // statement it supersedes routinely share a timestamp to the second. `seq`
+    // separates two markers of one entry and `rowid` separates two entries of
+    // one instant, so the tie-break never falls through to the row order the
+    // clause exists to stop depending on.
     const verifyEvents = this.db
       .query(
         `SELECT session_id AS sessionId, quote FROM pipeline_event
-          WHERE kind = 'gate-verify' AND timestamp >= ?1 ORDER BY timestamp`,
+          WHERE kind = 'gate-verify' AND timestamp >= ?1
+          ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerVerifyEvent[];
 
@@ -5139,6 +5161,8 @@ export class SqliteStore
        * only one of the two passes the one it has.
        */
       repoAliases?: Map<string, string>;
+      /** `config.repoUrls`, read in reverse — see `LedgerInput.repoUrls`. */
+      repoUrls?: Record<string, string>;
     } = {},
   ): LedgerInput {
     const evCols =
@@ -5275,20 +5299,39 @@ export class SqliteStore
         ...sessionsWithCampaignMarker,
       ]),
       repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
+      // Read in REVERSE by the enumeration's name index — see
+      // `LedgerInput.repoUrls`.
+      repoUrls: opts.repoUrls,
       sessionTitles,
     };
   }
 
-  /** Every repo key the ledger's merges name — what a confirm refresh scrapes. */
-  pipelineRepoKeys(sinceIso: string): string[] {
-    return (
-      this.db
-        .query(
-          `SELECT DISTINCT COALESCE(repo, project) AS r FROM pipeline_merge_event
-            WHERE timestamp >= ?1 AND pr_number IS NOT NULL ORDER BY r`,
-        )
-        .all(sinceIso) as { r: string }[]
-    ).map((row) => row.r);
+  /**
+   * Every repo key the ledger's merges name — what a confirm refresh scrapes.
+   *
+   * CANONICALIZED LIKE THE LEDGER'S OWN KEYS (fix round 1), through the same
+   * `canonRepoKey` and the same `repoFoldRoots`. Uncanonicalized it handed the
+   * refresher a `<checkout>-wt-<name>` worktree path beside the checkout — two
+   * scrapes of one repository, and the confirmations filed under a key no
+   * ledger row carries, because the ledger folds what this did not.
+   */
+  pipelineRepoKeys(sinceIso: string, aliases?: ReadonlyMap<string, string>): string[] {
+    const rows = this.db
+      .query(
+        `SELECT DISTINCT COALESCE(repo, project) AS r, project AS project
+           FROM pipeline_merge_event
+          WHERE timestamp >= ?1 AND pr_number IS NOT NULL ORDER BY r`,
+      )
+      .all(sinceIso) as { r: string; project: string }[];
+    const foldRoots = repoFoldRoots(
+      aliases,
+      rows.map((row) => row.project),
+    );
+    return [
+      ...new Set(
+        rows.map((row) => canonRepoKey(row.r, aliases as Map<string, string> | undefined, foldRoots)),
+      ),
+    ].sort();
   }
 
   /**

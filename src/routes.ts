@@ -1611,6 +1611,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           store.ledgerInputForSessions(sessionIds, {
             repoPaths: ctx.repoPaths,
             repoAliases: mergeRepoAliases,
+            repoUrls: ctx.repoUrls,
           }),
         ).merges
       : [];
@@ -2969,7 +2970,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // reports the confirmations that exist and carries the caveat that says
       // what their absence does and does not mean.
       const ledger = buildPipelineLedger(
-        store.pipelineLedgerInput(sinceIso, { repoPaths: ctx.repoPaths }),
+        store.pipelineLedgerInput(sinceIso, {
+          repoPaths: ctx.repoPaths,
+          repoUrls: ctx.repoUrls,
+        }),
       );
       // The campaign cards' spend half. STILL BUILT AND STILL SERVED, though the
       // Pipeline page stopped drawing them in the plan-overview campaign's PR 6:

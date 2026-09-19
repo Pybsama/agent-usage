@@ -47,6 +47,7 @@ import {
   buildPipelineLedger,
   parsePipelineSince,
   renderPipelineMarkdown,
+  repoAliasMap,
 } from "./pipeline-ledger";
 import {
   DEFAULT_CALIBRATION_PATH,
@@ -838,7 +839,9 @@ async function pipelineReport(
     const report = await refresher.refresh(
       {
         sink: store,
-        repos: store.pipelineRepoKeys(sinceIso),
+        // The SAME canonicalization the ledger keys its merges with, so a
+        // confirmation is filed under the key a ledger row carries.
+        repos: store.pipelineRepoKeys(sinceIso, repoAliasMap(cfg?.repoPaths)),
         repoPaths: cfg?.repoPaths,
         sinceIso,
       },
@@ -853,7 +856,10 @@ async function pipelineReport(
     refresh = { ranAt: report.ranAt, caveat: report.caveat, lines };
   }
   const ledger = buildPipelineLedger(
-    store.pipelineLedgerInput(sinceIso, { repoPaths: cfg?.repoPaths }),
+    store.pipelineLedgerInput(sinceIso, {
+      repoPaths: cfg?.repoPaths,
+      repoUrls: cfg?.repoUrls,
+    }),
   );
   console.log(
     renderPipelineMarkdown(ledger, {

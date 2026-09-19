@@ -873,13 +873,13 @@ gates on one line, and `kind` is what keeps them apart.
 
 | `kind` | Source | Carries |
 |---|---|---|
-| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position | `pr_number` — from the verb's own argument, else (in the create&&merge shape only) from the merge's `--subject` (below); `repo` (below) |
+| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position — read with the command's **leading `#` comment lines blanked** (markers **v13**, below) | `pr_number` — from the verb's own argument, else (in the create&&merge shape only) from the merge's `--subject` (below); `repo` (below) |
 | `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
 | `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
-| `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose** | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index. Since **markers v11** the phrase may reach its colon across one balanced PARENTHETICAL of at most 80 characters — `**Closing gate (jira-chat-first, all landed PRs + review mechanism):**` — which is a separate allowance from the 40-character free-text budget because a parenthetical is already delimited by its brackets; the class is quote-, bracket- **and colon-free, with no whitespace between the `)` and the `:`**. An emphasis run may also lead a single `GATE_LABEL_WORD` (`**Campaign closing gate:**`) |
+| `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose**, or (markers **v13**) a merge command's leading `# gate:` comment — see below | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index. Since **markers v11** the phrase may reach its colon across one balanced PARENTHETICAL of at most 80 characters — `**Closing gate (jira-chat-first, all landed PRs + review mechanism):**` — which is a separate allowance from the 40-character free-text budget because a parenthetical is already delimited by its brackets; the class is quote-, bracket- **and colon-free, with no whitespace between the `)` and the `:`**. An emphasis run may also lead a single `GATE_LABEL_WORD` (`**Campaign closing gate:**`) |
 | `triviality` | a "review skipped: …" statement, including one written *inside* a review-floor line | the matched line |
 | `ceremony-check` | a "ceremony check: …" statement | the matched line. A **change-size** decision, not a review decision — deliberately not the same kind as `triviality` |
-| `gate-verify` | a "verify pass (fix round N): …" / "verify pass skipped: …" statement — the fix-round verify mandate (2026-08-27, markers v9). Since **markers v11** the round may be SCOPED inside the bracket — `verify pass (#481 fix round 5): …`, `**verify pass (PR #16, fix round 2)**: …`, `verify pass (muninn #470 fix round 1): …` — because a session landing two PRs states two of these lines and the bare form cannot tell them apart (18 corpus statements were lost to that bracket alone). What may sit there is a TARGET, not free text, and every target CARRIES A NUMBER: one or two comma-joined tokens shaped `#481`, `PR #16`, `PR#16` or a repo-qualified `muninn #470` / `acme/meadow-api #12` (repo token at most 31 characters). Because a target must contain `#` and a digit, no alphabetic token can pass **unless it is immediately followed by `#` and a digit**, so a bare negation or narrative (`verify pass (skipped fix round 2): …`, `verify pass (omitted fix round 2): …`, `verify pass (there was no fix round here): …`) cannot mint the compliance fact it denies — this kind is read as a FACT rather than as evidence, so it is fail-CLOSED against those rather than behind an enumerated stoplist. The **residual is declared, not closed**: a negation word used as a repo NAME beside an issue number still mints (`verify pass (not #1 fix round 2): …`, `(never #1 …)`, `(deferred #193 …)`), which is a narrower surface than the stoplist's because it needs a fabricated `#N`. Pinned as minting in `VERIFY_RESIDUAL_ADMITTED`. The price is a deliberate −3 on recall: three corpus lines scope their round with a BARE repo name (`verify pass (huginn fix round 1)` and two more) and no longer mint. **Markers v12 adds the kind's first NARROWING**, and it is the mandate's own grammar rather than a list of ways to say "later": a PASS statement mints only when its **value slot opens with a count** — `\d+ findings` / `\d+ funn`, past an emphasis run and up to four spaces on either side — because the mandated line puts the count first and a promise has none. `verify pass (fix round 4): pending — dispatching now` is a promise, not a negation, so every v9/v11 guard passed it and the round-9 audit counted four such rows claiming a pass that had not run. The lookahead is asked over a run that EXCLUDES the terminators, so it reads the statement's own slot and cannot backtrack to a later colon. The `skipped` branch states a reason rather than a tally, so it keeps a promise STOPLIST — asked the same terminator-bounded way, which is what closes the em-dash spelling there. The value slot may also open with a stated SKIP (`verify pass (fix round 6): skipped — docs-only`, and the `(fix round 2) skipped:` spelling where the word sits before the terminator) — a decision rather than a tally, ten such lines in the local corpus. **A COUNT WINS over a skip word in the statement's prose**, so `(fix round 3) on the PR whose CI everyone skipped: 4 findings` keeps its tally. Since **markers v12 / fix round 3** the whole value slot — its terminator, its two value alternatives, the join class a reason follows it across and the width of the run before it — is ONE set of exported source strings in `pipeline-ledger.ts` that the extractor and `parseVerifyStatements` both compose from, so a promise refused on one end cannot mint on the other; a structural test asserts both compiled sources still contain the shared pieces. The count may carry up to two short words before its noun (`0 new findings`), which keeps the slot opening on a digit. Two residuals are declared: a promise stated PAST the count (`verify pass (fix round 2): 3 findings pending`) mints, because no shape rule tells a provisional count from a final one — pinned as admitted in `VERIFY_COUNT_RESIDUAL_ADMITTED`; and two corpus lines that state a real result without opening on the count (`running the suite surfaced 1 finding`) stop minting — a deliberate recall loss, taken because the alternative is a judgment call about which prose openings are results. **The DEFECT SLOT needs no phrase change** — the mandated line grew `X findings, D defects` (round-9 R9-2) and the marker's tail ends at the colon, so the slot is free text here and is read on the query side by `parseVerifyStatements` | the matched line. Not associable and not in `pipeline_gate_event` — an atomic fact queried straight off `pipeline_event`, window-bounded, which is what `LedgerInput.verifyEvents` does |
+| `gate-verify` | a "verify pass (fix round N): …" / "verify pass skipped: …" statement — the fix-round verify mandate (2026-08-27, markers v9). Since **markers v11** the round may be SCOPED inside the bracket — `verify pass (#481 fix round 5): …`, `**verify pass (PR #16, fix round 2)**: …`, `verify pass (muninn #470 fix round 1): …` — because a session landing two PRs states two of these lines and the bare form cannot tell them apart (18 corpus statements were lost to that bracket alone). What may sit there is a TARGET, not free text, and every target CARRIES A NUMBER: one or two comma-joined tokens shaped `#481`, `PR #16`, `PR#16` or a repo-qualified `muninn #470` / `acme/meadow-api #12` (repo token at most 31 characters). Because a target must contain `#` and a digit, no alphabetic token can pass **unless it is immediately followed by `#` and a digit**, so a bare negation or narrative (`verify pass (skipped fix round 2): …`, `verify pass (omitted fix round 2): …`, `verify pass (there was no fix round here): …`) cannot mint the compliance fact it denies — this kind is read as a FACT rather than as evidence, so it is fail-CLOSED against those rather than behind an enumerated stoplist. The **residual is declared, not closed**: a negation word used as a repo NAME beside an issue number still mints (`verify pass (not #1 fix round 2): …`, `(never #1 …)`, `(deferred #193 …)`), which is a narrower surface than the stoplist's because it needs a fabricated `#N`. Pinned as minting in `VERIFY_RESIDUAL_ADMITTED`. The price is a deliberate −3 on recall: three corpus lines scope their round with a BARE repo name (`verify pass (huginn fix round 1)` and two more) and no longer mint. **Markers v12 adds the kind's first NARROWING**, and it is the mandate's own grammar rather than a list of ways to say "later": a PASS statement mints only when its **value slot opens with a count** — `\d+ findings` / `\d+ funn`, past an emphasis run and up to four spaces on either side — because the mandated line puts the count first and a promise has none. `verify pass (fix round 4): pending — dispatching now` is a promise, not a negation, so every v9/v11 guard passed it and the round-9 audit counted four such rows claiming a pass that had not run. The lookahead is asked over a run that EXCLUDES the terminators, so it reads the statement's own slot and cannot backtrack to a later colon. The `skipped` branch states a reason rather than a tally, so it keeps a promise STOPLIST — asked the same terminator-bounded way, which is what closes the em-dash spelling there. The value slot may also open with a stated SKIP (`verify pass (fix round 6): skipped — docs-only`, and the `(fix round 2) skipped:` spelling where the word sits before the terminator) — a decision rather than a tally, ten such lines in the local corpus. **A COUNT WINS over a skip word in the statement's prose**, so `(fix round 3) on the PR whose CI everyone skipped: 4 findings` keeps its tally. Since **markers v12 / fix round 3** the whole value slot — its terminator, its two value alternatives, the join class a reason follows it across and the width of the run before it — is ONE set of exported source strings in `pipeline-ledger.ts` that the extractor and `parseVerifyStatements` both compose from, so a promise refused on one end cannot mint on the other; a structural test asserts both compiled sources still contain the shared pieces. The count may carry up to two short words before its noun (`0 new findings`), which keeps the slot opening on a digit. Two residuals are declared: a promise stated PAST the count (`verify pass (fix round 2): 3 findings pending`) mints, because no shape rule tells a provisional count from a final one — pinned as admitted in `VERIFY_COUNT_RESIDUAL_ADMITTED`; and two corpus lines that state a real result without opening on the count (`running the suite surfaced 1 finding`) stop minting — a deliberate recall loss, taken because the alternative is a judgment call about which prose openings are results. **The DEFECT SLOT needs no phrase change** — the mandated line grew `X findings, D defects` (round-9 R9-2) and the marker's tail ends at the colon, so the slot is free text here and is read on the query side by `parseVerifyStatements`. **Markers v13** adds one target spelling and two query-side rules (round-10 R10-3 and R10-5). The scope bracket now also accepts a PR named as a full URL — `verify pass (https://github.com/owner/repo/pull/470 fix round 1): …` — which is the form the 2026-09-16 clickable-link rule mandates; the bare `owner/repo#470` spelling already passed the v11 grammar. On the query side, a line stating an INERT-FIX count beside D (`0 defects, 2 inert fixes`, `0 defects and 2 inert fixes`, `0 defekter, 1 inert fiks`) folds that count INTO D, because the contract defines D as the defects *and* inert fixes the remedy introduced; the separator may be a comma or the bare conjunction, the clause is read off the token that follows D exactly as D is read off the token that follows the findings count, and the defect noun may now carry up to two short words (`0 production defects`) the way the findings noun already could. How many rounds reached their D that way is reported as `compliance.verifyInertFolded`, because a correct fold is otherwise indistinguishable from a round that stated the summed number itself. A line stating inert fixes with NO defect slot states no D: the count is parsed and `defects` stays null, since inventing a D would put a statement into the injection rate's denominator that its author did not put there. And duplicate statements of ONE round collapse for the compliance counts, keyed on (session, normalized PR scope, round, pass-or-skip, findings, defects) with the LAST statement winning and the raw count reported beside them (`compliance.verifyStatements`) so the fold is visible. The scope is normalized to the (repo, PR) pairs it names, so `verify pass (widget #470 fix round 1)` and the same round written as a URL are one round. The DISPOSITION is the only field left out of the key, because it is the only field a restatement may reword: v13 keyed a numbered round on its number alone, which also folded two DIFFERENT PRs' round 1 in one session — classified over this laptop's window that erased 20 real rounds, 15 of them carrying D > 0, and it removes them from the injection numerator faster than from its denominator. The residual is declared in both directions: a round whose tally a recap CORRECTS counts twice (nothing in a stored quote says which statement is the correction, and over-stating a denominator is the safe direction), and two genuinely distinct rounds a session numbers the same, states with no PR scope AND tallies identically still fold. Measured over this laptop's window after the re-key: 176 statements fold to 98 rounds and 34 skips, all 98 rounds carry the defect slot, and the injection rate is 58 of 98 (59.2%) against 75 of 136 (55.1%) on the `origin/main` rebuild of the same copy — the rate RISES because the rounds the old key erased were disproportionately the ones carrying D > 0. Two rounds reached their D by folding a stated inert-fix count. | the matched line. Not associable and not in `pipeline_gate_event` — an atomic fact queried straight off `pipeline_event`, window-bounded, which is what `LedgerInput.verifyEvents` does |
 | `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | 512 B *around* the match — the phrase is a clause deep inside a long line, and a quote cut from the front showed everything except it |
 | `review-launch` | an **Agent** `tool_use` whose `subagent_type` is a reviewer **or** whose launch prompt is a code-review brief (`isReviewLaunchPrompt`) | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars) |
 | `campaign-skill` | a `/fable-orchestrate` invocation, in **both** shapes: a `Skill` `tool_use` block and the typed slash command's `<command-name>` envelope | the skill name, or the typed line. The session declaring itself a campaign |
@@ -902,6 +902,18 @@ Two columns to read carefully:
   answers and a transcript cannot pick between them. The comparison carries the
   separator, so `/a/b` is above `/a/b/c` and not above `/a/bc`, and a `cd ~` that
   lands on the home directory takes the same route.
+  **The ledger folds two spellings of one checkout** before it keys anything
+  (`canonRepoKey`): a `.claude/worktrees/<id>` copy as before, and — since
+  round-10 R10-4 — a HAND-MADE SIBLING worktree, `<checkout>-wt-<name>` beside
+  the checkout, which is what the practice's own worktree convention produces
+  (`claude-usage-wt-facts`, `muninn-wt-stamp`). It folds only onto a base this
+  ledger already knows — a configured `repoPaths` checkout, or the project of a
+  session in the window — so `foo-wt-bar` with no known `foo` keeps its key. Two
+  claude-usage merges in the round-10 window (#207, #208) were keyed to muninn
+  for want of it; on a rebuilt copy of the production database the window's four
+  `-wt-` keys fold away and both rows key to claude-usage. The same round widened
+  `repoKeyUnresolved` to the other kind of key that resolves to nothing: an
+  `owner/repo` SLUG absent from the alias map (see `docs/api.md`).
 - **`pr_number` on a `merge-cmd` row has two sources, both in the command
   itself, and the second one is SCOPED.** The verb's own argument first
   (`gh pr merge 113 …`), and it always wins. When there is none — `gh pr merge
@@ -972,6 +984,110 @@ Two columns to read carefully:
   the third PR of *this campaign*, not GitHub's #3. Never join it against a
   merge's `pr_number`.
 
+**The gate on the merge COMMAND (markers v13, round-10 R10-1).** Since the R9-1
+deny hook (`~/.claude/skills/hooks/merge-gate-deny.sh`) the mandated gate line
+also rides on the merge command itself, as a leading `# gate: <line>` comment —
+prose written in the same turn as a merge is not in the transcript when the hook
+runs, so a transcript-only check denied every autonomous merge. The round-10
+audit measured the adoption across both hosts as 43 of 43 merge invocations
+carrying the comment, with the hook denying none of them and 14 landed merges
+stating the gate in no other channel, while this ledger — reading prose only —
+scored gated coverage at 24 of 36. (Read on this laptop's transcripts alone,
+where the numbers below were re-measured, the same window holds 39 `# gate:`
+comments over 52 `merge-cmd` rows: the audit's population is the two hosts
+together, and a single-host rebuild will not reproduce its share.)
+
+Two things follow, and the first one is a bug fix rather than a widening:
+
+- **The leading `#` comment lines are BLANKED before the heredoc split and the
+  quote mask.** A shell comment is never a quoted span and the mask read one as
+  if it were: an apostrophe in the gate line opened a single-quoted span that the
+  `--body`'s own apostrophe CLOSED, so the mask did not desync, the raw-text
+  fallback that rescues `echo don't && gh pr merge …` never fired, and the real
+  verb sat inside the blanked span. Two landed merges (muninn #550, #555) minted
+  no row at all — no merge, no gates, and for #550 no campaign row for its
+  session. Blanked and not removed, so every offset downstream still indexes the
+  same string. Leading only: a full-line `#` further down may be inside a quoted
+  argument or a heredoc body, and both are real shapes here.
+- **The gate kinds in that comment mint, on the merge's own `tool_use_id`.** The
+  comment is read with the SAME line grammar prose is read with — the marker
+  anchors, the mid-line clause rescan and its quotation guard, one function
+  (`gatesInLine`) for both — and only the five kinds the hook's shapes cover
+  (`gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing`,
+  `triviality`); `gate-verify` and `ceremony-check` are statements about a fix
+  round and a change size and are not on the hook's list. BOTH of the hook's own
+  tests are mirrored: the comment must state one of its four PHRASES
+  (`campaign gate PR`, `closing gate`, `review floor`, `review skipped:`, case
+  insensitive), and TEMPLATE text is refused — a comment carrying `<mechanism`,
+  `#X`, `#N` or `N/M` is the shape being quoted, not stated. The phrase test is
+  not decoration: the hook DENIES a merge whose comment states only a split
+  check, so such a comment can only sit beside a merge that ran on other
+  evidence, and minting a gate off it credits the merge with the statement the
+  mechanism rejected. A `# gate:` comment on a command that merges nothing mints
+  nothing, because the comment only ever claims a gate for the merge it rides
+  on.
+
+**Downstream the two channels are INDEPENDENT FACTS per (merge, gate kind), and
+the command channel never enters the association.** Command evidence is read
+straight off the `tool_use_id` before anything is associated: a gate carrying one
+of a merge's own **merge-command** ids is that merge's, by identity — no window,
+no ordering, no name rescue — and every gate riding on a block of one of the
+session's merges leaves the prose pool, placed or not. Prose association is then
+exactly what it was at v12: the clock's exact assignment, then the PR-scoped
+rescue, over every merge, whether or not it already holds command evidence. A
+kind stated in both channels reads `both`, and the row shows the PROSE quote,
+which is the human channel and the one every earlier audit round was read from.
+
+Three rules make the channel a fact about the merge it claims:
+
+- **The evidence is the MERGE command's**, never the `pbcopy` block that composed
+  the squash message beside it. A merge routinely spans two Bash blocks and the
+  row folds both; only the blocks that ran `gh pr merge` carry evidence, because
+  a comment on a command that merges nothing is not something the deny hook ever
+  saw. The credit predicate says the same thing from the other side — `via` is a
+  `merge-cmd` row AND it landed — so a composition promoted to `merged` by a git
+  confirmation takes no command gate.
+- **It counts only on a row that landed.** A comment on an invocation that merged
+  nothing states a gate for a merge that did not happen, and a later UI merge
+  confirmed in git is not that command's doing. The residual is declared: a merge
+  the hook DENIED, landed in the UI and confirmed by git is credited with the
+  comment that rode on the refused invocation. `state === "merged"` rather than
+  the raw `merge-ok`, so the scan-increment truncation class — the common one —
+  does not pay for the denial class, which is rare.
+- **It reaches its own merge and no other**, including the enumerating closing
+  gate: a line that names several PRs gates every merge it names when it is
+  stated in prose, and only the merge whose command it rode on when it is a
+  comment.
+
+The ledger reports which channel stated it (`PipelineMerge.gateChannel`,
+`compliance.gatedByCommand` / `gatedByProse` — see `docs/api.md`); the prose
+statement stays mandatory and is still counted on its own, the two numbers
+overlap, and they are never summed.
+
+Replayed over this laptop's own transcripts (2026-09-19, a `VACUUM INTO` copy of
+the production database opened once to migrate and then rebuilt twice — with the
+`origin/main` extractor and with this branch). Over the window the round-10 audit
+reads (2026-09-10 12:45Z → now): **47 → 50 merges**, the three recovered being
+muninn #550 and #555 (the apostrophe mask) and muninn #551 (the `if …; then`
+command position), with no row lost; **gated 25 of 39 landed → 41 of 42**,
+`reviewed` 28 → 41 and `silentUnreviewed` 6 → 0. The channel split is **38
+command and 29 prose**, which decomposes as 26 landed merges stating the gate in
+BOTH channels, 12 the command alone, 3 prose alone and 1 in neither. (Read off
+`gateChannel` — the channel of the gates each row's VERDICT rests on, a
+different question — the same 42 landed rows are 23 `both`, 15 `command`, 3
+`prose` and 1 `null`; the two readings agree on the total and not on the split,
+which is why the adoption counts are not taken from `gateChannel`.)
+
+Over the WHOLE corpus (993 → 996 rows) the prose side is unchanged, which is the
+acceptance test of the round-3 rebuild: on the 989 rows both revisions hold,
+**309 prose associations, 0 moved, 0 lost, 0 gained**, and every one of the 18
+verdicts that changed changed because the row gained command evidence or a
+reviewer's handback verdict (R10-2). The seven rows only the new revision has are
+the four recovered merges above plus claude-usage #207/#208, whose keys moved from
+a `-wt-` sibling worktree onto the checkout; the four only the old one has are
+those same three re-keyed rows and one phantom merge, minted from a `gh pr merge`
+string inside a probe command, that the comment mask now drops.
+
 Nothing here associates a gate with a merge. It cannot: the scanner reads the
 **appended tail** of each file every few minutes, so a gate line and the
 `gh pr merge` two minutes later routinely land in different increments and the
@@ -987,7 +1103,8 @@ that define them:
    audit blog or a skill file can never register. Granularity is per *block*: an
    entry that both reads CLAUDE.md and runs `gh pr merge` keeps its merge. On the
    Bash side the rule extends **inside** the command: a merge verb only counts at
-   command position (line start, or after `;` `&&` `||` `|` `(`), and never inside
+   command position (line start, after `;` `&&` `||` `|` `(` `` ` `` `{`, or after
+   a `then`/`do`/`else` keyword — the deny hook's own class), and never inside
    a quoted argument or a heredoc body — `gh pr create --body "… gh pr merge 999"`
    and `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` are both real shapes here.
 2. **Prose kinds come from assistant entries only.** User/attachment/queue
@@ -1137,6 +1254,24 @@ Net effect: **1,698 → 1,699** matched non-canonical dispatches (one gained,
 `commits` now matching alongside `commit`; none lost), while the near-miss set
 went from **11 of 29** false positives to **1**. A 20-dispatch systematic sample
 of the matched set re-read afterwards: 0 false positives.
+
+**WHICH PROSE THE VERDICT IS READ FROM moved under the extractor (markers v13,
+round-10 R10-2).** Since Claude Code 2.1.272 a subagent delivers its report as a
+`SubagentHandback` `tool_use` whose `input.message` is the whole report, and the
+assistant text that follows reads *"Report delivered."* — which is not a verdict
+and parses as none. The extractor read that text, so verdict rows per launch
+collapsed: measured on the mini, 59 launches with 21 verdicts on 09-15, **19
+launches with 0** on 09-16, and `empirical` false on every row since 09-17. The
+LAST handback's message now wins where it states a verdict (capped at the same
+marker cap), and the final-text path is the fallback — both for transcripts
+written before the release and for a handback that states no verdict of its own.
+The entry carrying a handback typically has no text block at all, which is why
+this is the one sink that reads a tool input for its prose; the tool NAME is
+load-bearing rather than tidy, because `SendMessage`'s input is a string
+`message` too and is a note to a peer, not a report. Re-measured on this
+laptop's transcripts by rebuilding a copy of the production database at v12 and
+at v13 (2026-09-19): `review_run` rows per day **09-15 21 → 57, 09-16 0 → 19,
+09-17 12 → 23, 09-18 10 → 21**, over an unchanged 217 `review-launch` events.
 
 `findings_count` is resolved in five steps: an explicit "N findings" count on a
 *verdict-shaped* line (last one wins), then a **labelled clean verdict**

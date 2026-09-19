@@ -49,11 +49,16 @@ import {
   isReviewLaunchPrompt,
   isReviewerTranscriptHead,
   parseVerdict,
+  reviewRunFromEntry,
   subjectPrNumber,
   type PipelineEvent,
   type PipelineEventKind,
 } from "../src/pipeline-markers";
-import { VERIFY_GRAMMAR, VERIFY_PARSER_SOURCES } from "../src/pipeline-ledger";
+import {
+  parseVerifyStatements,
+  VERIFY_GRAMMAR,
+  VERIFY_PARSER_SOURCES,
+} from "../src/pipeline-ledger";
 import gateShapes from "./fixtures/gate-shapes.json";
 
 const CU = "/Users/rune/source/private/claude-usage";
@@ -941,6 +946,43 @@ describe("the phrase shapes themselves", () => {
     expect(created("gh pr merge --squash --subject='Land the ledger (#118)'")).toBe(118);
     // The four real unnumbered merges in the corpus, unchanged: no subject at all.
     expect(created('gh pr merge --squash --body "$(pbpaste)"')).toBeNull();
+  });
+
+  test("...and a create&&merge wrapped in an `if` is numbered from its subject", () => {
+    // FIX ROUND 2. `MERGE_VERB_AT_CMD_RE` grew `then`/`do`/`else`/`{` in round
+    // 1, so the merge inside a compound became findable — and `mergeSubjectArg`
+    // then read NULL on every one of them, because the token in value position
+    // carries the `;` that closes the compound and the stage test ran before
+    // the value was consumed. The number is the merge's IDENTITY downstream, so
+    // a null here is a row that cannot be confirmed, folded or reviewed.
+    const at = (cmd: string) => cmd.indexOf("gh pr merge");
+    const pr = (cmd: string) => subjectPrNumber(cmd, at(cmd));
+    expect(
+      pr('gh pr create --fill && if [ -n "$b" ]; then gh pr merge --squash --subject "T (#551)"; fi'),
+    ).toBe(551);
+    expect(
+      pr('gh pr create --fill && { gh pr merge --squash --subject "T (#551)"; }'),
+    ).toBe(551);
+  });
+
+  test("...in every spelling of the flag, single quotes and `=` included", () => {
+    // FIX ROUND 3 (findings F3 and F7). Round 2's shortcut reached the token in
+    // VALUE position, so the `=` spelling — where flag and value are one token —
+    // went on reading NULL inside a compound, and the single-quote half of the
+    // shape it did fix was pinned nowhere. The number is the merge's IDENTITY
+    // downstream: a null here is a row that cannot be confirmed or folded.
+    const at = (cmd: string) => cmd.indexOf("gh pr merge");
+    const pr = (cmd: string) => subjectPrNumber(cmd, at(cmd));
+    const merges = [
+      'gh pr merge --squash --subject "T (#551)"',
+      "gh pr merge --squash --subject 'T (#551)'",
+      'gh pr merge --squash --subject="T (#551)"',
+      "gh pr merge --squash --subject='T (#551)'",
+    ];
+    for (const m of merges) {
+      expect(pr(`gh pr create --fill && if [ -n "$b" ]; then ${m}; fi`)).toBe(551);
+      expect(pr(`gh pr create --fill && { ${m}; }`)).toBe(551);
+    }
   });
 
   test("the scope gate reads command position through QUOTES, not through text", () => {
@@ -2247,11 +2289,26 @@ describe("the mandated statements still mint (markers v12)", () => {
      * the extractor's whole reading of the slot, and part two is what pins them
      * into the marker.
      */
+    /**
+     * ...and the ROUND SCOPE comes out of each source before part one reads it
+     * (fix round 1). It is a shared piece with counted classes of its own
+     * (`[ \t]{0,2}` between a target and its comma), so leaving it in would
+     * read the scope's widths as re-typed copies of the value slot's — the same
+     * "measuring the wrong surface" the `LINE_OPEN` note above describes. Part
+     * two pins the scope itself into the parser, so removing it here costs no
+     * coverage: a re-typed scope has no composed copy to strip.
+     */
+    // A compiled `RegExp.source` escapes `/`, so a piece is compared in the
+    // spelling the engine gives it rather than in the spelling the module
+    // types. Normalizing through the engine is not a re-typing: it is the same
+    // string, read back out of the same compiler both sides used.
+    const asSource = (piece: string) => new RegExp(piece).source;
+    const withoutScope = (src: string) => src.split(asSource(VERIFY_GRAMMAR.roundScope)).join("");
     const sides: [string, string][] = [
       ["extractor terminatedByValue", VERIFY_GRAMMAR.terminatedByValue],
       ["extractor notPromised", VERIFY_GRAMMAR.notPromised],
       ...Object.entries(VERIFY_PARSER_SOURCES).map(
-        ([k, v]) => [`parser ${k}`, v] as [string, string],
+        ([k, v]) => [`parser ${k}`, withoutScope(v)] as [string, string],
       ),
     ];
 
@@ -2305,6 +2362,14 @@ describe("the mandated statements still mint (markers v12)", () => {
       ["extractor gate-verify", marker, VERIFY_GRAMMAR.terminator],
       ["parser statement", VERIFY_PARSER_SOURCES.statement, VERIFY_GRAMMAR.run],
       ["parser statement", VERIFY_PARSER_SOURCES.statement, VERIFY_GRAMMAR.terminator],
+      // THE SCOPE SLOT, on both ends (fix round 1). v13 widened the extractor's
+      // scope to accept a URL and left the parser's bracket a free-text
+      // `[^()\n]{0,60}?`, so two comma-joined URL targets minted a row the
+      // parser could not read — a statement counted in `pipeline_event` and
+      // absent from every verify number. Nothing here could see that, because
+      // the parser's bracket composed nothing to compare.
+      ["extractor gate-verify", marker, VERIFY_GRAMMAR.roundScope],
+      ["parser statement", VERIFY_PARSER_SOURCES.statement, VERIFY_GRAMMAR.roundScope],
       ["parser countFirst", VERIFY_PARSER_SOURCES.countFirst, VERIFY_GRAMMAR.countFirst],
       ["parser countCapture", VERIFY_PARSER_SOURCES.countCapture, VERIFY_GRAMMAR.lead],
       ["parser skipFirst", VERIFY_PARSER_SOURCES.skipFirst, VERIFY_GRAMMAR.lead],
@@ -2315,7 +2380,7 @@ describe("the mandated statements still mint (markers v12)", () => {
       ["parser promiseAfter", VERIFY_PARSER_SOURCES.promiseAfter, VERIFY_GRAMMAR.promiseGap],
     ];
     for (const [sideName, src, piece] of WHOLE) {
-      if (!src.includes(piece)) {
+      if (!src.includes(asSource(piece))) {
         failures.push(`${sideName} no longer composes ${JSON.stringify(piece.slice(0, 28))}…`);
       }
     }
@@ -2496,5 +2561,442 @@ describe("a parent-directory cd keys to the session's project (v12)", () => {
       prNumber: 22,
       repo: "/Users/rune/source/priv",
     });
+  });
+});
+
+/**
+ * MARKERS v13 — THE GATE ON THE MERGE COMMAND (round-10 R10-1).
+ *
+ * The R9-1 deny hook made the gate line ride on the merge command as a leading
+ * `# gate:` comment, and the round-10 audit measured what that cost the ledger:
+ * 43 of 43 merge invocations carried the comment and 14 landed merges stated
+ * the gate nowhere else, while two merges (muninn #550, #555) lost their
+ * `merge-cmd` row outright — the comment's apostrophe opened a quoted span the
+ * `--body`'s own apostrophe closed, and the real verb sat inside it.
+ */
+describe("the merge command's leading `# gate:` comment (v13)", () => {
+  const eventsFor = (command: string) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "cmd-probe",
+        timestamp: "2026-09-18T00:00:00.000Z",
+        sessionId: "cmd-probe",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_gate", name: "Bash", input: { command } }],
+        },
+      },
+      { sourceFile: "probe", isProjectRoot: (p: string) => p === "/repo", fallbackProject: "/repo", host: "h" },
+      newPipelineScanState(),
+    );
+
+  // THE MEASURED SHAPE, rebuilt with invented prose (muninn #550, replayed
+  // 2026-09-18): the comment's apostrophe opens a span that CLOSES on the
+  // `--body`'s own apostrophe, so the mask never desyncs and the fallback that
+  // rescues `echo don't && gh pr merge` never fires — the verb is simply gone.
+  // The body's escaped quotes are load-bearing, not decoration: after the
+  // apostrophe span closes mid-body, the next `\"` opens a double-quoted span
+  // whose escapes carry it to the body's real closing quote, which is what
+  // swallows the third apostrophe and leaves the whole command balanced.
+  const GATE_LINE =
+    "# gate: closing gate (campaign session): PR 4/4 — acme #41 — reviewed by a four-angle " +
+    "fan-out incl. empirical; split check: 1 PR this session / ~2h — continuing because " +
+    "this is the slate's last PR";
+  const MERGE_LINE =
+    'cd /repo && gh pr merge 41 --squash --subject "Fold the rail into one row (#41)" ' +
+    '--body "Render the page\'s rail. The chip spells \\"unset\\" and \\"missing\\" so the ' +
+    'row\'s state is legible." && git checkout -q main';
+
+  test("a comment's apostrophes no longer blank the merge verb", () => {
+    const evs = eventsFor(`${GATE_LINE}\n${MERGE_LINE}`);
+    expect(evs.find((e) => e.kind === "merge-cmd")).toMatchObject({
+      prNumber: 41,
+      toolUseId: "tu_gate",
+    });
+  });
+
+  test("...and the gate kinds in that comment mint on the merge's own tool_use", () => {
+    const evs = eventsFor(`${GATE_LINE}\n${MERGE_LINE}`);
+    const closing = evs.find((e) => e.kind === "gate-closing");
+    expect(closing).toBeDefined();
+    // The merge's OWN id: an association with no window and no heuristic.
+    expect(closing!.toolUseId).toBe("tu_gate");
+    expect(closing!.quote).toContain("closing gate (campaign session)");
+  });
+
+  test("the compressed campaign comment mints its three clauses", () => {
+    const evs = eventsFor(
+      "# gate: campaign gate PR 2/4: reviewed by a 3-angle opus-finder fan-out, " +
+        "incl. empirical; split check: 2 PRs / ~3h — continuing because the slate is short; " +
+        "CI paused — review is the only gate\ngh pr merge 12 --squash",
+    );
+    const kinds = evs.map((e) => e.kind).sort();
+    expect(kinds).toContain("gate-campaign");
+    expect(kinds).toContain("gate-split-check");
+    expect(evs.find((e) => e.kind === "gate-campaign")!.prNumber).toBe(2);
+    expect(evs.every((e) => e.toolUseId === "tu_gate")).toBe(true);
+  });
+
+  test("TEMPLATE text mints no gate, exactly as the hook denies it", () => {
+    const evs = eventsFor(
+      "# gate: closing gate (campaign session): PR N/M — <repo> #X — reviewed by " +
+        "<mechanism, incl. empirical>\ngh pr merge 41 --squash",
+    );
+    expect(evs.map((e) => e.kind)).toEqual(["merge-cmd"]);
+  });
+
+  test("a leading comment that states no gate mints only the merge", () => {
+    const evs = eventsFor("# merging the docs branch\ngh pr merge 41 --squash");
+    expect(evs.map((e) => e.kind)).toEqual(["merge-cmd"]);
+  });
+
+  test("a gate comment on a command that merges NOTHING mints nothing", () => {
+    // The comment is a copy for the hook, and the hook only ever sees a merge.
+    // A gate minted off a `git status` would be a compliance fact about no merge.
+    const evs = eventsFor("# gate: Review floor: reviewed by code-reviewer\ngit status");
+    expect(evs).toEqual([]);
+  });
+});
+
+/**
+ * VERDICTS FROM `SubagentHandback` (round-10 R10-2).
+ *
+ * Since Claude Code 2.1.272 a subagent delivers its report as a tool call and
+ * its final assistant text reads "Report delivered." The extractor read that
+ * text, and verdict rows fell to 0 of 19 launches on 2026-09-16.
+ */
+describe("a reviewer's handback carries the verdict (v13)", () => {
+  const ctx = { sourceFile: "sub", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  const REPORT =
+    "Verdict: 6 findings, 1 defect — the fix round injected one inert change.\n" +
+    "Empirical pass: ran the suite against the real store.";
+  const entry = (blocks: unknown[]) => ({
+    type: "assistant",
+    uuid: "hb-1",
+    sessionId: "s-hb",
+    isSidechain: true,
+    agentId: "a9999999999999999",
+    attributionAgent: "opus-finder",
+    timestamp: "2026-09-18T01:00:00.000Z",
+    message: { role: "assistant", content: blocks },
+  });
+
+  test("the handback's message is the verdict, not the closing text", () => {
+    const run = reviewRunFromEntry(
+      entry([
+        { type: "text", text: "Report delivered." },
+        { type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: REPORT } },
+      ]),
+      ctx,
+      "agent-a9999999999999999.jsonl",
+    );
+    expect(run).not.toBeNull();
+    expect(run!.findingsCount).toBe(6);
+    expect(run!.empirical).toBe(true);
+    expect(run!.markersVersion).toBe(PIPELINE_MARKERS_VERSION);
+  });
+
+  test("a handback-only entry (no text block at all) still yields the verdict", () => {
+    const run = reviewRunFromEntry(
+      entry([{ type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: REPORT } }]),
+      ctx,
+      "agent-a9999999999999999.jsonl",
+    );
+    expect(run?.findingsCount).toBe(6);
+  });
+
+  test("...and the OLD path is unchanged: the same entry without the handback", () => {
+    // Pinned so the fallback for pre-2.1.272 transcripts cannot be dropped
+    // silently, and so "Report delivered." is shown to be the non-verdict it is.
+    expect(
+      reviewRunFromEntry(entry([{ type: "text", text: "Report delivered." }]), ctx, "agent-a9999999999999999.jsonl"),
+    ).toBeNull();
+    const old = reviewRunFromEntry(
+      entry([{ type: "text", text: REPORT }]),
+      ctx,
+      "agent-a9999999999999999.jsonl",
+    );
+    expect(old?.findingsCount).toBe(6);
+    expect(old?.empirical).toBe(true);
+  });
+});
+
+/**
+ * THE URL FORM OF A PR REFERENCE (round-10 R10-3).
+ *
+ * The 2026-09-16 clickable-link rule makes every PR reference in prose a full
+ * URL, so a scoped verify line now reads `verify pass
+ * (https://github.com/RuneLind/muninn/pull/470 fix round 1): …`. The v11 scope
+ * grammar demands a `#N` and refused it, which drops the statement entirely.
+ */
+describe("a verify round scoped by URL still mints (v13)", () => {
+  const mint = (line: string) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "url-probe",
+        timestamp: "2026-09-18T02:00:00.000Z",
+        sessionId: "url-probe",
+        message: { role: "assistant", content: [{ type: "text", text: line }] },
+      },
+      { sourceFile: "probe", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" },
+      newPipelineScanState(),
+    ).map((e) => e.kind);
+
+  test("the URL scope mints a gate-verify", () => {
+    expect(
+      mint("**verify pass (https://github.com/RuneLind/muninn/pull/470 fix round 1)**: 3 findings, 0 defects — merged"),
+    ).toContain("gate-verify");
+  });
+
+  test("...and a line the extractor mints is a line the PARSER reads", () => {
+    // MINT-THEN-PARSE, over the scope shape that broke the pair: two
+    // comma-joined URL targets are 96 characters and the parser's own bracket
+    // was a free-text `[^()\n]{0,60}?`, so v13 minted a `gate-verify` row whose
+    // statement no verify number could ever count. Both ends compose
+    // `VERIFY_ROUND_SCOPE` now; this is the end-to-end proof that they agree.
+    const line =
+      "verify pass (https://github.com/acme-org/widget/pull/31, " +
+      "https://github.com/acme-org/gadget/pull/32 fix round 2): 4 findings, 1 defect — merged";
+    expect(mint(line)).toContain("gate-verify");
+    const [st] = parseVerifyStatements(line);
+    expect(st?.round).toBe(2);
+    expect(st?.findings).toBe(4);
+    expect(st?.defects).toBe(1);
+  });
+
+  test("...and the bare `owner/repo#N` scope does too", () => {
+    expect(mint("verify pass (RuneLind/muninn#470 fix round 2): 1 finding, 0 defects — merged")).toContain(
+      "gate-verify",
+    );
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE COMMAND CHANNEL'S OWN GAPS.
+ *
+ * Four finders read the v13 command channel. What they found is here: a merge
+ * verb the matcher cannot see at all, a comment the blanker skips, a comment
+ * the hook would DENY minting a gate anyway, and the kind allowlist that no
+ * test could kill.
+ */
+describe("fix round 1 — the command channel", () => {
+  const eventsFor = (command: string, id = "tu_fx") =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: `fx-${id}`,
+        timestamp: "2026-09-18T00:00:00.000Z",
+        sessionId: "fx-probe",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id, name: "Bash", input: { command } }],
+        },
+      },
+      {
+        sourceFile: "probe",
+        isProjectRoot: (p: string) => p === "/repo",
+        fallbackProject: "/repo",
+        host: "h",
+      },
+      newPipelineScanState(),
+    );
+
+  /**
+   * A MERGE INSIDE `if …; then … fi` IS A MERGE (finding D).
+   *
+   * muninn #551 landed from `if gh pr view …; then gh pr merge … ; fi` with a
+   * `# gate:` comment and seven review launches behind it, and minted no
+   * `merge-cmd` row at all: `then` is a command position and the anchor class
+   * did not carry it. An invisible merge takes its whole gate story with it, and
+   * it takes the DENOMINATOR too — "40 of 40 landed merges gated" is a share of
+   * a population this gap edits.
+   */
+  test("`then` is a command position", () => {
+    const evs = eventsFor("if gh pr checks 551; then gh pr merge 551 --squash; fi");
+    expect(evs.find((e) => e.kind === "merge-cmd")?.prNumber).toBe(551);
+  });
+
+  test("...and so are `do`, `else` and `{`", () => {
+    expect(eventsFor("for r in a b; do gh pr merge 7 --squash; done").map((e) => e.kind)).toEqual([
+      "merge-cmd",
+    ]);
+    expect(
+      eventsFor("if false; then true; else gh pr merge 8 --squash; fi").find(
+        (e) => e.kind === "merge-cmd",
+      )?.prNumber,
+    ).toBe(8);
+    expect(
+      eventsFor("{ gh pr merge 9 --squash; }").find((e) => e.kind === "merge-cmd")?.prNumber,
+    ).toBe(9);
+  });
+
+  test("...and GH_PR_MERGE_RE itself carries the widened anchor", () => {
+    // The contract regex, read directly: the ledger's confirm side mirrors this
+    // class and a widening applied to one spelling only is the drift the two
+    // comments promise not to have.
+    expect(GH_PR_MERGE_RE.exec("if x; then gh pr merge 551 --squash; fi")?.[1]).toBe("551");
+  });
+
+  /**
+   * THE BLANKER'S OWN GUARD SKIPPED A COMMAND THAT OPENS WITH A BLANK LINE
+   * (finding E). The loop tolerates blank lines before the comment; the guard
+   * in front of it did not, so a command written with a leading newline lost
+   * its gate — and, in the apostrophe shape, its merge.
+   */
+  test("a blank first line does not hide the gate comment", () => {
+    const evs = eventsFor("\n# gate: Review floor: reviewed by code-reviewer\ngh pr merge 5 --squash");
+    expect(evs.find((e) => e.kind === "gate-review-floor")?.toolUseId).toBe("tu_fx");
+  });
+
+  test("...and does not hide the merge behind the comment's apostrophe", () => {
+    // The blanker's own reason for existing, one blank line further in: the
+    // comment's apostrophe opens a span the `--body`'s closes, so the mask
+    // stays balanced, the desync fallback never fires, and the verb is gone.
+    // A guard blind to a leading newline made the repair blind to it too.
+    const evs = eventsFor(
+      "\n# gate: closing gate (campaign session): PR 4/4 — acme #41 — reviewed by a " +
+        "four-angle fan-out incl. empirical; split check: 1 PR this session / ~2h — " +
+        "continuing because this is the slate's last PR\n" +
+        'cd /repo && gh pr merge 41 --squash --subject "Fold the rail into one row (#41)" ' +
+        '--body "Render the page\'s rail. The chip spells \\"unset\\" and \\"missing\\" so the ' +
+        'row\'s state is legible." && git checkout -q main',
+    );
+    expect(evs.find((e) => e.kind === "merge-cmd")?.prNumber).toBe(41);
+  });
+
+  /**
+   * THE HOOK'S PHRASE TEST, MIRRORED (finding F).
+   *
+   * `merge-gate-deny.sh` allows a merge only when the `# gate:` comment states
+   * one of four phrases. A comment carrying a split check ALONE is denied by the
+   * hook, so a merge that ran carried something else — and minting a gate off
+   * the denied text credits the merge with a statement the mechanism rejected.
+   */
+  test("a comment stating only a split check mints no gate", () => {
+    const evs = eventsFor(
+      "# gate: split check: 2 PRs / ~3h — continuing because the slate is short\ngh pr merge 5 --squash",
+    );
+    expect(evs.map((e) => e.kind)).toEqual(["merge-cmd"]);
+  });
+
+  test("...while the same clause BESIDE a review floor mints both", () => {
+    const evs = eventsFor(
+      "# gate: Review floor: reviewed by code-reviewer, incl. empirical; split check: " +
+        "2 PRs / ~3h — continuing because the slate is short\ngh pr merge 5 --squash",
+    );
+    expect(evs.map((e) => e.kind).sort()).toEqual([
+      "gate-review-floor",
+      "gate-split-check",
+      "merge-cmd",
+    ]);
+  });
+
+  /**
+   * THE KIND ALLOWLIST, KILLABLE (finding N). `COMMAND_GATE_KINDS` excludes
+   * `gate-verify`: a fix round's tally is a statement about a round, not a gate
+   * for the merge the comment rides on. Nothing failed if the exclusion was
+   * dropped, so the rule was a comment rather than a rule.
+   */
+  test("a verify tally inside the gate comment mints no gate-verify", () => {
+    const evs = eventsFor(
+      "# gate: Review floor: reviewed by code-reviewer — verify pass (fix round 1): " +
+        "3 findings, 0 defects — merged\ngh pr merge 5 --squash",
+    );
+    expect(evs.map((e) => e.kind).sort()).toEqual(["gate-review-floor", "merge-cmd"]);
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE HANDBACK (finding K).
+ *
+ * Last-wins across several handbacks, the final text as the fallback when the
+ * handback states no verdict, and the tool NAME as a load-bearing guard.
+ */
+describe("fix round 1 — reading the handback", () => {
+  const ctx = {
+    sourceFile: "sub",
+    isProjectRoot: () => false,
+    fallbackProject: "/repo",
+    host: "h",
+  };
+  const entry = (blocks: unknown[]) => ({
+    type: "assistant",
+    uuid: "hb-fx",
+    sessionId: "s-hb-fx",
+    isSidechain: true,
+    agentId: "a8888888888888888",
+    attributionAgent: "opus-finder",
+    timestamp: "2026-09-18T01:00:00.000Z",
+    message: { role: "assistant", content: blocks },
+  });
+  const run = (blocks: unknown[]) =>
+    reviewRunFromEntry(entry(blocks), ctx, "agent-a8888888888888888.jsonl");
+  const handback = (message: string) => ({
+    type: "tool_use",
+    id: "tu_hb",
+    name: "SubagentHandback",
+    input: { message },
+  });
+
+  test("the LAST handback of an entry wins", () => {
+    // A first call that was cut short and a second that carries the report is a
+    // real shape, and the same rule the verdict itself settles on: the closing
+    // statement is the complete one.
+    const r = run([
+      handback("Verdict: 2 findings, 0 defects — partial, re-running the empirical pass."),
+      handback("Verdict: 7 findings, 1 defect — empirical pass ran against the real store."),
+    ]);
+    expect(r?.findingsCount).toBe(7);
+  });
+
+  test("the handback WINS over a final text that also states a verdict", () => {
+    // The order matters and the fixture has to say so: with "Report delivered."
+    // in the text block, reading the text FIRST reaches no verdict and falls
+    // through to the handback anyway, so only two competing verdicts can
+    // distinguish the two orders.
+    const r = run([
+      handback("Verdict: 7 findings, 1 defect — empirical pass ran against the real store."),
+      { type: "text", text: "Verdict: 4 findings, 0 defects — empirical pass ran." },
+    ]);
+    expect(r?.findingsCount).toBe(7);
+  });
+
+  test("a handback with no verdict falls back to the final text", () => {
+    const r = run([
+      handback("Handing back."),
+      { type: "text", text: "Verdict: 4 findings, 0 defects — empirical pass ran." },
+    ]);
+    expect(r?.findingsCount).toBe(4);
+  });
+
+  test("the tool NAME guard is load-bearing: SendMessage carries a `message` too", () => {
+    // `SendMessage`'s input is a string `message` as well, and it is a note to
+    // another agent rather than a report. Reading it would stamp a verdict on a
+    // launch that has not closed.
+    const r = run([
+      {
+        type: "tool_use",
+        id: "tu_sm",
+        name: "SendMessage",
+        input: { message: "Verdict: 99 findings, 9 defects — ignore me, I am a peer note." },
+      },
+      { type: "text", text: "Verdict: 4 findings, 0 defects — empirical pass ran." },
+    ]);
+    expect(r?.findingsCount).toBe(4);
+  });
+
+  test("the handback is capped like the prose it replaces", () => {
+    // 64 KiB (`MAX_MARKER_TEXT_LEN`). A report is a report either way, and the
+    // cap is what keeps a megabyte out of a regex — so a verdict stated past it
+    // is not read, exactly as it is not read in a text block.
+    const r = run([
+      handback(`${"filler line\n".repeat(7000)}Verdict: 5 findings, 0 defects — empirical pass ran.`),
+    ]);
+    expect(r).toBeNull();
+    // ...and the same report inside the cap IS read, so the null above is the
+    // cap and not the shape.
+    expect(run([handback("Verdict: 5 findings, 0 defects — empirical pass ran.")])?.findingsCount).toBe(5);
   });
 });

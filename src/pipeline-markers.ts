@@ -53,6 +53,7 @@ import {
   mergeSubjectArg,
   PIPELINE_QUOTE_MAX_BYTES,
   VERIFY_NOT_PROMISED,
+  VERIFY_ROUND_SCOPE,
   VERIFY_TERMINATED_BY_COUNT,
 } from "./pipeline-ledger";
 import { normalizeProject } from "./project";
@@ -275,8 +276,61 @@ import { normalizeProject } from "./project";
  * phrase's `expectCount` is unchanged at 1, and `make check-markers` exits 0
  * against that revision. A stale pin under a NEW version is precisely the drift
  * the pin exists to catch.
+ *
+ * 13 — the round-10 audit round, and the round where the practice's evidence
+ * moved into channels this extractor did not read (mimir
+ * `blogs/2026-09-18-shipping-pipeline-review-10.mdx`).
+ *
+ * (a) A MERGE COMMAND'S LEADING `#` COMMENTS ARE BLANKED BEFORE ANYTHING READS
+ * IT (R10-1). A shell comment is never a quoted span, and the quote mask read
+ * one as if it were: the R9-1 deny hook puts the gate line on the command as
+ * `# gate: …`, and an apostrophe in that line opened a span the `--body`'s own
+ * apostrophe CLOSED — so the mask did not desync, the raw-text fallback never
+ * fired, and the real `gh pr merge` sat inside the blanked span. Two landed
+ * merges (muninn #550 and #555) minted no row at all, which takes their whole
+ * session's gates with them. The blanking preserves length, so every offset
+ * downstream still indexes the original.
+ *
+ * (b) THE GATE KINDS IN THAT COMMENT MINT, carrying the merge's own
+ * `tool_use_id` (R10-1). The round-10 audit measured the adoption over both
+ * hosts as 43 of 43 merge invocations carrying the comment, with 14 landed
+ * merges stating the gate in no other channel, while a prose-only reading
+ * scored gated coverage at 24/36. The comment is read with the SAME line
+ * grammar prose is read with (`PROSE_GATE_MARKERS` and the inline clauses) and
+ * mirrors BOTH of `~/.claude/skills/hooks/merge-gate-deny.sh`'s tests: the
+ * PHRASE the hook requires, so a comment the hook would deny mints no gate, and
+ * the TEMPLATE text it refuses (`<mechanism`, `#X`, `#N`, `N/M` — a handoff
+ * prompt quoting the shape). The ledger keeps the two channels apart
+ * (`PipelineMerge.gateChannel`): the prose statement is still mandatory and is
+ * still counted on its own, and a merge that states both reads `both`.
+ *
+ * (c) A REVIEWER'S VERDICT IS READ FROM `SubagentHandback` (R10-2). Since
+ * Claude Code 2.1.272 a subagent delivers its report as a tool call whose
+ * `input.message` is the whole report, and its final assistant text reads
+ * "Report delivered." — which is what `reviewRunFromEntry` was reading. Verdict
+ * rows per launch fell to 0 of 19 on 2026-09-16. The LAST handback of an entry
+ * wins over the final text where it states a verdict, and the text path stays
+ * for older transcripts and for a handback that states none.
+ *
+ * (d) A verify round may be SCOPED BY URL (R10-3) — `verify pass
+ * (https://github.com/owner/repo/pull/470 fix round 1): …` — because the
+ * 2026-09-16 clickable-link rule makes every PR reference in prose a full URL.
+ * The bare `owner/repo#470` spelling already passed the v11 target grammar.
+ *
+ * (e) THE MERGE VERB IS READ AT MORE COMMAND POSITIONS: `then`, `do`, `else`
+ * and `{` join the anchor class on both ends (`GH_PR_MERGE_RE` and the ledger's
+ * `MERGE_VERB_AT_CMD_RE`), which is the deny hook's own class. A merge inside
+ * `if …; then gh pr merge …; fi` minted no row at all, and a merge the ledger
+ * cannot see is subtracted from every coverage denominator as well as from its
+ * own numerator.
+ *
+ * Every stored row keeps what the extractor that wrote it produced, so this
+ * bump needs `make backup && make backfill-pipeline ARGS="--force --rebuild"`
+ * to reach history — the `merge-cmd` rows it recovers have no rows to be absent
+ * from, and the `review_run` rows it fixes are stamped v13 so
+ * `markersVersionCaveat` says which tables are still behind.
  */
-export const PIPELINE_MARKERS_VERSION = 12;
+export const PIPELINE_MARKERS_VERSION = 13;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -341,8 +395,21 @@ export const PIPELINE_MARKERS_VERSION = 12;
  * defect slot, which is what v12 is for. The fixture's anchor moves with it and
  * `make check-markers` exits 0 at 8f80caf — 12 shapes, every anchor present,
  * every count as pinned.
+ *
+ * 8f80caf → a495918 IS THE v13 RE-PIN, and leaving it behind under a version
+ * bump is the drift this constant exists to catch (the rule two paragraphs up).
+ * TWO commits in that range touch `global/CLAUDE.md` (`git log 8f80caf..a495918
+ * -- global/CLAUDE.md`), and v13 reads both: `37e5634` puts the `# gate:`
+ * comment on the merge command (the R10-1 channel) and `07c31d1` makes every PR
+ * named in a reply a full URL (R10-3, and the reason a verify scope now carries
+ * one). The tip itself touches no mandate file — `git show --stat a495918` is
+ * `fable-orchestrate/SKILL.md` and `ship-pr/SKILL.md`, where it states the D
+ * slot on the campaign skill's own verify line and the fix-round stop rule; the
+ * pin moves to it because the pin names a COMMIT of the skills checkout, not the
+ * last commit that edited the file. `make check-markers` exits 0 at a495918 —
+ * every mandated shape found, every count as pinned.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ 8f80caf";
+export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ a495918";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1326,12 +1393,13 @@ const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
  * was false; the true claim is weaker and reaches the same conclusion.
  */
 
-/** One round target — an issue or PR number, optionally repo-qualified. */
-const VERIFY_ROUND_TARGET = String.raw`(?:[A-Za-z][\w./-]{0,30}[ \t]{0,2})?#\d{1,6}`;
-
-/** One or two of them, comma-joined, then whitespace — or nothing at all. */
-const VERIFY_ROUND_SCOPE =
-  String.raw`(?:${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?[ \t]{0,2},?[ \t]+)?`;
+/**
+ * The round-scope grammar is `VERIFY_ROUND_SCOPE`, imported from the ledger
+ * beside the rest of the verify grammar: `parseVerifyStatements` reads the same
+ * source string, and a bracket this phrase mints and that parser cannot read is
+ * a statement counted in `pipeline_event` and absent from every verify number
+ * (fix round 1).
+ */
 
 const VERIFY_PASS_PHRASE =
   String.raw`verify\s+pass\s+(?:` +
@@ -1597,10 +1665,18 @@ const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
  *
  * Two deliberate narrowings, each closing a real false positive:
  *
- * - COMMAND POSITION (line start, or after `;` `&&` `||` `|` `(` `` ` ``).
- *   Without it, `gh pr create --body "Land with: gh pr merge 999 --squash"`
- *   records a merge of #999 that never happened. This repo's own PR bodies are
- *   composed exactly that way.
+ * - COMMAND POSITION (line start, after `;` `&&` `||` `|` `(` `` ` `` `{`, or
+ *   after a `then`/`do`/`else` keyword). Without it, `gh pr create --body "Land
+ *   with: gh pr merge 999 --squash"` records a merge of #999 that never
+ *   happened. This repo's own PR bodies are composed exactly that way.
+ *
+ *   THE KEYWORDS AND `{` ARE FIX ROUND 1, and they are the deny hook's own
+ *   class (`~/.claude/skills/hooks/merge-gate-deny.sh`, which gained them in
+ *   the same sitting). muninn #551 landed from `if gh pr checks …; then gh pr
+ *   merge … ; fi` and minted no row at all — an invisible merge takes its gate
+ *   story with it AND edits the denominator every coverage share is read
+ *   against, which is how a "40 of 40" headline can rest on a population one
+ *   regex class was quietly shrinking.
  * - the number must FOLLOW THE VERB, not be "the first number anywhere": the
  *   standard form is `gh pr merge 113 --squash --subject "… (#113)"`, and a
  *   looser rule would pull digits out of a `--body`'s prose or a `--repo`
@@ -1614,7 +1690,7 @@ const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
  * successful file write, and its body is at command position by construction.
  */
 export const GH_PR_MERGE_RE =
-  /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
+  /(?:^|[\n;&|(`{]|\b(?:then|do|else)[ \t])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
 
 /**
  * The merge verb this command really runs, located on the QUOTE-MASKED view —
@@ -2132,6 +2208,138 @@ function mergeRepo(
 }
 
 /**
+ * A COMMAND'S LEADING `#` COMMENT LINES, BLANKED — and the `# gate:` one of
+ * them, returned (v13, round-10 R10-1).
+ *
+ * A shell comment is never a quoted span, and the quote mask read one as if it
+ * were. Since R9-1 the gate line rides on the merge command as its first line,
+ * and an apostrophe in that line (`the slate's last PR`) opened a single-quoted
+ * span that the `--body`'s own apostrophe CLOSED — so the mask did not desync,
+ * the raw-text fallback that rescues `echo don't && gh pr merge …` never fired,
+ * and the real verb sat inside the blanked span. Replayed 2026-09-18: muninn
+ * #550's stored command mints nothing as-is and mints `merge-cmd:550` with the
+ * comment blanked.
+ *
+ * BLANKED, NOT REMOVED, for the reason `maskQuoted` gives: every offset taken
+ * downstream — the quote window, `mergeRepo`'s `cd` search, `subjectPrNumber`'s
+ * scan — indexes this string, so the replacement preserves length and newlines.
+ *
+ * LEADING ONLY, and the comments stop at the first line that is neither blank
+ * nor a comment. A full-line `#` further down is not knowably a comment: it may
+ * sit inside a quoted argument or a heredoc body, both of which are real shapes
+ * here, and blanking one of those would remove text the shell would have run.
+ */
+function maskLeadingComments(command: string): { text: string; gateComment: string | null } {
+  if (!ANY_COMMENT_LINE_RE.test(command)) return { text: command, gateComment: null };
+  const lines = command.split("\n");
+  let gateComment: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trim() && !LEADING_COMMENT_RE.test(line)) break;
+    if (gateComment === null && GATE_COMMENT_RE.test(line)) gateComment = line.trim();
+    lines[i] = " ".repeat(line.length);
+  }
+  return { text: lines.join("\n"), gateComment };
+}
+
+/** A line that is wholly a shell comment. */
+const LEADING_COMMENT_RE = /^[ \t]*#/;
+
+/**
+ * ...and the same rule asked of ANY line, which is the cheap guard in front of
+ * the split. `m` and not the anchored twin (fix round 1): the loop tolerates
+ * blank lines before the first comment and the guard did not, so a command
+ * written with a leading newline kept its comment — losing the gate, and in the
+ * apostrophe shape the merge with it.
+ */
+const ANY_COMMENT_LINE_RE = /^[ \t]*#/m;
+
+/**
+ * The hook's own comment anchor, mirrored: `~/.claude/skills/hooks/
+ * merge-gate-deny.sh` reads the command's first `^[[:space:]]*#[[:space:]]*gate:`
+ * line. Case-sensitive and first-line-wins, both because the hook is.
+ */
+const GATE_COMMENT_RE = /^[ \t]*#[ \t]*gate:/;
+
+/**
+ * ...and the hook's TEMPLATE refusal, character for character: a comment
+ * carrying `<mechanism`, `#X`, `#N` or `N/M` is the mandate's own shape being
+ * quoted — a handoff prompt, a skill's text.
+ */
+const GATE_COMMENT_TEMPLATE_RE = /<mechanism|#X\b|#N\b|N\/M/;
+
+/**
+ * ...and the hook's PHRASE test, mirrored too (fix round 1).
+ *
+ * v13 deliberately left this out, on the argument that the line grammar below
+ * is the narrower question. It is narrower in the wrong place: the hook DENIES
+ * a merge whose comment states only a split check, so such a comment can only
+ * appear beside a merge that ran under some other evidence — and minting a gate
+ * off it credits the merge with the statement the mechanism rejected. Mirroring
+ * the phrase makes the two ends agree about which comments are gates; the
+ * grammar still decides which kinds each one states.
+ */
+const GATE_COMMENT_PHRASE_RE = /campaign gate PR|closing gate|review floor|review skipped:/i;
+
+/**
+ * The gate kinds a merge command's comment may state — the five the deny hook's
+ * shapes cover. `gate-verify` and `ceremony-check` are deliberately absent:
+ * both are statements about a fix ROUND or a change SIZE, neither is on the
+ * hook's list, and neither is a gate for the merge the comment rides on.
+ */
+const COMMAND_GATE_KINDS: ReadonlySet<PipelineEventKind> = new Set<PipelineEventKind>([
+  "gate-review-floor",
+  "gate-split-check",
+  "gate-campaign",
+  "gate-closing",
+  "triviality",
+]);
+
+/**
+ * The gates one LINE states, with the campaign index when it states one.
+ *
+ * Lifted out of the prose loop in v13 so the merge command's `# gate:` comment
+ * is read by the SAME grammar prose is read by — the marker anchors, the
+ * mid-line clause rescan and its quotation guard — rather than by a second
+ * spelling that would drift from it. The prose loop passes its code-span
+ * predicate; a shell comment is one line of a command and has none.
+ */
+function gatesInLine(
+  line: string,
+  insideCode: (at: number) => boolean = () => false,
+): { kind: PipelineEventKind; prNumber: number | null }[] {
+  const out: { kind: PipelineEventKind; prNumber: number | null }[] = [];
+  for (const marker of PROSE_GATE_MARKERS) {
+    const hit = marker.re.exec(line);
+    if (!hit || insideCode(hit.index)) continue;
+    let prNumber: number | null = null;
+    if (marker.kind === "gate-campaign") {
+      const m = CAMPAIGN_PR_RE.exec(line);
+      if (m) prNumber = Number(m[1]);
+    }
+    out.push({ kind: marker.kind, prNumber });
+    // The compressed campaign line, and the review floor's inline exemption:
+    // further gates stated MID-line, only inside a line that has already
+    // matched as the gate they ride on. `kind` keeps them apart at the same seq.
+    const inline =
+      marker.kind === "gate-campaign"
+        ? CAMPAIGN_INLINE_CLAUSES
+        : marker.kind === "gate-closing"
+          ? CLOSING_INLINE_CLAUSES
+          : marker.kind === "gate-review-floor"
+            ? REVIEW_FLOOR_INLINE_CLAUSES
+            : null;
+    for (const clause of inline ?? []) {
+      const c = clause.re.exec(line);
+      if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
+        out.push({ kind: clause.kind, prNumber: null });
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Every pipeline marker one transcript entry carries.
  *
  * TWO GATES run before any phrase is looked for, and both are noise defenses
@@ -2274,33 +2482,10 @@ export function pipelineEventsFromEntry(
       /** Is the match at `at` inside a markdown code span? */
       const insideCode = (at: number) =>
         (ticksHere + countTicks(line.slice(0, at))) % 2 === 1;
-      for (const marker of PROSE_GATE_MARKERS) {
-        const hit = marker.re.exec(line);
-        if (!hit || insideCode(hit.index)) continue;
-        let prNumber: number | null = null;
-        if (marker.kind === "gate-campaign") {
-          const m = CAMPAIGN_PR_RE.exec(line);
-          if (m) prNumber = Number(m[1]);
-        }
-        push(marker.kind, i, quote(line), { prNumber });
-        // The compressed campaign line, and the review floor's inline
-        // exemption: further gates stated MID-line, only inside a line that has
-        // already matched as the gate they ride on. `kind` keeps them apart at
-        // the same seq.
-        const inline =
-          marker.kind === "gate-campaign"
-            ? CAMPAIGN_INLINE_CLAUSES
-            : marker.kind === "gate-closing"
-              ? CLOSING_INLINE_CLAUSES
-              : marker.kind === "gate-review-floor"
-                ? REVIEW_FLOOR_INLINE_CLAUSES
-                : null;
-        for (const clause of inline ?? []) {
-          const c = clause.re.exec(line);
-          if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
-            push(clause.kind, i, quote(line));
-          }
-        }
+      // The line's gates, and the clauses riding inside them — see
+      // `gatesInLine`, which the merge command's `# gate:` comment reads with.
+      for (const g of gatesInLine(line, insideCode)) {
+        push(g.kind, i, quote(line), { prNumber: g.prNumber });
       }
       // The compressed campaign line's third clause needs no special case: the
       // ci-paused scan below is already per-line and not anchored to the opening.
@@ -2363,7 +2548,11 @@ export function pipelineEventsFromEntry(
     const raw = block.input?.command;
     if (typeof raw !== "string" || !raw) continue;
     const command = raw.slice(0, MAX_MARKER_TEXT_LEN);
-    const { outside, bodies } = splitHeredocs(command);
+    // THE LEADING `#` COMMENTS COME OUT FIRST (v13) — before the heredoc split
+    // and before the quote mask, because a comment is neither. See
+    // `maskLeadingComments` for the two merges this lost.
+    const { text: uncommented, gateComment } = maskLeadingComments(command);
+    const { outside, bodies } = splitHeredocs(uncommented);
 
     // THE VERB IS LOCATED ON A QUOTE-MASKED VIEW, exactly as the scope gate
     // inside `subjectPrNumber` reads command position on one, and for the same
@@ -2430,6 +2619,28 @@ export function pipelineEventsFromEntry(
         prNumber,
         repo,
       });
+      // THE GATE ON THE COMMAND (round-10 R10-1). The comment is the channel
+      // the R9-1 deny hook reads, and the practice uses it (the round-10 audit
+      // measured 43 of 43 merge invocations carrying it across both hosts). It
+      // rides on the MERGE'S OWN `tool_use_id`, which is the strongest
+      // association the ledger can be handed — no window, no ordering, no
+      // heuristic — and the ledger keeps it apart from the prose channel rather
+      // than summing the two.
+      //
+      // Only beside a merge, because that is all the comment ever claims: a
+      // `# gate:` line on a command that merges nothing is a gate for no merge.
+      // And only where the comment states one of the hook's four PHRASES, so
+      // the two ends agree about which comments are gates at all.
+      if (
+        gateComment &&
+        GATE_COMMENT_PHRASE_RE.test(gateComment) &&
+        !GATE_COMMENT_TEMPLATE_RE.test(gateComment)
+      ) {
+        for (const g of gatesInLine(gateComment)) {
+          if (!COMMAND_GATE_KINDS.has(g.kind)) continue;
+          push(g.kind, seq, quote(gateComment), { toolUseId: id, prNumber: g.prNumber });
+        }
+      }
     }
 
     // A composed squash message: BOTH rules, and each rejects a different real
@@ -2438,7 +2649,7 @@ export function pipelineEventsFromEntry(
     // every line is subject-shaped — and searching only INSIDE the bodies is
     // what keeps `git log … | pbcopy && cat > notes.md <<EOF` from taking its
     // subject off the git-log side of the `&&`.
-    if (command.includes("pbcopy")) {
+    if (uncommented.includes("pbcopy")) {
       const subject = squashSubjectIn(bodies);
       if (subject) {
         push("squash-composed", seq, quote(subject.line), {
@@ -2517,6 +2728,38 @@ function squashSubjectIn(
  * ones by timestamp — the same shape as the row store's latest-occurrence-wins
  * dedup, and for the same reason: the last statement is the complete one.
  */
+/** The tool a subagent delivers its report through since Claude Code 2.1.272. */
+export const SUBAGENT_HANDBACK_TOOL = "SubagentHandback";
+
+/**
+ * The report one entry hands back, or null when it hands back none.
+ *
+ * The entry carrying the handback has NO text block at all in the ordinary
+ * shape (measured over 170 local subagent transcripts: 167 handbacks, every one
+ * of them a string `input.message`), so this is read from the tool block rather
+ * than from prose — the one place a pipeline sink reads a tool input for its
+ * TEXT rather than for its command.
+ *
+ * THE TOOL NAME IS LOAD-BEARING and not a tidiness check: `SendMessage`'s input
+ * is a string `message` too, and it is a note to a peer rather than a report. A
+ * name-blind reader would stamp a verdict on a launch that has not closed.
+ *
+ * LAST-WINS (fix round 1). A first call cut short and a second carrying the
+ * report is a real shape, and the first spelling returned the first non-empty
+ * message it found — the same rule the verdict itself settles on, inverted.
+ */
+function handbackMessage(entry: any): string | null {
+  const content = entry?.message?.content;
+  if (!Array.isArray(content)) return null;
+  let last: string | null = null;
+  for (const block of content) {
+    if (block?.type !== "tool_use" || block.name !== SUBAGENT_HANDBACK_TOOL) continue;
+    const message = block.input?.message;
+    if (typeof message === "string" && message) last = message;
+  }
+  return last;
+}
+
 export function reviewRunFromEntry(
   entry: unknown,
   ctx: ParseContext,
@@ -2535,14 +2778,39 @@ export function reviewRunFromEntry(
   const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : "";
   if (!timestamp) return null;
 
-  // `allowSidechain`, and it is not optional: every line of every real subagent
-  // transcript sets the flag, so the search corpus's rule would reject all of it.
-  const prose = assistantTextFromEntry(obj, { allowSidechain: true })?.slice(
-    0,
-    MAX_MARKER_TEXT_LEN,
-  );
-  if (!prose) return null;
-  const verdict = parseVerdict(prose);
+  // THE HANDBACK WINS OVER THE FINAL TEXT (round-10 R10-2). Since Claude Code
+  // 2.1.272 a subagent delivers its report as a `SubagentHandback` tool call
+  // whose `input.message` is the whole report, and the assistant text that
+  // follows reads "Report delivered." — which is not a verdict and parses as
+  // none. Measured on the mini, launches-with-a-verdict per day: 21 of 59 on
+  // 09-15, 0 of 19 on 09-16, and `empirical` false on every row that did parse.
+  // The final-text path stays for every transcript written before the release.
+  //
+  // WINS WHERE IT HAS A VERDICT, and falls through where it does not (fix round
+  // 1). `??` made the handback's mere PRESENCE silence the text path, so an
+  // entry that hands back "Handing back." and states its verdict in the text
+  // parsed as no review at all — the same loss R10-2 exists to repair, one
+  // shape further in.
+  //
+  // Both are capped: a report is a report either way, and the marker cap is
+  // what keeps a megabyte out of a regex. `allowSidechain` is not optional —
+  // every line of every real subagent transcript sets the flag, so the search
+  // corpus's rule would reject all of it.
+  const sources = [
+    handbackMessage(obj),
+    assistantTextFromEntry(obj, { allowSidechain: true }) ?? null,
+  ].filter((t): t is string => !!t);
+  let prose = "";
+  let verdict: ReturnType<typeof parseVerdict> = null;
+  for (const source of sources) {
+    const capped = source.slice(0, MAX_MARKER_TEXT_LEN);
+    const parsed = parseVerdict(capped);
+    if (parsed) {
+      prose = capped;
+      verdict = parsed;
+      break;
+    }
+  }
   if (!verdict) return null;
 
   return {

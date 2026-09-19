@@ -491,6 +491,21 @@ export interface LedgerInput {
    * and the other none. Applied before ANY keying, including `merge_confirm`'s.
    */
   repoAliases?: Map<string, string>;
+  /**
+   * `config.repoUrls` — repo key → the `owner/repo` coordinate GitHub knows it
+   * by, read in REVERSE (fix round 1).
+   *
+   * A `-R owner/repo` slug resolves today through `repoAliases`, which is
+   * `repoPaths` — the map whose KEYS are usually those slugs. The clickable-link
+   * rule then made every PR reference in prose a full URL, and a URL carries the
+   * same coordinate; `repoUrls` is where it is already configured, the other way
+   * round. Without the reverse read a checkout named in `repoUrls` and not in
+   * `repoPaths` makes every URL reference in an enumerated closing gate resolve
+   * to nothing, which is the fail-CLOSED direction but still a lost gate.
+   *
+   * Matched case-insensitively, like every other GitHub coordinate here.
+   */
+  repoUrls?: Record<string, string>;
   /** session_id -> harvested title, for the report's session column. */
   sessionTitles?: Map<string, string>;
   /** See `MarkersVersionSpread` — the age of the rows, carried to every surface. */
@@ -540,7 +555,43 @@ export interface AssociatedGate {
   deltaSec: number;
   /** The campaign INDEX for `gate-campaign` (from "PR 3/6"), else null. */
   campaignIndex: number | null;
+  /**
+   * WHICH CHANNEL(S) STATED IT (round-10 R10-1) — DERIVED, never handed in.
+   *
+   * The two channels are INDEPENDENT FACTS about one (merge, kind) pair, and
+   * this field is read off which of them are present:
+   *
+   * `command` — the gate rode on one of this merge's OWN `gh pr merge` commands,
+   *   as the leading `# gate:` comment the R9-1 deny hook reads. It carries that
+   *   command's `tool_use_id`, so it is an identity rather than an association:
+   *   no window, no ordering, and `deltaSec` is 0 by construction.
+   * `prose` — an assistant turn, associated by the clock, the PR-scoped rescue
+   *   or the enumeration. Still the mandated channel for a person reading the
+   *   session, and still counted on its own (`PipelineCompliance.gatedByProse`).
+   * `both` — the compliant shape: the mandate says to write the line on the
+   *   command AND in the reply prose, so one kind is routinely stated twice.
+   *   `quote` and `deltaSec` then describe the PROSE statement — the human
+   *   channel, and the evidence every round before v13 was audited from.
+   *
+   * IT WAS AN ARGUMENT FOR TWO FIX ROUNDS, and that is what this rebuild
+   * removed. A pass that has to name the channel it is placing can name the
+   * wrong one, and each round's patch found another way to: a command gate
+   * reported on the neighbour the clock moved it to, a `both` mark made by a
+   * pass that consumed the prose event to make it. Derived from the two facts,
+   * there is no argument to misplace.
+   */
+  channel: GateChannel;
 }
+
+/** See `AssociatedGate.channel`. */
+export type GateChannel = "command" | "prose" | "both";
+
+/**
+ * ONE PROSE ASSOCIATION, before the channel is derived — what the two passes
+ * place. It is `AssociatedGate` minus the derived half, so a pass cannot state
+ * a channel even by accident.
+ */
+type ProseGate = Omit<AssociatedGate, "channel">;
 
 /** What is known about the reviews aimed at one merge. */
 export interface ReviewState {
@@ -725,6 +776,44 @@ export interface PipelineMerge {
    * says nothing about whether this merge was gated.
    */
   gatedBy: "gate" | "closing-single" | "closing-enumerated" | "triviality" | null;
+  /**
+   * WHICH CHANNEL THE GATE WAS STATED IN — `command`, `prose`, `both`, or null
+   * for a merge with no gate at all (v13, round-10 R10-1).
+   *
+   * The R9-1 deny hook put the mandated line on the merge command as a leading
+   * `# gate:` comment. The round-10 audit measured the adoption on the macpro +
+   * mini population as 43 of 43 merge invocations carrying it (mimir
+   * `blogs/2026-09-18-shipping-pipeline-review-10.mdx`); re-measured on this
+   * laptop's own transcripts over the same window it is 39 of 51 `merge-cmd`
+   * rows, which is what a single-host rebuild will read. Either way the ledger,
+   * reading prose only, scored a coverage the mechanism was already meeting.
+   *
+   * REPORTED, NEVER SUMMED AWAY. The prose statement stays mandatory: it is
+   * what a person reading the session sees, and it is the channel the older
+   * rounds' numbers were built from. So the compliance counts carry both shares
+   * (`gatedByCommand`, `gatedByProse`) beside `gatedMerges` rather than one
+   * total, and a merge gated in both channels is in both counts. The mandate
+   * asks for both, so `both` is the compliant answer and the common one.
+   *
+   * A command gate is an IDENTITY, not an association: it carries the merge's
+   * own `tool_use_id`, so it needs no window and cannot be handed to a
+   * neighbouring merge. It is read off the events BEFORE anything is associated
+   * and never enters the association at all (`buildPipelineLedger`), which is
+   * what keeps the prose side identical to v12.
+   *
+   * READ OFF THE GATES THIS ROW'S VERDICT RESTS ON, so it is null wherever
+   * `gatedBy` is. The channel's own adoption share is `gatedByCommand` /
+   * `gatedByProse`, which count every stated gate — see there for the one shape
+   * the two readings disagree on.
+   *
+   * IT COUNTS TOWARD `gated` ONLY ON A `merge-cmd` ROW THAT MERGED (fix rounds
+   * 1 and 3). A comment on an invocation whose `gh pr merge` was denied or
+   * failed states a gate for a merge that did not happen; the PR may well have
+   * been merged in the UI afterwards, and git confirming it does not make the
+   * denied command's comment its gate. The gate stays on the row as evidence and
+   * is not counted.
+   */
+  gateChannel: GateChannel | null;
   /** A session-level fact, not an associated one — see `buildPipelineLedger`. */
   ciPaused: boolean;
   review: ReviewState;
@@ -875,15 +964,56 @@ export interface PipelineCompliance {
    */
   gatedMerges: number;
   /**
+   * ...AND THE CHANNELS BESIDE IT (round-10 R10-1), which is the whole point of
+   * splitting them: the gate moved onto the merge COMMAND while these numbers
+   * read prose only, so a window can say how much each channel carries instead
+   * of losing one of them.
+   *
+   * `gatedByCommand` — landed merges holding CREDITED command evidence of any
+   *   gate kind: a `# gate:` comment on one of the row's own `gh pr merge`
+   *   commands, on a row that is a `merge-cmd` and landed.
+   * `gatedByProse` — landed merges holding an ASSOCIATED prose gate of any kind.
+   *
+   * "ANY KIND" IS THE VERDICT'S KINDS (fix round 4) — `GATING_GATE_KINDS`, i.e.
+   * every associable kind but `ceremony-check`, which is a change-SIZE decision
+   * and is not one of the four shapes `gatedBy` folds. Counted over all of
+   * `gates` instead, a landed merge whose only gate was a ceremony check scored
+   * in a channel and in no verdict, which is a disagreement shape nothing below
+   * declares and nothing above intends: these count a different QUESTION about
+   * the same population, not a different population.
+   *
+   * THEY OVERLAP AND DO NOT SUM TO `gatedMerges`. A merge whose campaign line
+   * rode on its command and whose split check was stated in prose is in both,
+   * and a sum would count it twice.
+   *
+   * ...AND THEY ARE NOT SUB-SHARES OF IT EITHER (fix round 3). They count the
+   * CHANNEL'S ADOPTION over landed merges — "how is the practice stating its
+   * gates" — while `gatedMerges` counts the VERDICT. So they disagree on EXACTLY
+   * ONE shape: a landed merge whose only gate is a closing gate that covers no
+   * merge (a session that merged twice, where a single closing gate cannot say
+   * which merge it is for) states a gate in a channel and is not gated by it.
+   * Measured over this laptop's whole corpus at the round-3 rebuild, 996 rows
+   * (996 on the 2026-09-19 rebuild): ONE such row on the prose side (muninn
+   * #466) and none on the command side.
+   */
+  gatedByCommand: number;
+  gatedByProse: number;
+  /**
    * THE FIX-ROUND VERIFY NUMBERS (round-9 R9-2), all four over the same
    * deduplicated population and none of them per-merge.
    *
+   * `verifyStatements` — the RAW count, before any deduplication: every verify
+   *   statement parsed out of the window's rows, passes and skips alike. It is
+   *   here because the dedup below got stricter in v13 and a fold nobody can
+   *   see is a number nobody can check — the gap between this and
+   *   `verifyRounds + verifySkips` IS the over-statement.
    * `verifyRounds` — stated verify PASSES in the window, counted per STATEMENT
    *   rather than per row (`parseVerifyStatements`: a recap line restates
-   *   several rounds and each one is a round) and deduplicated on what the
-   *   statement says — see `verifyStatementKey`. A session recap re-emits its
-   *   verify lines and each re-emission is its own `pipeline_event` row, which
-   *   over-stated rounds by ~6% in the round-9 window.
+   *   several rounds and each one is a round) and deduplicated per (session,
+   *   normalized PR scope, round, pass-or-skip, findings, defects) with the
+   *   LAST statement winning — see `verifyStatementKey`. A session recap
+   *   re-emits its verify lines and each re-emission is its own
+   *   `pipeline_event` row.
    * `verifySkips` — stated SKIPS ("verify pass skipped: comments only", and the
    *   same decision wearing the pass branch's bracket), deduplicated the same
    *   way. A separate number rather than a subtraction: a skip is a stated
@@ -891,6 +1021,11 @@ export interface PipelineCompliance {
    * `verifyWithDefectSlot` — passes whose statement states `X findings, D
    *   defects` in the mandated adjacency (`parseVerifyStatements`).
    * `verifyDefectRounds` — ...of which state D > 0.
+   * `verifyInertFolded` — ...of which reached their D by ABSORBING a separately
+   *   stated inert-fix count (`0 defects, 2 inert fixes`). The contract counts
+   *   an inert fix inside D, so the fold is correct and it is also invisible:
+   *   without this number a reader cannot tell a round that stated `2 defects`
+   *   from one the parser summed to 2. `docs/api.md` promises it is observable.
    *
    * THE INJECTION RATE IS `verifyDefectRounds / verifyWithDefectSlot`, and it
    * is UNDEFINED while the slot is empty — which is the number's whole point.
@@ -902,10 +1037,12 @@ export interface PipelineCompliance {
    * report a falling injection rate as the slot rolls out, which is the
    * instrument measuring its own adoption.
    */
+  verifyStatements: number;
   verifyRounds: number;
   verifySkips: number;
   verifyWithDefectSlot: number;
   verifyDefectRounds: number;
+  verifyInertFolded: number;
 }
 
 export interface PipelineLedger {
@@ -946,9 +1083,9 @@ const MERGE_VERB = ["gh", "pr", "merge"] as const;
 /** The verb starting exactly at the offset a caller handed in. */
 const MERGE_VERB_HERE_RE = new RegExp(`^${MERGE_VERB.join("\\s+")}`);
 /**
- * The verb at COMMAND POSITION — line start, or after `;` `&&` `||` `|` `(`
- * `` ` `` — the same anchor `GH_PR_MERGE_RE` spells, mirrored rather than
- * imported.
+ * The verb at COMMAND POSITION — line start, after `;` `&&` `||` `|` `(`
+ * `` ` `` `{`, or after a `then`/`do`/`else` keyword — the same anchor
+ * `GH_PR_MERGE_RE` spells, mirrored rather than imported.
  *
  * Used only when no `verbAt` was handed in, i.e. by the ledger's own confirm
  * side over a stored 512-byte quote. Taking the FIRST literal `gh pr merge` in
@@ -960,11 +1097,14 @@ const MERGE_VERB_HERE_RE = new RegExp(`^${MERGE_VERB.join("\\s+")}`);
  * and wrong regardless.
  */
 const MERGE_VERB_AT_CMD_RE = new RegExp(
-  `(?:^|[\\n;&|(\`])[ \\t]*${MERGE_VERB.join("\\s+")}`,
+  `(?:^|[\\n;&|(\`{]|\\b(?:then|do|else)[ \\t])[ \\t]*${MERGE_VERB.join("\\s+")}`,
 );
 
 /** Whitespace, the token separator of the scan below. */
 const WS_RE = /\s/;
+
+/** The glued spelling of the subject flag, `--subject=VALUE`. */
+const SUBJECT_EQ = "--subject=";
 
 /** Shell metacharacters that END one command stage and begin the next. */
 const STAGE_BREAK_CHARS = ";&|";
@@ -1265,10 +1405,36 @@ export function mergeSubjectArg(text: string, verbAt?: number): string | null {
   for (let tok = nextToken(text, prevEnd); tok; tok = nextToken(text, tok.end)) {
     if (endsTheStage(text, prevEnd, tok.start)) return null;
     const raw = text.slice(tok.start, tok.end);
+    // A QUOTED TOKEN IN VALUE POSITION IS READ BEFORE THE STAGE TEST (fix round
+    // 2). `nextToken` does not break on the `;` that follows a closing quote —
+    // a quoted span cannot end a token — so the subject of a merge inside a
+    // COMPOUND arrives as one token carrying its own terminator:
+    // `--subject "K (#551)";` before an `fi`, a `done` or a `}`. Tested for a
+    // stage break first, that token aborted the scan and every such merge read
+    // NULL. It is latent no longer than the anchor above is: `then`/`do`/`{`
+    // joined `MERGE_VERB_AT_CMD_RE`'s command positions in this same round, so
+    // the shapes the widening admits are exactly the shapes this dropped.
+    //
+    // ONLY WHEN IT OPENS WITH A QUOTE: a BARE `;` after `--subject` is not a
+    // value the shell would pass, and reading it as the subject would invent
+    // one. `argValue` takes the first quoted segment, so the trailing `;` never
+    // reaches the value.
+    //
+    // BOTH SPELLINGS REACH IT (fix round 3). The value of `--subject=…` rides in
+    // the SAME token as the flag, so the shortcut has to be asked of that
+    // token's value half too: a merge written `--subject="K (#551)";` inside an
+    // `if`/`then` or a `{ … }` read NULL, the `;` after the closing quote
+    // aborting the scan exactly as it did for the spaced spelling. One
+    // `quotedValue` for the two, so they cannot drift apart again.
+    const eqValue = raw.startsWith(SUBJECT_EQ) ? raw.slice(SUBJECT_EQ.length) : null;
+    const quotedValue = wantValue ? raw : eqValue;
+    if (quotedValue !== null && (quotedValue[0] === '"' || quotedValue[0] === "'")) {
+      return argValue(quotedValue);
+    }
     if (opensNewStage(raw)) return null;
     if (wantValue) return argValue(raw);
     if (raw === "--subject") wantValue = true;
-    else if (raw.startsWith("--subject=")) return argValue(raw.slice("--subject=".length));
+    else if (eqValue !== null) return argValue(eqValue);
     prevEnd = tok.end;
   }
   return null;
@@ -1434,16 +1600,92 @@ export function repoAliasMap(repoPaths?: Record<string, string>): Map<string, st
 const FOLDED_ALIAS_PREFIX = "\x1flc:";
 
 /**
- * The repo key one merge row is filed under: worktree folded, alias resolved,
- * and — failing both — resolved through the alias map's case-folded spelling.
+ * A HAND-MADE SIBLING WORKTREE, `<checkout>-wt-<name>` (round-10 R10-4).
+ *
+ * `stripWorktree` folds the `.claude/worktrees/<id>` copies the harness makes;
+ * the practice also makes worktrees beside the checkout by hand, and two
+ * claude-usage merges (#207, #208) were keyed to muninn for it.
+ *
+ * NEVER BLINDLY: `foo-wt-bar` folds onto `/…/foo` only where `/…/foo` is a
+ * repository this ledger already knows (`repoFoldRoots`), because the
+ * alternative is inventing a repository from a string.
+ *
+ * ANCHORED TO THE LAST SEGMENT and NON-GREEDY, both from fix round 1. Trailing
+ * `(?:\/.*)?` folded `/repo/x-wt-a/e2e` — a nested checkout INSIDE a worktree —
+ * onto `/repo/x`, merging two repositories' rows; and a greedy head read
+ * `/repo/x-wt-a-wt-b` as a worktree of `/repo/x-wt-a`, which is not a root, so
+ * the fold it was written for did not happen.
+ */
+const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
+
+/**
+ * The repo key one merge row is filed under: worktree folded (both shapes),
+ * alias resolved, and — failing both — resolved through the alias map's
+ * case-folded spelling.
  *
  * The case fold is LAST and never overrides an exact hit, so a configured key
  * decides its own casing (see `repoAliasMap`).
+ *
+ * `knownRoots` is what makes the SIBLING fold safe rather than a guess — see
+ * `SIBLING_WORKTREE_RE` and `repoFoldRoots`, which is how every caller builds
+ * one. A caller with no such set gets the pre-v13 reading exactly.
  */
-export function canonRepoKey(repo: string, aliases?: Map<string, string>): string {
-  const base = stripWorktree(repo);
+export function canonRepoKey(
+  repo: string,
+  aliases?: Map<string, string>,
+  knownRoots?: ReadonlySet<string>,
+): string {
+  let base = stripWorktree(repo);
+  if (knownRoots?.size && base.startsWith("/")) {
+    const sibling = SIBLING_WORKTREE_RE.exec(base);
+    if (sibling && knownRoots.has(sibling[1]!)) base = sibling[1]!;
+  }
   return (
     aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base
+  );
+}
+
+/**
+ * The bases a `<checkout>-wt-<name>` sibling may fold onto: the CONFIGURED
+ * checkouts (the alias map's path values, canonical by construction) plus the
+ * PROJECTS the rows being folded were worked in.
+ *
+ * ONE FUNCTION, THREE CALLERS (fix round 1). `buildPipelineLedger` built this
+ * set inline, so `store.mergesForSessions` — whose own comment claims parity
+ * with the ledger's `confirmByKey` — and `store.pipelineRepoKeys` folded
+ * neither shape: `/api/merges` showed one merge as two rows and the confirm
+ * refresher scraped a worktree path instead of the checkout beside it.
+ *
+ * WINDOW-WIDE rather than per row, because `canonRepoKey` is a string function
+ * with no row in hand: a worktree is only ever made beside a checkout somebody
+ * works in, and both sources name one.
+ */
+export function repoFoldRoots(
+  aliases: ReadonlyMap<string, string> | undefined,
+  projects: Iterable<string>,
+): Set<string> {
+  const roots = new Set<string>();
+  for (const p of aliases?.values() ?? []) if (p.startsWith("/")) roots.add(p);
+  for (const p of projects) if (p.startsWith("/")) roots.add(p);
+  return roots;
+}
+
+/**
+ * A SLUG KEY THAT RESOLVES THROUGH NO ALIAS (v13, round-10 R10-4b) — the other
+ * half of `PipelineMerge.repoKeyUnresolved`, which was defined for PATH keys
+ * only and so read false on every row of the class it was built for.
+ * `RuneLind/samsung-tv-media` sat unflagged in the round-10 window: it is a
+ * value in `repoUrls` and a key in `repoPaths` nowhere, so it confirms against
+ * no checkout and folds with no path-keyed row of the same repository.
+ *
+ * ASKED ONLY WHERE AN ALIAS MAP EXISTS. With no `repoPaths` configured at all
+ * there is nothing for a slug to resolve THROUGH, and flagging every `-R` merge
+ * on such a machine would report a missing config as a per-row residual.
+ */
+function slugKeyUnresolved(repo: string, aliases?: Map<string, string>): boolean {
+  if (!aliases?.size || repo.startsWith("/")) return false;
+  return (
+    !aliases.has(repo) && !aliases.has(FOLDED_ALIAS_PREFIX + repo.toLowerCase())
   );
 }
 
@@ -1452,6 +1694,28 @@ interface MergeRow {
   key: string;
   /** The precedence winner, for timestamp/host/project/session. */
   ev: LedgerEvent;
+  /**
+   * The `tool_use_id` of every Bash block this row was built from — what takes a
+   * gate event OUT of the prose pool (v13). A comment riding on a block of this
+   * merge is a statement in the COMMAND channel whether or not that block ran
+   * the merge, so it is never handed to the clock; whether it is evidence is the
+   * next field's question.
+   */
+  toolUseIds: Set<string>;
+  /**
+   * ...and the `tool_use_id` of every block of this row that RAN `gh pr merge` —
+   * what a gate minted off a merge command is matched against (v13). A set
+   * because the dedup folds blocks: one PR can be merged, retried and merged
+   * again, and each attempt is a block of its own.
+   *
+   * THE MERGE COMMANDS ONLY, never the composition's block (fix round 3). A
+   * `# gate:` comment claims a gate for the invocation it rides on, and the
+   * `pbcopy` that composes a squash message merges nothing — it is not what the
+   * deny hook reads and not what a merge's own command evidence can be. The
+   * union across blocks is still load-bearing for the retried merge; what it
+   * may not union in is a block that ran no merge.
+   */
+  mergeCmdToolUseIds: Set<string>;
   /** The CANONICAL repo key — aliases resolved, one per Bash block. */
   repo: string;
   prNumber: number | null;
@@ -1582,6 +1846,18 @@ function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): 
     const keep = cmd ?? sorted[0]!;
     folded.set(keep, {
       ...keep,
+      toolUseIds: new Set(sorted.flatMap((r) => [...r.toolUseIds])),
+      // THE KEPT ROW'S MERGE-COMMAND IDS, not a union across the group (fix
+      // round 4). A union here reads as the careful spelling and is inert: the
+      // group is refused above when it holds more than one `merge-cmd` row, so
+      // every other member is a composition, and a composition's set is empty
+      // by construction (`dedupeMerges` fills it from `cmd?.toolUseId` alone).
+      // With a command in the group `keep` IS that command; with none, `keep`
+      // and every sibling carry the empty set. Either way the union equals this.
+      // Spelling it as a union invited the reader to believe a composition's
+      // block could become a merge's command evidence through this door, which
+      // is the leak fix round 3 closed one level up.
+      mergeCmdToolUseIds: new Set(keep.mergeCmdToolUseIds),
       repo: winner.repo,
       repoExplicit: keep.repoExplicit || winner.repoExplicit,
       key: `${winner.repo}\x1f${keep.prNumber}`,
@@ -1645,6 +1921,10 @@ function dedupeMerges(
     const row: MergeRow = {
       key: `${repo}\x1f${prNumber ?? bk}`,
       ev,
+      toolUseIds: new Set(list.map((e) => e.toolUseId).filter(Boolean)),
+      // ...and the block's id again, only where the block ran a merge — see
+      // `MergeRow.mergeCmdToolUseIds`.
+      mergeCmdToolUseIds: new Set(cmd?.toolUseId ? [cmd.toolUseId] : []),
       repo,
       prNumber,
       mergeOk: list.some((e) => !!e.mergeOk),
@@ -1667,6 +1947,10 @@ function dedupeMerges(
       ...winner,
       mergeOk: prev.mergeOk || row.mergeOk,
       subject: prev.subject ?? row.subject,
+      // The ids UNION like every other fact here: a retried merge states its
+      // gate on whichever attempt the author wrote it on.
+      toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
+      mergeCmdToolUseIds: new Set([...prev.mergeCmdToolUseIds, ...row.mergeCmdToolUseIds]),
     });
   }
   // Deterministic order for everything downstream, including the exact
@@ -1898,7 +2182,31 @@ export const PIPELINE_QUOTE_MAX_BYTES = 512;
  * what keep a `#438abc` colour, a `##4` heading and a `#4#` out, and the digit
  * cap is what keeps a 12-digit id from reading as a PR number.
  */
-const GATE_PR_RE = /(?<![\w#])#(\d{1,5})(?![\w#])/g;
+/**
+ * THREE SPELLINGS OF ONE REFERENCE (v13, round-10 R10-3), because the practice
+ * changed under the parser: the 2026-09-16 clickable-link rule makes every PR
+ * named in a reply a full URL, so an enumerating closing gate now reads `PR 2/3
+ * — claude-usage https://github.com/RuneLind/claude-usage/pull/208 (b071b8e) —
+ * reviewed by …`. Three of the four enumerated merges in the round-10 window
+ * were left ungated by the bare-`#N` grammar alone.
+ *
+ * The URL and `owner/repo#N` forms CARRY their repo, and it is captured here
+ * rather than read off the text in front of them: `REPO_TOKEN_BEFORE_RE` reads
+ * a token and a space, and a URL's repo sits inside the reference. The bare
+ * `#N` form is unchanged — negative lookarounds and the five-digit cap and all.
+ */
+const GATE_PR_RE = new RegExp(
+  String.raw`https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d{1,5})(?![\w#])` +
+    String.raw`|(?<![\w#/])([\w.-]+/[\w.-]+)#(\d{1,5})(?![\w#])` +
+    String.raw`|(?<![\w#])#(\d{1,5})(?![\w#])`,
+  "g",
+);
+
+/** The number and the repo one `GATE_PR_RE` match names — see there. */
+const prRefOf = (m: RegExpExecArray): { pr: number; repo: string | null } => ({
+  pr: Number(m[2] ?? m[4] ?? m[5]),
+  repo: m[1] ?? m[3] ?? null,
+});
 
 /**
  * What a closing gate names beside a PR when it is stating HOW that PR was
@@ -2041,8 +2349,19 @@ const enumerationSegments = (quote: string): string[] =>
 /** One `#N` an enumerating closing gate names, with what the item says about it. */
 export interface EnumeratedPr {
   pr: number;
-  /** The token immediately before the `#N` (`huginn`, `PR`), or null. */
-  repoToken: string | null;
+  /**
+   * Every repo-shaped token this item names, most explicit first: the one the
+   * reference CARRIES (a URL's `<owner>/<repo>`, an `owner/repo#N`) and the one
+   * immediately before the `#N` (`huginn`, `PR`).
+   *
+   * A LIST because the clickable-link rule makes an item name its PR twice —
+   * `claude-usage #208 (https://github.com/RuneLind/claude-usage/pull/208)` —
+   * and the two spellings resolve through different halves of the name index:
+   * the URL's slug through a configured alias, the prose name through the
+   * session's own repo keys. Empty when the item names no repo at all, which is
+   * the one case that may fall back to the session's project.
+   */
+  repoTokens: string[];
   /** The item states a mechanism for THIS `#N`, positively. */
   mechanism: boolean;
 }
@@ -2144,22 +2463,68 @@ function itemDenies(window: string, mech: RegExpExecArray): boolean {
 }
 
 
+/** The bare NAME half of a repo token, for comparing two spellings of one repo. */
+const repoLeaf = (repo: string | null) =>
+  repo === null ? null : repo.slice(repo.lastIndexOf("/") + 1).toLowerCase();
+
+/**
+ * Two ADJACENT references to one (repo, PR) are one reference (fix round 1).
+ *
+ * The clickable-link rule writes the name AND the link, so an enumerated item
+ * reads `PR 1/2 — claude-usage #208 (https://github.com/RuneLind/claude-usage/
+ * pull/208) — reviewed by …`. Read as two references the first one's mechanism
+ * window is ` (` — no mechanism — so the item flipped to `mechanism: false` and
+ * the merge lost the gate its own line states plainly, while the second
+ * reference arrived as a duplicate that resolves only where the URL's slug is a
+ * known alias.
+ *
+ * ADJACENT ONLY, and compatible: the same number, and repo tokens that are the
+ * same name or one of them absent. Two items naming the same PR of two
+ * repositories are still two items, and a line that names #208 twice with
+ * another PR in between is not restating a reference.
+ */
+const collapseAdjacentRefs = <T extends { pr: number; repo: string | null; at: number; end: number }>(
+  found: T[],
+): T[] => {
+  const out: T[] = [];
+  for (const ref of found) {
+    const prev = out.at(-1);
+    const a = repoLeaf(prev?.repo ?? null);
+    const b = repoLeaf(ref.repo);
+    if (prev && prev.pr === ref.pr && (a === null || b === null || a === b)) {
+      // The window for the mechanism runs from the LAST of the collapsed
+      // references, and the surviving token is whichever one names a repo.
+      out[out.length - 1] = { ...prev, repo: prev.repo ?? ref.repo, end: ref.end };
+      continue;
+    }
+    out.push(ref);
+  }
+  return out;
+};
+
 export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
   const out: EnumeratedPr[] = [];
   for (const seg of enumerationSegments(quote)) {
     GATE_PR_RE.lastIndex = 0;
-    const found: { pr: number; at: number; end: number }[] = [];
+    const raw: { pr: number; repo: string | null; at: number; end: number }[] = [];
     for (let m = GATE_PR_RE.exec(seg); m; m = GATE_PR_RE.exec(seg)) {
       if (ORDINAL_BEFORE_RE.test(seg.slice(0, m.index))) continue;
-      found.push({ pr: Number(m[1]), at: m.index, end: m.index + m[0].length });
+      const ref = prRefOf(m);
+      raw.push({ ...ref, at: m.index, end: m.index + m[0].length });
     }
+    const found = collapseAdjacentRefs(raw);
     for (let i = 0; i < found.length; i++) {
       const here = found[i]!;
       const window = seg.slice(here.end, found[i + 1]?.at ?? seg.length);
       const mech = CLOSING_MECHANISM_RE.exec(window);
       out.push({
         pr: here.pr,
-        repoToken: REPO_TOKEN_BEFORE_RE.exec(seg.slice(0, here.at))?.[1] ?? null,
+        // A reference that CARRIES its repo (a URL, `owner/repo#N`) says so
+        // itself; a bare `#N` is qualified by the token in front of it; and a
+        // collapsed pair of the two says both.
+        repoTokens: [here.repo, REPO_TOKEN_BEFORE_RE.exec(seg.slice(0, here.at))?.[1]].filter(
+          (t): t is string => !!t,
+        ),
         mechanism: !!mech && !itemDenies(window, mech),
       });
     }
@@ -2167,7 +2532,7 @@ export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
   // DISTINCT BY (token, number), not by number: a slate that lands `#21` in two
   // repositories names two merges, and counting the number alone read that as
   // one item and refused the whole line.
-  const key = (e: EnumeratedPr) => `${e.repoToken?.toLowerCase() ?? ""}\x1f${e.pr}`;
+  const key = (e: EnumeratedPr) => `${e.repoTokens[0]?.toLowerCase() ?? ""}\x1f${e.pr}`;
   const named = new Set(out.map(key));
   const withMechanism = new Set(out.filter((e) => e.mechanism).map(key));
   // TWO NAMED MERGES AND AT LEAST ONE MECHANISM (fix round 2). The first cut
@@ -2202,7 +2567,7 @@ export function soleNamedPr(quote: string): number | null {
   GATE_PR_RE.lastIndex = 0;
   for (let m = GATE_PR_RE.exec(quote); m; m = GATE_PR_RE.exec(quote)) {
     if (ORDINAL_BEFORE_RE.test(quote.slice(0, m.index))) continue;
-    seen.add(Number(m[1]));
+    seen.add(prRefOf(m).pr);
     if (seen.size > 1) return null;
   }
   const only = [...seen][0];
@@ -2257,6 +2622,32 @@ export function soleNamedPr(quote: string): number | null {
 
 /** What ends the statement's head and opens its value slot. */
 export const VERIFY_TERMINATOR = String.raw`[:—–]`;
+
+/**
+ * A PR REFERENCE AS A FULL URL — the form the 2026-09-16 clickable-link rule
+ * mandates, and therefore the form a scoped verify line now carries. Read again
+ * by `GATE_PR_RE` above, which resolves the `<owner>/<repo>`.
+ */
+export const PR_URL = String.raw`https?://github\.com/[\w.-]+/[\w.-]+/pull/\d{1,6}`;
+
+/** One round target — an issue or PR number, optionally repo-qualified, or a URL. */
+export const VERIFY_ROUND_TARGET =
+  String.raw`(?:${PR_URL}|(?:[A-Za-z][\w./-]{0,30}[ \t]{0,2})?#\d{1,6})`;
+
+/**
+ * One or two of them, comma-joined, then whitespace — or nothing at all.
+ *
+ * SPELLED HERE AND NOT BESIDE THE EXTRACTOR (fix round 1), which is where it
+ * lived when v13 shipped. The extractor's `VERIFY_PASS_PHRASE` decides what
+ * MINTS and `parseVerifyStatements` below decides what a minted quote SAYS, and
+ * the parser's own bracket was `[^()\n]{0,60}?` — free text with a width. Two
+ * comma-joined URL targets are 96 characters, so v13 shipped a line the
+ * extractor mints and the parser cannot read, which is a statement counted in
+ * `pipeline_event` and absent from every verify number. One source string, read
+ * by both ends, is the only spelling that cannot drift again.
+ */
+export const VERIFY_ROUND_SCOPE =
+  String.raw`(?:${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?[ \t]{0,2},?[ \t]+)?`;
 
 /**
  * EVERY punctuation or space that can join a value to its reason.
@@ -2442,6 +2833,9 @@ export const VERIFY_NOT_PROMISED =
  */
 export const VERIFY_GRAMMAR = {
   terminator: VERIFY_TERMINATOR,
+  prUrl: PR_URL,
+  roundTarget: VERIFY_ROUND_TARGET,
+  roundScope: VERIFY_ROUND_SCOPE,
   join: VERIFY_JOIN,
   joinMax: VERIFY_JOIN_MAX,
   joinRun: VERIFY_JOIN_RUN,
@@ -2475,6 +2869,12 @@ export interface VerifyStatement {
    * which is why `PipelineCompliance` counts the slot-bearing population apart.
    */
   defects: number | null;
+  /**
+   * `, N inert fixes` where the statement states one beside D rather than
+   * inside it (round-10 R10-5). It is ALREADY COUNTED IN `defects` — this field
+   * is what makes the fold auditable, not a second number to add.
+   */
+  inertFixes: number | null;
   /** The first 60 characters of what follows the counts, folded for the key. */
   disposition: string;
 }
@@ -2508,7 +2908,11 @@ export interface VerifyStatement {
  */
 const VERIFY_STATEMENT_RE = new RegExp(
   String.raw`verify[ \t]+pass[ \t]*(?:` +
-    String.raw`\(([^()\n]{0,60}?)fix[ \t]+round[ \t]*(\d{1,4})?(` +
+    // THE SCOPE SLOT IS THE EXTRACTOR'S OWN (fix round 1) — `VERIFY_ROUND_SCOPE`,
+    // not a free-text bracket with a width of its own. It carries no capture
+    // group, so the numbering below is unchanged, and it is optional, so `m[1]`
+    // is `undefined` for an unscoped round where it used to be `""`.
+    String.raw`\((${VERIFY_ROUND_SCOPE})fix[ \t]+round[ \t]*(\d{1,4})?(` +
     VERIFY_RUN +
     `)${VERIFY_TERMINATOR}` +
     String.raw`|(skipped)\b` +
@@ -2547,7 +2951,35 @@ const VERIFY_SKIP_VALUE_TAIL_RE = new RegExp(`${VERIFY_SKIP_VALUE}${VERIFY_EMPH}
  * `verifyWithDefectSlot` without anything going red.
  */
 const VERIFY_DEFECTS_AFTER_RE =
-  /^[ \t]*[,;—–][ \t]*(\d{1,4})[ \t]*(?:defects?|defekt(?:er)?)\b/i;
+  /^[ \t]*[,;—–][ \t]*(\d{1,4})[ \t]*(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:defects?|defekt(?:er)?)\b/i;
+
+/**
+ * AN INERT-FIX COUNT STATED BESIDE D, WHICH BELONGS INSIDE IT (round-10 R10-5).
+ *
+ * The contract defines D as "the count of findings that are a production defect
+ * OR AN INERT FIX", and three lines in the round-10 window split it — `0
+ * defects, 2 inert fixes`, `0 production defects, 2 inert fixes` — so rounds
+ * that injected two inert fixes each read as clean and the injection rate read
+ * them as zeroes. Folding at parse time is the one repair that does not need
+ * the line rewritten: the statement carries both numbers, and the contract says
+ * what their sum is.
+ *
+ * READ OFF THE TOKEN THAT FOLLOWS the previous count, exactly as D is read off
+ * the token that follows the findings count, and for the same reason — a free
+ * search would take `no inert fixes were found` at its word from anywhere in
+ * the disposition.
+ *
+ * THE SEPARATOR IS A COMMA OR THE CONJUNCTION, not a comma and then optionally
+ * the conjunction (fix round 1): the `(?:and|og)` alternative sat BEHIND a
+ * required `[,;—–]`, so `0 defects and 2 inert fixes` — the spelling with no
+ * comma, which is the one a sentence uses — could not reach it, and the
+ * alternative was unreachable in every line it was written for. `fiks` joins
+ * `fikser`/`fikse` for the same reason: `fikser?` is Norwegian PLURAL with an
+ * optional `r`, so the singular `1 inert fiks` was the one shape the Norwegian
+ * half could not read.
+ */
+const VERIFY_INERT_AFTER_RE =
+  /^[ \t]*(?:[,;—–][ \t]*(?:(?:and|og)[ \t]+)?|(?:and|og)[ \t]+)(\d{1,4})[ \t]*inerte?[ \t]+(?:fix(?:es)?|fiks(?:er?)?)\b/i;
 /**
  * THE SAME GAP on both branches (fix rounds 4 and 5). This one reads the slot
  * after a terminator — the `verify pass skipped:` branch — and composed
@@ -2611,6 +3043,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
         scope: null,
         findings: null,
         defects: null,
+        inertFixes: null,
         disposition: foldDisposition(rest),
       });
       continue;
@@ -2645,6 +3078,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
           scope,
           findings: null,
           defects: null,
+          inertFixes: null,
           disposition: foldDisposition(reason),
         });
       }
@@ -2653,13 +3087,20 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     const f = VERIFY_FINDINGS_CAP_RE.exec(rest)!;
     const afterFindings = rest.slice(f[0].length);
     const d = VERIFY_DEFECTS_AFTER_RE.exec(afterFindings);
+    const afterDefects = d ? afterFindings.slice(d[0].length) : afterFindings;
+    // READ WHEREVER IT SITS, and folded into D only where a D was stated (fix
+    // round 1). The `d &&` guard that used to stand here claimed it stopped a D
+    // being invented from the tail; `defects` is null with no slot either way,
+    // so all the guard bought was an inert count the payload could not show.
+    const inert = VERIFY_INERT_AFTER_RE.exec(afterDefects);
     out.push({
       skip: false,
       round,
       scope,
       findings: Number(f[1]),
-      defects: d ? Number(d[1]) : null,
-      disposition: foldDisposition(d ? afterFindings.slice(d[0].length) : afterFindings),
+      defects: d ? Number(d[1]) + (inert ? Number(inert[1]) : 0) : null,
+      inertFixes: inert ? Number(inert[1]) : null,
+      disposition: foldDisposition(inert ? afterDefects.slice(inert[0].length) : afterDefects),
     });
   }
   return out;
@@ -2679,39 +3120,91 @@ const foldDisposition = (text: string): string =>
     .toLowerCase();
 
 /**
+ * A VERIFY SCOPE AS THE (repo, PR) PAIRS IT NAMES, lowercased — the dedup key's
+ * scope slot (fix round 1).
+ *
+ * The 2026-09-16 clickable-link rule rewrote the slot mid-window, so ONE round
+ * is stated `muninn #470` before it and `https://github.com/RuneLind/muninn/
+ * pull/470` after. Keyed on the raw text those are two rounds; keyed on the
+ * pair they are the one round they are. The repo is reduced to its LAST path
+ * segment because that is the half the two spellings share — the URL carries
+ * `<owner>/<repo>` and the prose form carries the bare name.
+ *
+ * `PR` is not a repository: the mandate's own `verify pass (PR #16, fix round
+ * 2)` spelling puts that word exactly where a repo token sits, and reading it
+ * as one would keep `PR #16` and `#16` apart.
+ *
+ * A scope the reference grammar cannot read at all falls back to its own text,
+ * which is the pre-v13 behaviour and cannot fold two different scopes together.
+ */
+export function normalizeVerifyScope(scope: string | null): string {
+  if (!scope) return "";
+  const refs: string[] = [];
+  GATE_PR_RE.lastIndex = 0;
+  for (let m = GATE_PR_RE.exec(scope); m; m = GATE_PR_RE.exec(scope)) {
+    const ref = prRefOf(m);
+    const token = ref.repo ?? REPO_TOKEN_BEFORE_RE.exec(scope.slice(0, m.index))?.[1] ?? "";
+    const name = token.slice(token.lastIndexOf("/") + 1).toLowerCase();
+    refs.push(`${name === "pr" ? "" : name}#${ref.pr}`);
+  }
+  return refs.length ? refs.join(",") : scope.trim().toLowerCase();
+}
+
+/**
  * The dedup key for ONE verify statement.
  *
  * A session recap restates its verify lines and each restatement is its own
  * `pipeline_event` row — 13 of them in the round-9 window, ~6% over-statement
  * (mimir `blogs/2026-09-10-shipping-pipeline-review-9.mdx`, finding 3).
  *
- * KEYED ON WHAT THE STATEMENT SAYS, not on the first 60 characters of its line,
- * and fix round 1 is why. That first spelling folded two DIFFERENT PRs' rounds
- * in one campaign session — `**verify pass (fix round 1): 5 findings, 0 defects
- * — …` is byte-identical across two PRs once the slot rolls out, which is the
- * ORDINARY shape, and folding them SHRINKS the denominator and INFLATES the
- * injection rate. That is the opposite of the under-count the first docstring
- * claimed, and its supporting measurement was wrong too: 60 characters reaches
- * past the count in 212 of 219 corpus quotes that open with the phrase, not
- * "every corpus spelling", and 15 of 276 quotes do not open with the phrase at
- * all.
+ * KEYED ON WHAT THE STATEMENT SAYS: session, normalized PR scope, round number,
+ * pass-or-skip, and both counts. The DISPOSITION is the one field a
+ * restatement may reword, so it is the one field the key leaves out — a recap
+ * that re-emits its round as a bold bullet and a recap that rewords the closing
+ * clause are both the round they restate.
  *
- * So the key is the statement's own content — session, PR scope, round number,
- * pass-or-skip, both counts, and the folded disposition. THE RESIDUAL IS
- * DECLARED: two genuinely distinct rounds that state the same scope, the same
- * round number, the same counts AND the same first 60 characters of disposition
- * still fold. That is a real restatement in every case the corpus has, and the
- * fold is the under-count direction, which is the safe one for a denominator.
+ * v13 KEYED A NUMBERED ROUND ON ITS NUMBER ALONE and fix round 1 took that back
+ * out, because the fold it bought is smaller than the fold it caused. Of the 38
+ * folded groups on this laptop's round-10 window, 22 were verbatim recaps and 3
+ * were reworded re-tallies — both of which the key above already folds — while
+ * 13 mixed DIFFERENT PRs or surfaces that one session numbered alike, erasing
+ * 20 real rounds of which 15 carried D > 0. That is the worst direction
+ * available: the injection numerator shrinks faster than its denominator (a
+ * group keeping `6 findings / 0 defects` and dropping `6/2` and `11/7` moves
+ * the rate down by deleting the injections), so the number the whole mandate is
+ * measured by is understated by a fold meant to clean it up.
+ *
+ * `skip` IS IN THE KEY, and it was not in v13: a numbered skip and a numbered
+ * pass of the same round collided, and last-wins kept whichever came second.
+ *
+ * LAST-WINS on a genuine collision, which is the same rule `review_run` settles
+ * a verdict with: the closing statement is the corrected one. It makes the read
+ * ORDER load-bearing, which is why the query that feeds this sorts by
+ * (timestamp, seq, rowid) — a total order (`store.ts`, `pipelineLedgerInput`).
+ *
+ * THE RESIDUAL IS DECLARED, in both directions. A round RE-TALLIED by a recap
+ * counts twice, because the two statements disagree about the tally and nothing
+ * in a stored quote says which is the correction — the direction that
+ * over-states a denominator, and the one an audit can see in
+ * `PipelineCompliance.verifyStatements` beside the deduplicated count. And two
+ * genuinely distinct rounds that a session numbers the same, states with no PR
+ * scope, AND tallies identically still fold: a coincidence the scope slot
+ * exists to remove.
  */
 const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): string =>
   [
     sessionId ?? "",
-    s.scope ?? "",
+    normalizeVerifyScope(s.scope),
     s.round ?? "",
     s.skip ? "skip" : "pass",
     s.findings ?? "",
     s.defects ?? "",
-    s.disposition,
+    // A statement with NO round number has no round identity either, so its
+    // disposition is all that keeps two of them apart: `verify pass skipped:
+    // comments only` and `verify pass skipped: pure revert` are two decisions
+    // about two PRs, and a key without the reason folds every skip a session
+    // ever states into one.
+    s.round === null ? s.disposition : "",
   ].join("\x1f");
 
 /**
@@ -2738,6 +3231,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     confirms,
     campaignSessions,
     repoAliases,
+    repoUrls,
     sessionTitles,
     sinceIso,
   } = input;
@@ -2746,8 +3240,6 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   // folded onto the checkout it belongs to (the same rule project attribution
   // uses), then the configured aliases, exact spelling first and case-folded
   // after. Applied before ANY keying, `merge_confirm`'s included.
-  const canon = (repo: string) => canonRepoKey(repo, repoAliases);
-  const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   // The configured checkouts, for the mis-key check — the VALUES of the alias
   // map, which are canonical paths by construction (`repoAliasMap`). Built once
   // per ledger rather than per row: the map holds up to four entries per
@@ -2755,6 +3247,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   const knownCheckouts = new Set(
     [...(repoAliases?.values() ?? [])].filter((p) => p.startsWith("/")),
   );
+  // ...and the bases a `<checkout>-wt-<name>` sibling may fold onto — see
+  // `repoFoldRoots`, which the two store-side surfaces read too.
+  const foldRoots = repoFoldRoots(
+    repoAliases,
+    mergeEvents.map((e) => e.project),
+  );
+  const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots);
+  const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   const confirmByKey = new Map<string, LedgerConfirm>();
   for (const c of confirms) confirmByKey.set(`${canon(c.project)}\x1f${c.prNumber}`, c);
 
@@ -2784,10 +3284,95 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // membership for exactly this reason.
     const rows = dedupeMerges(b.merges, canon, anchored);
     if (!rows.length) continue;
+    // --- the COMMAND channel: a fact, not an association (v13, fix round 3) ---
+    //
+    // A `# gate:` comment carries the `tool_use_id` of the Bash block it rides
+    // on, so which merge it belongs to is an IDENTITY. It is read here, before
+    // anything is associated, and every such event is out of the pool the passes
+    // below see — a command statement is never handed to a merge by the clock.
+    //
+    // THE TWO CHANNELS ARE INDEPENDENT FACTS per (merge, kind), which is the
+    // class check this round rebuilt (round 3). Two rounds of patching tried to
+    // make ONE association carry both, and each patch cost a defect: a command
+    // gate leaking to a neighbour, a prose gate stranded by a merge that needed
+    // nothing, a non-consuming "mark" crediting an unconfirmed merge off a line
+    // naming another PR. Kept apart, neither can move the other: the prose side
+    // below is byte-for-byte the v12 rule, so every number the older rounds were
+    // read from still reads the same, and the command side adds a second column
+    // beside it.
+    //
+    // TWO ID SETS, because the two questions are different. An event is command
+    // EVIDENCE when its id names one of the row's MERGE COMMANDS; it leaves the
+    // prose pool when its id names any BLOCK of any merge of this session, which
+    // is the wider set (a retried merge's spare comment, a comment on the block
+    // that composed the squash message). Everything else — a prose gate, which
+    // the extractor gives an empty id, and a stored row carrying an id that
+    // names nothing here — stays a prose candidate exactly as it was at v12.
+    // Subtracting more would move an association the older numbers were read
+    // from, which is the one thing this rebuild promises not to do.
+    const rowByMergeCmd = new Map<string, number>();
+    const blockIds = new Set<string>();
+    rows.forEach((r, i) => {
+      for (const id of r.mergeCmdToolUseIds) rowByMergeCmd.set(id, i);
+      for (const id of r.toolUseIds) blockIds.add(id);
+    });
+    /**
+     * The merge commands whose OWN invocation reported `merge-ok` — the blocks
+     * that LANDED, keyed by the `tool_use_id` a `# gate:` comment rides on.
+     *
+     * Read off the raw events rather than off `MergeRow.mergeOk`, which is the
+     * OR across a retried merge's attempts and so cannot tell them apart. An id
+     * that ran no merge command never reaches this question: it is not in
+     * `rowByMergeCmd`.
+     */
+    const landedCmdIds = new Set<string>();
+    for (const e of b.merges) if (e.toolUseId && e.mergeOk) landedCmdIds.add(e.toolUseId);
+    /** Per row: the kinds its OWN merge commands stated, and with which event. */
+    const commandGateEvents = rows.map(() => new Map<AssociableGateKind, LedgerEvent>());
+    const isAssociable = (kind: string): kind is AssociableGateKind =>
+      (ASSOCIABLE_GATE_KINDS as readonly string[]).includes(kind);
+    for (const g of b.gates) {
+      if (!g.toolUseId || !isAssociable(g.kind)) continue;
+      const m = rowByMergeCmd.get(g.toolUseId);
+      if (m === undefined) continue;
+      // THE LANDING ATTEMPT WINS, and among equals the LAST — the events arrive
+      // `ORDER BY timestamp`. A retried merge states a comment on each attempt
+      // and only one attempt merged anything; that attempt's comment is the
+      // statement the gate rests on, whichever attempt it was. Plain last-wins
+      // was the round-3 spelling and it is wrong in one order: land on the first
+      // attempt, retry, get DENIED, and the row showed the denied attempt's
+      // comment — a quote for an invocation that merged nothing, on a row whose
+      // merge the earlier comment covers. Where NO attempt reported `merge-ok`
+      // there is no landing attempt to prefer and the last comment stands, which
+      // is the git-confirmed truncation class: the result was lost across a scan
+      // increment, so the ids say nothing and the house rule (the verify dedup,
+      // the reviewer's handback) answers — the last statement is the complete one.
+      const held = commandGateEvents[m]!.get(g.kind);
+      if (held && landedCmdIds.has(held.toolUseId!) && !landedCmdIds.has(g.toolUseId)) continue;
+      commandGateEvents[m]!.set(g.kind, g);
+    }
+    /**
+     * The pool the association runs over: every gate that did NOT ride on a Bash
+     * block of one of this session's merges.
+     *
+     * The subtraction is by BLOCK, not by evidence. A retried merge states the
+     * same comment on each attempt and only one of them is the row's evidence;
+     * leaving the others in the pool is how round 1 handed a merge's own comment
+     * to the neighbour 60 s later. A comment on the block that COMPOSED the
+     * squash message is not evidence either — see `MergeRow.mergeCmdToolUseIds`
+     * — and reading it as prose would credit the merge through the other door.
+     */
+    const proseGates = b.gates.filter((g) => !g.toolUseId || !blockIds.has(g.toolUseId));
 
-    // --- gate association ----------------------------------------------------
+    // --- gate association, over the PROSE events ------------------------------
     // Per KIND, in TWO passes: the time-window assignment first, then a PR-SCOPED
     // RESCUE over what it left uncovered.
+    //
+    // UNCHANGED FROM v12, deliberately and as the acceptance test of the round-3
+    // rebuild: every merge competes for every prose event exactly as it did
+    // before the command channel existed, whether or not it already holds
+    // command evidence. Measured by rebuilding this laptop's whole corpus under
+    // both revisions — see the PR body — 0 prose associations moved.
     //
     // PASS 1 — THE CLOCK, unchanged and still first. A merge takes at most one
     // gate of a kind, a gate is taken by at most one merge, and the assignment
@@ -2834,9 +3419,9 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // wrong statement, which is why it demands a SOLE named PR (`soleNamedPr`,
     // which also refuses a truncated quote and an ordinal `#N`) and a SOLE merge
     // of that number in the session.
-    const assigned = rows.map(() => ({}) as Partial<Record<AssociableGateKind, AssociatedGate>>);
+    const assigned = rows.map(() => ({}) as Partial<Record<AssociableGateKind, ProseGate>>);
     for (const kind of ASSOCIABLE_GATE_KINDS) {
-      const events = b.gates.filter((g) => g.kind === kind);
+      const events = proseGates.filter((g) => g.kind === kind);
       if (!events.length) continue;
       const takenEvent = new Set<number>();
       const place = (m: number, gi: number, deltaSec: number) => {
@@ -2967,6 +3552,15 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       learn(spelling.startsWith(FOLDED_ALIAS_PREFIX) ? spelling.slice(FOLDED_ALIAS_PREFIX.length) : spelling, canonical);
       learn(spelling.slice(spelling.lastIndexOf("/") + 1), canonical);
     }
+    // ...and `repoUrls` READ IN REVERSE — see `LedgerInput.repoUrls`. Same two
+    // spellings as an alias (the whole coordinate and its last segment), and
+    // `learn` case-folds both, so a URL written in any casing resolves.
+    for (const [key, slug] of Object.entries(repoUrls ?? {})) {
+      const canonical = canon(key);
+      if (!rows.some((r) => r.repo === canonical)) continue;
+      learn(slug, canonical);
+      learn(slug.slice(slug.lastIndexOf("/") + 1), canonical);
+    }
 
     const closingEnumerated = new Set<number>();
     for (const gate of b.gates) {
@@ -2974,6 +3568,13 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       const named = enumeratedClosingPrs(gate.quote);
       if (!named) continue;
       const sessionRepo = canon(gate.project);
+      // WHICH MERGE'S COMMAND THIS ENUMERATION RODE ON, or null for a prose
+      // line. A command statement reaches ITS OWN merge and no other (fix round
+      // 3) — the identity is the whole strength of the channel, and handing the
+      // comment written on one invocation to a second merge is the leak this
+      // rebuild removed from the passes above. `-1` is an id that names no merge
+      // command of this session: it reaches nothing.
+      const owner = gate.toolUseId ? (rowByMergeCmd.get(gate.toolUseId) ?? -1) : null;
       for (const entry of named) {
         // AN UNRECOGNISED TOKEN IS NOT "NAMES NONE" (fix round 2). The first cut
         // resolved `token ?? sessionRepo`, which made a repo-shaped token this
@@ -2984,18 +3585,37 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         // token resolves through the session's repos or the configured aliases
         // or not at all; only an item with NO token may fall back to the
         // session's own project.
+        //
+        // EVERY TOKEN THE ITEM NAMES, and they must AGREE (fix round 1). The
+        // clickable-link rule makes an item name its PR twice, and the two
+        // spellings reach the index through different halves of it — the URL's
+        // `<owner>/<repo>` through a configured alias, the prose name through
+        // the session's own repo keys — so demanding the first one resolve
+        // dropped items whose other spelling resolves perfectly well. A token
+        // that resolves to nothing is skipped rather than fatal; two tokens
+        // that resolve to DIFFERENT repositories are a contradiction and
+        // associate to nothing, which is the same fail-CLOSED answer an
+        // ambiguous name gets.
         let repo: string;
-        if (entry.repoToken) {
-          const token = repoByName.get(entry.repoToken.toLowerCase());
-          if (token === undefined || token === AMBIGUOUS_REPO) continue;
-          repo = token;
+        if (entry.repoTokens.length) {
+          const resolved = new Set(
+            entry.repoTokens
+              .map((t) => repoByName.get(t.toLowerCase()))
+              .filter((r): r is string => r !== undefined && r !== AMBIGUOUS_REPO),
+          );
+          if (resolved.size !== 1) continue;
+          repo = [...resolved][0]!;
         } else {
           repo = sessionRepo;
         }
         const hits = rows.flatMap((r, i) => (r.prNumber === entry.pr && r.repo === repo ? [i] : []));
         if (hits.length !== 1) continue;
         const m = hits[0]!;
-        if (!assigned[m]!["gate-closing"]) {
+        if (owner !== null && owner !== m) continue;
+        // A command statement is already this row's command evidence, read off
+        // its `tool_use_id` above; the enumeration adds only the MECHANISM this
+        // item names. A prose line is an association and is placed like one.
+        if (owner === null && !assigned[m]!["gate-closing"]) {
           const delta = (msOf(gate.timestamp) - msOf(rows[m]!.ev.timestamp)) / 1000;
           assigned[m]!["gate-closing"] = {
             kind: "gate-closing",
@@ -3154,7 +3774,105 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
             ? "merged"
             : "composed-unconfirmed";
 
-      const gatesFor = assigned[i]!;
+      /**
+       * THE ROW'S GATES: the two facts per kind, reported as one association.
+       *
+       * `channel` is DERIVED here and nowhere else (fix round 3) — it used to be
+       * an argument a pass handed in, and every defect of rounds 1 and 2 was a
+       * pass putting the wrong value in it. The two inputs are independent: the
+       * prose association above, and the command evidence read off this row's
+       * own merge commands. Present in both ⇒ `both`.
+       *
+       * THE PROSE QUOTE WINS as the row's evidence where there is one, because
+       * it is the HUMAN channel: the mandate's line as a reader of the session
+       * sees it, and what every round before this one was audited from. The
+       * command's `deltaSec` is 0 by construction (same block, same instant), so
+       * a command-only row reports 0.
+       */
+      const gatesFor: Partial<Record<AssociableGateKind, AssociatedGate>> = {};
+      for (const kind of ASSOCIABLE_GATE_KINDS) {
+        const prose = assigned[i]![kind];
+        const cmd = commandGateEvents[i]!.get(kind);
+        if (!prose && !cmd) continue;
+        gatesFor[kind] = {
+          kind,
+          quote: prose ? prose.quote : cmd!.quote,
+          deltaSec: prose ? prose.deltaSec : 0,
+          // `gate-campaign` carries the campaign INDEX from "PR 3/6" in its
+          // `prNumber` column, on the comment exactly as in prose.
+          campaignIndex: prose
+            ? prose.campaignIndex
+            : kind === "gate-campaign"
+              ? cmd!.prNumber
+              : null,
+          channel: prose && cmd ? "both" : prose ? "prose" : "command",
+        };
+      }
+      /**
+       * WHETHER A COMMAND-CHANNEL GATE MAY COUNT FOR THIS ROW (fix round 1).
+       *
+       * A `# gate:` comment claims a gate for the invocation it rides on. If
+       * that invocation's `gh pr merge` did not merge anything — denied by the
+       * hook, refused by GitHub, a typo — the comment states a gate for a merge
+       * that did not happen, and a later UI merge (which `merge_confirm` sees
+       * and `state` reads as `merged`) is not the command's doing. So the
+       * channel is credited only where the COMMAND itself reported a merge-ok.
+       *
+       * A prose gate is unaffected: it is a statement about the PR, not about
+       * one invocation of one command.
+       *
+       * IT IS `state === "merged"`, NOT `mergeOk` ALONE (fix round 2). Round 1
+       * spelled it `row.via === "merge-cmd" && row.mergeOk`, which fires on the
+       * SCAN-INCREMENT TRUNCATION class as well as on the denial class: a merge
+       * command whose `merge-ok` result landed in a later increment has
+       * `mergeOk` 0 and a `merge_confirm` row, and `PipelineScanState`'s header
+       * promises that class renders as UNCONFIRMED, never as wrong. Under the
+       * round-1 spelling it rendered as `merged` with the gate its own command
+       * states dropped and `silentUnreviewed` raised — the truncation class,
+       * which is the common one, paying for the denial class, which is rare.
+       *
+       * THE RESIDUAL, declared: a merge the hook DENIED, landed in the UI
+       * afterwards and confirmed by git is now credited with the `# gate:`
+       * comment that rode on the refused invocation. The comment did state the
+       * gate for that PR; what it cannot vouch for is the invocation. Both
+       * readings are wrong on one of the two classes and only this one is wrong
+       * on the rare one.
+       *
+       * ...AND IT IS A `merge-cmd` ROW (fix round 3). A composition confirmed by
+       * git reads `merged` too, and a row that ran no merge command has no
+       * invocation for a comment to ride on. Belt and braces over the structural
+       * half: `commandGateEvents` is filled from `mergeCmdToolUseIds` alone,
+       * which is empty on exactly those rows, so no input reaches this clause —
+       * a mutation dropping it survives, and the corpus rebuild confirms it: 0
+       * of 996 rows carry command evidence with `via !== "merge-cmd"`.
+       */
+      const commandGateCounts = row.via === "merge-cmd" && state === "merged";
+      /**
+       * The channels of one association this row may be CREDITED with.
+       *
+       * ONE PREDICATE FOR BOTH QUESTIONS (fix round 2) — whether the gate
+       * counts, and which channel to report it under. Round 1 asked the first
+       * through `counts` and read the second off the RAW `channel`, so a `both`
+       * association on a row whose command never merged counted (correctly, for
+       * its prose half) and then reported `command` as well: meadow-console
+       * #250's shape, and one of `gatedByCommand`'s 40.
+       */
+      const creditedChannels = (c?: GateChannel): ("command" | "prose")[] =>
+        c === undefined
+          ? []
+          : c === "prose"
+            ? ["prose"]
+            : c === "command"
+              ? commandGateCounts
+                ? ["command"]
+                : []
+              : commandGateCounts
+                ? ["command", "prose"]
+                : ["prose"];
+      /** Does this association state a gate this row may be CREDITED with? */
+      const counts = (g?: AssociatedGate) => creditedChannels(g?.channel).length > 0;
+      /** The closing gate covering this row, in whichever channel stated it. */
+      const closingChannel = gatesFor["gate-closing"]?.channel ?? "prose";
       const campaignGate = gatesFor["gate-campaign"];
       const rs = reviewByRow.get(i) ?? [];
       const typedPick = typedFor.get(i);
@@ -3174,7 +3892,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // ran and its result was lost across a scan increment, so the ledger does
       // not know that anything landed.
       const landed = state === "merged";
-      const exempt = gatesFor["triviality"] !== undefined;
+      const exempt = counts(gatesFor["triviality"]);
       const unreviewed = landed && !reviewed && !exempt;
       // The review floor being STATED is what makes an unreviewed merge a
       // deliberate one rather than a silent one. The MANDATED COMPRESSED
@@ -3192,15 +3910,22 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // conditions this shape rests on — "an ad-hoc session's closing gate is
       // not the sanctioned combined line" — is exactly that circle, so the
       // campaign has to be declared by something else.
-      const closingCovers = soleMergeOfSession && campaignDeclared && closingStated;
+      // A session-level closing gate that rode on THIS row's command is subject
+      // to the same rule as any other command gate: the invocation has to have
+      // merged something. Through `creditedChannels` like every other gate (fix
+      // round 2), so the two spellings of "may this channel count" cannot drift
+      // apart.
+      const closingChannelCounts = creditedChannels(closingChannel).length > 0;
+      const closingCovers =
+        soleMergeOfSession && campaignDeclared && closingStated && closingChannelCounts;
       // ...and the enumeration, which names its own mechanism per PR and so
       // needs no session shape at all. See `PipelineMerge.gatedBy`.
-      const closingEnumeratedCovers = closingEnumerated.has(i);
+      const closingEnumeratedCovers = closingEnumerated.has(i) && closingChannelCounts;
       const floorStatedBy = exempt
         ? "skip"
-        : gatesFor["gate-review-floor"]
+        : counts(gatesFor["gate-review-floor"])
           ? "floor"
-          : campaignGate
+          : counts(campaignGate)
             ? "campaign"
             : closingCovers || closingEnumeratedCovers
               ? "closing"
@@ -3209,7 +3934,9 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // documented on `PipelineMerge.gatedBy`; `null` means no gate was stated
       // for this merge in any of them.
       const perMergeGate =
-        !!campaignGate || !!gatesFor["gate-review-floor"] || !!gatesFor["gate-split-check"];
+        counts(campaignGate) ||
+        counts(gatesFor["gate-review-floor"]) ||
+        counts(gatesFor["gate-split-check"]);
       const gatedBy: PipelineMerge["gatedBy"] = perMergeGate
         ? "gate"
         : closingCovers
@@ -3219,9 +3946,44 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
             : exempt
               ? "triviality"
               : null;
+      // ...AND WHICH CHANNEL STATED IT (v13, round-10 R10-1). Read off the
+      // gates the verdict above actually rests on, never off every gate in the
+      // session: a merge whose own gate rode on its command sits in a session
+      // whose other merges may have stated theirs in prose, and the two numbers
+      // are reported side by side precisely so neither hides the other.
+      //
+      // ...AND THROUGH THE SAME CREDIT PREDICATE the verdict itself is read
+      // through (fix round 2). Reading the raw `channel` here let a `both`
+      // association on a row whose command never merged report `command` and
+      // increment `gatedByCommand`, though the gate it was counted for was the
+      // prose half alone.
+      const channels = new Set<"command" | "prose">();
+      const addChannel = (c?: GateChannel) => {
+        for (const x of creditedChannels(c)) channels.add(x);
+      };
+      const noteChannel = (g?: AssociatedGate) => addChannel(g?.channel);
+      if (perMergeGate) {
+        noteChannel(campaignGate);
+        noteChannel(gatesFor["gate-review-floor"]);
+        noteChannel(gatesFor["gate-split-check"]);
+      } else if (gatedBy === "closing-single" || gatedBy === "closing-enumerated") {
+        addChannel(closingChannel);
+      } else if (gatedBy === "triviality") {
+        noteChannel(gatesFor["triviality"]);
+      }
+      const gateChannel: PipelineMerge["gateChannel"] =
+        gatedBy === null
+          ? null
+          : channels.size > 1
+            ? "both"
+            : channels.has("command")
+              ? "command"
+              : "prose";
       out.push({
         repo: row.repo,
-        repoKeyUnresolved: parentOfKnownRepo(row.repo, e.project, knownCheckouts),
+        repoKeyUnresolved:
+          parentOfKnownRepo(row.repo, e.project, knownCheckouts) ||
+          slugKeyUnresolved(row.repo, repoAliases),
         prNumber: row.prNumber,
         sessionId,
         sessionTitle: (sessionId && sessionTitles?.get(sessionId)) || null,
@@ -3237,6 +3999,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         floorStatedBy,
         gated: gatedBy !== null,
         gatedBy,
+        gateChannel,
         ciPaused,
         review,
         reviewed,
@@ -3352,6 +4115,41 @@ function campaignCards(
 }
 
 /**
+ * The gate kinds the GATED VERDICT reads — `ASSOCIABLE_GATE_KINDS` minus
+ * `ceremony-check`, which is a change-SIZE decision and says nothing about
+ * review (see `PipelineMerge.gatedBy`, the canonical account of the four
+ * shapes).
+ *
+ * Module-private and next to its one reader, because it exists to keep that
+ * reader counting the same population the verdict does.
+ */
+const GATING_GATE_KINDS = [
+  "gate-review-floor",
+  "gate-split-check",
+  "gate-campaign",
+  "gate-closing",
+  "triviality",
+] as const satisfies readonly AssociableGateKind[];
+
+/**
+ * Does this row hold a gate stated in `want`, in any kind the VERDICT reads?
+ *
+ * OVER `GATING_GATE_KINDS`, NOT over every key of `gates` (fix round 4). Asked
+ * over all of them it counted a `ceremony-check` — so a landed merge whose only
+ * gate was "ceremony check: 11 lines of behavior, ~90 of prose" scored 1 in
+ * `gatedByProse` against 0 in `gatedMerges`, a SECOND disagreement shape beside
+ * the one documented on `PipelineCompliance.gatedByProse`. The two counts
+ * measure a different question about the same population, not a different
+ * population, so the kinds are the verdict's kinds and the declared
+ * disagreement is exactly one shape.
+ */
+const hasChannel = (m: PipelineMerge, want: "command" | "prose"): boolean =>
+  GATING_GATE_KINDS.some((k) => {
+    const g = m.gates[k];
+    return !!g && (g.channel === want || g.channel === "both");
+  });
+
+/**
  * The compliance counts.
  *
  * The split-check number is the only one that is not a per-merge sum: the rule
@@ -3365,31 +4163,40 @@ function complianceOf(
   splitCompliance: Map<string, { past2nd: boolean; stated: boolean }>,
   verifyEvents: LedgerVerifyEvent[],
 ): PipelineCompliance {
-  // The verify numbers, deduplicated ONCE so all four are counted over the same
+  // The verify numbers, deduplicated ONCE so all five are counted over the same
   // population — see `PipelineCompliance.verifyRounds`. A restated line is the
   // same statement, whether it restates a pass or a skip, so the dedup is
   // applied to both halves rather than to the one the recommendation named.
-  const seenVerify = new Set<string>();
-  let verifyRounds = 0;
-  let verifySkips = 0;
-  let verifyWithDefectSlot = 0;
-  let verifyDefectRounds = 0;
+  // LAST-WINS, so the map is filled first and counted after: two statements
+  // that agree in every keyed field are one statement said twice, and the
+  // later one is the one that stands.
+  const byStatement = new Map<string, VerifyStatement>();
+  let verifyStatements = 0;
   for (const e of verifyEvents) {
     // PER STATEMENT, not per row: a recap line restates several rounds and each
     // one is a round — see `parseVerifyStatements`.
     for (const st of parseVerifyStatements(e.quote)) {
-      const key = verifyStatementKey(e.sessionId, st);
-      if (seenVerify.has(key)) continue;
-      seenVerify.add(key);
-      if (st.skip) {
-        verifySkips++;
-        continue;
-      }
-      verifyRounds++;
-      if (st.defects === null) continue;
-      verifyWithDefectSlot++;
-      if (st.defects > 0) verifyDefectRounds++;
+      verifyStatements++;
+      byStatement.set(verifyStatementKey(e.sessionId, st), st);
     }
+  }
+  let verifyRounds = 0;
+  let verifySkips = 0;
+  let verifyWithDefectSlot = 0;
+  let verifyDefectRounds = 0;
+  let verifyInertFolded = 0;
+  for (const st of byStatement.values()) {
+    if (st.skip) {
+      verifySkips++;
+      continue;
+    }
+    verifyRounds++;
+    if (st.defects === null) continue;
+    verifyWithDefectSlot++;
+    if (st.defects > 0) verifyDefectRounds++;
+    // The fold, counted only where it happened: a statement that names inert
+    // fixes and no D at all states no D, so nothing was folded into one.
+    if (st.inertFixes !== null) verifyInertFolded++;
   }
   // Only sessions that put a merge in the REPORTED window are scored; the map
   // itself is built from each session's whole history, so a session that reached
@@ -3435,10 +4242,23 @@ function complianceOf(
       (m) => m.mode === "campaign" && !!m.gates["gate-campaign"],
     ).length,
     gatedMerges: landedRows.filter((m) => m.gated).length,
+    // THE TWO CHANNEL SHARES ARE READ OFF THE FACTS, not off `gateChannel` (fix
+    // round 3). `gateChannel` reports the channel of the gates this row's
+    // VERDICT rests on, which is null the moment the verdict is null; these two
+    // count the CHANNEL'S ADOPTION over landed merges, which is the number the
+    // round-10 audit is asking for. They differ only where a landed row states a
+    // gate that gates nothing — a closing gate in a session that merged twice —
+    // and `docs/api.md` says so.
+    gatedByCommand: landedRows.filter(
+      (m) => m.via === "merge-cmd" && hasChannel(m, "command"),
+    ).length,
+    gatedByProse: landedRows.filter((m) => hasChannel(m, "prose")).length,
+    verifyStatements,
     verifyRounds,
     verifySkips,
     verifyWithDefectSlot,
     verifyDefectRounds,
+    verifyInertFolded,
   };
 }
 
@@ -3608,12 +4428,29 @@ export function renderPipelineMarkdown(
     " landed",
     coverageCount(c.gatedMerges, c.landed),
   );
+  // ...SPLIT BY CHANNEL (round-10 R10-1), because the row above went on reading
+  // prose while the gate moved onto the merge command. The two OVERLAP — a
+  // merge gated in both channels is in both rows — so neither carries a share:
+  // the union above is what a coverage target is read from.
+  out.push(`| ...stated on the merge COMMAND (# gate:) | ${c.gatedByCommand} | | |`);
+  out.push(`| ...stated in PROSE | ${c.gatedByProse} | | |`);
   // THE FIX-ROUND VERIFY ROWS (round-9 R9-2). Not per-merge and not over
   // `landed`: a verify pass is a fact about a fix ROUND, and a round is not a
-  // merge. Deduplicated per (session, first 60 chars) — see
+  // merge. Deduplicated per statement content — see
   // `PipelineCompliance.verifyRounds` — so a session recap restating its lines
   // does not inflate the denominator the injection rate divides by.
-  out.push(`| Verify passes stated (fix rounds) | ${c.verifyRounds} | | |`);
+  //
+  // THE RAW COUNT IS COMPARED AGAINST ROUNDS **AND** SKIPS (fix round 1). Both
+  // halves of the dedup come out of the same statement pool, so measuring the
+  // fold against the rounds alone counted every skip as an over-statement: 176
+  // statements against 81 rounds reads as 95 duplicates where 36 of them are
+  // skips that were never rounds.
+  out.push(
+    `| Verify passes stated (fix rounds) | ${c.verifyRounds} | | ` +
+      `${c.verifyStatements} statements for ${c.verifyRounds} round` +
+      `${c.verifyRounds === 1 ? "" : "s"} + ${c.verifySkips} skip` +
+      `${c.verifySkips === 1 ? "" : "s"} |`,
+  );
   out.push(`| ...verify passes stated as SKIPPED | ${c.verifySkips} | | |`);
   // A COUNT, never a share, and for a stronger reason than the precision bar:
   // the rate is undefined until the lines carry the slot. Printing `0/0` as
@@ -3632,6 +4469,10 @@ export function renderPipelineMarkdown(
     " with a slot",
     coverageCount(c.verifyDefectRounds, c.verifyWithDefectSlot),
   );
+  // ...of which reached D by absorbing a separately stated inert-fix count. The
+  // fold is correct (the contract counts an inert fix inside D) and otherwise
+  // invisible, which is the whole reason for the row.
+  out.push(`| ...D folded in a stated inert-fix count | ${c.verifyInertFolded} | | |`);
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one

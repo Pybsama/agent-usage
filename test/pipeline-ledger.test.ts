@@ -33,6 +33,8 @@ import {
   PIPELINE_RULES_STANDARDIZED_DATE,
   renderPipelineMarkdown,
   canonRepoKey,
+  mergeSubjectArg,
+  normalizeVerifyScope,
   repoAliasMap,
   soleNamedPr,
 } from "../src/pipeline-ledger";
@@ -1378,6 +1380,55 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     store.close();
   });
 
+  test("the verify query's tie-break is `seq`, not the row order (fix round 2)", () => {
+    // LAST-WINS settles a collision in the verify dedup, so which statement is
+    // last is this ORDER BY. A recap restates several rounds inside ONE
+    // assistant turn, so the duplicate and the statement it supersedes share a
+    // timestamp to the second and are separated only by `seq`.
+    //
+    // THE TWO ROWS COLLIDE ON PURPOSE: same round, same findings, same D (the
+    // contract folds the inert count INTO D, so `1 defect, 1 inert fix` and `2
+    // defects` are both D = 2). What they differ in is `inertFixes`, which the
+    // key leaves out — so exactly one survives, and which one is the question.
+    //
+    // ...AND THE HIGHER `seq` IS INSERTED FIRST, so it holds the LOWER rowid. A
+    // clause that tie-breaks on rowid alone therefore answers differently from
+    // one that reads `seq` first, which is what makes this a killing test
+    // rather than a restatement of the insertion order.
+    const store = new SqliteStore(join(dir, "t.db"), { host: "mini" });
+    const base = {
+      host: "mini",
+      project: "/repo",
+      prNumber: null as number | null,
+      repo: "/repo",
+      kind: "gate-verify" as const,
+      toolUseId: "",
+      timestamp: at(0),
+      sessionId: "s_verify",
+      markersVersion: 2,
+    };
+    store.upsertPipelineEvent({
+      ...base,
+      uuid: "v-late",
+      seq: 1,
+      quote: "verify pass (fix round 1): 3 findings, 1 defect, 1 inert fix — merged.",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      uuid: "v-early",
+      seq: 0,
+      quote: "verify pass (fix round 1): 3 findings, 2 defects — merged.",
+    });
+    const c = buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).compliance;
+    // Both rows reached the parser (the precondition), and they collided.
+    expect(c.verifyStatements).toBe(2);
+    expect(c.verifyRounds).toBe(1);
+    // The seq-1 statement is the one that stands, and it is the one that folded
+    // an inert fix into its D.
+    expect(c.verifyInertFolded).toBe(1);
+    store.close();
+  });
+
   test("pipelineLedgerInput feeds a ledger that sees the merge and its gate", () => {
     const store = seed();
     const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
@@ -2656,6 +2707,8 @@ describe("parseVerifyStatements", () => {
         scope: null,
         findings: 5,
         defects: 1,
+        // The mandated line states D whole, so nothing is folded into it.
+        inertFixes: null,
         disposition: "— red→green 7/7 (2 existence) — fixed.".slice(0, 60).toLowerCase(),
       },
     ]);
@@ -3201,7 +3254,18 @@ describe("fix round 1 — the verify counts read the statement, not the line", (
    * denominator and INFLATES the injection rate, the opposite of the under-count
    * the first docstring claimed.
    */
-  test("two rounds that agree for 60 characters are still two rounds", () => {
+  test("two UNSCOPED statements of round 1 are ONE round from v13, and say so", () => {
+    // THE TRADE R10-5 MAKES, pinned in the direction it now runs. Until v13 the
+    // dedup key was the statement's whole content, so these two — a campaign
+    // session's round 1 on two different PRs, distinguished only by their
+    // disposition — counted as two rounds. From v13 a NUMBERED round is keyed on
+    // (session, PR scope, round) and the last statement wins, because the round-10
+    // window's 36 duplicate (session, round) statements were recaps RE-TALLYING
+    // the round they restated, which a content key cannot fold.
+    //
+    // The cost is exactly this shape: two rounds numbered the same in one
+    // session with NO PR scope to tell them apart. The scope slot is what keeps
+    // them apart (the test below), and the raw count stays on the payload.
     const head = "**verify pass (fix round 1): 5 findings, 0 defects — merged, ";
     const l = ledger({
       merges: [merged(0, 10)],
@@ -3210,8 +3274,21 @@ describe("fix round 1 — the verify counts read the statement, not the line", (
         verify(`${head}the picker route is live on the scratch server.**`),
       ],
     });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyWithDefectSlot).toBe(1);
+    // ...and the fold is visible rather than silent.
+    expect(l.compliance.verifyStatements).toBe(2);
+  });
+
+  test("...while the same two rounds SCOPED to their own PRs stay two", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("**verify pass (#10 fix round 1): 5 findings, 0 defects — merged.**"),
+        verify("**verify pass (#11 fix round 1): 5 findings, 0 defects — merged.**"),
+      ],
+    });
     expect(l.compliance.verifyRounds).toBe(2);
-    expect(l.compliance.verifyWithDefectSlot).toBe(2);
   });
 
   test("...and a bullet restatement of the SAME statement is still one round", () => {
@@ -4004,5 +4081,1881 @@ describe("fix round 4 — every denial in the item is read", () => {
     // project, which would gate widget twice and gadget never.
     expect(by(l, 21).gatedBy).toBe("closing-enumerated");
     expect(l.merges.filter((m) => m.gatedBy === "closing-enumerated")).toHaveLength(2);
+  });
+});
+
+/**
+ * THE GATE CARRIED ON THE MERGE COMMAND (round-10 R10-1).
+ *
+ * A gate minted off the merge's own `# gate:` comment carries that merge's
+ * `tool_use_id`, which is the strongest association this ledger can have: no
+ * window, no ordering, no heuristic. The prose channel stays its own measure —
+ * the round-10 audit found 43 of 43 merge commands carrying the comment while
+ * the ledger's prose-only reading scored 24 of 36 merges gated.
+ */
+describe("the command channel", () => {
+  /** A gate event minted off a merge command, carrying that command's id. */
+  const onCommand = (kind: string, sec: number, toolUseId: string, quote: string) =>
+    ev(kind, sec, { toolUseId, quote });
+
+  test("a gate on the merge's own tool_use associates with no window at all", () => {
+    const m = merged(0, 41, { toolUseId: "tu-41" });
+    const l = ledger({
+      merges: [m],
+      // 9000 s away: pass 1's window reaches nothing, and the quote names no
+      // `#N`, so pass 2 cannot rescue it either. Only the id can.
+      gates: [onCommand("gate-review-floor", 9000, "tu-41", "# gate: Review floor: reviewed by code-reviewer, incl. empirical")],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("gate");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.channel).toBe("command");
+    expect(l.compliance.gatedMerges).toBe(1);
+    expect(l.compliance.gatedByCommand).toBe(1);
+    expect(l.compliance.gatedByProse).toBe(0);
+  });
+
+  test("a prose gate is still a prose gate, counted apart", () => {
+    const l = ledger({
+      merges: [merged(0, 41, { toolUseId: "tu-41" })],
+      gates: [ev("gate-review-floor", -30, { quote: "**Review floor:** reviewed by code-reviewer" })],
+    });
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+    expect(l.compliance.gatedByCommand).toBe(0);
+    expect(l.compliance.gatedByProse).toBe(1);
+  });
+
+  test("both channels on one merge report BOTH and are never summed away", () => {
+    const l = ledger({
+      merges: [merged(0, 41, { toolUseId: "tu-41" })],
+      gates: [
+        onCommand("gate-campaign", 0, "tu-41", "# gate: campaign gate PR 2/4: reviewed by three opus-finder angles"),
+        ev("gate-split-check", -20, { quote: "**Split check:** 2 PRs / ~3h — continuing because the slate is short" }),
+      ],
+      campaignSessions: new Set(["s1"]),
+    });
+    expect(l.merges[0]!.gateChannel).toBe("both");
+    // Both counts see it: the prose share is the number the round-10 audit
+    // needs to keep reading, and a sum would hide it.
+    expect(l.compliance.gatedByCommand).toBe(1);
+    expect(l.compliance.gatedByProse).toBe(1);
+    expect(l.compliance.gatedMerges).toBe(1);
+  });
+
+  test("a command gate belongs to ITS OWN merge, not to the nearer one", () => {
+    // Two merges 30 s apart, the gate on the LATER one's command. The clock
+    // would hand it to whichever is nearest; the id says which merge it is for.
+    const l = ledger({
+      merges: [merged(0, 41, { toolUseId: "tu-41" }), merged(30, 42, { toolUseId: "tu-42" })],
+      gates: [onCommand("gate-review-floor", 30, "tu-42", "# gate: Review floor: reviewed by code-reviewer")],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(42).gatedBy).toBe("gate");
+    expect(by(41).gatedBy).toBeNull();
+  });
+});
+
+/**
+ * THE URL FORM OF A PR REFERENCE (round-10 R10-3).
+ *
+ * The 2026-09-16 clickable-link rule made every PR reference in prose a full
+ * URL. The enumerating closing gate's grammar keyed on `<repo> #N` and
+ * associated 1 of 4 enumerated merges in the round-10 window for that reason.
+ */
+describe("PR references by URL", () => {
+  const WIDGET = "/src/widget";
+  const GADGET = "/src/gadget";
+  const FAR = 9000;
+  const aliases = repoAliasMap({ "acme/widget": WIDGET, "acme/gadget": GADGET });
+
+  test("an enumerating closing gate naming its PRs by URL gates both merges", () => {
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: aliases,
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET, toolUseId: "tu-w" }),
+        merged(120, 32, { repo: GADGET, project: GADGET, toolUseId: "tu-g" }),
+      ],
+      gates: [
+        ev("gate-closing", FAR, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate (campaign session): PR 1/2 — acme/widget " +
+            "https://github.com/acme/widget/pull/31 (`abc1234`) — reviewed by a 3-angle " +
+            "opus-finder fan-out incl. empirical; PR 2/2 — acme/gadget " +
+            "https://github.com/acme/gadget/pull/32 (`def5678`) — reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(31).gatedBy).toBe("closing-enumerated");
+    expect(by(32).gatedBy).toBe("closing-enumerated");
+  });
+
+  test("a URL naming another repository reaches none of this session's merges", () => {
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: aliases,
+      // TWO merges, so the PR-per-session `closing-single` shape cannot cover
+      // them and the enumeration is the only thing that could.
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET }),
+        merged(120, 32, { repo: WIDGET, project: WIDGET, toolUseId: "tu-b" }),
+      ],
+      gates: [
+        ev("gate-closing", FAR, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate: PR 1/2 — https://github.com/acme/doohickey/pull/31 — reviewed by " +
+            "code-reviewer; PR 2/2 — https://github.com/acme/doohickey/pull/32 — reviewed by opus-finder angles",
+        }),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+  });
+
+  test("the sole-named rescue reads a URL too", () => {
+    const l = ledger({
+      merges: [merged(0, 31, { repo: WIDGET, project: WIDGET })],
+      gates: [
+        ev("gate-review-floor", -4000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote: "**Review floor:** https://github.com/acme/widget/pull/31 — reviewed by code-reviewer",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]?.deltaSec).toBe(-4000);
+  });
+});
+
+/**
+ * SIBLING WORKTREES AND UNALIASED SLUGS (round-10 R10-4).
+ *
+ * The practice merges from hand-made sibling worktrees (`<checkout>-wt-<name>`)
+ * beside the checkout, which the `.claude/worktrees/<id>` fold never saw: two
+ * claude-usage merges in the round-10 window were keyed to muninn for it.
+ */
+describe("repo keys: sibling worktrees and slugs", () => {
+  const CU = "/src/widget";
+  const aliases = repoAliasMap({ "acme-org/widget": CU });
+  const roots = new Set([CU]);
+
+  test("a `<checkout>-wt-<name>` sibling folds onto the checkout", () => {
+    expect(canonRepoKey(`${CU}-wt-facts`, aliases, roots)).toBe(CU);
+    expect(canonRepoKey(`${CU}-wt-session-files`, aliases, roots)).toBe(CU);
+  });
+
+  test("...and an unknown base is never folded blindly", () => {
+    expect(canonRepoKey("/src/foo-wt-bar", aliases, roots)).toBe("/src/foo-wt-bar");
+  });
+
+  test("the CONFIGURED checkout is a fold root even when no session worked in it", () => {
+    // The two halves of `repoFoldRoots` are OR'd, so a fixture whose project IS
+    // the checkout cannot say which half supplied it. Here the session worked
+    // somewhere else entirely — the R10-4 shape, a claude-usage worktree merged
+    // from a muninn session — and only `repoPaths` names the base.
+    const l = ledger({
+      repoAliases: aliases,
+      merges: [merged(0, 208, { repo: `${CU}-wt-facts`, project: "/src/elsewhere" })],
+    });
+    expect(l.merges[0]!.repo).toBe(CU);
+  });
+
+  test("a merge from the sibling worktree lands on the checkout's row", () => {
+    const l = ledger({
+      repoAliases: aliases,
+      merges: [
+        merged(0, 208, { repo: `${CU}-wt-facts`, project: CU, toolUseId: "tu-a" }),
+        merged(60, 208, { repo: CU, project: CU, toolUseId: "tu-b" }),
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe(CU);
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(false);
+  });
+
+  test("...and a worktree beside a checkout NOBODY configured folds onto the session's project", () => {
+    // The second half of "a configured checkout or the session's project": a
+    // real `repoPaths` names a handful of repositories and the practice works
+    // in more, so the fold has to reach a checkout the config never mentions.
+    const OTHER = "/src/doohickey";
+    const l = ledger({
+      merges: [
+        merged(0, 3, { repo: `${OTHER}-wt-remote`, project: OTHER }),
+        merged(60, 3, { repo: OTHER, project: OTHER, toolUseId: "tu-b" }),
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.repo).toBe(OTHER);
+  });
+
+  test("a slug key configured as its own canonical spelling is resolved", () => {
+    // `repoPaths` maps a key to a PATH in every real config, but the shape
+    // permits a coordinate on both sides — and then the canonical key is a slug
+    // that the alias map does know. The flag has to ask the map, not the leading
+    // slash, or such a row reads as a residual forever.
+    const l = ledger({
+      repoAliases: repoAliasMap({ "acme/widget": "acme-org/widget" }),
+      merges: [merged(0, 9, { repo: "acme/widget", project: "/src/widget" })],
+    });
+    expect(l.merges[0]!.repo).toBe("acme-org/widget");
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(false);
+  });
+
+  test("a slug key in no alias map is reported unresolved", () => {
+    const l = ledger({
+      repoAliases: aliases,
+      merges: [
+        merged(0, 3, { repo: "acme-org/gadget", project: CU }),
+        merged(60, 4, { repo: "acme-org/widget", project: CU, toolUseId: "tu-c" }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(3).repoKeyUnresolved).toBe(true);
+    // ...and a slug the map DOES resolve is a repository, not a residual.
+    expect(by(4).repoKeyUnresolved).toBe(false);
+  });
+});
+
+/**
+ * VERIFY-LINE HYGIENE (round-10 R10-5).
+ *
+ * The contract counts an inert fix inside D, and three lines in the round-10
+ * window state it beside D instead — those rounds read as clean. Duplicate
+ * statements of one round inflated the same population by about a quarter.
+ */
+describe("the verify statement's defect slot", () => {
+  test("an inert-fix count stated beside D folds INTO D", () => {
+    const [st] = parseVerifyStatements("verify pass (fix round 2): 4 findings, 0 defects, 2 inert fixes — merged");
+    expect(st!.defects).toBe(2);
+    expect(st!.inertFixes).toBe(2);
+  });
+
+  test("...and the `production defects` spelling reaches the slot at all", () => {
+    const [st] = parseVerifyStatements(
+      "verify pass (fix round 3): 5 findings, 0 production defects, 2 inert fixes — landing",
+    );
+    expect(st!.defects).toBe(2);
+  });
+
+  test("a line with no inert clause is unchanged", () => {
+    const [st] = parseVerifyStatements("verify pass (fix round 1): 3 findings, 1 defect — fixed");
+    expect(st!.defects).toBe(1);
+    expect(st!.inertFixes).toBeNull();
+  });
+
+  test("duplicate statements of one round collapse to the LAST", () => {
+    // A recap that restates the round VERBATIM is one round, and the last
+    // statement is the one that stands.
+    //
+    // v13 folded a RE-TALLIED restatement here too, and fix round 1 took that
+    // back: a key of (session, scope, round) alone also folded two different
+    // PRs' round 1 in one session, which erased 20 real rounds — 15 of them
+    // carrying D > 0 — from the round-10 window. The residual is now the other
+    // way round and is declared on `verifyStatementKey`: a round whose tally
+    // was corrected counts twice, which over-states a denominator instead of
+    // deleting injections from a numerator.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        { sessionId: "s1", quote: "verify pass (#41 fix round 1): 3 findings, 1 defect — merged" },
+        { sessionId: "s1", quote: "verify pass (#41 fix round 1): 3 findings, 1 defect — merged, re-stated in the recap" },
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyWithDefectSlot).toBe(1);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+    // ...and the over-statement stays visible.
+    expect(l.compliance.verifyStatements).toBe(2);
+  });
+
+  test("two different rounds of one session are two rounds", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        { sessionId: "s1", quote: "verify pass (#41 fix round 1): 3 findings, 0 defects — merged" },
+        { sessionId: "s1", quote: "verify pass (#41 fix round 2): 3 findings, 0 defects — merged" },
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyStatements).toBe(2);
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE COMMAND CHANNEL LEAKED PAST ITS OWN MERGE.
+ *
+ * Pass 0 placed a command gate and then LEFT THE EVENT for the clock, and
+ * `place` overwrote whatever a merge already held. Three consequences, each
+ * reproduced below: a duplicate command gate reaching a neighbour, a prose gate
+ * displacing a merge's own command gate, and a channel read off "belongs to
+ * SOME merge" rather than "belongs to THIS merge".
+ */
+describe("fix round 1 — the command channel is consumed by its own merge", () => {
+  const onCmd = (kind: string, sec: number, toolUseId: string, quote: string) =>
+    ev(kind, sec, { toolUseId, quote });
+
+  test("a retried merge's second gate comment never reaches the next merge", () => {
+    // PR 100's `gh pr merge` was run twice — the first attempt failed, the
+    // second landed — so the session holds two `# gate:` comments for ONE
+    // merge. PR 200 follows 60 s later with no comment of its own. The spare
+    // comment is PR 100's, and a merge that stated nothing must read as
+    // stating nothing.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100a", mergeOk: 0 }),
+        merged(10, 100, { toolUseId: "tu-100b" }),
+        merged(70, 200, { toolUseId: "tu-200" }),
+      ],
+      gates: [
+        onCmd("gate-review-floor", 0, "tu-100a", "# gate: Review floor: reviewed by code-reviewer"),
+        onCmd("gate-review-floor", 10, "tu-100b", "# gate: Review floor: reviewed by code-reviewer"),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(100).gatedBy).toBe("gate");
+    expect(by(100).gateChannel).toBe("command");
+    expect(by(200).gatedBy).toBeNull();
+    expect(by(200).gateChannel).toBeNull();
+    expect(l.compliance.gatedMerges).toBe(1);
+  });
+
+  test("a duplicate command comment is not RESCUED onto the merge it names", () => {
+    // The other half of "consumed whether or not it is placed", and the one
+    // the clock cannot reach: the PR-scoped rescue. PR 101 landed with no gate
+    // of its own; PR 100's merge was retried, and its `# gate:` comment carries
+    // the previous merge's exemption verbatim — the copy-paste class the
+    // round-9 audit already found (muninn #456's triviality names #455). Pass 0
+    // places the first comment on PR 100; the second is a duplicate, and if it
+    // is left in the pool the rescue hands it to the PR it NAMES, clearing PR
+    // 101's alarm off a sentence written on another invocation.
+    const quote = "# gate: Review floor: review skipped — #101 is docs-only";
+    const l = ledger({
+      merges: [
+        merged(0, 101, { toolUseId: "tu-101" }),
+        ev("merge-cmd", 60, { prNumber: 100, toolUseId: "tu-100a", mergeOk: 0 }),
+        merged(70, 100, { toolUseId: "tu-100b" }),
+      ],
+      gates: [
+        ev("triviality", 60, { toolUseId: "tu-100a", quote }),
+        ev("triviality", 70, { toolUseId: "tu-100b", quote }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(100).gatedBy).toBe("triviality");
+    expect(by(101).gatedBy).toBeNull();
+    expect(by(101).silentUnreviewed).toBe(true);
+  });
+
+  test("a prose gate of the same kind does not displace a merge's command gate", () => {
+    // The competing shape: PR 100 states its floor ON the command, PR 200
+    // states one in prose 30 s later. The clock's window covers both merges,
+    // and before this round it handed the prose line to PR 100 — overwriting
+    // an association made on an identity with one made on a heuristic.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" }), merged(60, 200, { toolUseId: "tu-200" })],
+      gates: [
+        onCmd("gate-review-floor", 0, "tu-100", "# gate: Review floor: reviewed by code-reviewer"),
+        ev("gate-review-floor", 30, { quote: "**Review floor:** reviewed by opus-finder angles" }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(100).gates["gate-review-floor"]!.quote).toContain("# gate:");
+    expect(by(100).gateChannel).toBe("command");
+    expect(by(200).gates["gate-review-floor"]!.quote).toContain("opus-finder");
+  });
+
+  test("a command gate belongs to ITS OWN merge, and the clock disagrees", () => {
+    // PR 200's merge command was retried: the first attempt (with the `# gate:`
+    // comment) ran at t+0 and failed, the second landed at t+600. PR 100 merged
+    // at t+30 with nothing of its own. The CLOCK scores the comment 30 s from
+    // PR 100 and 600 s from PR 200, so it gives PR 100 a gate nobody stated for
+    // it; the `tool_use_id` says whose it is. Disabling pass 0 fails both
+    // assertions, which is what the previous spelling of this test could not do.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 200, toolUseId: "tu-200a", mergeOk: 0 }),
+        merged(30, 100, { toolUseId: "tu-100" }),
+        merged(600, 200, { toolUseId: "tu-200b" }),
+      ],
+      gates: [
+        onCmd("gate-review-floor", 0, "tu-200a", "# gate: Review floor: reviewed by code-reviewer"),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(200).gatedBy).toBe("gate");
+    expect(by(200).gateChannel).toBe("command");
+    expect(by(100).gatedBy).toBeNull();
+    // ...and PR 100 does not report the neighbour's channel either, which is
+    // what the "belongs to SOME merge" channel test used to say.
+    expect(by(100).gateChannel).toBeNull();
+  });
+
+  test("a gate whose tool_use belongs to no merge command is read as prose", () => {
+    // WHAT LEAVES THE PROSE POOL IS THE EVIDENCE AND NOTHING ELSE (fix round 3).
+    // An id that names no merge command of this session is not command evidence
+    // — and it is also not a reason to drop the event, because at v12 nothing
+    // looked at the column at all and the clock placed it. Stored rows carry
+    // ids for reasons of their own; subtracting them would move an association
+    // the older numbers were read from.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        onCmd("gate-review-floor", -30, "tu-elsewhere", "**Review floor:** reviewed by code-reviewer"),
+      ],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]!.channel).toBe("prose");
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+  });
+});
+
+/**
+ * FIX ROUND 3 — COMMAND EVIDENCE IS THE MERGE COMMAND'S, AND NOTHING ELSE'S
+ * (finding F4).
+ *
+ * A merge routinely spans two Bash blocks: one composes the squash message and
+ * the next runs `gh pr merge`. Rounds 1 and 2 matched a `# gate:` comment
+ * against every id the row folded in, so a comment on the `pbcopy` block — a
+ * command that merges nothing, and one the deny hook never sees — became the
+ * merge's own command evidence. The row's MERGE commands are the only ids the
+ * channel is read through now, and the union across them is still load-bearing
+ * for the retried merge.
+ */
+describe("fix round 3 — command evidence comes off the merge command", () => {
+  const compose = (sec: number, pr: number, over: Partial<LedgerEvent> = {}) =>
+    ev("squash-composed", sec, { prNumber: pr, quote: `Fold it (#${pr})`, ...over });
+  // Far outside the window and naming no `#N`, so nothing but a merge-command
+  // id can place it: as a prose candidate it reaches nothing.
+  const comment = (sec: number, toolUseId: string) =>
+    ev("gate-review-floor", sec, {
+      toolUseId,
+      quote: "# gate: Review floor: reviewed by code-reviewer",
+    });
+
+  test("a gate on the COMPOSITION's block is not this merge's command evidence", () => {
+    const l = ledger({
+      merges: [compose(0, 300, { toolUseId: "tu-compose" }), merged(40, 300, { toolUseId: "tu-merge" })],
+      gates: [comment(9000, "tu-compose")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeUndefined();
+    expect(l.merges[0]!.gateChannel).toBeNull();
+    expect(l.compliance.gatedByCommand).toBe(0);
+  });
+
+  test("...while the MERGE command's block, folded with the composition, is", () => {
+    const l = ledger({
+      merges: [compose(0, 300, { toolUseId: "tu-compose" }), merged(40, 300, { toolUseId: "tu-merge" })],
+      gates: [comment(9000, "tu-merge")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("...and the KEPT row's merge-command ids survive the repo reconcile", () => {
+    // `reconcileRepos` folds a composition keyed to one repo into the command
+    // keyed to another. The kept row's own merge-command ids come through the
+    // fold; the composition's block contributes NONE, which is what fix round 4
+    // made the code say literally (it used to spell a union across the group,
+    // and that union provably equals this — see `reconcileRepos`).
+    const two = (over: Partial<LedgerEvent> = {}) => [
+      compose(0, 301, { toolUseId: "tu-compose", repo: "/src/widget", project: "/src/widget" }),
+      merged(40, 301, { toolUseId: "tu-merge", repo: "acme/widget", project: "/src/widget" }),
+    ];
+    const onMerge = ledger({ merges: two(), gates: [comment(9000, "tu-merge")] });
+    expect(onMerge.merges).toHaveLength(1);
+    expect(onMerge.merges[0]!.gateChannel).toBe("command");
+    const onCompose = ledger({ merges: two(), gates: [comment(9000, "tu-compose")] });
+    expect(onCompose.merges).toHaveLength(1);
+    expect(onCompose.merges[0]!.gateChannel).toBeNull();
+  });
+
+  test("a retried merge shows the comment of the attempt that LANDED", () => {
+    // Two attempts, two comments, one row. The last one rode on the attempt
+    // that merged, and the events arrive in timestamp order, so it is the
+    // statement the row shows — the rule the verify dedup and the reviewer's
+    // handback already settle on.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 500, toolUseId: "tu-a", mergeOk: 0 }),
+        merged(30, 500, { toolUseId: "tu-b" }),
+      ],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-a",
+          quote: "# gate: Review floor: reviewed by code-reviewer",
+        }),
+        ev("gate-review-floor", 30, {
+          toolUseId: "tu-b",
+          quote: "# gate: Review floor: reviewed by a 3-angle opus-finder fan-out",
+        }),
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("opus-finder");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("a composition git CONFIRMS takes no command gate — the `via` clause", () => {
+    // The other side of the same rule, and the shape finding F4 named: a
+    // composition with no merge command in the session is promoted to `merged`
+    // by `merge_confirm`, so a credit predicate reading `state === "merged"`
+    // alone would credit it — off a `# gate:` comment that rode on the block
+    // that copied a message to the clipboard.
+    const l = ledger({
+      merges: [compose(0, 400, { toolUseId: "tu-compose", quote: "Land it (#400)" })],
+      gates: [comment(0, "tu-compose")],
+      confirms: [
+        {
+          project: "/repo",
+          prNumber: 400,
+          subject: "Land it (#400)",
+          sha: "abc1234",
+          confirmedAt: at(200),
+        },
+      ],
+    });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.via).toBe("squash-composed");
+    expect(l.merges[0]!.gated).toBe(false);
+    expect(l.merges[0]!.silentUnreviewed).toBe(true);
+    expect(l.compliance.gatedByCommand).toBe(0);
+  });
+});
+
+/**
+ * FIX ROUND 4 — THE ATTEMPT THAT LANDED CARRIES THE EVIDENCE.
+ *
+ * Round 3 spelled the retried merge's rule as plain last-wins, on the reasoning
+ * that "the last one rode on the attempt that landed". That is true of the
+ * order it was written against and false of the other one: land on the first
+ * attempt, retry, get DENIED, and the row showed a comment written for an
+ * invocation that merged nothing — while the statement the merge was actually
+ * made under sat one event earlier and was thrown away. The rule is the LANDING
+ * attempt, and last-wins only among attempts that are equal on that question.
+ */
+describe("fix round 4 — command evidence prefers the LANDING attempt", () => {
+  const comment = (sec: number, toolUseId: string, tag: string) =>
+    ev("gate-review-floor", sec, {
+      toolUseId,
+      quote: `# gate: Review floor: reviewed by code-reviewer — ${tag}`,
+    });
+
+  test("landed first, DENIED on the retry: the landed attempt's comment stands", () => {
+    // The reproduction. Two attempts 30 s apart on one PR, one row; the second
+    // attempt merged nothing, so its comment is a gate for a merge that did not
+    // happen. Plain last-wins shows it.
+    const l = ledger({
+      merges: [
+        merged(0, 500, { toolUseId: "tu-a" }),
+        ev("merge-cmd", 30, { prNumber: 500, toolUseId: "tu-b", mergeOk: 0 }),
+      ],
+      gates: [comment(0, "tu-a", "FIRST-ATTEMPT-LANDED"), comment(30, "tu-b", "LAST-ATTEMPT-DENIED")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("FIRST-ATTEMPT-LANDED");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+    expect(l.compliance.gatedByCommand).toBe(1);
+  });
+
+  test("...and DENIED first, landed on the retry: still the landed attempt's", () => {
+    // The order round 3 was written against, and the one plain last-wins gets
+    // right. Both orders are pinned because the rule is not "last" — it is
+    // "landed", and only one of the two orders can tell them apart.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 501, toolUseId: "tu-c", mergeOk: 0 }),
+        merged(30, 501, { toolUseId: "tu-d" }),
+      ],
+      gates: [comment(0, "tu-c", "FIRST-ATTEMPT-DENIED"), comment(30, "tu-d", "LAST-ATTEMPT-LANDED")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("LAST-ATTEMPT-LANDED");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("...and with NO attempt reporting merge-ok, the LAST comment stands", () => {
+    // The git-confirmed truncation class: neither invocation's `merge-ok` was
+    // paired with it — the result landed in a later scan increment — and
+    // `merge_confirm` promotes the row to `merged`. No attempt is the landing
+    // one, so there is nothing to prefer and the house rule answers: the last
+    // statement is the complete one.
+    const l = ledger({
+      merges: [
+        ev("merge-cmd", 0, { prNumber: 502, toolUseId: "tu-e" }),
+        ev("merge-cmd", 30, { prNumber: 502, toolUseId: "tu-f" }),
+      ],
+      gates: [comment(0, "tu-e", "FIRST-COMMENT"), comment(30, "tu-f", "LAST-COMMENT")],
+      confirms: [
+        {
+          project: "/repo",
+          prNumber: 502,
+          subject: "Land it (#502)",
+          sha: "abc1234",
+          confirmedAt: at(200),
+        },
+      ],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("LAST-COMMENT");
+    expect(l.compliance.gatedByCommand).toBe(1);
+  });
+
+  test("...and with TWO landing attempts, the LAST landed one stands", () => {
+    // Among equals the house rule applies: a merge that landed, was re-run and
+    // landed again (an admin retry with a corrected comment) shows the later
+    // comment. Pins the "last" half of "last landed"; the reproduction above
+    // pins only the "landed" half.
+    const l = ledger({
+      merges: [merged(0, 503, { toolUseId: "tu-g" }), merged(30, 503, { toolUseId: "tu-h" })],
+      gates: [comment(0, "tu-g", "FIRST-LANDED"), comment(30, "tu-h", "SECOND-LANDED")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("SECOND-LANDED");
+  });
+});
+
+describe("fix round 4 — a stated triviality is a channel statement", () => {
+  test("a landed merge whose only gate is a prose triviality counts in BOTH readings", () => {
+    // `triviality` is in the gating kinds: it exempts the merge from the review
+    // floor and so is a gate statement the channel counts must see, unlike a
+    // ceremony check. Dropping it from the tuple would re-open the
+    // verdict-vs-channel disagreement in the other direction.
+    const l = ledger({
+      merges: [merged(0, 504)],
+      gates: [ev("triviality", -30, { quote: "review skipped: docs-only" })],
+    });
+    expect(l.compliance.gatedMerges).toBe(1);
+    expect(l.compliance.gatedByProse).toBe(1);
+  });
+});
+
+/**
+ * FIX ROUND 4 — WHAT THE CHANNEL COUNTS COUNT.
+ *
+ * `gatedByCommand` / `gatedByProse` measure the CHANNEL'S ADOPTION and
+ * `gatedMerges` the VERDICT, so the three are allowed to disagree — on exactly
+ * one shape, which the type documents. These two cases pin both halves of that:
+ * the shape that IS the declared disagreement, and the shape that was a second,
+ * undeclared one until the counts were taken over the verdict's own gate kinds.
+ */
+describe("fix round 4 — channel adoption against the verdict", () => {
+  test("a closing gate covering no merge is adoption without a verdict", () => {
+    // THE DECLARED DISAGREEMENT (muninn #466). Two merges in the session and one
+    // closing gate, which cannot say which merge it is for — so it gates
+    // neither, and the merge it associates to still STATED a gate in prose.
+    // Pinned because two readings would collapse it: counting `gateChannel`
+    // (null wherever the verdict is null) and counting `gated && hasChannel`.
+    const l = ledger({
+      merges: [merged(0, 466), merged(60, 467)],
+      gates: [ev("gate-closing", 30, { quote: "Closing gate: both PRs reviewed by fan-outs." })],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null]);
+    expect(l.merges.map((m) => m.gateChannel)).toEqual([null, null]);
+    expect(l.merges.filter((m) => m.gates["gate-closing"])).toHaveLength(1);
+    expect(l.compliance.gatedMerges).toBe(0);
+    expect(l.compliance.gatedByProse).toBe(1);
+    expect(l.compliance.gatedByCommand).toBe(0);
+  });
+
+  test("a ceremony check is not a channel statement — in prose", () => {
+    // NOT a second disagreement shape. "ceremony check: 11 lines of behavior" is
+    // a change-SIZE decision and is not one of `gatedBy`'s four shapes, so the
+    // channel counts must not read it either: counted over every key of `gates`
+    // this row scored 1 in `gatedByProse` against 0 in `gatedMerges`, for a
+    // reason that has nothing to do with review.
+    const l = ledger({
+      merges: [merged(0, 600)],
+      gates: [
+        ev("ceremony-check", -30, {
+          quote: "ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gates["ceremony-check"]!.channel).toBe("prose");
+    expect(l.merges[0]!.gated).toBe(false);
+    expect(l.compliance.gatedMerges).toBe(0);
+    expect(l.compliance.gatedByProse).toBe(0);
+  });
+
+  test("...and not in the command channel either", () => {
+    const l = ledger({
+      merges: [merged(0, 601, { toolUseId: "tu-601" })],
+      gates: [
+        ev("ceremony-check", 0, {
+          toolUseId: "tu-601",
+          quote: "# gate: ceremony check: 11 lines of behavior, ~90 of prose",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gates["ceremony-check"]!.channel).toBe("command");
+    expect(l.merges[0]!.gated).toBe(false);
+    expect(l.compliance.gatedMerges).toBe(0);
+    expect(l.compliance.gatedByCommand).toBe(0);
+  });
+});
+
+/**
+ * FIX ROUND 1 — BOTH CHANNELS, ON ONE KIND (finding B).
+ *
+ * The mandate says write the gate line on the command AND in the reply prose,
+ * so the ordinary compliant merge states the SAME kind twice. The channel was
+ * read off the one surviving association, so the prose statement vanished:
+ * measured on this laptop's round-10 window, 25 of 40 landed merges were
+ * prose-gated under v12 and the branch reported 3.
+ */
+describe("fix round 1 — one kind stated in both channels", () => {
+  test("the same kind on the command and in prose reads BOTH", () => {
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-100",
+          quote: "# gate: Review floor: reviewed by code-reviewer, incl. empirical",
+        }),
+        ev("gate-review-floor", -20, {
+          quote: "**Review floor:** reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gateChannel).toBe("both");
+    // THE PROSE QUOTE IS THE ROW'S EVIDENCE (fix round 3, rewritten from round
+    // 1's opposite expectation). Both statements are facts about this merge and
+    // the channel says so; what the row shows a reader is the HUMAN one — the
+    // mandate's line as the session states it, which is what every audit round
+    // before v13 read. The command's `deltaSec` is 0 by construction, so it
+    // carries no distance a reader could weigh either.
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toBe(
+      "**Review floor:** reviewed by code-reviewer, incl. empirical",
+    );
+    expect(l.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(-20);
+    expect(l.compliance.gatedByCommand).toBe(1);
+    expect(l.compliance.gatedByProse).toBe(1);
+    expect(l.compliance.gatedMerges).toBe(1);
+  });
+});
+
+/**
+ * FIX ROUND 1 — A COMMAND GATE ON A COMMAND THAT DID NOT MERGE (finding F).
+ */
+describe("fix round 1 — the command gate needs its command to have landed", () => {
+  const confirmFor = (pr: number, repo = "/repo"): LedgerConfirm => ({
+    project: repo,
+    prNumber: pr,
+    subject: `Something (#${pr})`,
+    sha: "abc1234",
+    confirmedAt: at(200),
+  });
+
+  // FIX ROUND 2 REVERSED THE FIXTURE THESE TWO USED TO CARRY. Round 1 spelled
+  // the rule `mergeOk` alone and asserted it over a row that `merge_confirm`
+  // confirms — which is the SCAN-INCREMENT TRUNCATION class, not the denial
+  // class: a merge whose `merge-ok` result landed in the next increment, which
+  // `PipelineScanState` promises renders as unconfirmed and never as wrong. The
+  // rule is `state === "merged"` now, so the row below is the one the rule was
+  // always about: no merge-ok AND no git confirmation.
+  test("a gate on a command whose merge is not known to have landed does not gate it", () => {
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-100",
+          quote: "# gate: Review floor: reviewed by code-reviewer",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.merges[0]!.gated).toBe(false);
+    expect(l.merges[0]!.gateChannel).toBeNull();
+    expect(l.merges[0]!.floorStatedBy).toBeNull();
+    // ...and the evidence is still on the row, which is what makes the
+    // judgement auditable rather than invisible.
+    expect(l.merges[0]!.gates["gate-review-floor"]).toBeDefined();
+  });
+
+  test("...and the same rule holds for a TRIVIALITY stated on that command", () => {
+    // The exemption is the one gate shape that suppresses the alarm outright,
+    // so it is the one this rule most has to reach.
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [
+        ev("triviality", 0, {
+          toolUseId: "tu-100",
+          quote: "# gate: review skipped: docs-only",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.merges[0]!.gated).toBe(false);
+    expect(l.merges[0]!.floorStatedBy).toBeNull();
+  });
+
+  test("...while the same command with a merge-ok gates it", () => {
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-100",
+          quote: "# gate: Review floor: reviewed by code-reviewer",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gated).toBe(true);
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("...and a PROSE gate on that same unmergeable command still counts", () => {
+    // The restriction is about the channel, not about the row: a prose
+    // statement is a statement about the PR whatever the command did.
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [ev("gate-review-floor", -20, { quote: "**Review floor:** reviewed by code-reviewer" })],
+      confirms: [confirmFor(100)],
+    });
+    expect(l.merges[0]!.gated).toBe(true);
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE CLOSING GATE ON A COMMAND (finding N).
+ *
+ * The `closing-single` branch reads the channel off the session's own closing
+ * gates when none is associated with the row. Nothing pinned it.
+ */
+describe("fix round 1 — a closing gate carried on the merge command", () => {
+  test("the PR-per-session closing gate on the command reads `command`", () => {
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        // Far outside the association window, so nothing associates it: only
+        // the id can say this session's closing gate rode on this command.
+        ev("gate-closing", 9000, {
+          toolUseId: "tu-100",
+          quote: "# gate: closing gate (campaign session): PR 1/1 — reviewed by code-reviewer",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("...and the same gate stated in prose reads `prose`", () => {
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-closing", 9000, {
+          quote: "Closing gate (campaign session): PR 1/1 — reviewed by code-reviewer",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE VERIFY DEDUP KEY OVER-FOLDED (finding C).
+ *
+ * Classified over this laptop's round-10 window: of 38 folded groups, 22 were
+ * verbatim recaps and 3 were reworded re-tallies of one round — both
+ * legitimate — and 13 mixed DIFFERENT PRs or surfaces that a session numbered
+ * alike, erasing 20 real rounds of which 15 carried D > 0. The numerator
+ * shrinks faster than the denominator, so the injection rate moves the wrong
+ * way. The key is the statement's TALLY again, with the round and the scope,
+ * and only the disposition dropped.
+ */
+describe("fix round 1 — the verify dedup key", () => {
+  const v = (quote: string) => ({ sessionId: "s1", quote });
+
+  test("two unscoped rounds numbered alike with DIFFERENT tallies stay two", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        v("verify pass (fix round 1): 6 findings, 0 defects — merged, the rail folds"),
+        v("verify pass (fix round 1): 11 findings, 7 defects — the drafter lost its fence"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+
+  test("...while a verbatim recap of one round is still one round", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        v("verify pass (fix round 1): 6 findings, 0 defects — merged, the rail folds"),
+        v("- **verify pass (fix round 1): 6 findings, 0 defects — merged, the rail folds**"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyStatements).toBe(2);
+  });
+
+  test("...and a reworded restatement of the same tally folds too", () => {
+    // The disposition is dropped from the key precisely so a recap that rewords
+    // its closing clause is still the round it restates.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        v("verify pass (fix round 2): 4 findings, 0 defects — merged"),
+        v("verify pass (fix round 2): 4 findings, 0 defects — landed, nothing injected"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+  });
+
+  test("a numbered SKIP never erases a numbered pass of the same round", () => {
+    // `skip` was not in the key, so the two collided and last-wins kept one.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        v("verify pass (fix round 1): 3 findings, 0 defects — merged"),
+        v("verify pass (fix round 1): skipped — comments only"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("a scope stated as a URL folds with the same scope stated as `repo #N`", () => {
+    // The clickable-link rule rewrote the scope slot mid-window, so one round
+    // is stated both ways. Keyed on the raw text they are two rounds; keyed on
+    // the (repo, PR) pair they are the one round they are.
+    const l = ledger({
+      merges: [merged(0, 470)],
+      verifyEvents: [
+        v("verify pass (widget #470 fix round 1): 3 findings, 0 defects — merged"),
+        v(
+          "verify pass (https://github.com/acme-org/widget/pull/470 fix round 1): " +
+            "3 findings, 0 defects — merged",
+        ),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+  });
+
+  test("...and two DIFFERENT PRs' round 1 are still two rounds", () => {
+    const l = ledger({
+      merges: [merged(0, 470)],
+      verifyEvents: [
+        v("verify pass (widget #470 fix round 1): 3 findings, 0 defects — merged"),
+        v("verify pass (https://github.com/acme-org/widget/pull/471 fix round 1): 3 findings, 0 defects — merged"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE INERT-FIX FOLD (finding I).
+ */
+describe("fix round 1 — inert fixes stated beside D", () => {
+  test("`and` with no comma in front of it is a separator too", () => {
+    // The alternative was unreachable: a separator was required BEFORE it, so
+    // `0 defects and 2 inert fixes` never folded and the round read clean.
+    const [st] = parseVerifyStatements(
+      "verify pass (fix round 2): 4 findings, 0 defects and 2 inert fixes — merged",
+    );
+    expect(st!.defects).toBe(2);
+    expect(st!.inertFixes).toBe(2);
+  });
+
+  test("the Norwegian singular `inert fiks` is read", () => {
+    const [st] = parseVerifyStatements(
+      "verify pass (fix round 2): 4 funn, 0 defekter, 1 inert fiks — merget",
+    );
+    expect(st!.defects).toBe(1);
+    expect(st!.inertFixes).toBe(1);
+  });
+
+  test("an inert count with NO defect slot states its own number and invents no D", () => {
+    // The guard that skipped this clause claimed it stopped a D being invented.
+    // It did not — the D is null either way — and all it bought was an inert
+    // count the payload could not show.
+    const [st] = parseVerifyStatements("verify pass (fix round 2): 4 findings, 2 inert fixes — merged");
+    expect(st!.defects).toBeNull();
+    expect(st!.inertFixes).toBe(2);
+  });
+
+  test("the fold is a compliance count, not just a parse field", () => {
+    // THREE rounds, ONE of them folded, so the count cannot be right by
+    // accident: a fixture where every round folds (or none does) reads the same
+    // whichever way round the predicate is written.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        { sessionId: "s1", quote: "verify pass (#10 fix round 1): 4 findings, 0 defects, 2 inert fixes — merged" },
+        { sessionId: "s1", quote: "verify pass (#10 fix round 2): 4 findings, 1 defect — merged" },
+        { sessionId: "s1", quote: "verify pass (#10 fix round 3): 2 findings, 1 defect — merged" },
+      ],
+    });
+    expect(l.compliance.verifyInertFolded).toBe(1);
+    expect(l.compliance.verifyDefectRounds).toBe(3);
+  });
+});
+
+/**
+ * FIX ROUND 1 — URL REFERENCES IN AN ENUMERATED CLOSING GATE (finding G).
+ */
+describe("fix round 1 — an enumerated item that names its PR twice", () => {
+  const WIDGET = "/src/widget";
+  const aliases = repoAliasMap({ "acme/widget": WIDGET });
+
+  test("`widget #31 (url)` is ONE reference, and the mechanism after it counts", () => {
+    // The clickable-link rule writes the name AND the link, so an item names
+    // its PR twice. Read as two references the first one's window is ` (` — no
+    // mechanism — and the item flipped to ungated.
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: aliases,
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET }),
+        merged(120, 32, { repo: WIDGET, project: WIDGET, toolUseId: "tu-b" }),
+      ],
+      gates: [
+        ev("gate-closing", 9000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate (campaign session): PR 1/2 — acme/widget #31 " +
+            "(https://github.com/acme/widget/pull/31) — reviewed by code-reviewer, incl. empirical; " +
+            "PR 2/2 — acme/widget #32 (https://github.com/acme/widget/pull/32) — reviewed by " +
+            "three opus-finder angles incl. empirical",
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(31).gatedBy).toBe("closing-enumerated");
+    expect(by(32).gatedBy).toBe("closing-enumerated");
+  });
+
+  test("...and the item resolves through the PROSE name when the URL's slug is unknown", () => {
+    // The shape the clickable-link rule actually produces, in a session whose
+    // config names the checkout by PATH alone: `widget #31` resolves through
+    // the session's own repo keys and `acme-org/widget` resolves through
+    // nothing. Read as two references the first has no mechanism (its window is
+    // ` (`) and the second cannot be resolved, so the item is ungated — off a
+    // line that states its mechanism plainly.
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET }),
+        merged(120, 32, { repo: WIDGET, project: WIDGET, toolUseId: "tu-b" }),
+      ],
+      gates: [
+        ev("gate-closing", 9000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate (campaign session): PR 1/2 — widget #31 " +
+            "(https://github.com/acme-org/widget/pull/31) — reviewed by code-reviewer, incl. " +
+            "empirical; PR 2/2 — widget #32 (https://github.com/acme-org/widget/pull/32) — " +
+            "reviewed by three opus-finder angles incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([
+      "closing-enumerated",
+      "closing-enumerated",
+    ]);
+  });
+
+  test("...and two tokens naming DIFFERENT repositories associate to nothing", () => {
+    // The fail-CLOSED half: a prose name and a URL slug that resolve to two
+    // repositories contradict each other, and an item nobody can place must
+    // not be placed on the one that happens to be first.
+    const GADGET = "/src/gadget";
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: repoAliasMap({ "acme/gadget": GADGET }),
+      // The session merges BOTH repositories AND the same numbers in each,
+      // which is the round-9 BLOCKER's own shape: picking either token's
+      // resolution would gate a real merge of the OTHER repository off a line
+      // that names this one.
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET }),
+        merged(120, 32, { repo: WIDGET, project: WIDGET, toolUseId: "tu-b" }),
+        merged(240, 31, { repo: GADGET, project: GADGET, toolUseId: "tu-c" }),
+        merged(300, 32, { repo: GADGET, project: GADGET, toolUseId: "tu-d" }),
+      ],
+      gates: [
+        ev("gate-closing", 9000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate: PR 1/2 — widget #31 (https://github.com/acme/gadget/pull/31) — " +
+            "reviewed by code-reviewer; PR 2/2 — widget #32 " +
+            "(https://github.com/acme/gadget/pull/32) — reviewed by opus-finder angles ran",
+        }),
+      ],
+    });
+    expect(l.merges.map((m) => m.gatedBy)).toEqual([null, null, null, null]);
+  });
+
+  test("a URL's owner/repo resolves through the reverse of `repoUrls`", () => {
+    // `repoPaths` is how a `-R owner/repo` slug resolves today; `repoUrls` is
+    // the same coordinate written the other way round, and a URL carries
+    // exactly that coordinate. Without the reverse read, a checkout named in
+    // `repoUrls` and not in `repoPaths` makes every URL item unresolvable.
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoUrls: { [WIDGET]: "Acme-Org/Widget" },
+      merges: [
+        merged(0, 31, { repo: WIDGET, project: WIDGET }),
+        merged(120, 32, { repo: WIDGET, project: WIDGET, toolUseId: "tu-b" }),
+      ],
+      gates: [
+        ev("gate-closing", 9000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate: PR 1/2 — https://github.com/acme-org/widget/pull/31 — reviewed by " +
+            "code-reviewer, incl. empirical; PR 2/2 — https://github.com/acme-org/widget/pull/32 " +
+            "— reviewed by three opus-finder angles incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges.every((m) => m.gatedBy === "closing-enumerated")).toBe(true);
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE SIBLING-WORKTREE PATTERN (finding J).
+ */
+describe("fix round 1 — the sibling worktree regex", () => {
+  const CHECKOUT = "/src/widget";
+  const roots = new Set([CHECKOUT]);
+
+  test("a nested checkout under a sibling worktree keeps its own key", () => {
+    // `/src/widget-wt-a/e2e` is a repository inside a worktree, not the
+    // worktree: the greedy pattern folded it onto `/src/widget` and merged two
+    // repositories' rows.
+    expect(canonRepoKey(`${CHECKOUT}-wt-a/e2e`, undefined, roots)).toBe(`${CHECKOUT}-wt-a/e2e`);
+  });
+
+  test("a worktree of a worktree folds to the checkout, not to the middle", () => {
+    expect(canonRepoKey(`${CHECKOUT}-wt-a-wt-b`, undefined, roots)).toBe(CHECKOUT);
+  });
+
+  test("...and the plain sibling still folds", () => {
+    expect(canonRepoKey(`${CHECKOUT}-wt-facts`, undefined, roots)).toBe(CHECKOUT);
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE STORE SHARES THE LEDGER'S CANONICALIZATION (finding J).
+ *
+ * `mergesForSessions` claims parity with the ledger's `confirmByKey` and
+ * `pipelineRepoKeys` feeds the confirmation scrape. Neither folded a sibling
+ * worktree, so one merge was two rows on `/api/merges` and the refresher
+ * scraped a path that is not a checkout.
+ */
+describe("fix round 1 — store-side repo keys", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-repokey-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const CHECKOUT = "/src/widget";
+  const base = {
+    host: "mini" as const,
+    seq: 0,
+    prNumber: null as number | null,
+    markersVersion: 13,
+  };
+
+  const seeded = () => {
+    const store = new SqliteStore(join(dir, "k.db"), { host: "mini" });
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_wt",
+      uuid: "w1",
+      toolUseId: "tu-w1",
+      timestamp: at(0),
+      project: CHECKOUT,
+      repo: `${CHECKOUT}-wt-facts`,
+      kind: "merge-cmd",
+      prNumber: 207,
+      quote: "gh pr merge 207",
+    });
+    store.upsertPipelineEvent({
+      ...base,
+      sessionId: "s_wt",
+      uuid: "w2",
+      toolUseId: "tu-w2",
+      timestamp: at(60),
+      project: CHECKOUT,
+      repo: CHECKOUT,
+      kind: "merge-cmd",
+      prNumber: 207,
+      quote: "gh pr merge 207",
+    });
+    return store;
+  };
+
+  test("mergesForSessions folds the sibling worktree onto the checkout", () => {
+    const store = seeded();
+    const rows = store.mergesForSessions(["s_wt"], repoAliasMap({ "acme/widget": CHECKOUT }));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.repo).toBe(CHECKOUT);
+    store.close();
+  });
+
+  test("pipelineRepoKeys names the checkout once, not the worktree beside it", () => {
+    const store = seeded();
+    expect(store.pipelineRepoKeys(at(-3600), repoAliasMap({ "acme/widget": CHECKOUT }))).toEqual([
+      CHECKOUT,
+    ]);
+    store.close();
+  });
+});
+
+/**
+ * FIX ROUND 1 — THE TWO NEW REPORT ROWS AND THE STATEMENT LINE (findings M, N).
+ */
+describe("fix round 1 — `report --pipeline` rows", () => {
+  // EVERY COUNT IN THIS FIXTURE IS DISTINCT — 2 command, 1 prose, 2 rounds, 1
+  // skip, 4 statements — so no row can render the right number off the wrong
+  // field. A fixture whose counts coincide reads identically however the
+  // template is mis-wired, which is how two of these rows first shipped
+  // unkillable.
+  const rendered = () =>
+    renderPipelineMarkdown(
+      ledger({
+        merges: [
+          merged(0, 100, { toolUseId: "tu-100" }),
+          merged(600, 200, { toolUseId: "tu-200" }),
+          merged(4000, 300, { toolUseId: "tu-300" }),
+        ],
+        gates: [
+          ev("gate-review-floor", 0, {
+            toolUseId: "tu-100",
+            quote: "# gate: Review floor: reviewed by code-reviewer",
+          }),
+          ev("gate-review-floor", 4000, {
+            toolUseId: "tu-300",
+            quote: "# gate: Review floor: reviewed by code-reviewer",
+          }),
+          ev("gate-review-floor", 590, { quote: "**Review floor:** reviewed by code-reviewer" }),
+        ],
+        verifyEvents: [
+          { sessionId: "s1", quote: "verify pass (#100 fix round 1): 3 findings, 0 defects — merged" },
+          { sessionId: "s1", quote: "verify pass (#100 fix round 1): 3 findings, 0 defects — merged" },
+          { sessionId: "s1", quote: "verify pass (#100 fix round 2): 1 finding, 0 defects — merged" },
+          { sessionId: "s1", quote: "verify pass skipped: comments only" },
+        ],
+      }),
+      { generatedAt: at(4500), sinceIso: at(-3600) },
+    );
+
+  test("the channel split is rendered", () => {
+    const md = rendered();
+    expect(md).toContain("| ...stated on the merge COMMAND (# gate:) | 2 | | |");
+    expect(md).toContain("| ...stated in PROSE | 1 | | |");
+  });
+
+  test("the raw statement count is compared against rounds AND skips", () => {
+    // 4 statements fold to 2 rounds and 1 skip. Comparing 4 against the ROUNDS
+    // alone reads as two statements over-stated when one was.
+    const md = rendered();
+    expect(md).toContain("| Verify passes stated (fix rounds) | 2 | | 4 statements for 2 rounds + 1 skip |");
+  });
+
+  test("the inert-fold row is rendered", () => {
+    expect(rendered()).toContain("| ...D folded in a stated inert-fix count | 0 | | |");
+  });
+});
+
+/**
+ * FIX ROUND 3 — THE PROSE ASSOCIATION IS v12's, COMMAND EVIDENCE OR NOT.
+ *
+ * This is the class check. Round 1 made the command channel a PASS of the
+ * association and it leaked to a neighbour; round 2 answered by taking a
+ * command-gated merge out of the prose matrix and adding a non-consuming mark,
+ * and the verify pass found a defect in each addition. The rebuild's rule is
+ * that the two channels are INDEPENDENT FACTS: prose association runs exactly
+ * as it did at v12 — every merge competing for every prose event — and command
+ * evidence is read off the `tool_use_id` before any of it and never enters it.
+ *
+ * What that buys is the one property a channel added to an audited number must
+ * have: `gatedByProse` over any window equals the count v12 would have read.
+ * The corpus differential in the PR body is the measurement; these are its
+ * unit-scale shapes.
+ */
+describe("fix round 3 — a held kind still competes for the prose event", () => {
+  const CMD = "# gate: Review floor: reviewed by code-reviewer, incl. empirical";
+
+  test("the clock sends the prose line where v12 sent it — to the nearer merge", () => {
+    // #100 states its floor on its own `gh pr merge`; #200 lands 600 s later
+    // stating nothing of its own. The session's single prose floor line sits
+    // 10 s after #100 — 20 s of weighted cost from #100, 590 s from #200 — so
+    // the clock prefers #100, and it preferred #100 at v12 too, when the
+    // command channel did not exist and #100 held nothing. Round 2 moved the
+    // line to #200 to spare #100 a redundant mark; that is a NEW association
+    // the older numbers were never read against, and it was bought with two
+    // defects. #200 reads as it has always read.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" }), merged(600, 200, { toolUseId: "tu-200" })],
+      gates: [
+        ev("gate-review-floor", 0, { toolUseId: "tu-100", quote: CMD }),
+        ev("gate-review-floor", 10, { quote: "**Review floor:** reviewed by code-reviewer" }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(100).gateChannel).toBe("both");
+    expect(by(100).gates["gate-review-floor"]!.quote).toContain("**Review floor:**");
+    expect(by(200).gatedBy).toBeNull();
+    expect(l.compliance.gatedByCommand).toBe(1);
+    expect(l.compliance.gatedByProse).toBe(1);
+  });
+
+  test("...and the R7-3b name rescue still reaches the merge the line NAMES", () => {
+    // The rescue runs over what the clock left, exactly as at v12: here the
+    // clock takes the line for #100 and #200 stays uncovered, and a SECOND line
+    // naming #200 is what reaches it. A command-gated neighbour changes neither
+    // half.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" }), merged(600, 200, { toolUseId: "tu-200" })],
+      gates: [
+        ev("gate-review-floor", 0, { toolUseId: "tu-100", quote: CMD }),
+        ev("gate-review-floor", 10, { quote: "**Review floor:** reviewed by code-reviewer" }),
+        ev("gate-review-floor", 9000, {
+          quote: "**Review floor:** #200 reviewed by a 3-angle opus-finder fan-out",
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(200).gatedBy).toBe("gate");
+    expect(by(200).gates["gate-review-floor"]!.quote).toContain("#200");
+    expect(by(200).silentUnreviewed).toBe(false);
+    expect(by(100).gateChannel).toBe("both");
+  });
+
+  test("an unclaimed prose line that NAMES the merge is the kind's second fact", () => {
+    // No mark, no pass, no consumption: the rescue places the line as the prose
+    // fact it is, the command comment is the command fact, and `both` falls out
+    // of the two being present. The row's evidence is the prose line.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-review-floor", 0, { toolUseId: "tu-100", quote: CMD }),
+        ev("gate-review-floor", 9000, {
+          quote: "**Review floor:** #100 reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gateChannel).toBe("both");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toContain("#100");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(9000);
+  });
+
+  test("...and a prose line that names ANOTHER merge reaches neither channel", () => {
+    // 9,000 s out of the window and naming #999, which this session never
+    // merged: no clock reading and no rescue. The row keeps its command fact
+    // alone — which is what round 2's non-consuming mark got wrong in the other
+    // direction, marking an unconfirmed merge `both` off a line about a
+    // different PR.
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-review-floor", 0, { toolUseId: "tu-100", quote: CMD }),
+        ev("gate-review-floor", 9000, {
+          quote: "**Review floor:** #999 reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.gateChannel).toBe("command");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toBe(CMD);
+    expect(l.compliance.gatedByProse).toBe(0);
+  });
+});
+
+/**
+ * FIX ROUND 3 — THE CHANNEL IS DERIVED FROM THE TWO FACTS.
+ */
+describe("fix round 3 — the derived channel", () => {
+  const PROSE = "**Review floor:** reviewed by code-reviewer, incl. empirical";
+  const CMD = "# gate: Review floor: reviewed by code-reviewer, incl. empirical";
+
+  test("command evidence alone reports `command`, with a zero distance", () => {
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [ev("gate-review-floor", 9000, { toolUseId: "tu-100", quote: CMD })],
+    });
+    const g = l.merges[0]!.gates["gate-review-floor"]!;
+    expect(g.channel).toBe("command");
+    expect(g.quote).toBe(CMD);
+    // The comment and the merge are the same Bash block, whatever the event's
+    // own timestamp says, so the distance is not a distance.
+    expect(g.deltaSec).toBe(0);
+  });
+
+  test("a prose association alone reports `prose`", () => {
+    const l = ledger({
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [ev("gate-review-floor", -20, { quote: PROSE })],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]!.channel).toBe("prose");
+    expect(l.merges[0]!.gates["gate-review-floor"]!.deltaSec).toBe(-20);
+  });
+
+  test("the campaign INDEX survives a command-only statement", () => {
+    // `gate-campaign` carries "PR 2/4"'s index in the event's `prNumber`
+    // column, on the comment exactly as in prose, and the row reports it.
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [
+        ev("gate-campaign", 9000, {
+          toolUseId: "tu-100",
+          prNumber: 2,
+          quote: "# gate: campaign gate PR 2/4: reviewed by three opus-finder angles",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.campaignIndex).toBe(2);
+    expect(l.merges[0]!.gates["gate-campaign"]!.channel).toBe("command");
+  });
+
+  test("the two channel counts measure ADOPTION, not the verdict", () => {
+    // A landed merge in a TWO-merge session whose only gate is a closing gate
+    // on its own command: `closing-single` needs a sole merge, so the row is
+    // not gated — and the command channel was still used, which is what
+    // `gatedByCommand` is asked. The two readings disagree here and nowhere
+    // else, and `gateChannel` follows the verdict.
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      merges: [merged(0, 100, { toolUseId: "tu-100" }), merged(60, 200, { toolUseId: "tu-200" })],
+      gates: [
+        ev("gate-closing", 9000, {
+          toolUseId: "tu-100",
+          quote: "# gate: closing gate (campaign session): PR 1/2 — reviewed by code-reviewer",
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(100).gated).toBe(false);
+    expect(by(100).gateChannel).toBeNull();
+    expect(l.compliance.gatedMerges).toBe(0);
+    expect(l.compliance.gatedByCommand).toBe(1);
+  });
+});
+
+/**
+ * FIX ROUND 2 — THE COMMAND GATE COUNTS WHERE THE ROW LANDED.
+ *
+ * Round 1 keyed it on `mergeOk` alone, which fires on the scan-increment
+ * truncation class as well as on the denial class. `PipelineScanState`'s header
+ * promises the truncation class renders as unconfirmed, never as wrong.
+ */
+describe("fix round 2 — a command gate on a truncated scan increment", () => {
+  const confirmFor = (pr: number, repo = "/repo"): LedgerConfirm => ({
+    project: repo,
+    prNumber: pr,
+    subject: `Something (#${pr})`,
+    sha: "abc1234",
+    confirmedAt: at(200),
+  });
+
+  test("a merge-ok lost across an increment still carries its own command gate", () => {
+    // The row reports `merged` because git confirms it; the only thing missing
+    // is the `merge-ok` event, which the next increment holds. Round 1 read
+    // that as "the command merged nothing" and raised the alarm on a merge
+    // whose own command states the gate.
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-100",
+          quote: "# gate: Review floor: reviewed by code-reviewer",
+        }),
+      ],
+      confirms: [confirmFor(100)],
+    });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.gated).toBe(true);
+    expect(l.merges[0]!.gateChannel).toBe("command");
+    expect(l.merges[0]!.floorStatedBy).toBe("floor");
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+  });
+
+  test("...and a triviality on that same command exempts it", () => {
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [
+        ev("triviality", 0, { toolUseId: "tu-100", quote: "# gate: review skipped: docs-only" }),
+      ],
+      confirms: [confirmFor(100)],
+    });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.gatedBy).toBe("triviality");
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+  });
+});
+
+/**
+ * FIX ROUND 2 — THE CHANNEL COUNTS RUN THROUGH THE CREDIT PREDICATE.
+ *
+ * Round 1 asked `counts()` whether a gate may be credited and then read the
+ * channel off the RAW association, so a `both` on a row whose command is not
+ * known to have merged counted for its prose half and reported `command` as
+ * well — the meadow-console #250 shape.
+ */
+describe("fix round 2 — a `both` gate on a command that did not land", () => {
+  test("the row is credited with the prose half only", () => {
+    const l = ledger({
+      merges: [ev("merge-cmd", 0, { prNumber: 250, toolUseId: "tu-250", mergeOk: 0 })],
+      gates: [
+        ev("gate-review-floor", 0, {
+          toolUseId: "tu-250",
+          quote: "# gate: Review floor: reviewed by code-reviewer",
+        }),
+        ev("gate-review-floor", -20, {
+          quote: "**Review floor:** reviewed by code-reviewer, incl. empirical",
+        }),
+      ],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    // The association records both channels — the session did state it twice...
+    expect(l.merges[0]!.gates["gate-review-floor"]!.channel).toBe("both");
+    // ...and the row is credited with the half that survives the predicate.
+    expect(l.merges[0]!.gatedBy).toBe("gate");
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+  });
+});
+
+/**
+ * FIX ROUND 2 — THE MERGE-OK REQUIREMENT ON THE CLOSING GATE (unpinned
+ * survivor). Both halves of `(closingChannel !== "command" || commandGateCounts)`
+ * survived a single-point mutation.
+ */
+describe("fix round 2 — the closing gate's own credit predicate", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const CLOSING = "closing gate (campaign session): PR 1/1 — reviewed by code-reviewer";
+
+  test("a closing gate on a command that did not land does not cover the merge", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [ev("gate-closing", 9000, { toolUseId: "tu-100", quote: `# gate: ${CLOSING}` })],
+    });
+    expect(l.merges[0]!.gatedBy).toBeNull();
+    expect(l.merges[0]!.floorStatedBy).toBeNull();
+  });
+
+  test("...while the same gate on a landed command does", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [merged(0, 100, { toolUseId: "tu-100" })],
+      gates: [ev("gate-closing", 9000, { toolUseId: "tu-100", quote: `# gate: ${CLOSING}` })],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+    expect(l.merges[0]!.gateChannel).toBe("command");
+  });
+
+  test("...and a PROSE closing gate covers whatever the command did", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [ev("merge-cmd", 0, { prNumber: 100, toolUseId: "tu-100", mergeOk: 0 })],
+      gates: [ev("gate-closing", 9000, { quote: `Closing gate: ${CLOSING}` })],
+    });
+    expect(l.merges[0]!.gatedBy).toBe("closing-single");
+    expect(l.merges[0]!.gateChannel).toBe("prose");
+  });
+
+  const WIDGET = "/src/widget";
+  // The id is the fixture's point here: a command gate is matched on it.
+  const w = (sec: number, pr: number) =>
+    merged(sec, pr, { repo: WIDGET, project: WIDGET, toolUseId: `tu-${pr}` });
+  const ENUM =
+    "Closing gate: widget #21 reviewed by code-reviewer; widget #22 reviewed by code-reviewer.";
+
+  test("the ENUMERATED closing gate answers to the same predicate", () => {
+    const unlanded = (pr: number) =>
+      ev("merge-cmd", pr, { prNumber: pr, toolUseId: `tu-${pr}`, mergeOk: 0, repo: WIDGET, project: WIDGET });
+    const l = ledger({
+      ...campaign,
+      merges: [unlanded(21), unlanded(22)],
+      // The enumeration rides on #21's command, which is not known to have
+      // merged, so the predicate refuses it there.
+      gates: [
+        ev("gate-closing", 9000, {
+          toolUseId: "tu-21",
+          quote: `# gate: ${ENUM}`,
+          project: WIDGET,
+          repo: WIDGET,
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(21).gatedBy).toBeNull();
+    // ...and #22 never sees it at all (fix round 3, rewritten from round 2's
+    // `closing-enumerated`): a `# gate:` comment is a statement made ON one
+    // invocation, and crediting a second merge with it is the leak this rebuild
+    // removed from the association passes. The enumeration the mandate asks for
+    // is stated in PROSE, which the case below reads.
+    expect(by(22).gatedBy).toBeNull();
+  });
+
+  test("...and covers the LANDED command it rides on, and no other merge", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(60, 22)],
+      gates: [
+        ev("gate-closing", 9000, {
+          toolUseId: "tu-21",
+          quote: `# gate: ${ENUM}`,
+          project: WIDGET,
+          repo: WIDGET,
+        }),
+      ],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(21).gatedBy).toBe("closing-enumerated");
+    expect(by(21).gateChannel).toBe("command");
+    expect(by(22).gatedBy).toBeNull();
+  });
+
+  test("...while the same enumeration in PROSE covers both, exactly as at v12", () => {
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(60, 22)],
+      gates: [ev("gate-closing", 9000, { quote: ENUM, project: WIDGET, repo: WIDGET })],
+    });
+    const by = (pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+    expect(by(21).gatedBy).toBe("closing-enumerated");
+    expect(by(22).gatedBy).toBe("closing-enumerated");
+    expect(by(22).gateChannel).toBe("prose");
+  });
+});
+
+/**
+ * FIX ROUND 2 — UNPINNED SURVIVORS OF THE VERIFY DEDUP KEY.
+ *
+ * The round-1 key added the tally back; nothing killed a mutation that drops
+ * either count from it on its own.
+ */
+describe("fix round 2 — the verify key's two counts", () => {
+  const verify = (quote: string) => ({ sessionId: "s1", quote });
+
+  test("two rounds differing only in FINDINGS stay two rounds", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 3 findings, 0 defects — fixed."),
+        verify("verify pass (fix round 1): 5 findings, 0 defects — fixed."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyWithDefectSlot).toBe(2);
+  });
+
+  test("two rounds differing only in DEFECTS stay two rounds", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 3 findings, 0 defects — fixed."),
+        verify("verify pass (fix round 1): 3 findings, 2 defects — fixed."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    // ...and the injection numerator sees the one that carries D > 0. Folding
+    // these two is the exact direction that understates the rate.
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+  });
+});
+
+/**
+ * FIX ROUND 2 — MORE UNPINNED SURVIVORS: the repo-name index and the two
+ * reference readers around it.
+ */
+describe("fix round 2 — the name index and the reference readers", () => {
+  const campaign = { campaignSessions: new Set(["s1"]) };
+  const WIDGET = "/src/widget";
+
+  test("a `repoUrls` slug's LAST SEGMENT names the checkout it points at", () => {
+    // The checkout is called `checkout` on disk and `RuneLind/claude-usage` on
+    // GitHub, and the closing gate uses the GitHub name — which reaches the
+    // index through the slug's last segment and through nothing else.
+    const m = (sec: number, pr: number) =>
+      merged(sec, pr, { repo: "/src/checkout", project: "/src/checkout" });
+    const l = ledger({
+      ...campaign,
+      merges: [m(0, 208), m(60, 209)],
+      repoUrls: { "/src/checkout": "RuneLind/claude-usage" },
+      gates: [
+        ev("gate-closing", 9000, {
+          project: "/src/checkout",
+          repo: "/src/checkout",
+          quote:
+            "Closing gate: claude-usage #208 reviewed by code-reviewer; " +
+            "claude-usage #209 reviewed by code-reviewer.",
+        }),
+      ],
+    });
+    expect(l.merges.map((x) => x.gatedBy)).toEqual(["closing-enumerated", "closing-enumerated"]);
+  });
+
+  test("...and a `repoUrls` entry for a checkout this session never merged is ignored", () => {
+    // Without the row-existence guard the slug's leaf `widget` is learned for a
+    // SECOND repo key, the name goes AMBIGUOUS, and the gate that names it
+    // resolves to nothing — a lost gate bought by a configuration line about a
+    // repository the session never touched.
+    const w = (sec: number, pr: number) => merged(sec, pr, { repo: WIDGET, project: WIDGET });
+    const l = ledger({
+      ...campaign,
+      merges: [w(0, 21), w(60, 22)],
+      repoUrls: { "/src/elsewhere": "acme/widget" },
+      gates: [
+        ev("gate-closing", 9000, {
+          project: WIDGET,
+          repo: WIDGET,
+          quote:
+            "Closing gate: widget #21 reviewed by code-reviewer; " +
+            "widget #22 reviewed by code-reviewer.",
+        }),
+      ],
+    });
+    expect(l.merges.map((x) => x.gatedBy)).toEqual(["closing-enumerated", "closing-enumerated"]);
+  });
+
+  test("one number under TWO repositories is two references, not one", () => {
+    // `collapseAdjacentRefs` folds the clickable-link rule's name-and-URL pair —
+    // `claude-usage #208 (https://…/claude-usage/pull/208)` is one reference
+    // said twice. Its COMPATIBILITY test is what keeps it from folding two
+    // repositories' same number, which the round-10 window states for real:
+    // muninn #208 and claude-usage #208 landed in one session.
+    //
+    // BOTH REFERENCES CARRY THEIR REPO, because that is the half the
+    // compatibility test compares — a bare `#208` carries none, reads as
+    // compatible with anything, and folds by design. Collapsed, the line names
+    // ONE merge, falls below the two-named-merges threshold, and BOTH merges
+    // lose the gate their own line states.
+    const MUNINN = "RuneLind/muninn";
+    const USAGE = "RuneLind/claude-usage";
+    const l = ledger({
+      ...campaign,
+      merges: [
+        merged(0, 208, { repo: MUNINN, project: "/src/work" }),
+        merged(60, 208, { repo: USAGE, project: "/src/work" }),
+      ],
+      gates: [
+        ev("gate-closing", 9000, {
+          project: "/src/work",
+          repo: "/src/work",
+          quote:
+            "Closing gate: https://github.com/RuneLind/muninn/pull/208 reviewed by code-reviewer, " +
+            "https://github.com/RuneLind/claude-usage/pull/208 reviewed by code-reviewer.",
+        }),
+      ],
+    });
+    const by = (repo: string) => l.merges.find((x) => x.repo === repo)!;
+    expect(by(MUNINN).gatedBy).toBe("closing-enumerated");
+    expect(by(USAGE).gatedBy).toBe("closing-enumerated");
+  });
+
+  test("`PR` in a verify scope is not a repository name", () => {
+    // The mandate's own `verify pass (PR #16, fix round 2)` puts that word
+    // exactly where a repo token sits, so reading it as one keeps `PR #16` and
+    // `#16` apart and splits one round into two.
+    expect(normalizeVerifyScope("PR #16")).toBe("#16");
+    expect(normalizeVerifyScope("#16")).toBe("#16");
+    // ...and a real repo name is still carried.
+    expect(normalizeVerifyScope("muninn #470")).toBe("muninn#470");
+  });
+});
+
+/**
+ * FIX ROUND 2 — THE MERGE SUBJECT OF A MERGE INSIDE A COMPOUND (latent defect).
+ *
+ * `MERGE_VERB_AT_CMD_RE` grew `then`/`do`/`else`/`{` in round 1, so the ledger's
+ * own confirm side now finds a merge verb inside an `if`, a loop and a group.
+ * The scan that reads its `--subject` then aborted on every one of them: the
+ * token in value position carries the `;` that closes the compound, and the
+ * stage test ran before the value was consumed.
+ */
+describe("fix round 2 — the subject of a merge inside a compound", () => {
+  const SUBJ = 'gh pr merge 551 --squash --subject "K (#551)"';
+
+  test("the widened anchor finds a merge verb after then/do/else and `{`", () => {
+    // Reverting the anchor to the old class makes all four null: the old one
+    // required the verb to sit at a line start or immediately after `;` `&&`
+    // `||` `|` `(` `` ` ``, and a keyword or a brace intervenes in each.
+    expect(mergeSubjectArg(`if [ -n "$x" ]; then ${SUBJ}; fi`)).toBe("K (#551)");
+    expect(mergeSubjectArg(`for r in a b; do ${SUBJ}; done`)).toBe("K (#551)");
+    expect(mergeSubjectArg(`if false; then :; else ${SUBJ}; fi`)).toBe("K (#551)");
+    expect(mergeSubjectArg(`{ ${SUBJ}; }`)).toBe("K (#551)");
+  });
+
+  test("...and the plain, uncompounded merge is unmoved", () => {
+    expect(mergeSubjectArg(SUBJ)).toBe("K (#551)");
+    expect(mergeSubjectArg(`cd /repo && ${SUBJ} --delete-branch`)).toBe("K (#551)");
+  });
+
+  test("a BARE token in value position is still bounded by the stage", () => {
+    // The swap is scoped to a token that OPENS with a quote. `--subject` with a
+    // stage break for its value has no value, and inventing `;` as the subject
+    // would number the merge off punctuation.
+    expect(mergeSubjectArg("gh pr merge 551 --squash --subject ; echo done")).toBeNull();
+  });
+
+  test("...and a later stage's --subject is still not this merge's", () => {
+    expect(
+      mergeSubjectArg('gh pr merge 551 --squash && echo --subject "Fake (#42)"'),
+    ).toBeNull();
+  });
+});
+
+/**
+ * FIX ROUND 3 — THE `=` SPELLING AND THE SINGLE QUOTE REACH THE SAME SHORTCUT
+ * (findings F3 and F7).
+ *
+ * Round 2 read a quoted value before the stage test, which is what lets
+ * `--subject "K (#551)";` survive the `;` that closes a compound. It asked the
+ * question of the token in VALUE position only, so `--subject="K (#551)";` —
+ * where flag and value are one token — kept reading NULL, and the single-quote
+ * half of the shape it did fix was asserted nowhere at all.
+ */
+describe("fix round 3 — every subject spelling inside a compound", () => {
+  const V = ["gh", "pr", "merge"].join(" ");
+  /** The four spellings, each carrying the compound's own terminator. */
+  const spellings = [
+    `${V} 551 --squash --subject "K (#551)"`,
+    `${V} 551 --squash --subject 'K (#551)'`,
+    `${V} 551 --squash --subject="K (#551)"`,
+    `${V} 551 --squash --subject='K (#551)'`,
+  ];
+
+  test("all four read the subject inside an `if`/`then`", () => {
+    for (const m of spellings) {
+      expect(mergeSubjectArg(`if [ -n "$x" ]; then ${m}; fi`)).toBe("K (#551)");
+    }
+  });
+
+  test("...and inside a brace group", () => {
+    for (const m of spellings) expect(mergeSubjectArg(`{ ${m}; }`)).toBe("K (#551)");
+  });
+
+  test("...and uncompounded, where the `=` spellings always worked", () => {
+    for (const m of spellings) expect(mergeSubjectArg(m)).toBe("K (#551)");
+  });
+
+  test("a BARE `=` value is still read, and a stage break is still a stage break", () => {
+    // The shortcut is scoped to a value that OPENS with a quote; an unquoted
+    // one goes on taking the stage test first, so a `;` glued to it ends the
+    // scan rather than becoming a subject.
+    expect(mergeSubjectArg(`${V} 551 --squash --subject=Plain`)).toBe("Plain");
+    expect(mergeSubjectArg(`${V} 551 --squash --subject=Plain; echo done`)).toBeNull();
   });
 });
