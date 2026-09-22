@@ -23,7 +23,7 @@
 // function rather than `undefined`. `/api/proto/…` 404ing is a tested contract.
 
 import { lstatSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { readCodexUsage } from "./codex-usage";
 import {
   AgentProseReader,
@@ -390,6 +390,28 @@ const SERIES_MAX_COLUMNS = 1000;
 export const FILES_ROOT_LIMIT = 2_000;
 /** Rows a single `?path=` may return — a page with more than this has a bug behind it. */
 export const FILES_PATH_LIMIT = 500;
+/**
+ * Pages one `?root=&summary=1` answer may return.
+ *
+ * ITS OWN CONSTANT, and a much larger one, because the grouped read has no
+ * `offset` to page with: `FILES_ROOT_LIMIT` bounds a page of a paginated row
+ * list, where this bounds the WHOLE answer. The largest wiki on this account
+ * holds 1,323 pages (the jarvis knowledge wiki; mimir is 817 — both measured
+ * on disk 2026-09-22), so a real corpus never reaches this — and a root like
+ * `/Users/rune` reports `truncated` rather than answering with a silently
+ * clipped list.
+ */
+export const FILES_SUMMARY_LIMIT = 5_000;
+/**
+ * `bulk=`'s default — the pages-per-session count at which a session's touches
+ * stop being authorship and become a sweep.
+ *
+ * MEASURED: the pages-per-session distribution has a clean gap on both authored
+ * wikis (mimir's 467 writing sessions run a median of 2 and a p90 of 4, with 8
+ * over 10; meadow-kode-wiki's 173 run 3 and 5, with 8 over). It is a query
+ * parameter so a caller can tune it without an upstream release.
+ */
+export const FILES_SUMMARY_BULK = 10;
 /**
  * Sessions one `/api/jira` answer may name.
  *
@@ -1285,11 +1307,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // `idx_session_files_path`, a range scan under it, a point lookup on
   // `idx_session_jira_key`, and an `IN (...)` on `messages.session_id` /
   // `pipeline_event.session_id`, which are SECONDARY indexes and not the PK of
-  // either table — each bounded by a clamped limit. A TTL would also be keyed on a caller-supplied path or id
-  // list, which is the unbounded key space `FOLD_CACHE_MAX` exists to bound,
-  // and a tick-warmed index (the `LivePlanIndex` shape) would have to hold the
-  // whole table to answer an arbitrary path. No git and no subprocess runs in
-  // any of them.
+  // either table — each bounded by a clamped limit. ONE EXCEPTION, and it is
+  // named rather than buried: `?root=&summary=1` groups every row inside its
+  // range scan, so it is a `GROUP BY` and not a seek. It is bounded by the same
+  // range and by `FILES_SUMMARY_LIMIT`, and it stays outside the cache with the
+  // rest: its key would be a caller-supplied root, and the answer is cheap
+  // enough not to need one — ~90-145 ms for an 82k-row root, synchronous on the
+  // request thread like every `bun:sqlite` read. The measurement is stated once,
+  // in `docs/api.md`'s cached-folds section; see `sessionPagesUnderRoot`.
+  //
+  // A TTL would also be keyed on a caller-supplied path or id list, which is
+  // the unbounded key space `FOLD_CACHE_MAX` exists to bound, and a tick-warmed
+  // index (the `LivePlanIndex` shape) would have to hold the whole table to
+  // answer an arbitrary path. No git and no subprocess runs in any of them.
   //
   // TWO OF THEM ADD A READ THAT IS NOT A SEEK, and both are measured rather
   // than assumed (2026-09-16, production corpus: 2,852 `pipeline_event` rows,
@@ -1377,6 +1407,49 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   /** A `?root=` value as a directory prefix — always one trailing slash. */
   const rootPrefix = (root: string): string => (root.endsWith("/") ? root : `${root}/`);
 
+  /**
+   * A `?root=` value CANONICALIZED for the summary form, or null to refuse it.
+   *
+   * ONE ROOT, ONE KEY. `/wiki` and `/wiki/` name the same corpus, and this form
+   * echoes the root it answered for a client that memoizes by it — so the two
+   * spellings had to fold into one before that echo, or the client would hold
+   * two entries for one answer. One trailing slash is stripped and the rest must
+   * already be normalized: `//`, `/./`, `/../` and a relative path are refused
+   * rather than quietly rewritten, because a rewritten root is an answer about a
+   * directory the caller did not name.
+   *
+   * THE RAW `?root=` FORM IS UNTOUCHED. It has answered whatever prefix it was
+   * given since it shipped, and tightening it here would change an answer a
+   * caller already has.
+   */
+  const canonicalRoot = (raw: string): string | null => {
+    const root = raw.length > 1 && raw.endsWith("/") ? raw.slice(0, -1) : raw;
+    if (!root.startsWith("/")) return null;
+    // ONE trailing slash was stripped above; a SECOND one is refused here on
+    // purpose, because `posix.normalize` keeps a trailing slash and so would
+    // call `/wiki//` canonical.
+    if (root.length > 1 && root.endsWith("/")) return null;
+    return posix.normalize(root) === root ? root : null;
+  };
+
+  /**
+   * A `session_files` timestamp as epoch ms — through `parseZonedInstant`, so a
+   * zone-less string is rejected rather than read as local time, and null for
+   * anything that is not an instant at all.
+   *
+   * ON THE SUMMARY FORM this is the last line of defence, not a dead branch:
+   * that query ignores any `last_ts` outside the ingest's canonical SHAPE, but a
+   * shape-conforming impossible date (`9999-99-99T99:99:99.999Z`) still reaches
+   * this, parses to NaN, and drops its page here — so a `truncated: true`
+   * answer can carry fewer than `FILES_SUMMARY_LIMIT` rows. No ingest seam
+   * writes such a row; the guard is what keeps one from becoming a `NaN` date.
+   */
+  const touchMs = (iso: string | null): number | null => {
+    if (iso === null) return null;
+    const sec = parseZonedInstant(iso);
+    return sec === null ? null : Math.round(sec * 1000);
+  };
+
   table.set("/api/files", {
     GET: async (req, q) => {
       // TWO FORMS ON ONE ROUTE because they answer one question at two
@@ -1388,6 +1461,75 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const root = q.get("root");
       if (!!path === !!root) {
         return json({ error: "exactly one of path= or root= is required" }, 400);
+      }
+      // THE AGGREGATED FORM — one row per page instead of one per (path,
+      // session, op), with the fan-out discount applied. Additive: everything
+      // below this block answers exactly what it answered before, byte for
+      // byte, because a caller that does not ask for `summary=1` never enters
+      // it.
+      //
+      // EXPLICIT GARBAGE IS REFUSED rather than quietly answering the other
+      // form, the `?provider=` rule: `summary=` with any value but `1` is a
+      // 400, because the alternative is a typo being served the 791 KB row
+      // list. So is every param that belongs to the other form — `path=` (one
+      // page has no fan-out to discount), `offset=` and `limit=` (the grouped
+      // read does not page and sets its own cap; `truncated` is how it reports
+      // a clip) — and `bulk=` the other way round, on a request that never
+      // asked for this form.
+      //
+      // SPELLED ONCE: `q.get` takes the FIRST of a repeated param, so
+      // `summary=1&summary=0` was served the summary form to a caller who
+      // spelled both. Two is a typo either way, so it is a 400.
+      if (q.getAll("summary").length > 1) {
+        return json({ error: "summary may be given once" }, 400);
+      }
+      const summary = q.get("summary");
+      if (summary !== null) {
+        if (summary !== "1") return json({ error: "summary must be 1" }, 400);
+        if (path) return json({ error: "summary=1 is the root= form only" }, 400);
+        if (q.get("offset") !== null) {
+          return json({ error: "summary=1 does not page — it reports truncated" }, 400);
+        }
+        if (q.get("limit") !== null) {
+          return json({ error: "summary=1 sets its own limit — it is echoed, not chosen" }, 400);
+        }
+        const rawBulk = q.get("bulk");
+        // MINIMUM TWO. At `bulk=1` every session that wrote a page is a sweep
+        // and the answer is always empty — a threshold below the one write it
+        // takes to be a writer. There is no maximum: 999 is the documented way
+        // to read a root with the discount off.
+        const bulk = rawBulk === null ? FILES_SUMMARY_BULK : positiveIntParam(rawBulk, 2);
+        if (bulk === null) return json({ error: "bulk must be an integer of at least 2" }, 400);
+        const canonical = canonicalRoot(root!);
+        if (canonical === null) {
+          return json({ error: "root must be an absolute, normalized path" }, 400);
+        }
+        const prefix = rootPrefix(canonical);
+        const grouped = store.sessionPagesUnderRoot(prefix, bulk, FILES_SUMMARY_LIMIT);
+        // WIKI-RELATIVE, so the caller matches rows against its own page paths
+        // without re-deriving the prefix: the range bound guarantees every path
+        // starts with it (nothing sorts between `<root>/` and `<root>0`).
+        const pages = grouped.pages.flatMap((r) => {
+          const w = touchMs(r.writeTs);
+          if (w === null) return [];
+          const b = touchMs(r.bashTs);
+          return [{ p: r.path.slice(prefix.length), w, ...(b === null ? {} : { b }), s: r.sessions }];
+        });
+        return json({
+          // THE CANONICAL ROOT, not the spelling asked for: see `canonicalRoot`.
+          root: canonical,
+          pages,
+          pageCount: pages.length,
+          // ECHOED, because it is the answer's own definition of a sweep: two
+          // reads of one root at different thresholds are different corpora,
+          // and a client that memoizes them has to be able to tell them apart.
+          bulk,
+          limit: FILES_SUMMARY_LIMIT,
+          truncated: grouped.truncated,
+        });
+      }
+      if (q.get("bulk") !== null) {
+        return json({ error: "bulk= is the summary=1 form only" }, 400);
       }
       const offset = clampInt(q.get("offset"), 0, 0, 10_000_000);
       // HONOURED ON BOTH FORMS. `?path=` parsed `offset` and then ignored it,

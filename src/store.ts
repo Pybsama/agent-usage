@@ -1090,6 +1090,37 @@ export interface SessionTranscriptFiles {
 const SESSION_FILE_COLS =
   "session_id, provider, host, agent_id, path, op, first_ts, last_ts, n";
 
+/**
+ * The two spellings a `session_files` timestamp is allowed to have, as SQLite
+ * GLOB patterns — `YYYY-MM-DDTHH:MM:SSZ` and the same with milliseconds.
+ *
+ * GLOB, not LIKE: GLOB is case-sensitive and has character classes, and `.` is
+ * an ordinary character in it. Both are module constants interpolated into one
+ * query (`sessionPagesUnderRoot`), never a caller's value.
+ */
+const CANONICAL_TS_GLOB =
+  "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z";
+const CANONICAL_TS_MILLIS_GLOB =
+  "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z";
+
+/**
+ * One PAGE of `sessionPagesUnderRoot` — a path with the newest touch of each op
+ * that survived the fan-out discount, and how many sessions wrote it.
+ *
+ * The timestamps stay ISO here, as the column stores them; the route turns them
+ * into epoch ms through the same zoned-instant guard every other instant on the
+ * API goes through.
+ */
+export interface SessionPageRow {
+  path: string;
+  /** Newest qualifying `op = write` touch. Never null — a page without one is not a row. */
+  writeTs: string;
+  /** Newest qualifying `op = bash` touch, or null when the page has none. */
+  bashTs: string | null;
+  /** Distinct qualifying sessions that WROTE the page (reads and bash do not count). */
+  sessions: number;
+}
+
 /** One `session_files` row as SQLite hands it back (snake_case columns). */
 interface SessionFileSqlRow {
   session_id: string;
@@ -3918,12 +3949,14 @@ export class SqliteStore
   /**
    * The (session, op) rows for ONE exact path, newest touch first.
    *
-   * A POINT LOOKUP on `idx_session_files_path`, which is why none of the four
-   * provenance routes is cached: the fold routes behind `FOLD_CACHE_MS` are
+   * A POINT LOOKUP on `idx_session_files_path`, which is why the provenance
+   * routes are not cached: the fold routes behind `FOLD_CACHE_MS` are
    * whole-corpus GROUP BYs with no time bound, and these are indexed seeks over
    * a handful of rows. Measured on the production corpus in the PR that added
    * them; a TTL over a caller-supplied path would also be an unbounded key
-   * space, which is the thing `FOLD_CACHE_MAX` exists to bound.
+   * space, which is the thing `FOLD_CACHE_MAX` exists to bound. The one read
+   * that is NOT a seek is `sessionPagesUnderRoot` below, and it is not cached
+   * either — for the key-space reason, and at a cost stated there.
    */
   sessionFilesForPath(path: string, limit: number, offset = 0): SessionFileRow[] {
     return this.readSessionFileRows(
@@ -3936,7 +3969,7 @@ export class SqliteStore
 
   /**
    * `[prefix, upperBound)` — the half-open range that contains every path under
-   * a directory prefix, SPELLED ONCE for the two readers of it.
+   * a directory prefix, SPELLED ONCE for the three readers of it.
    *
    * THE BOUND IS A RANGE, NOT A `LIKE`. `path >= prefix AND path < upper` is a
    * range scan on `idx_session_files_path`; `LIKE prefix || '%'` is not, because
@@ -3985,6 +4018,142 @@ export class SqliteStore
         .query("SELECT COUNT(*) AS n FROM session_files WHERE path >= ? AND path < ?")
         .get(lo, hi) as { n: number }
     ).n;
+  }
+
+  /**
+   * ONE ROW PER PAGE under a directory prefix, newest qualifying write first —
+   * the aggregated form a wiki reads to date its pages by the sessions that
+   * wrote them, with mass writes discounted.
+   *
+   * THE FAN-OUT DISCOUNT IS THE POINT, and it is computed HERE rather than by
+   * folding `sessionFilesUnderRoot`'s rows in a handler. That form pages at
+   * `FILES_ROOT_LIMIT`, and how many pages a session wrote under a root is a
+   * whole-corpus fact a paged read cannot see — doubly so per SESSION, whose
+   * touches span hours. A touch is DISCOUNTED when the session that made it
+   * TOUCHED `bulk` or more distinct `.md`/`.mdx` paths under this prefix through
+   * a write or a bash command, and a page whose every write is discounted is
+   * ABSENT from the answer: that is the same fallback a page whose every commit
+   * was a sweep already takes on the caller's side, and inventing a date for it
+   * is the one thing that would make the axis useless.
+   *
+   * BASH COUNTS TOWARD THE THRESHOLD, writes alone do not decide it. The sweep
+   * shape this exists to discount is as often a shell loop running `sed -i` over
+   * every page it globbed as a run of Write calls, and that has hundreds of `bash` rows
+   * and no `write` ones at all — counting writes alone left it undiscounted and
+   * then stamped its `bash` touch on every page it swept. What each COLUMN
+   * counts is unchanged: `w` and `s` see writes, `b` sees bash.
+   *
+   * RELATIVE TO THE QUERIED ROOT, which is a choice and not an oversight. A
+   * 20-page sweep under `/wiki` read back at `root=/wiki/plans` touched 3 pages
+   * there, so under that root it is authorship. Callers query wiki roots, where
+   * that is the answer they want; a caller that queries a subdirectory of one is
+   * asking a narrower question and gets its narrower answer.
+   *
+   * THE COUNT IS A FACT ABOUT THE LEDGER, never about the filesystem: this
+   * service cannot see the wiki's working tree, so a rule that counted only
+   * pages still on disk would be unimplementable where it runs. The extension
+   * filter is the one page qualifier that survives into SQL, and it keeps a
+   * session's `scripts/*.ts` and `flows/*.json` touches from inflating its page
+   * count. It is `substr`, not `LIKE`: LIKE folds ASCII case by default, so
+   * `path LIKE '%.md'` also matches `NOTES.MD` — "a page" here is the two
+   * extensions the reader renders, spelled the way the reader spells them.
+   *
+   * PER SESSION, NOT PER MINUTE, and that was measured rather than assumed: the
+   * passes that flatten the axis trickle. One session wrote 112 pages of
+   * meadow-kode-wiki over 135 minutes at a median of 3 a minute, so a
+   * per-minute rule of any threshold that does not also delete real work leaves
+   * that pile essentially whole (102 → 92).
+   *
+   * A TIMESTAMP THE INGEST CANNOT HAVE WRITTEN IS IGNORED EVERYWHERE — not in
+   * `bulky`, not in `w`/`b`/`s`. `MAX(last_ts)` runs over raw TEXT, so a
+   * zone-less string sorted above every canonical one, won the max, and then
+   * failed the handler's `parseZonedInstant` — which dropped the WHOLE page,
+   * good zoned writes and all. Both ingest seams write
+   * `YYYY-MM-DDTHH:MM:SS[.fff]Z` (`src/session-files.ts` copies the transcript's
+   * own field, `src/opencode-ingest.ts` calls `toISOString`), and all 3,004
+   * production rows match it, so the two GLOBs below are the shape and not a
+   * guess. They pin the SHAPE, not validity: a conforming impossible date still
+   * passes and is dropped by the handler's own parse (see `touchMs`).
+   *
+   * THE ORDERING ASSUMPTION IS LEXICOGRAPHIC ISO. `MAX(last_ts)` over TEXT is
+   * the newest instant only because that shape sorts chronologically as bytes
+   * WITHIN ONE WIDTH. The two GLOBs admit two widths, and across them the order
+   * is not chronological: `Z` (0x5A) sorts above `.` (0x2E), so a seconds-only
+   * row beats a millisecond row of the same second (measured: `…08:00:00Z`
+   * wins over `…08:00:00.500Z`). Sub-second, and no ingest seam writes the
+   * seconds form today. An offset spelling (`…+02:00`) would compare wrong by
+   * hours, and the GLOBs are what keep one out rather than a comment asking
+   * nobody to produce one.
+   *
+   * NOT A SEEK, unlike the three reads above it — the caveat `docs/api.md` now
+   * carries. The range bound (`prefixRange`) is still a scan of
+   * `idx_session_files_path`, but the per-session count and the per-page fold
+   * are `GROUP BY`s over every row inside it. It costs ~90-145 ms for an 82k-row
+   * root, synchronous on the request thread like every `bun:sqlite` read; the
+   * measurement behind that range is in `docs/api.md`'s cached-folds section,
+   * stated once.
+   *
+   * `limit + 1` rows are read so `truncated` is a fact rather than a guess: the
+   * grouped read has no `offset` to page with, so a clipped answer is the one
+   * thing the caller has to be told about.
+   */
+  sessionPagesUnderRoot(
+    prefix: string,
+    bulk: number,
+    limit: number,
+  ): { pages: SessionPageRow[]; truncated: boolean } {
+    const [lo, hi] = SqliteStore.prefixRange(prefix);
+    const rows = this.db
+      .query(
+        `WITH touches AS (
+           SELECT session_id, path, op, last_ts
+             FROM session_files
+            WHERE path >= ? AND path < ?
+              AND (substr(path, -3) = '.md' OR substr(path, -4) = '.mdx')
+              -- The millisecond form FIRST: it is what both ingest seams write,
+              -- so the OR short-circuits on nearly every row (measured 152 ms
+              -- -> 141 ms on an 82k-row root).
+              AND (last_ts GLOB '${CANONICAL_TS_MILLIS_GLOB}'
+                OR last_ts GLOB '${CANONICAL_TS_GLOB}')
+         ), bulky AS (
+           -- DISTINCT is load-bearing HERE: the primary key is
+           -- (session_id, path, op), so one session writing AND bashing one page
+           -- is two rows and would otherwise count as two pages.
+           SELECT session_id
+             FROM touches
+            WHERE op IN ('write', 'bash')
+            GROUP BY session_id
+           HAVING COUNT(DISTINCT path) >= ?
+         )
+         SELECT path,
+                MAX(CASE WHEN op = 'write' THEN last_ts END) AS w,
+                MAX(CASE WHEN op = 'bash'  THEN last_ts END) AS b,
+                -- Defensive: with (session_id, path, op) as the primary key a
+                -- session appears at most once per page per op, so this DISTINCT
+                -- is redundant today. It costs nothing and states the intent.
+                COUNT(DISTINCT CASE WHEN op = 'write' THEN session_id END) AS s
+           FROM touches
+          WHERE session_id NOT IN (SELECT session_id FROM bulky)
+          GROUP BY path
+         HAVING w IS NOT NULL
+          ORDER BY w DESC, path
+          LIMIT ?`,
+      )
+      .all(lo, hi, bulk, limit + 1) as Array<{
+      path: string;
+      w: string;
+      b: string | null;
+      s: number;
+    }>;
+    return {
+      pages: rows.slice(0, limit).map((r) => ({
+        path: r.path,
+        writeTs: r.w,
+        bashTs: r.b,
+        sessions: r.s,
+      })),
+      truncated: rows.length > limit,
+    };
   }
 
   private readSessionFileRows(sql: string, params: unknown[]): SessionFileRow[] {

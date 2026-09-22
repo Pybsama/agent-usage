@@ -36,7 +36,13 @@ import {
   sessionFilesFromEntry,
 } from "../src/session-files";
 import { SqliteStore } from "../src/store";
-import { FILES_PATH_LIMIT, JIRA_SESSIONS_LIMIT, SESSION_IDS_MAX } from "../src/routes";
+import {
+  FILES_PATH_LIMIT,
+  FILES_ROOT_LIMIT,
+  FILES_SUMMARY_LIMIT,
+  JIRA_SESSIONS_LIMIT,
+  SESSION_IDS_MAX,
+} from "../src/routes";
 import { backfill, countTargets, parseLimit } from "../scripts/backfill-session-files";
 
 let dir: string;
@@ -2284,5 +2290,555 @@ describe("fix round 2 — an opencode `bash` part DOES contribute bash rows", ()
     const bash = files.filter((f) => f.op === "bash");
     expect(bash.map((f) => f.path)).toEqual([`${CWD}/docs/note.md`]);
     expect(OPENCODE_TOOL_OPS.bash).toBeUndefined();
+  });
+});
+
+// ------------------------------------------- the aggregated form + the discount
+//
+// PR 2 of the worked-on-recency slate. The subject is `?root=&summary=1`: one
+// row per page, the newest write that was not part of a mass pass, and the
+// discount that decides which is which. The fixture corpus below is built so
+// the PER-SESSION window is the only rule that answers it correctly — the bulk
+// session trickles its 10 pages over nearly four hours, one page a minute at
+// most, which is the shape a per-minute threshold cannot see (measured on
+// meadow-kode-wiki: 112 pages over 135 minutes, median 3 a minute).
+
+describe("GET /api/files?root=&summary=1 — one row per page, bulk passes discounted", () => {
+  const ROOT = "/wiki";
+  let s: SqliteStore;
+  let running: RunningServer;
+  let base: string;
+
+  /** The bulk session's ten writes, spread over 3h45m and never two in a minute. */
+  const BULK_WRITES: Array<[string, string]> = [
+    ["sweep/p0.md", "2026-09-21T06:00:00.000Z"],
+    ["sweep/p1.md", "2026-09-21T06:25:00.000Z"],
+    ["sweep/p2.md", "2026-09-21T06:50:00.000Z"],
+    ["sweep/p3.md", "2026-09-21T07:15:00.000Z"],
+    ["sweep/p4.md", "2026-09-21T07:40:00.000Z"],
+    ["sweep/p5.md", "2026-09-21T08:05:00.000Z"],
+    ["sweep/p6.md", "2026-09-21T08:30:00.000Z"],
+    ["sweep/p7.mdx", "2026-09-21T08:55:00.000Z"],
+    // The two pages a real session also wrote — this is what makes the bulk
+    // pass a DISCOUNT rather than a filter: the page survives, the touch does not.
+    ["notes/alpha.md", "2026-09-21T09:20:00.000Z"],
+    ["notes/beta.md", "2026-09-21T09:45:00.000Z"],
+  ];
+
+  const ms = (iso: string) => Date.parse(iso);
+
+  beforeEach(async () => {
+    s = store("summary.db");
+    const touch = (
+      sessionId: string,
+      path: string,
+      op: "read" | "write" | "bash",
+      ts: string,
+    ) =>
+      s.upsertSessionFile({
+        sessionId,
+        provider: "claude",
+        host: "macpro",
+        agentId: null,
+        path: `${ROOT}/${path}`,
+        op,
+        firstTs: ts,
+        lastTs: ts,
+        n: 1,
+      });
+
+    // Two ordinary authoring sessions.
+    touch("norm1", "notes/alpha.md", "write", "2026-09-20T08:00:00.000Z");
+    touch("norm1", "notes/beta.md", "write", "2026-09-20T09:00:00.000Z");
+    touch("norm2", "notes/beta.md", "write", "2026-09-20T11:00:00.000Z");
+    touch("norm2", "notes/beta.md", "bash", "2026-09-20T12:00:00.000Z");
+    // A page nobody wrote — only read. Absence is the answer.
+    touch("norm2", "notes/gamma.md", "read", "2026-09-20T13:00:00.000Z");
+
+    // The bulk pass: exactly ten pages, which is the threshold itself.
+    for (const [path, ts] of BULK_WRITES) touch("bulkA", path, "write", ts);
+
+    // Nine pages — one under the line, so the boundary is pinned from below.
+    for (let i = 0; i < 9; i++) {
+      touch("edge9", `edge/q${i}.md`, "write", `2026-09-19T12:0${i}:00.000Z`);
+    }
+
+    // Five pages and six paths that are not pages. Twelve paths in all, so a
+    // rule that counted PATHS instead of pages would discount this session.
+    for (let i = 0; i < 5; i++) {
+      touch("inflate", `inf/e${i}.md`, "write", `2026-09-18T12:0${i}:00.000Z`);
+    }
+    for (const extra of ["scripts/x.ts", "flows/y.json", "a.txt", "b.png", "c.sh", "d.sql"]) {
+      touch("inflate", extra, "write", "2026-09-18T12:30:00.000Z");
+    }
+
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const summary = async (qs = "") =>
+    (await get(`/api/files?root=${encodeURIComponent(ROOT)}&summary=1${qs}`)).body;
+  const byPath = (body: any) => new Map<string, any>(body.pages.map((r: any) => [r.p, r]));
+
+  test("the fixture's bulk pass really is a TRICKLE — the case a per-minute rule misses", () => {
+    // Asserted, not asserted-in-prose: this is the property the whole discount
+    // rests on, and a later edit that clustered these timestamps would make the
+    // test below pass for the wrong reason.
+    const minutes = new Set(BULK_WRITES.map(([, ts]) => ts.slice(0, 16)));
+    expect(minutes.size).toBe(BULK_WRITES.length);
+    const span = ms(BULK_WRITES.at(-1)![1]) - ms(BULK_WRITES[0]![1]);
+    expect(span).toBeGreaterThan(3 * 3_600_000);
+  });
+
+  test("one row per written page, wiki-relative, newest qualifying write first", async () => {
+    const body = await summary();
+    expect(body.root).toBe(ROOT);
+    expect(body.bulk).toBe(10);
+    expect(body.truncated).toBe(false);
+    // 2 notes + 9 edge + 5 inflate. NOT the swept pages, NOT the read-only one,
+    // NOT the six non-page paths.
+    expect(body.pageCount).toBe(16);
+    expect(body.pages).toHaveLength(16);
+    expect(body.pages.map((r: any) => r.p).slice(0, 2)).toEqual([
+      "notes/beta.md",
+      "notes/alpha.md",
+    ]);
+    expect(body.pages.at(-1).p).toBe("inf/e0.md");
+    expect(byPath(body).has("notes/gamma.md")).toBe(false);
+    expect(body.pages.some((r: any) => r.p.startsWith("scripts/"))).toBe(false);
+    // Wiki-relative: the root prefix is gone and no row starts with a slash.
+    expect(body.pages.every((r: any) => !r.p.startsWith("/"))).toBe(true);
+  });
+
+  test("a page whose only writes came from a bulk session is ABSENT, and bulk=999 brings it back", async () => {
+    const strict = byPath(await summary());
+    for (const [path] of BULK_WRITES.slice(0, 8)) expect(strict.has(path)).toBe(false);
+
+    const loose = await summary("&bulk=999");
+    expect(loose.bulk).toBe(999);
+    expect(loose.pageCount).toBe(24);
+    const back = byPath(loose).get("sweep/p0.md");
+    expect(back).toEqual({ p: "sweep/p0.md", w: ms("2026-09-21T06:00:00.000Z"), s: 1 });
+  });
+
+  test("a page both a bulk and a normal session wrote carries the NORMAL session's date", async () => {
+    const strict = byPath(await summary());
+    // alpha: norm1 09-20, bulkA 09-21. The newer touch is the discounted one.
+    expect(strict.get("notes/alpha.md")).toEqual({
+      p: "notes/alpha.md",
+      w: ms("2026-09-20T08:00:00.000Z"),
+      s: 1,
+    });
+    // beta: norm1 + norm2 write it, bulkA writes it later, norm2 also bashed it.
+    expect(strict.get("notes/beta.md")).toEqual({
+      p: "notes/beta.md",
+      w: ms("2026-09-20T11:00:00.000Z"),
+      b: ms("2026-09-20T12:00:00.000Z"),
+      s: 2,
+    });
+    // `b` rides only where a bash touch exists.
+    expect(strict.get("notes/alpha.md").b).toBeUndefined();
+
+    // Without the discount both dates move to the pass, and the pass counts.
+    const loose = byPath(await summary("&bulk=999"));
+    expect(loose.get("notes/alpha.md").w).toBe(ms("2026-09-21T09:20:00.000Z"));
+    expect(loose.get("notes/alpha.md").s).toBe(2);
+    expect(loose.get("notes/beta.md").s).toBe(3);
+  });
+
+  test("a session's non-page paths do not inflate its page count", async () => {
+    // Twelve paths, five of them pages: under `bulk=10` this session is
+    // authorship, and it stays authorship at `bulk=6` (5 pages < 6) although
+    // its path count passed the line long before.
+    const strict = byPath(await summary());
+    expect(strict.get("inf/e0.md").s).toBe(1);
+    const tighter = byPath(await summary("&bulk=6"));
+    expect(tighter.has("inf/e0.md")).toBe(true);
+    // At 5 the same session IS a sweep — the count that moved is the page one.
+    const tightest = byPath(await summary("&bulk=5"));
+    expect(tightest.has("inf/e0.md")).toBe(false);
+  });
+
+  test("the threshold is `>= bulk`: nine pages survive, and bulk=9 silences them", async () => {
+    const strict = byPath(await summary());
+    expect(strict.has("edge/q0.md")).toBe(true);
+    expect([...strict.keys()].filter((k) => k.startsWith("edge/"))).toHaveLength(9);
+    const nine = await summary("&bulk=9");
+    expect(byPath(nine).has("edge/q0.md")).toBe(false);
+    expect(nine.pageCount).toBe(7);
+  });
+
+  test("`truncated` is the grouped read's own, and the cap is FILES_SUMMARY_LIMIT", async () => {
+    // The MECHANISM at a test-only limit — the constant is not weakened, it is
+    // read back beside it.
+    const clipped = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 3);
+    expect(clipped.pages).toHaveLength(3);
+    expect(clipped.truncated).toBe(true);
+    const whole = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 16);
+    expect(whole.truncated).toBe(false);
+    // The VALUE, and that it is NOT the row form's cap: a corpus of 2,001 pages
+    // is past `FILES_ROOT_LIMIT` and nowhere near this one.
+    expect(FILES_SUMMARY_LIMIT).toBe(5_000);
+    expect(FILES_SUMMARY_LIMIT).toBeGreaterThan(FILES_ROOT_LIMIT);
+    for (let i = 0; i < 2_001; i++) {
+      s.upsertSessionFile({
+        sessionId: `many${i}`,
+        provider: "claude",
+        host: "macpro",
+        agentId: null,
+        path: `${ROOT}/many/m${i}.md`,
+        op: "write",
+        firstTs: "2026-09-22T10:00:00.000Z",
+        lastTs: "2026-09-22T10:00:00.000Z",
+        n: 1,
+      });
+    }
+    const big = await summary();
+    expect(big.pageCount).toBe(2_017);
+    expect(big.truncated).toBe(false);
+  });
+
+  test("the form refuses what it cannot answer instead of answering something else", async () => {
+    const bad = async (qs: string) => (await get(`/api/files?${qs}`)).status;
+    const r = encodeURIComponent(ROOT);
+    expect(await bad(`root=${r}&summary=yes`)).toBe(400);
+    expect(await bad(`root=${r}&summary=0`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&bulk=0`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&bulk=1`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&bulk=-1`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&bulk=1e3`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&bulk=abc`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&offset=10`)).toBe(400);
+    expect(await bad(`path=${r}/notes/alpha.md&summary=1`)).toBe(400);
+    // The two the route already refused, unchanged.
+    expect(await bad("summary=1")).toBe(400);
+    expect(await bad(`path=/a&root=${r}&summary=1`)).toBe(400);
+    // And `bulk=2` is legal — the smallest threshold that discounts anything.
+    expect((await get(`/api/files?root=${r}&summary=1&bulk=2`)).body.bulk).toBe(2);
+  });
+
+  test("the RAW `?root=` form is byte-identical — `summary=1` is an additive branch", async () => {
+    // The whole-body snapshot lives on its own two-row corpus so the literal is
+    // readable; what it pins is that nothing in this PR reached the row form —
+    // no new key (the raw form has none named `truncated`), no reordering, no
+    // change to the missing-session block.
+    const t = store("raw-snapshot.db");
+    for (const [op, ts] of [
+      ["write", "2026-09-15T10:05:00.000Z"],
+      ["read", "2026-09-15T11:05:00.000Z"],
+    ] as const) {
+      t.upsertSessionFile({
+        sessionId: "snap1",
+        provider: "claude",
+        host: "macpro",
+        agentId: null,
+        path: "/snap/a.md",
+        op,
+        firstTs: "2026-09-15T10:00:00.000Z",
+        lastTs: ts,
+        n: 2,
+      });
+    }
+    const r = await startServer({
+      store: t,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    try {
+      const res = await fetch(`http://127.0.0.1:${r.port}/api/files?root=%2Fsnap`);
+      expect(await res.text()).toBe(RAW_ROOT_SNAPSHOT);
+    } finally {
+      r.stop();
+      t.close();
+    }
+  });
+});
+
+/** The `?root=` body, verbatim, as `origin/main` answers it. See the test above. */
+const RAW_ROOT_SNAPSHOT =
+  '{"root":"/snap","sessions":[{"path":"/snap/a.md","sessionId":"snap1","title":null,"provider":"claude","host":"macpro","hosts":["macpro"],"first":"2026-09-15T10:00:00.000Z","last":"2026-09-15T11:05:00.000Z","cost":0,"messages":0,"missing":true,"ops":[{"op":"read","agentId":null,"firstTs":"2026-09-15T10:00:00.000Z","lastTs":"2026-09-15T11:05:00.000Z","n":2},{"op":"write","agentId":null,"firstTs":"2026-09-15T10:00:00.000Z","lastTs":"2026-09-15T10:05:00.000Z","n":2}]}],"total":2,"rows":2,"limit":2000,"offset":0}';
+
+// ---------------------------------------------------------------------------
+// Fix round 2 of the summary form. Round 1 of this PR's own review found four
+// classes the block above did not cover: a malformed `last_ts` erasing a page's
+// good writes, a bash-only sweep never counting as one, three mutations that
+// survived, and the refusals the raw form makes that this one did not.
+// ---------------------------------------------------------------------------
+describe("fix round 2 — the summary form's timestamps, sweeps, refusals and roots", () => {
+  const ROOT = "/wiki";
+  let s: SqliteStore;
+  let running: RunningServer;
+  let base: string;
+
+  const ms = (iso: string) => Date.parse(iso);
+  let touch: (
+    sessionId: string,
+    path: string,
+    op: "read" | "write" | "bash",
+    ts: string,
+  ) => void;
+
+  beforeEach(async () => {
+    s = store("summary-round2.db");
+    touch = (sessionId, path, op, ts) =>
+      s.upsertSessionFile({
+        sessionId,
+        provider: "claude",
+        host: "macpro",
+        agentId: null,
+        path: path.startsWith("/") ? path : `${ROOT}/${path}`,
+        op,
+        firstTs: ts,
+        lastTs: ts,
+        n: 1,
+      });
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const summary = async (qs = "", root = ROOT) =>
+    (await get(`/api/files?root=${encodeURIComponent(root)}&summary=1${qs}`)).body;
+  const byPath = (body: any) => new Map<string, any>(body.pages.map((r: any) => [r.p, r]));
+
+  // --- a timestamp the ingest cannot have written is not evidence of a date ---
+
+  test("a malformed `last_ts` does not erase the page's good writes", async () => {
+    // `MAX(last_ts)` runs over raw TEXT, and a zone-less string sorts ABOVE
+    // every canonical one ('2026-12-01 00:00:00' > '2026-09-...Z' is decided at
+    // the space, which is below every digit — but the year carries it here).
+    // It won the max, `touchMs` returned null, and the handler dropped the whole
+    // page including the zoned write beside it.
+    touch("good", "mixed.md", "write", "2026-09-20T08:00:00.000Z");
+    touch("bad", "mixed.md", "write", "2026-12-01 00:00:00");
+    const body = await summary();
+    expect(byPath(body).get("mixed.md")).toEqual({
+      p: "mixed.md",
+      w: ms("2026-09-20T08:00:00.000Z"),
+      s: 1, // the malformed row is not a writing session either
+    });
+  });
+
+  test("a page whose only write is malformed is absent FROM THE QUERY, not from the handler", async () => {
+    touch("bad", "only-bad.md", "write", "2026-12-01 00:00:00");
+    touch("bad", "only-bad.md", "bash", "2026-12-02 00:00:00");
+    touch("good", "kept.md", "write", "2026-09-20T08:00:00.000Z");
+    // ASSERTED ON THE STORE, because the handler's null-drop would hide the
+    // difference: the row must never reach it. That is what lets `pageCount`
+    // equal `pages.length` by construction, and so what makes `truncated: true`
+    // mean "clipped at the cap" rather than "clipped, then thinned".
+    const grouped = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 5_000);
+    expect(grouped.pages.map((r) => r.path)).toEqual([`${ROOT}/kept.md`]);
+    const body = await summary();
+    expect(byPath(body).has("only-bad.md")).toBe(false);
+    expect(body.pageCount).toBe(1);
+    expect(body.pageCount).toBe(body.pages.length);
+  });
+
+  test("a malformed `b` is dropped while the page's good `w` stays", async () => {
+    touch("good", "bashy.md", "write", "2026-09-20T08:00:00.000Z");
+    touch("good", "bashy.md", "bash", "not-a-timestamp");
+    // On the store as well as over HTTP: the handler drops an unparseable `b`
+    // either way, so only this assertion says the QUERY ignored it.
+    const grouped = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 5_000);
+    expect(grouped.pages[0]!.bashTs).toBeNull();
+    const row = byPath(await summary()).get("bashy.md");
+    expect(row.w).toBe(ms("2026-09-20T08:00:00.000Z"));
+    expect(row.b).toBeUndefined();
+  });
+
+  test("malformed rows do not push a session over the bulk line", async () => {
+    // Nine canonical page writes plus three malformed ones. Counting the
+    // malformed rows would make this session a sweep at the default threshold
+    // and delete nine real dates.
+    for (let i = 0; i < 9; i++) {
+      touch("nine", `n/p${i}.md`, "write", `2026-09-19T12:0${i}:00.000Z`);
+    }
+    for (let i = 0; i < 3; i++) touch("nine", `n/bad${i}.md`, "write", "2026-12-01 00:00:00");
+    const body = await summary();
+    expect(body.pageCount).toBe(9);
+    expect(byPath(body).has("n/p0.md")).toBe(true);
+  });
+
+  test("a seconds-precision canonical write (no milliseconds) is a qualifying row", async () => {
+    // Both GLOBs are load-bearing. Every ingest seam writes milliseconds today,
+    // so deleting the seconds-only pattern survived a whole suite run — this
+    // row is the one that pins it.
+    touch("plain", "sec/page.md", "write", "2026-09-20T08:00:00Z");
+    const row = byPath(await summary()).get("sec/page.md");
+    expect(row).toBeDefined();
+    expect(row.w).toBe(ms("2026-09-20T08:00:00Z"));
+  });
+
+  // --- a sweep is a sweep whichever tool it ran through -----------------------
+
+  test("a session that BASHED twelve pages and wrote one is a sweep", async () => {
+    // `for f in **/*.md; do sed -i …; done` — 300 bash rows, no Write tool call.
+    // Counting `write` alone left the pass undiscounted and stamped its bash
+    // touch on every page it swept.
+    for (let i = 0; i < 12; i++) {
+      touch("sedloop", `swept/s${i}.md`, "bash", `2026-09-21T06:${String(i).padStart(2, "0")}:00.000Z`);
+    }
+    touch("sedloop", "swept/s0.md", "write", "2026-09-21T07:00:00.000Z");
+    touch("author", "kept.md", "write", "2026-09-20T08:00:00.000Z");
+    const body = await summary();
+    expect(byPath(body).has("swept/s0.md")).toBe(false);
+    expect(body.pageCount).toBe(1);
+    // And the discount is a threshold, not a ban: raise it and the write returns.
+    const loose = byPath(await summary("&bulk=999"));
+    expect(loose.get("swept/s0.md").w).toBe(ms("2026-09-21T07:00:00.000Z"));
+  });
+
+  test("a session that READ twelve pages and wrote one is NOT a sweep", async () => {
+    // The op filter is the whole rule here: `op IS NOT NULL` — a mutation a
+    // reviewer's survey found surviving — would make this reader a sweep.
+    for (let i = 0; i < 12; i++) {
+      touch("reader", `r/p${i}.md`, "read", `2026-09-21T06:${String(i).padStart(2, "0")}:00.000Z`);
+    }
+    touch("reader", "r/p0.md", "write", "2026-09-21T07:00:00.000Z");
+    const row = byPath(await summary()).get("r/p0.md");
+    expect(row.w).toBe(ms("2026-09-21T07:00:00.000Z"));
+    expect(row.s).toBe(1);
+  });
+
+  test("bulky counts DISTINCT pages, so writing and bashing one page is one page", async () => {
+    // Eleven rows from eleven paths would be a sweep at the default; six pages
+    // touched twice each is not, and the PK cannot collapse them because
+    // (session, path, write) and (session, path, bash) are two rows.
+    for (let i = 0; i < 6; i++) {
+      touch("dual", `d/p${i}.md`, "write", `2026-09-21T06:0${i}:00.000Z`);
+      touch("dual", `d/p${i}.md`, "bash", `2026-09-21T07:0${i}:00.000Z`);
+    }
+    const body = await summary();
+    expect(body.pageCount).toBe(6);
+    expect(byPath(body).get("d/p0.md").b).toBe(ms("2026-09-21T07:00:00.000Z"));
+  });
+
+  // --- the three mutations that survived the reviewer's survey ---------------
+
+  test("the extension match is CASE-SENSITIVE: `.MD` is not a page", async () => {
+    // `substr(path, -3) = '.md'` is binary; `path LIKE '%.md'` folds ASCII case
+    // and would file this row as a page.
+    touch("upper", "UPPER.MD", "write", "2026-09-20T08:00:00.000Z");
+    touch("upper", "UPPER.MDX", "write", "2026-09-20T08:10:00.000Z");
+    touch("upper", "lower.md", "write", "2026-09-20T08:20:00.000Z");
+    const body = await summary();
+    expect(body.pages.map((r: any) => r.p)).toEqual(["lower.md"]);
+  });
+
+  test("`s` counts WRITING sessions only — a reader and a basher do not raise it", async () => {
+    touch("w1", "counted.md", "write", "2026-09-20T08:00:00.000Z");
+    touch("r1", "counted.md", "read", "2026-09-20T09:00:00.000Z");
+    touch("b1", "counted.md", "bash", "2026-09-20T10:00:00.000Z");
+    const row = byPath(await summary()).get("counted.md");
+    expect(row.s).toBe(1);
+    expect(row.b).toBe(ms("2026-09-20T10:00:00.000Z"));
+  });
+
+  test("`b` is discounted with the bulky rule, not exempt from it", async () => {
+    // The page's only bash touch comes from a sweep. Reporting it would say
+    // "this page's provenance cannot be trusted" on the strength of the very
+    // pass the discount exists to ignore.
+    touch("author", "quiet.md", "write", "2026-09-20T08:00:00.000Z");
+    for (let i = 0; i < 12; i++) {
+      touch("sweeper", `sw/p${i}.md`, "write", `2026-09-21T06:${String(i).padStart(2, "0")}:00.000Z`);
+    }
+    touch("sweeper", "quiet.md", "bash", "2026-09-21T09:00:00.000Z");
+    const row = byPath(await summary()).get("quiet.md");
+    expect(row.w).toBe(ms("2026-09-20T08:00:00.000Z"));
+    expect(row.b).toBeUndefined();
+    const loose = byPath(await summary("&bulk=999")).get("quiet.md");
+    expect(loose.b).toBe(ms("2026-09-21T09:00:00.000Z"));
+  });
+
+  test("an empty prefix throws here too, like its two siblings", () => {
+    expect(() => s.sessionPagesUnderRoot("", 10, 10)).toThrow(/prefix/i);
+  });
+
+  // --- the refusals ---------------------------------------------------------
+
+  test("the summary form refuses the params that belong to the other form", async () => {
+    const bad = async (qs: string) => (await get(`/api/files?${qs}`)).status;
+    const r = encodeURIComponent(ROOT);
+    // `bulk=` without `summary=1` was parsed by nobody and silently ignored —
+    // the raw form's own rule, applied in one direction only.
+    expect(await bad(`root=${r}&bulk=10`)).toBe(400);
+    // `limit=` is the raw form's cap and this form echoes its own; accepting it
+    // would read as a cap the caller chose.
+    expect(await bad(`root=${r}&summary=1&limit=10`)).toBe(400);
+    // Two `summary=` params: `q.get` takes the first, so `summary=1&summary=0`
+    // answered the summary form to a caller who spelled both.
+    expect(await bad(`root=${r}&summary=1&summary=0`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&summary=1`)).toBe(400);
+    // `bulk=1` makes every writing session a sweep, so the answer is always
+    // empty — a threshold below the one write it takes to be a writer.
+    expect(await bad(`root=${r}&summary=1&bulk=1`)).toBe(400);
+    // Still legal: two is the smallest threshold that discounts anything.
+    touch("author", "kept.md", "write", "2026-09-20T08:00:00.000Z");
+    const two = await summary("&bulk=2");
+    expect(two.bulk).toBe(2);
+    expect(two.pageCount).toBe(1);
+  });
+
+  test("the answer carries its own cap, like the two forms beside it", async () => {
+    touch("author", "kept.md", "write", "2026-09-20T08:00:00.000Z");
+    const body = await summary();
+    expect(body.limit).toBe(FILES_SUMMARY_LIMIT);
+  });
+
+  // --- the root the answer is keyed on --------------------------------------
+
+  test("a trailing slash is accepted and the echoed root is canonical", async () => {
+    touch("author", "kept.md", "write", "2026-09-20T08:00:00.000Z");
+    const plain = await summary();
+    const slashed = await summary("", `${ROOT}/`);
+    expect(slashed.root).toBe(ROOT);
+    expect(slashed.pages).toEqual(plain.pages);
+  });
+
+  test("a root that is not absolute or not normalized is refused", async () => {
+    const bad = async (root: string) =>
+      (await get(`/api/files?root=${encodeURIComponent(root)}&summary=1`)).status;
+    expect(await bad(`${ROOT}//`)).toBe(400);
+    expect(await bad("/a//b")).toBe(400);
+    expect(await bad("/a/./b")).toBe(400);
+    expect(await bad("/a/../b")).toBe(400);
+    expect(await bad("relative")).toBe(400);
+    expect(await bad("")).toBe(400);
+    // The RAW form is untouched: it still answers whatever prefix it is given.
+    const raw = await get(`/api/files?root=${encodeURIComponent("/a/../b")}`);
+    expect(raw.status).toBe(200);
   });
 });
