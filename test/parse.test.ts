@@ -456,15 +456,53 @@ describe("firstUserTextFromEntry", () => {
     expect(firstUserTextFromEntry(user("hi", { isMeta: true }))).toBeNull();
   });
 
-  test("command-noise and XML-ish content is skipped", () => {
+  test("a typed command is titled as the user typed it", () => {
     expect(
       firstUserTextFromEntry(
-        user("<command-name>/model</command-name>\n<command-args></command-args>"),
+        user("<command-name>/commit</command-name>\n<command-args>and push</command-args>"),
+      ),
+    ).toBe("/commit and push");
+    // Args carry the author's newlines; a title is one line.
+    expect(
+      firstUserTextFromEntry(
+        user("<command-name>/x</command-name>\n<command-args>a\n\n  b</command-args>"),
+      ),
+    ).toBe("/x a b");
+    // A `!`-mode shell turn is NOT a title, args or not: `! ls` names the key
+    // pressed exactly as `/clear` does, and it displaced 15 stored prose titles
+    // in the measurement (2026-09-22). The prompt path still lists it.
+    expect(firstUserTextFromEntry(user("<bash-input>ls -la</bash-input>"))).toBeNull();
+    expect(firstUserTextFromEntry(user("<bash-input>ls</bash-input>"))).toBeNull();
+    expect(userPromptFromEntry(user("<bash-input>ls -la</bash-input>"))).toEqual({
+      kind: "command",
+      text: "! ls -la",
+    });
+  });
+
+  test("an ARGLESS command is not a title — the harvest falls through", () => {
+    // `/clear` names the key the user pressed, not the session. 518 of 543
+    // stored titles would have moved to one (measured 2026-09-22); the prompt
+    // path still lists it, because there it IS the turn that happened.
+    expect(
+      firstUserTextFromEntry(
+        user("<command-name>/clear</command-name>\n<command-args></command-args>"),
       ),
     ).toBeNull();
+    expect(firstUserTextFromEntry(user("<command-name>/review</command-name>"))).toBeNull();
+    expect(
+      userPromptFromEntry(user("<command-name>/clear</command-name>")),
+    ).toEqual({ kind: "command", text: "/clear" });
+  });
+
+  test("XML-ish noise and malformed envelopes are still skipped", () => {
     expect(
       firstUserTextFromEntry(user("<local-command-stdout>Set model</local-command-stdout>")),
     ).toBeNull();
+    expect(firstUserTextFromEntry(user("<task-notification>done</task-notification>"))).toBeNull();
+    // An envelope with no name, and an empty `!`-turn: recognised but not
+    // renderable, so neither a title nor a fall-through to raw tags.
+    expect(firstUserTextFromEntry(user("<command-args>only args</command-args>"))).toBeNull();
+    expect(firstUserTextFromEntry(user("<bash-input></bash-input>"))).toBeNull();
   });
 
   test("interrupt pseudo-user lines are skipped", () => {
@@ -528,8 +566,90 @@ describe("firstUserTextFromEntry", () => {
     });
 
     test("the cap applies to prose only — noise is still dropped, not truncated", () => {
-      expect(firstUserTextFromEntry(user("<command-name>/x</command-name>"), 300)).toBeNull();
+      expect(firstUserTextFromEntry(user("<local-command-stdout>x</local-command-stdout>"), 300)).toBeNull();
       expect(firstUserTextFromEntry(user("[Request interrupted by user]"), 300)).toBeNull();
+    });
+
+    test("a command title is CAPPED like prose, not dropped", () => {
+      const args = "z".repeat(200);
+      const title = firstUserTextFromEntry(
+        user(`<command-name>/fable-orchestrate</command-name><command-args>${args}</command-args>`),
+      )!;
+      expect(title.length).toBe(120);
+      expect(title.startsWith("/fable-orchestrate z")).toBe(true);
+      expect(title.endsWith("…")).toBe(true);
+    });
+  });
+
+  // The envelope the CLI wraps a PASTE in. Its close tag repeats the open tag's
+  // attributes (`</pasted_content id="1a7d">`), which is the spelling these
+  // assertions pin: the well-formed `</pasted_content>` is not what is on disk.
+  describe("pasted_content envelopes", () => {
+    const pasted = (id: string, body: string) =>
+      `<pasted_content id="${id}">\n${body}\n</pasted_content id="${id}">\n`;
+
+    test("a turn that OPENS with a paste is titled by the pasted text", () => {
+      expect(
+        firstUserTextFromEntry(user("\n\n" + pasted("1a7d", "Fresh session to execute the plan"))),
+      ).toBe("Fresh session to execute the plan");
+    });
+
+    test("text typed after the paste is kept", () => {
+      expect(
+        firstUserTextFromEntry(user(pasted("5caf", "the brief") + "\nWhy is this failing?")),
+      ).toBe("the brief Why is this failing?");
+    });
+
+    test("consecutive pastes are both unwrapped", () => {
+      expect(
+        firstUserTextFromEntry(user(pasted("a", "one") + pasted("b", "two"))),
+      ).toBe("one two");
+    });
+
+    test("a paste in the MIDDLE of a turn is left exactly as it was", () => {
+      // Titles that are correct today must not move, and prose that merely
+      // QUOTES the tag must not be rewritten.
+      const mid = "We have " + pasted("5caf", "plans/x.mdx");
+      expect(firstUserTextFromEntry(user(mid))).toBe(
+        'We have <pasted_content id="5caf"> plans/x.mdx </pasted_content id="5caf">',
+      );
+    });
+
+    test("the close tag is matched on the open tag's ATTRIBUTES, whitespace aside", () => {
+      // The CLI spells both tags with exactly one leading space, so nothing on
+      // disk exercises the tolerance — pin it here, or the comparison can be
+      // tightened to an exact match without a test noticing.
+      expect(
+        firstUserTextFromEntry(
+          user('<pasted_content id="1a7d">\nthe brief\n</pasted_content  id="1a7d" >'),
+        ),
+      ).toBe("the brief");
+    });
+
+    test("an UNBALANCED envelope is left alone, and so stays dropped", () => {
+      expect(firstUserTextFromEntry(user('<pasted_content id="1a7d">\nno close tag'))).toBeNull();
+      // A close tag for a DIFFERENT paste does not close this one.
+      expect(
+        firstUserTextFromEntry(
+          user('<pasted_content id="1a7d">\nbody\n</pasted_content id="9999">'),
+        ),
+      ).toBeNull();
+    });
+
+    test("the prompt path unwraps the same envelope", () => {
+      expect(userPromptFromEntry(user("\n\n" + pasted("1a7d", "line one\nline two")))).toEqual({
+        kind: "prompt",
+        text: "line one\nline two",
+      });
+    });
+
+    test("a command envelope INSIDE a paste is still a command", () => {
+      // `/foo` pasted from a handoff reads as the command it is.
+      expect(
+        userPromptFromEntry(
+          user(pasted("1a7d", "<command-name>/commit</command-name><command-args>x</command-args>")),
+        ),
+      ).toEqual({ kind: "command", text: "/commit x" });
     });
   });
 });
@@ -709,11 +829,19 @@ describe("userPromptFromEntry", () => {
   });
 
   test("the title path stays conservative about the same entries", () => {
-    // `<!--` is a prompt but never a title, and commands are neither.
+    // `<!--` is a prompt but never a title. A command with ARGS is now both,
+    // and by the same rendering — a session launched as one slash command used
+    // to have no title at all and was listed by its session id. An argless one
+    // is a prompt only.
     expect(firstUserTextFromEntry(user("<!-- research:jira --> hi"))).toBeNull();
     expect(
       firstUserTextFromEntry(user("<command-name>/commit</command-name>")),
     ).toBeNull();
+    expect(
+      firstUserTextFromEntry(
+        user("<command-name>/commit</command-name><command-args>and push</command-args>"),
+      ),
+    ).toBe("/commit and push");
     // A compaction boundary is dropped from the PROMPT path only: the title
     // path is differential-tested against the scanner's historical output, and
     // a resumed session whose first user line is the summary has it stored as

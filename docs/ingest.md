@@ -586,6 +586,20 @@ uuids into a new file under a new session id (4.6% of entries in this corpus).
 The consequence to know when reading these rows: **a resumed session has no row
 for the turn it inherited**, by design, and 0.6% of sessions are in that state.
 
+**What counts as a typed prompt** is `userPromptFromEntry`, and two envelopes
+the CLI writes are read rather than dropped. A **slash command**
+(`<command-name>/x</command-name><command-args>…</command-args>`) is kept as the
+line the user typed, `/x …`. A **paste** (`<pasted_content id="1a7d">…`) is
+UNWRAPPED when the turn opens with one: it is the user's own words, but it
+collapsed to a leading `<` and so fell into the same drop as
+`<task-notification>` and `<local-command-stdout>`, which cost a session both
+its prompt rows and its title (measured 2026-09-22: a 1,884-message campaign
+session with zero prompts and no `session_meta` row, listed by its session id).
+Only a LEADING envelope is unwrapped — a wrapper mid-prose was never dropped,
+and rewriting it would edit prose that merely quotes the tag. Note the close tag
+repeats the open tag's attributes, `</pasted_content id="1a7d">`, which is not
+well-formed XML and is what the unwrap matches on.
+
 Subagent chatter is excluded twice over: by file (basename `agent-*.jsonl` **or**
 any `/subagents/` path component — both rules are load-bearing, 696 files use the
 flat macpro layout and 42 `subagents/` files are not named `agent-*`) and by
@@ -618,8 +632,26 @@ belong to. The `--root` form is for scratch databases and **requires `--host`**
 (plus `--remote` for a rsync'd tree): an unlabelled root is stamped with this
 machine's own hostname, and first-seen-wins makes that unrepairable.
 
-Both backfills share one prologue (`prepareBackfill`), and its order is the safety
-argument: the `cursors` snapshot **and** a `PRAGMA user_version` check happen on
+A THIRD backfill exists for the rows a dropped typed turn left behind:
+
+```bash
+make backup && bun run scripts/backfill-typed-turns.ts --config claude-usage.json --dry-run
+```
+
+It recovers two sinks at once — `session_meta.title` for sessions that had no
+harvestable first line, and the `user` rows of this table for the transcripts
+carrying a `<pasted_content …>` envelope, which it selects by marker so the
+whole-file parse is paid for a few hundred files rather than 24k. Both writes are
+insert-only, so a second run writes nothing. It never rewrites a stored title.
+Against the pre-change database it reports **120 new titles, 22,751 unchanged,
+216 that would differ, and 24 search rows recovered** (2026-09-22, 24,489
+transcripts) — the 216 are sessions whose first turn is now readable as a
+command and whose stored title is a later prose line, and replacing one of those
+is a decision this script does not take. Re-run against a database it has
+already walked, every number but `unchanged` is zero.
+
+All three backfills share one prologue (`prepareBackfill`), and its order is the
+safety argument: the `cursors` snapshot **and** a `PRAGMA user_version` check happen on
 their own connection *before* the store is opened, because opening it migrates —
 and two migrations wipe `cursors`. A database behind this code's schema is
 **refused** (`assertSchemaCurrent`) instead of being detected as damaged a minute

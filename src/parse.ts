@@ -568,6 +568,77 @@ export function mcpServersFromEntry(entry: unknown): string[] {
 }
 
 /**
+ * `<pasted_content id="…">…</pasted_content id="…">` — the envelope the CLI
+ * wraps around text the user PASTED rather than typed. It is the user's own words,
+ * which makes it the exact inverse of the injected tags the `<`-rule below
+ * exists to drop (`<task-notification>`, `<local-command-stdout>`), and the
+ * rule could not tell them apart: a handoff brief pasted with nothing typed in
+ * front of it collapsed to a leading `<`, so the session lost BOTH its title
+ * and its opening prompt (measured 2026-09-22 on a 1,884-message campaign
+ * session: 0 prompts, no `session_meta` row, the project list falling back to
+ * the session id). Typing one word before the paste was the whole difference.
+ *
+ * LEADING ENVELOPES ONLY, and unbalanced ones are left alone. A wrapper in the
+ * MIDDLE of a turn is already harmless — the turn starts with prose, so it
+ * keeps its title and its prompt — and stripping those too would change titles
+ * that are correct today AND would rewrite prose that merely QUOTES the tag.
+ * That second hazard is not hypothetical: `COMMAND_OPEN_RE` below is anchored
+ * for exactly the same reason, after a 7.2k-char prompt that discussed
+ * `<command-name>` was read as the command `/review 811`.
+ *
+ * The loop handles a turn that opens with several pastes in a row; the text
+ * that followed the close tag is kept, so a paste with a typed question after
+ * it reads as both.
+ */
+const PASTED_OPEN_RE = /^<pasted_content\b([^>]*)>/;
+const PASTED_CLOSE_OPEN = "</pasted_content";
+
+/**
+ * The bounds of the close tag that ends the envelope opened with `attrs`, or
+ * null when there is none.
+ *
+ * The CLI's close tag REPEATS the open tag's attributes —
+ * `</pasted_content id="1a7d">`, not `</pasted_content>` — which is not
+ * well-formed XML and is why the first cut of this unwrap silently did nothing:
+ * it searched for the well-formed spelling, found no close, and left every
+ * envelope in place. Matching on the attributes rather than on the first close
+ * tag also keeps two consecutive pastes from being read as one.
+ */
+function pastedCloseAt(text: string, from: number, attrs: string): [number, number] | null {
+  let i = from;
+  for (;;) {
+    const at = text.indexOf(PASTED_CLOSE_OPEN, i);
+    if (at === -1) return null;
+    const end = text.indexOf(">", at);
+    if (end === -1) return null;
+    if (text.slice(at + PASTED_CLOSE_OPEN.length, end).trim() === attrs.trim()) {
+      return [at, end + 1];
+    }
+    i = end + 1;
+  }
+}
+
+function unwrapLeadingPastedContent(text: string): string {
+  let rest = text.replace(/^\s+/, "");
+  const bodies: string[] = [];
+  for (;;) {
+    const open = PASTED_OPEN_RE.exec(rest);
+    if (!open) break;
+    const close = pastedCloseAt(rest, open[0].length, open[1] ?? "");
+    if (!close) break;
+    bodies.push(rest.slice(open[0].length, close[0]));
+    rest = rest.slice(close[1]).replace(/^\s+/, "");
+  }
+  // Nothing unwrapped: hand back the ORIGINAL, whitespace and all. Inert today
+  // — the fall-through returns the same string minus leading whitespace, which
+  // both callers trim anyway — and kept as the statement of intent a caller
+  // that stops trimming would need. Not a claim any test can hold.
+  if (!bodies.length) return text;
+  bodies.push(rest);
+  return bodies.join("\n");
+}
+
+/**
  * The text of a REAL typed user turn, in both forms: `raw` keeps the author's
  * newlines (trimmed at the ends only), `collapsed` is the whitespace-collapsed
  * form every predicate below is evaluated against. Null when the entry is not
@@ -610,6 +681,7 @@ function userTurnText(
     }
   }
   if (text === null) return null;
+  text = unwrapLeadingPastedContent(text);
 
   const collapsed = text.replace(/\s+/g, " ").trim();
   if (!collapsed) return null;
@@ -621,23 +693,49 @@ function userTurnText(
 }
 
 /**
- * The prose text of a REAL typed user line, whitespace-collapsed and length-
- * capped for use as a session title — or null when the entry is not such a
- * line. On top of the shared real-turn predicate it drops ALL XML-ish tool
- * noise (`<command-name>…`, `<local-command-stdout>…`, caveats): a title should
- * be conservative, so anything starting with `<` is out. The scanner keeps the
- * FIRST such line per session (the session_meta store's INSERT OR IGNORE), so
- * a later prose line never wins.
+ * The text of a REAL typed user line, whitespace-collapsed and length-capped
+ * for use as a session title — or null when the entry is not such a line. The
+ * scanner keeps the FIRST such line per session (the session_meta store's
+ * INSERT OR IGNORE), so a later prose line never wins.
+ *
+ * Two shapes reach it, and they are the two the user actually typed:
+ *
+ * - **Prose**, collapsed. Remaining XML-ish noise (`<local-command-stdout>…`,
+ *   caveats, `<task-notification>…`) is dropped — a title is conservative, so
+ *   anything still starting with `<` after the envelopes below is out. Note
+ *   this is stricter than the prompt path, which admits `<!`-leading text.
+ * - **A typed COMMAND that carries arguments**, rendered by `envelopeCommand`
+ *   exactly as the prompt path renders it: `/fable-orchestrate <args>`,
+ *   `! ls -la`. This used to be dropped with the noise, which left a campaign
+ *   session launched as one slash command with no title at all — and cost the
+ *   plan join its stronger signal, since `planSlugFromTitle` is written for the
+ *   `/fable-orchestrate <slug>` spelling it was therefore never shown
+ *   (`src/plans.ts`). An ARGLESS command (`/clear`, `/review`) is not a title
+ *   and falls through to the next line — see `envelopeCommand`.
  *
  * `max` overrides the stored-title cap for callers that render the line
  * somewhere wider than the session list's stored `title` column.
+ *
+ * CHANGING THIS RULE CHANGES TITLES ALREADY ON SCREEN, which is not obvious
+ * from the INSERT OR IGNORE that stores them: `/api/session-titles` re-derives
+ * the line from the transcript on every project-page paint and the client takes
+ * it whenever it is longer (`webclient.ts`), so a stored title only survives
+ * while this function keeps deriving something no longer. Admitting commands
+ * here moved 116 sessions' displayed titles from a later prose line to the
+ * command they opened with — 80 `/review`, 16 `/fable-orchestrate` (measured
+ * 2026-09-22). That is the rule being applied, not a bug, but a backfill's
+ * insert-only discipline does NOT bound it.
  */
 export function firstUserTextFromEntry(
   entry: unknown,
   max: number = SESSION_TITLE_MAX,
 ): string | null {
   const turn = userTurnText(entry);
-  if (!turn || turn.collapsed.startsWith("<")) return null;
+  if (!turn) return null;
+  // Args carry the author's newlines; a title is one line like every other.
+  const command = envelopeCommand(turn.raw, turn.collapsed, { requireArgs: true });
+  if (command) return capSessionTitle(command.replace(/\s+/g, " ").trim(), max);
+  if (turn.collapsed.startsWith("<")) return null;
   return capSessionTitle(turn.collapsed, max);
 }
 
@@ -663,6 +761,56 @@ const COMMAND_ARGS_ONE = /<command-args>([\s\S]*?)<\/command-args>/;
 const COMMAND_OPEN_RE = /^<command-(message|name|args)>/;
 /** `!`-mode shell turns the CLI records as `<bash-input>ls -la</bash-input>`. */
 const BASH_INPUT_ONE = /<bash-input>([\s\S]*?)<\/bash-input>/;
+
+/**
+ * The command a turn's envelope spells, as the user typed it — `/name args` for
+ * a slash command, `! cmd` for a `!`-mode shell turn — or null when the turn is
+ * not an envelope at all, or is a malformed one (no name, empty command).
+ *
+ * Shared by BOTH readers of a typed turn, which is the point: the title path
+ * and the prompt path used to disagree about whether a slash command was a
+ * typed turn, so a session launched as one `/fable-orchestrate …` was listed by
+ * its session id while its own drill-down showed the command. One spelling, two
+ * callers; the envelope rules below are documented on `userPromptFromEntry`.
+ *
+ * `requireArgs` is the TITLE path's one narrowing, and it is the difference
+ * between a fix and a regression: a bare `/clear` or `/model` names the session
+ * after the key the user pressed to start it. Unnarrowed, this change moves 543
+ * title derivations — 536 distinct sessions, 7 of which have two transcripts —
+ * and **383 of them land on an argless command**: 238 `/clear`, 45 `/model`, 15
+ * `/review` (measured 2026-09-22 over 24,480 transcripts against the pre-change
+ * database; both figures count derivations, so the "of them" is one basis). Dropping an argless command lets the harvest fall
+ * through to the next line, which is what it does today. An argument list, by
+ * contrast, IS the prompt: `/fable-orchestrate plans/<slug>.mdx …`.
+ *
+ * It governs the `<bash-input>` arm wholesale rather than by argument count —
+ * see there.
+ */
+function envelopeCommand(
+  raw: string,
+  collapsed: string,
+  opts: { requireArgs?: boolean } = {},
+): string | null {
+  if (COMMAND_OPEN_RE.test(collapsed)) {
+    const name = (COMMAND_NAME_ONE.exec(raw)?.[1] ?? "").trim().replace(/^\//, "");
+    // A command envelope with no name is malformed noise, not a typed turn.
+    if (!name) return null;
+    const args = (COMMAND_ARGS_ONE.exec(raw)?.[1] ?? "").trim();
+    if (!args) return opts.requireArgs ? null : `/${name}`;
+    return `/${name} ${args}`;
+  }
+
+  if (collapsed.startsWith("<bash-input>")) {
+    // A shell turn is never a TITLE, with or without arguments: `! ls` names
+    // the key the user pressed exactly as `/clear` does, and ten of the fifteen
+    // stored titles it displaced were that literal line (2026-09-22).
+    if (opts.requireArgs) return null;
+    const cmd = (BASH_INPUT_ONE.exec(raw)?.[1] ?? "").trim();
+    return cmd ? `! ${cmd}` : null;
+  }
+
+  return null;
+}
 
 /**
  * One typed user turn in FULL (unlike `firstUserTextFromEntry`, which collapses
@@ -700,20 +848,13 @@ export function userPromptFromEntry(entry: unknown): UserPrompt | null {
   if (!turn) return null;
   const { raw, collapsed } = turn;
 
-  if (COMMAND_OPEN_RE.test(collapsed)) {
-    const name = (COMMAND_NAME_ONE.exec(raw)?.[1] ?? "").trim().replace(/^\//, "");
-    // A command envelope with no name is malformed noise, not a typed turn.
-    if (!name) return null;
-    const args = (COMMAND_ARGS_ONE.exec(raw)?.[1] ?? "").trim();
-    return { kind: "command", text: args ? `/${name} ${args}` : `/${name}` };
-  }
+  const command = envelopeCommand(raw, collapsed);
+  if (command) return { kind: "command", text: command };
 
-  if (collapsed.startsWith("<bash-input>")) {
-    const cmd = (BASH_INPUT_ONE.exec(raw)?.[1] ?? "").trim();
-    if (!cmd) return null;
-    return { kind: "command", text: `! ${cmd}` };
-  }
-
+  // An envelope we RECOGNISED but could not render (no `<command-name>`, an
+  // empty `<bash-input>`) falls to the rule below and is dropped there: both
+  // open with `<` and neither can open with `<!`. A guard here for the same
+  // inputs was inert, and survived its own deletion with every test green.
   if (collapsed.startsWith("<") && !collapsed.startsWith("<!")) return null;
   return { kind: "prompt", text: raw };
 }

@@ -3189,11 +3189,11 @@ export function liveRow(
   // `/api/live`'s title precedence ends in the basename of the session's cwd
   // (routes.ts), which is the string `projectLabel` just rendered one cell to
   // the left — so an UNTITLED session drew `claude-usage  claude-usage` and
-  // told the reader nothing twice. Untitled is not a rare state: 1018 of the
-  // 17.7k sessions in the corpus have no harvested title, because
-  // `firstUserTextFromEntry` skips a `<command-name>` line and a session
-  // launched as `/fable-orchestrate …` never types a prose prompt for the
-  // scanner to keep.
+  // told the reader nothing twice. Untitled is rarer than it was — a command
+  // WITH arguments and a leading `<pasted_content …>` envelope are both titles
+  // now (`firstUserTextFromEntry`), which is 113 sessions' worth of the corpus
+  // recovered on 2026-09-22 — but it is still a state: an argless `/clear`
+  // opening, a bot-driven session, a transcript of nothing but injected turns.
   //
   // Blanked rather than substituted: this panel has no second name for a
   // session, and the row is still identified by the project — which is why the
