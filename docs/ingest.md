@@ -703,25 +703,51 @@ extractor exists at all:
 `MultiEdit`/`NotebookEdit` (`edit`/`write`/`apply_patch` on the opencode side —
 an `apply_patch` entry of type `delete` is not a write and a `move` files the
 NEW path); `bash` is the **target of a write-shaped shell command** — a
-`>`/`>>`/`>|` redirection, a `tee`, a `sed -i`, an `mv`/`cp` destination. That
-list is a pinned marker list and the op is **best effort by construction**: this
-does not run a shell, so a `$VAR`, a glob or a program that opens a file itself
-yields nothing. What it buys is a NEGATIVE signal — a page a session may have
+`>`/`>>`/`>|` redirection, a `tee`, a `sed -i`, an `mv`/`cp` destination, or a
+literal write target in a `python3 - <<EOF` heredoc. That list is a pinned
+marker list and the op is **best effort by construction**: this does not run a
+shell, so a `$VAR`, a glob or a program that opens a file any other way yields
+nothing. What it buys is a NEGATIVE signal — a page a session may have
 written through a shell is a page whose provenance cannot be trusted, and a
 downstream recall measurement excludes it rather than scoring it wrong. False
 negatives are the designed failure direction; the refusals (directory targets,
-unexpanded shell syntax, `~`, a `sed` script with no file operand, an `mv`/`cp`
-with more than two operands or `-r`) were each measured as false positives on
-the corpus replay before they were added.
+unexpanded shell syntax, a `~` it cannot expand, a `sed` script with no file
+operand, an `mv`/`cp` with more than two operands or `-r`) were each measured as
+false positives on the corpus replay before they were added.
+
+**`~` expands to the home the entry's own `cwd` names** (`/Users/<u>` or
+`/home/<u>`, never `/Users/Shared`), unquoted and at the start of a target or a
+`cd` argument. A quoted `~`, `~user`, a bare `~` as a write target (the home is
+a directory, not a page), or a cwd outside a home keeps the refusal.
+
+**A python stdin heredoc is read with a narrow grammar.** For `python3 - <<EOF`
+(no script operand, no `-c`/`-m`), the body's `open(ARG, "w"|"a"|"x"|"+")` and
+`ARG.write_text(`/`write_bytes(` count when ARG is a string literal, a
+`Path(…)` of one, or a name bound to one earlier in the body. Strings and
+comments are not code, so sample code inside a replacement string files
+nothing; any other assignment to the name, and a `def`/`lambda` parameter of
+that name, makes it unresolvable, and so does assigning it at a second
+indentation or inside a `def`/`class` body. A sink inside a `def` or `lambda`
+resolves a name only if nothing assigns it after the def. The body is read up to
+64 KB (characters), past the 8 KB shell scan bound, because the write comes
+last; the `<<` operator and the newline after it must still fall inside the
+first 8 KB. A body with an unterminated string is a syntax error, so python runs
+none of it and it names nothing. Behind an unquoted delimiter (`<<EOF`) the shell
+rewrites `\` and backticks first, so such a body holding either is not read.
 
 **A relative target resolves against the COMMAND's cwd, not the entry's.** A
 `cd /elsewhere && … > docs/page.md` moves the base, and a `cd` this cannot follow
-— relative, `$VAR`, bare, `cd -` — refuses every relative target after it rather
-than filing one under a directory the command has left. Measured: 101 of 294
+— relative, `$VAR`, bare, `cd -`, or one inside a `$(…)`, a pipeline, a brace
+group, an `if`/loop/`case`/function body — refuses every relative target after it
+(a python heredoc's included) rather than filing one under a directory the command
+has left. A subshell `( … )` inherits the cwd and gives it back at its `)`, and a
+brace group's own redirect (`{ …; } > log`) opens where the group started. A
+newline ends a command like `;` does. Measured: 101 of 294
 redirect targets on the corpus sit in a command that `cd`s first. The tokenizer
-also **skips heredoc bodies** (`<<WORD` … terminator): a written page's own text
-is payload, and leaving it in put its `>` and its apostrophes through the
-tokenizer.
+also **skips heredoc bodies** (`<<WORD` … terminator), including one inside a
+double-quoted `"$(cat <<'EOF' … EOF)"`: a written page's own text is payload, and
+leaving it in put its `>` and its apostrophes through the tokenizer. Inside double
+quotes, `\"` does not end the string, and an unquoted `#` starts a comment.
 
 `session_jira` is extracted in the SAME replay, from user prose, assistant prose
 and every string in a `tool_use` input — a `git checkout -b MEADOW-8045-fix` is

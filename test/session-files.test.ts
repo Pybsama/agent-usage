@@ -484,7 +484,11 @@ describe("the Claude scan writes both tables from every file, subagents included
 // ------------------------------------------------------------ the opencode half
 
 /** A minimal opencode database, built in process. See the file header. */
-function writeOpencodeDb(path: string): void {
+function writeOpencodeDb(
+  path: string,
+  opts: { directory?: string; bashCommand?: string } = {},
+): void {
+  const directory = opts.directory ?? CWD;
   const db = new Database(path, { create: true });
   db.exec(`
     CREATE TABLE session (
@@ -501,8 +505,8 @@ function writeOpencodeDb(path: string): void {
   const sess = db.query(
     "INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES (?,?,?,?,?,?,?,?,?)",
   );
-  sess.run("ses_root", "prj", null, "root", CWD, "Root session", "0", 1788163200000, 1788163300000);
-  sess.run("ses_child", "prj", "ses_root", "child", CWD, "Child", "0", 1788163200000, 1788163300000);
+  sess.run("ses_root", "prj", null, "root", directory, "Root session", "0", 1788163200000, 1788163300000);
+  sess.run("ses_child", "prj", "ses_root", "child", directory, "Child", "0", 1788163200000, 1788163300000);
   const msg = db.query(
     "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
   );
@@ -547,7 +551,7 @@ function writeOpencodeDb(path: string): void {
   part.run("p4", "msg_a", "ses_root", 1788163201300, 1788163201300,
     tool("bash", {
       status: "completed",
-      input: { command: "git checkout -b MEADOW-8045-page && echo x >> docs/note.md" },
+      input: { command: opts.bashCommand ?? "git checkout -b MEADOW-8045-page && echo x >> docs/note.md" },
       time: { start: 1788163201300 },
     }));
   // A CHILD session's write — filed under the root, with the child as agent.
@@ -1096,8 +1100,8 @@ describe("fix round 1 — what counts as a redirect", () => {
   });
 
   test("punctuation and `~` are not paths this may resolve", () => {
-    // `~` is neither expanded nor refused today: 115 corpus rows read
-    // `<cwd>/~/source/…/log.md`, a path that exists nowhere.
+    // Resolved as relative, `~` gave 115 corpus rows spelled
+    // `<cwd>/~/source/…/log.md`. CWD names no home, so it is not expanded.
     expect(targets("echo x > ~/source/notes.md", CWD)).toEqual([]);
     expect(targets("echo x > ~", CWD)).toEqual([]);
     // Single-character junk a tokenizer walked into.
@@ -2134,7 +2138,7 @@ describe("fix round 2 — the cd tracker's whole state space", () => {
     expect(targets("cd && echo x > docs/page.md")).toEqual([]);
     expect(targets("cd - && echo x > docs/page.md")).toEqual([]);
     expect(targets("cd $REPO && echo x > docs/page.md")).toEqual([]);
-    // `~` is neither expanded nor resolved anywhere in this module.
+    // CWD (`/repo/example`) names no home, so `~` is not expanded.
     expect(targets("cd ~ && echo x > docs/page.md")).toEqual([]);
     expect(targets("cd ~/source/mimir && echo x > docs/page.md")).toEqual([]);
   });
@@ -2840,5 +2844,592 @@ describe("fix round 2 — the summary form's timestamps, sweeps, refusals and ro
     // The RAW form is untouched: it still answers whatever prefix it is given.
     const raw = await get(`/api/files?root=${encodeURIComponent("/a/../b")}`);
     expect(raw.status).toBe(200);
+  });
+});
+
+// ------------------------------------ bash write attribution: `~` and python heredocs
+//
+// The fixtures are real Bash tool calls, cut from transcripts into
+// `test/fixtures/session-files/heredoc-targets.jsonl`, one entry per line. Each
+// keeps `type`, `uuid` (the lookup key), `sessionId`, `timestamp`, `cwd`,
+// `message.role` and the one Bash `tool_use`, whose id is replaced with
+// `toolu_fixture`; every other field of the transcript line is dropped. Some
+// long single-line string payloads are shortened to 40 characters and `…`, and
+// some long lines with no quote character are cut; the statements, quotes and
+// heredoc structure are the transcript's own. Cases no transcript carries are
+// built inline and say so.
+
+const HEREDOC_FIXTURES = new Map<string, any>(
+  readFileSync(join(import.meta.dir, "fixtures/session-files/heredoc-targets.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((l) => {
+      const e = JSON.parse(l);
+      return [String(e.uuid).slice(0, 8), e] as const;
+    }),
+);
+function heredocFixture(id: string): any {
+  const e = HEREDOC_FIXTURES.get(id);
+  if (!e) throw new Error(`no fixture ${id}`);
+  return e;
+}
+/** `bashWriteTargets` on a fixture's own command and cwd. */
+const fixtureTargets = (id: string): string[] => {
+  const e = heredocFixture(id);
+  return bashWriteTargets(e.message.content[0].input.command, e.cwd);
+};
+const MIMIR = "/Users/rune/source/private/mimir";
+const MUNINN = "/Users/rune/source/private/muninn";
+
+describe("bash write attribution — `~` expands to the home the entry's cwd names", () => {
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+
+  test("an unquoted `~/…` target expands (real: `cat >> ~/source/private/mimir/log.md <<'EOF'`)", () => {
+    expect(fixtureTargets("d25aa135")).toEqual([`${MIMIR}/log.md`]);
+    expect(targets("echo x > ~/notes/a.md", "/home/ci/work")).toEqual(["/home/ci/notes/a.md"]);
+  });
+
+  test("`cd ~/…` and bare `cd ~` move the cwd a later relative target resolves against", () => {
+    expect(targets("cd ~/source/private/mimir && echo x >> log.md")).toEqual([`${MIMIR}/log.md`]);
+    expect(targets("cd ~ && echo x > notes.md")).toEqual(["/Users/rune/notes.md"]);
+    // The home itself is a directory, never a written page.
+    expect(targets("echo x > ~")).toEqual([]);
+  });
+
+  test("a QUOTED or escaped `~` is literal to a shell, so it is not expanded", () => {
+    expect(targets('cd "~/source/private/mimir" && echo x > log.md')).toEqual([]);
+    expect(targets("cd '~' && echo x > log.md")).toEqual([]);
+    expect(targets("echo x > '~/notes.md'")).toEqual([]);
+    expect(targets('echo x > "~/notes.md"')).toEqual([]);
+    expect(targets("echo x > \\~/notes.md")).toEqual([]);
+  });
+
+  test("`~user`, a cwd with no home in it, no cwd, and a bare `cd` keep today's refusal", () => {
+    expect(targets("echo x > ~root/notes.md")).toEqual([]);
+    expect(targets("cd ~root && echo x > notes.md")).toEqual([]);
+    const tmp = "/private/tmp/claude-501/scratch";
+    expect(targets("cd ~/source/private/mimir && echo x > log.md", tmp)).toEqual([]);
+    expect(targets("echo x > ~/notes.md", tmp)).toEqual([]);
+    expect(targets("echo x > ~/notes.md", null)).toEqual([]);
+    expect(targets("cd && echo x > log.md")).toEqual([]);
+  });
+});
+
+describe("bash write attribution — a python stdin heredoc's literal write targets", () => {
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+
+  test("`cd /abs && python3 - <<'EOF'`, `p=\"…\"`, `open(p,\"w\")` (real)", () => {
+    expect(fixtureTargets("032a838a")).toEqual([`${MIMIR}/plans/muninn-wiki-worked-recency.mdx`]);
+  });
+
+  test("a `;`-joined binding and sink after `cd /abs;` (real)", () => {
+    expect(fixtureTargets("33a7909c")).toEqual([`${MIMIR}/plans/muninn-wiki-rail-grouping.mdx`]);
+  });
+
+  test("a `pathlib.Path(…)` binding written through `p.write_text(s)` (real)", () => {
+    // The log.md row is the `printf … >> log.md` after the heredoc, seen today.
+    expect(fixtureTargets("c66c3fe0")).toEqual([
+      `${MIMIR}/plans/muninn-wiki-rail-grouping.mdx`,
+      `${MIMIR}/log.md`,
+    ]);
+  });
+
+  test("`cd ~/…` followed by the grammar (real)", () => {
+    expect(fixtureTargets("dcb9680e")).toEqual([`${MIMIR}/plans/claude-usage-wiki-provenance.mdx`]);
+  });
+
+  test("`python3 - \"$S\"` passes sys.argv, not a script; a def helper's params are not `p` (real)", () => {
+    expect(fixtureTargets("2898d94b")).toEqual([
+      `${MIMIR}/plans/muninn-wiki-rail-grouping.mdx`,
+      `${MIMIR}/log.md`,
+    ]);
+  });
+
+  test("the target resolves where the heredoc's shell stood, not under mimir (real: /tmp/mimir-mut)", () => {
+    expect(fixtureTargets("12253814")).toEqual(["/tmp/mimir-mut/plans/muninn-wiki-fact-check.mdx"]);
+  });
+
+  test("a sink inside a triple-quoted string is text, and the real sink beside it counts (real)", () => {
+    const got = fixtureTargets("91c1186f");
+    const scratch =
+      "/private/tmp/claude-501/-Users-rune-source-private-muninn/50546367-ea5b-4342-bfc1-0d213c669e57/scratchpad";
+    expect(got).toEqual([`${scratch}/probe_delete.py`]);
+    expect(got).not.toContain(`${scratch}/probe_out.txt`);
+  });
+
+  test("the `open` mode forms and the `Path` sinks the grammar names (built)", () => {
+    const run = (body: string) => targets(`cd /w && python3 - <<'EOF'\n${body}\nEOF`);
+    expect(run(`open("a.md","a").write(s)`)).toEqual(["/w/a.md"]);
+    expect(run(`open("b.md", mode="x")`)).toEqual(["/w/b.md"]);
+    expect(run(`open('c.md', 'r+')`)).toEqual(["/w/c.md"]);
+    expect(run(`open(r"d.md", "wb")`)).toEqual(["/w/d.md"]);
+    expect(run(`from pathlib import Path\nPath("e.md").write_bytes(b)`)).toEqual(["/w/e.md"]);
+    expect(run(`q = "f.md"\nPath(q).write_text(s)`)).toEqual(["/w/f.md"]);
+    expect(run(`p = Path("/abs/g.md")\np.write_text(s)`)).toEqual(["/abs/g.md"]);
+    // A rebinding to ANOTHER literal is a second target, not a lost one.
+    expect(run(`p="h.md"; open(p,"w").write(s)\np="i.md"; open(p,"w").write(s)`)).toEqual([
+      "/w/h.md",
+      "/w/i.md",
+    ]);
+    // A sink split across lines inside its parentheses is one statement.
+    expect(run(`open(\n  "j.md",\n  "w",\n).write(s)`)).toEqual(["/w/j.md"]);
+  });
+
+  test("`<<-` strips the body's leading tabs, and every python spelling counts (built)", () => {
+    // The tab-indented terminator ends the body; read past it, the next
+    // heredoc's DATA would be taken for python code.
+    const next = `python3 script.py <<'X'\nopen("z.md","w")\nX`;
+    expect(targets(`cd /w && python3 - <<-'EOF'\n\tp = "a.md"\n\topen(p, "w")\n\tEOF\n${next}`)).toEqual([
+      "/w/a.md",
+    ]);
+    expect(targets(`cd /w && python3.12 - <<'EOF'\nopen("b.md","w")\nEOF`)).toEqual(["/w/b.md"]);
+    // With no `-`, the next line's words are not python's argv.
+    expect(targets(`cd /w && /usr/bin/python3 <<'EOF'\nopen("c.md","w")\nEOF\ngit status`)).toEqual([
+      "/w/c.md",
+    ]);
+    expect(targets(`cd /w && python -u - <<EOF\nopen("d.md","w")\nEOF`)).toEqual(["/w/d.md"]);
+    // A redirection's target, and the `&1` of `2>&1`, are not operands.
+    expect(targets(`cd /w && python3 <<'EOF' > log.txt 2>&1 | tail -3\nopen("e.md","w")\nEOF`)).toEqual([
+      "/w/e.md",
+      "/w/log.txt",
+    ]);
+    // Of `<` and `<<`, the last one is stdin.
+    expect(targets(`cd /w && python3 < in.py <<'EOF'\nopen("f.md","w")\nEOF`)).toEqual(["/w/f.md"]);
+    expect(targets(`cd /w && python3 - <<'EOF' < in.py\nopen("g.md","w")\nEOF`)).toEqual([]);
+  });
+
+  test("a sink past the 8 KB shell scan bound is still read (built)", () => {
+    const cmd =
+      `cd /w && python3 - <<'EOF'\np="plans/x.mdx"\ns="""${"y".repeat(10_000)}"""\n` +
+      `open(p,"w").write(s)\nEOF`;
+    expect(targets(cmd)).toEqual(["/w/plans/x.mdx"]);
+    // ...and the python reader has a bound of its own.
+    expect(targets(cmd.replace("y".repeat(10_000), "y".repeat(70_000)))).toEqual([]);
+  });
+
+  test("a relative target after a lost cwd is dropped, an absolute one kept (built)", () => {
+    const body = `open("plans/x.mdx","w")\nopen("/abs/y.md","w")`;
+    expect(targets(`cd sub && python3 - <<'EOF'\n${body}\nEOF`)).toEqual(["/abs/y.md"]);
+    // `os.chdir` in the body moves python's cwd somewhere this does not follow.
+    expect(targets(`cd /w && python3 - <<'EOF'\nimport os\nos.chdir("/x")\n${body}\nEOF`)).toEqual([
+      "/abs/y.md",
+    ]);
+  });
+
+  test("the rows are `bash` rows, through sessionFilesFromEntry (real)", () => {
+    const rows = sessionFilesFromEntry(heredocFixture("032a838a"), ctx("/t/s-main.jsonl"));
+    expect(rows.map((r) => [r.op, r.path])).toEqual([
+      ["bash", `${MIMIR}/plans/muninn-wiki-worked-recency.mdx`],
+    ]);
+  });
+
+  test("an opencode bash part gets the same `~` and heredoc reading from its session directory", () => {
+    const oc = join(dir, "opencode-home.db");
+    writeOpencodeDb(oc, {
+      directory: "/Users/tester/work/repo",
+      bashCommand: `cd ~/wiki && python3 - <<'EOF'\np="plans/x.mdx"\nopen(p,"w").write("")\nEOF`,
+    });
+    const { files } = readOpencodeTouches(oc, { host: "macpro" });
+    expect(files.filter((f) => f.op === "bash").map((f) => f.path)).toEqual([
+      "/Users/tester/wiki/plans/x.mdx",
+    ]);
+  });
+});
+
+describe("bash write attribution — what the python reader must NOT record", () => {
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+  const run = (body: string) => targets(`cd /w && python3 - <<'EOF'\n${body}\nEOF`);
+
+  test("a heredoc that only READS a page (real, both under mimir and /tmp/mimir-mut)", () => {
+    expect(fixtureTargets("874fe6b5")).toEqual([]);
+    expect(fixtureTargets("f5badbfa")).toEqual([]);
+    expect(run(`s=open("a.md").read()\nt=open("b.md","r").read()\nu=open("c.md", encoding="utf-8").read()`)).toEqual([]);
+    expect(run(`p=Path("d.md"); print(p.read_text())`)).toEqual([]);
+  });
+
+  test("a non-literal target stays unattributed (real, verbatim)", () => {
+    const cmd: string = heredocFixture("211159d7").message.content[0].input.command;
+    expect(bashWriteTargets(cmd, heredocFixture("211159d7").cwd)).toEqual([]);
+    // The same command with a LITERAL receiver is read, so the empty answer
+    // above is the non-literal refusal and not a reader that never ran.
+    const literal = cmd.replace('(wk/"plans/real-plan.md")', 'pathlib.Path("/tmp/wk/plans/real-plan.md")');
+    expect(literal).not.toBe(cmd);
+    expect(bashWriteTargets(literal, heredocFixture("211159d7").cwd)).toEqual(["/tmp/wk/plans/real-plan.md"]);
+  });
+
+  test("a sink inside a string or a comment is not code (built)", () => {
+    expect(run(`new='''\nopen("log.md","w").write(s)\n'''`)).toEqual([]);
+    expect(run(`new="""open('log.md','w')"""`)).toEqual([]);
+    expect(run(`new='open("log.md","w")'`)).toEqual([]);
+    expect(run(`# open("log.md","w")`)).toEqual([]);
+    // An escaped quote does not end the string: read as the end, the rest of
+    // the line would become code.
+    expect(run(`new='it\\'s open("log.md","w")'`)).toEqual([]);
+  });
+
+  test("a target python would not expand, or that is not a literal, is refused (built)", () => {
+    expect(run(`open("~/x.md","w")`)).toEqual([]);
+    expect(run(`open(f"plans/x.mdx","w")`)).toEqual([]);
+    expect(run(`name="x"\np=f"plans/{name}.mdx"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`open("plans/*.mdx","w")`)).toEqual([]);
+    expect(run(`open("","w")`)).toEqual([]);
+    expect(run(`open(p + ".bak","w")`)).toEqual([]);
+    expect(run(`open(os.path.join(root, "x.md"),"w")`)).toEqual([]);
+    expect(run(`open("x.md", mode)`)).toEqual([]);
+    expect(run(`open("a\\tb.md","w")`)).toEqual([]);
+    // Only a bare `open(` is the builtin: `zf.open(name, "w")` writes an archive member.
+    expect(run(`zf.open("inner.md","w")`)).toEqual([]);
+    expect(run(`p="x.md"\nself.p.write_text(s)`)).toEqual([]);
+  });
+
+  test("any other assignment to the name unbinds it (built)", () => {
+    const p = `p="plans/x.mdx"\n`;
+    expect(run(`${p}p=p.replace("x","y")\nopen(p,"w")`)).toEqual([]);
+    expect(run(`${p}p+=".bak"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`${p}p, q = a, b\nopen(p,"w")`)).toEqual([]);
+    expect(run(`${p}for p in ["plans/a.mdx", "plans/b.mdx"]:\n    open(p,"w").write("")`)).toEqual([]);
+    expect(run(`${p}[open(p,"w") for p in paths]`)).toEqual([]);
+    expect(run(`${p}with open("y.md") as p:\n    pass\nopen(p,"w")`)).toEqual([]);
+    expect(run(`${p}if (p := other()):\n    open(p,"w")`)).toEqual([]);
+    expect(run(`${p}del p\nopen(p,"w")`)).toEqual([]);
+  });
+
+  test("a def parameter shadows the global for good (built)", () => {
+    expect(run(`p="plans/x.mdx"\ndef save(p):\n    open(p,"w").write(s)\nsave("plans/y.mdx")`)).toEqual([]);
+    expect(run(`p="plans/x.mdx"\nsave = lambda p: open(p,"w")`)).toEqual([]);
+    // For good: a later top-level binding of the name does not revive it.
+    expect(run(`f = lambda p: 1\np="plans/x.mdx"\nopen(p,"w")`)).toEqual([]);
+  });
+
+  test("a heredoc that feeds a SCRIPT, `-c` or `-m` is data, and `cat > x.py` is a file (built)", () => {
+    const body = `open("plans/x.mdx","w")`;
+    expect(targets(`cd /w && python3 script.py <<'EOF'\n${body}\nEOF`)).toEqual([]);
+    expect(targets(`cd /w && python3 -c "import sys" <<'EOF'\n${body}\nEOF`)).toEqual([]);
+    expect(targets(`cd /w && python3 -m json.tool <<'EOF'\n${body}\nEOF`)).toEqual([]);
+    // ...including the attached spellings, which leave no operand behind.
+    expect(targets(`cd /w && python3 -mjson.tool <<'EOF'\n${body}\nEOF`)).toEqual([]);
+    expect(targets(`cd /w && cat > gen.py <<'EOF'\n${body}\nEOF`)).toEqual(["/w/gen.py"]);
+    expect(targets(`cd /w && echo python3 - <<'EOF'\n${body}\nEOF`)).toEqual([]);
+  });
+
+  test("the shell tokenizer still skips a `cat >>` heredoc body (real)", () => {
+    // The body quotes `python3 - <<EOF` and carries an apostrophe; neither is
+    // command text, and `cat` is not python.
+    expect(fixtureTargets("b5d2419f")).toEqual([`${MIMIR}/log.md`]);
+  });
+});
+
+// ------------------------------------------------ fix round 1 of #215
+//
+// Four reviewers found two tokenizer classes (a newline was whitespace, and
+// `\"` ended a double-quoted string) and five holes in the python reader.
+
+describe("fix round 1 (#215) — a newline ends a simple command", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+
+  test("a `cd` on a later line moves the cwd, like one after `;`", () => {
+    expect(targets("cd /a\necho x > p.md")).toEqual(["/a/p.md"]);
+    // ...and a later-line cd this cannot follow refuses what comes after it.
+    expect(targets("cd $SC/m2\necho x > p.md")).toEqual([]);
+  });
+
+  test("a later-line `cd $VAR` is not swallowed into the line before (real: filed under live muninn)", () => {
+    // `cd $SC/m2` on line 2 was read as arguments of the `cp` on line 1, so the
+    // heredoc's relative `src/wiki/integrate-edits.ts` resolved against the
+    // entry's cwd: the live muninn checkout, not the scratch copy it edited.
+    expect(fixtureTargets("418cf28c")).toEqual([]);
+  });
+
+  test("a later-line `cd` is followed (real: MEMORY.md and index.md)", () => {
+    expect(fixtureTargets("9adbdf6a")).toEqual([
+      `${MIMIR}/log.md`,
+      "/Users/rune/.claude/projects/-Users-rune-source-private-muninn/memory/brief-and-fold-campaign-state.md",
+      "/Users/rune/.claude/projects/-Users-rune-source-private-muninn/memory/MEMORY.md",
+    ]);
+    expect(fixtureTargets("71544d60")).toEqual([`${MIMIR}/index.md`]);
+  });
+
+  test("`sed -i` operands stop at the end of the line (real: `mimir/sed`, `mimir/grep`)", () => {
+    const memory = "/Users/rune/.claude/projects/-Users-rune-source-private-muninn/memory";
+    expect(fixtureTargets("0dd9befb")).toEqual([
+      `${MIMIR}/log.md`,
+      `${MIMIR}/plans/meadow-muninn-q2-deploy.mdx`,
+      `${memory}/project_meadow_muninn_q2_deploy.md`,
+      `${memory}/MEMORY.md`,
+    ]);
+  });
+
+  test("a newline after `|`, `&&` or `||` continues the list; `\\`-newline joins the line", () => {
+    expect(targets("true &&\n  cd /a\necho x > p.md")).toEqual(["/a/p.md"]);
+    expect(targets("test -d /a ||\n  cd /a\necho x > p.md")).toEqual([]);
+    expect(targets("echo x > out\\\nfile.md")).toEqual(["/repo/example/outfile.md"]);
+    expect(targets("cd /a \\\n  && echo x > p.md")).toEqual(["/a/p.md"]);
+  });
+
+  test("a python heredoc on a later line is read, against that line's cwd", () => {
+    expect(targets(`cd /w\npython3 - <<'EOF'\nopen("a.md","w")\nEOF`)).toEqual(["/w/a.md"]);
+    // A line that is only an assignment has no command word to skip past.
+    expect(targets(`X=1\npython3 - <<'EOF'\nopen("/w/b.md","w")\nEOF`)).toEqual(["/w/b.md"]);
+  });
+
+  test("a `#` comment is not command text, apostrophes included", () => {
+    expect(targets("# don't cd yet\ncd /a && echo x > p.md")).toEqual(["/a/p.md"]);
+    // `#` inside a word is an ordinary character.
+    expect(targets("echo x > a#b.md")).toEqual(["/repo/example/a#b.md"]);
+  });
+});
+
+describe("fix round 1 (#215) — a cd inside a block is never followed", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+  const after = "\necho x > p.md";
+
+  test("`if`, loops, `case` and function bodies", () => {
+    expect(targets(`if true; then\n  cd /abs\nfi${after}`)).toEqual([]);
+    expect(targets(`if true; then cd /abs; fi${after}`)).toEqual([]);
+    expect(targets(`for d in a b; do\n  cd /abs\ndone${after}`)).toEqual([]);
+    expect(targets(`while false; do cd /abs; done${after}`)).toEqual([]);
+    expect(targets(`case $x in\n  a) cd /abs;;\nesac${after}`)).toEqual([]);
+    expect(targets(`f() {\n  cd /abs\n}${after}`)).toEqual([]);
+    expect(targets(`function f {\n  cd /abs\n}${after}`)).toEqual([]);
+  });
+
+  test("subshells and command substitutions, on several lines", () => {
+    // A subshell's `)` gives the outer cwd back (fix round 2).
+    expect(targets(`(\n  cd /abs\n)${after}`)).toEqual(["/repo/example/p.md"]);
+    expect(targets(`x=$(\n  cd /abs\n  pwd)${after}`)).toEqual([]);
+    expect(targets(`x=\`\ncd /abs\n\`${after}`)).toEqual([]);
+  });
+
+  test("a block with no cd in it leaves the cwd alone, and a closed one ends", () => {
+    expect(targets(`cd /a\nif true; then echo y > q.md; fi${after}`)).toEqual(["/a/q.md", "/a/p.md"]);
+    expect(targets(`if true; then echo; fi\ncd /b${after}`)).toEqual(["/b/p.md"]);
+  });
+
+  test("the command after `then`, `do` or a `case` pattern is still a command", () => {
+    expect(targets("if true; then tee out.md; fi")).toEqual(["/repo/example/out.md"]);
+    expect(targets("for f in a; do tee out.md; done")).toEqual(["/repo/example/out.md"]);
+    expect(targets("case $x in\n  a) tee out.md;;\nesac")).toEqual(["/repo/example/out.md"]);
+  });
+
+  test("a cd in a pipeline, in the background, or behind another word runs elsewhere", () => {
+    expect(targets(`cd /abs | cat${after}`)).toEqual([]);
+    expect(targets(`true | cd /abs${after}`)).toEqual([]);
+    expect(targets(`cd /abs &${after}`)).toEqual([]);
+    expect(targets(`command cd /abs && echo x > p.md`)).toEqual([]);
+    expect(targets(`sudo cd /abs; echo x > p.md`)).toEqual([]);
+  });
+});
+
+describe("fix round 1 (#215) — double quotes, command substitution and here-strings", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+
+  test("`\\\"` inside double quotes does not end the string", () => {
+    expect(targets(`git commit -m "say \\"hi\\" > x" && echo y > p.md`)).toEqual(["/repo/example/p.md"]);
+  });
+
+  test("a heredoc inside `\"$(…)\"` is skipped, stray quotes and all", () => {
+    const cmd = `cd /a && git commit -m "$(cat <<'EOF'\nsay "hi > now\nEOF\n)" && echo x > p.md`;
+    expect(targets(cmd)).toEqual(["/a/p.md"]);
+  });
+
+  test("a python -c string with `\\\"` and a commit heredoc file no junk (real: `mimir/PR`)", () => {
+    expect(fixtureTargets("1ecde7b8")).toEqual([`${MIMIR}/plans/huginn-employer-approval-privacy-gate.mdx`]);
+  });
+
+  test("a `\"$(…)\"` is one argument of the command around it", () => {
+    // Its words are not the outer command's arguments...
+    expect(targets(`tee "$(date +%s).log" < in.txt`)).toEqual([]);
+    // ...and its separators do not end the outer command.
+    expect(targets(`cp "$(ls | head -1)" dest.md`)).toEqual(["/repo/example/dest.md"]);
+    // A `cd` inside it runs in a subshell and moves nothing.
+    expect(targets(`x="$(true; cd /abs)"\necho x > p.md`)).toEqual(["/repo/example/p.md"]);
+  });
+
+  test("`<<<` is a here-string and opens no heredoc", () => {
+    expect(targets(`cat <<< "x"\necho y > p.md`)).toEqual(["/repo/example/p.md"]);
+  });
+});
+
+describe("fix round 1 (#215) — the python reader's argv, scope and bindings", () => {
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+  const run = (body: string) => targets(`cd /w && python3 - <<'EOF'\n${body}\nEOF`);
+  const sink = `open("x.md","w")`;
+
+  test("flags that exit before reading stdin, and an fd-prefixed heredoc, are not code", () => {
+    for (const flag of ["--version", "-V", "-VV", "-h", "--help"]) {
+      expect(targets(`cd /w && python3 ${flag} <<'EOF'\n${sink}\nEOF`)).toEqual([]);
+    }
+    expect(targets(`cd /w && python3 - 3<<'EOF'\n${sink}\nEOF`)).toEqual([]);
+    expect(targets(`cd /w && python3 - 0<<'EOF'\n${sink}\nEOF`)).toEqual(["/w/x.md"]);
+  });
+
+  test("only python itself: not `python3-config`, not `pythonw`", () => {
+    expect(targets(`cd /w && python3-config - <<'EOF'\n${sink}\nEOF`)).toEqual([]);
+    expect(targets(`cd /w && pythonw - <<'EOF'\n${sink}\nEOF`)).toEqual([]);
+  });
+
+  test("`/Users/Shared` is not a home", () => {
+    expect(bashWriteTargets("echo x > ~/a.md", "/Users/Shared/work")).toEqual([]);
+  });
+
+  test("a name bound at two indentations, or inside a def, is unresolvable", () => {
+    expect(run(`p="/x/a.md"\nif False:\n    p="/x/b.md"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`p="/x/a.md"\ndef g():\n    p="/x/b.md"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`p="/x/a.md"\ndef g(): p="/x/b.md"\nopen(p,"w")`)).toEqual([]);
+    // One indentation, outside any def, still binds.
+    expect(run(`if True:\n    p="/x/a.md"\n    open(p,"w")`)).toEqual(["/x/a.md"]);
+  });
+
+  test("a sink in a def body resolves a name only if nothing rebinds it after the def", () => {
+    expect(run(`P="/x/a.md"\ndef save(): open(P,"w")\nP="/x/b.md"\nsave()`)).toEqual([]);
+    expect(run(`P="/x/a.md"\ndef save():\n    open(P,"w")\nP="/x/b.md"\nsave()`)).toEqual([]);
+    expect(run(`P="/x/a.md"\ndef save():\n    open(P,"w")\nsave()`)).toEqual(["/x/a.md"]);
+    expect(run(`P="/x/a.md"\nsave = lambda: open(P,"w")\nP="/x/b.md"\nsave()`)).toEqual([]);
+  });
+
+  test("imports, `case` patterns, and a def or class of the same name unbind it", () => {
+    const p = `p="plans/x.mdx"\n`;
+    for (const stmt of [
+      "import p",
+      "import os.path as p",
+      "from os import p",
+      "from os import (sep, p)",
+      "match v:\n    case p:\n        pass",
+      "def p(): pass",
+      "class p: pass",
+    ]) {
+      expect(run(`${p}${stmt}\nopen(p,"w")`)).toEqual([]);
+    }
+  });
+
+  test("an attribute, subscript or tuple target does not bind the name", () => {
+    expect(run(`p.x = "a.md"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`p[0] = "a.md"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`p, = "a.md",\nopen(p,"w")`)).toEqual([]);
+  });
+
+  test("an unterminated one-line string is a syntax error, so python writes nothing", () => {
+    expect(run(`s = 'oops\nx = 1\n'\nopen("c.md","w")`)).toEqual([]);
+    // A body cut at the reader's bound is not a syntax error: what came before
+    // the cut ran.
+    const cut = `open("a.md","w")\ns="""${"y".repeat(70_000)}`;
+    expect(targets(`cd /w && python3 - <<'EOF'\n${cut}\nEOF`)).toEqual(["/w/a.md"]);
+  });
+
+  test("a string that would pass as a path is still not code", () => {
+    expect(run(`msg = "log.md"\nnew = '''open(msg, "w")'''`)).toEqual([]);
+    expect(run(`print("log.md")`)).toEqual([]);
+  });
+
+  test("a 64 KB pathological body is read in linear time", () => {
+    const n = 60_000;
+    const bodies = [
+      "(" + "as ".repeat(n / 3),
+      "def a ".repeat(n / 6),
+      "for ".repeat(n / 4),
+      "del ".repeat(n / 4),
+      "lambda ".repeat(n / 7),
+      "open(".repeat(n / 5),
+      "x.write_text(".repeat(n / 13),
+      "(" .repeat(n / 2) + ")".repeat(n / 2) + ".write_text(".repeat(1000),
+    ];
+    for (const body of bodies) {
+      const t0 = performance.now();
+      run(body);
+      // Measured on 7d0dc48: 0.6 s to 2.3 s for each of the first six. Now
+      // under 20 ms each.
+      expect(performance.now() - t0).toBeLessThan(400);
+    }
+  });
+});
+
+// ------------------------------------------------ fix round 2 of #215
+
+describe("fix round 2 (#215) — blocks, subshells and redirections", () => {
+  const targets = (cmd: string, cwd: string | null = CWD) => bashWriteTargets(cmd, cwd);
+  const after = "\necho x > p.md";
+
+  test("a function header's `{` opens a block, however it is spelled", () => {
+    for (const head of ["f(){", "f() {", "f () {", "function f {"]) {
+      expect(targets(`${head}\n  cd /tmp/x\n}${after}`)).toEqual([]);
+    }
+    expect(targets(`f(){ cd /tmp/x; }${after}`)).toEqual([]);
+    // Its body's own redirects still count.
+    expect(targets(`f() {\n  echo y > a.md\n}`)).toEqual(["/repo/example/a.md"]);
+  });
+
+  test("a redirect in `\"$(…)\"` after a cd inside it is refused; before one, it resolves", () => {
+    expect(targets(`echo "$(cd /x && echo a > rel.txt)"`)).toEqual([]);
+    expect(targets(`echo "$(cd /x && echo a > /abs/r.txt)"`)).toEqual(["/abs/r.txt"]);
+    expect(targets(`echo "$(echo a > rel.txt; cd /x)"`)).toEqual(["/repo/example/rel.txt"]);
+    // The next substitution starts clean.
+    expect(targets(`echo "$(cd /x; true)" "$(echo a > rel.txt)"`)).toEqual(["/repo/example/rel.txt"]);
+  });
+
+  test("only an unquoted `{` at command position opens a brace group", () => {
+    expect(targets(`X=$(printf '{"a":1}')${after}`)).toEqual(["/repo/example/p.md"]);
+    expect(targets(`echo '{'\ncd /b${after}`)).toEqual(["/b/p.md"]);
+    expect(targets(`echo {\ncd /b${after}`)).toEqual(["/b/p.md"]);
+    // A quoted `{` is a command name even at command position.
+    expect(targets(`"{" x; cd /b${after}`)).toEqual(["/b/p.md"]);
+  });
+
+  test("a brace group's own redirect opens in the cwd it started in", () => {
+    expect(targets("{ echo a; echo b; } > plans/queue.yaml")).toEqual(["/repo/example/plans/queue.yaml"]);
+    // A cd inside the group still does not revert.
+    expect(targets(`cd /a && { cd /b; echo; } > log.txt${after}`)).toEqual(["/a/log.txt"]);
+  });
+
+  test("a subshell inherits the cwd and gives it back at its `)`", () => {
+    expect(targets(`(bun srv.ts > srv.log 2>&1 &)${after}`)).toEqual([
+      "/repo/example/srv.log",
+      "/repo/example/p.md",
+    ]);
+    expect(targets(`cd /a\n(cd /b && echo y > in.md)\necho y > out.md`)).toEqual(["/a/out.md"]);
+    expect(targets(`cd /a\n( cd /b; echo y > in.md ) > outer.log`)).toEqual(["/a/outer.log"]);
+  });
+
+  test("the `&` of `2>&1` or `&>` is not a background job", () => {
+    expect(targets("cd /abs >/dev/null 2>&1 && echo x > rel.txt")).toEqual(["/abs/rel.txt"]);
+    expect(targets("cd /abs &> /dev/null; echo x > rel.txt")).toEqual(["/abs/rel.txt"]);
+  });
+
+  test("a `cd` that is an argument moves nothing; one behind `sudo` is still refused", () => {
+    expect(targets("grep cd notes.md\necho x > rel.txt")).toEqual(["/repo/example/rel.txt"]);
+    expect(targets("git log --grep cd; echo x > rel.txt")).toEqual(["/repo/example/rel.txt"]);
+    expect(targets("sudo -u x cd /abs; echo x > rel.txt")).toEqual([]);
+  });
+});
+
+describe("fix round 2 (#215) — the python reader", () => {
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+  const run = (body: string) => targets(`cd /w && python3 - <<'EOF'\n${body}\nEOF`);
+
+  test("two sibling blocks binding different literals leave the name unresolvable", () => {
+    expect(run(`try:\n    p = "/a/one.md"\nexcept Exception:\n    p = "/a/two.md"\nopen(p,"w")`)).toEqual([]);
+    expect(run(`if x:\n    p = "/a/one.md"\nelse:\n    p = "/a/two.md"\nopen(p,"w")`)).toEqual([]);
+    // The same literal in both is still one answer.
+    expect(run(`if x:\n    p = "/a/one.md"\nelse:\n    p = "/a/one.md"\nopen(p,"w")`)).toEqual(["/a/one.md"]);
+  });
+
+  test("a one-line string open at its newline is an error even in a body cut later", () => {
+    const tail = `s="""${"y".repeat(70_000)}`;
+    expect(targets(`cd /w && python3 - <<'EOF'\nopen("a.md","w")\nt = 'oops\n${tail}\nEOF`)).toEqual([]);
+    // A one-line string the CUT left open is the cut's doing.
+    const cut = `open("a.md","w")\nt = "${"y".repeat(70_000)}"`;
+    expect(targets(`cd /w && python3 - <<'EOF'\n${cut}\nEOF`)).toEqual(["/w/a.md"]);
+  });
+
+  test("an unquoted delimiter's body with `\\` or a backtick is not read", () => {
+    expect(targets(`cd /w && python3 - <<EOF\nopen("a.md","w").write("x\\\\n")\nEOF`)).toEqual([]);
+    expect(targets("cd /w && python3 - <<EOF\nopen(\"a.md\",\"w\")  # `x`\nEOF")).toEqual([]);
+    expect(targets(`cd /w && python3 - <<EOF\nopen("b.md","w")\nEOF`)).toEqual(["/w/b.md"]);
+    expect(targets(`cd /w && python3 - <<\\EOF\nopen("c.md","w").write("x\\\\n")\nEOF`)).toEqual(["/w/c.md"]);
+  });
+
+  test("every `--help…` exits before reading stdin", () => {
+    for (const flag of ["--help-env", "--help-xoptions", "--help-all"]) {
+      expect(targets(`cd /w && python3 ${flag} <<'EOF'\nopen("x.md","w")\nEOF`)).toEqual([]);
+    }
   });
 });

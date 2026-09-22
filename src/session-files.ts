@@ -17,11 +17,12 @@
 // THREE OPS, and the third is the one with a purpose beyond bookkeeping.
 // `read`/`write` are the Read/Edit/Write half. `bash` is the target of a
 // WRITE-SHAPED shell command — a redirection, a `tee`, a `sed -i`, a `mv`/`cp`
-// destination. It is best effort BY CONSTRUCTION (a shell command is not a
-// structured tool input and this does not run a shell), and what it buys is a
-// negative signal: a page a session may have written through a shell is a page
-// whose "did the session write it" answer cannot be trusted, and a downstream
-// recall measurement excludes it rather than scoring it wrong.
+// destination, or a literal `open(…, "w")` in a `python3 - <<EOF` heredoc. It
+// is best effort BY CONSTRUCTION (a shell command is not a structured tool
+// input and this does not run a shell), and what it buys is a negative signal:
+// a page a session may have written through a shell is a page whose "did the
+// session write it" answer cannot be trusted, and a downstream recall
+// measurement excludes it rather than scoring it wrong.
 //
 // Nothing here touches the store or the filesystem. `src/scan.ts` (Claude) and
 // `src/opencode-scan.ts` (opencode) aggregate what it returns per READ and hand
@@ -138,8 +139,8 @@ interface Tok {
   text: string;
   /**
    * `redirect` is a redirection OPERATOR the tokenizer itself produced (`>`,
-   * `>>`, `>|`, `2>`, `&>`); `sep` is `|`/`;`/`&`/`<`/`<<`; everything else is
-   * a `word`.
+   * `>>`, `>|`, `2>`, `&>`); `sep` is `|`/`;`/`&`/`\n`/`<`/`<<`; everything
+   * else is a `word`.
    *
    * THE KIND IS WHY THIS IS A STRUCT and not a string array. The first cut asked
    * `t.endsWith(">")`, which is true of any WORD ending in `>` too — a quoted
@@ -150,6 +151,38 @@ interface Tok {
    * carried.
    */
   kind: "word" | "redirect" | "sep";
+  /**
+   * A word whose first character is an UNQUOTED, unescaped `~`, the one
+   * spelling a shell expands. The tokenizer unwraps quotes, so `"~/x"` and
+   * `~/x` have the same `text`; only this flag tells them apart.
+   */
+  tilde?: boolean;
+  /** On a `<<` token: the heredoc it opened. */
+  heredoc?: Heredoc;
+  /** On a `<`/`<<` token: the descriptor it feeds when not stdin (`3<<EOF`). */
+  fd?: string;
+  /** Unclosed `(`, `$(` and backticks around the token. */
+  depth: number;
+  /** A word with any quoted or escaped character: `"{"` is not a reserved word. */
+  lit?: true;
+  /** A word that begins with an unquoted `(`: the depth outside that subshell. */
+  open?: number;
+  /**
+   * Produced inside a double-quoted `"$(…)"`. To a shell that whole substitution
+   * is ONE argument of the command around it, so its words and separators are
+   * not the outer command's; only its redirections and heredocs count.
+   */
+  sub?: true;
+}
+
+/** A heredoc the tokenizer opened, and where its body sits. */
+interface Heredoc {
+  delim: string;
+  strip: boolean;
+  /** The delimiter was quoted or escaped, so the shell passes the body through verbatim. */
+  quoted: boolean;
+  /** Offset of the body's first character in the command; -1 until reached. */
+  body: number;
 }
 
 /** Characters that end a heredoc delimiter word. */
@@ -173,10 +206,12 @@ const HEREDOC_DELIM_END = /[\s;|&<>()]/;
 function skipHeredocBodies(
   command: string,
   nl: number,
-  heredocs: Array<{ delim: string; strip: boolean }>,
+  heredocs: Heredoc[],
 ): number {
   let i = nl + 1;
-  for (const { delim, strip } of heredocs) {
+  for (const h of heredocs) {
+    const { delim, strip } = h;
+    h.body = i;
     for (;;) {
       if (i >= command.length) {
         heredocs.length = 0;
@@ -206,51 +241,158 @@ function skipHeredocBodies(
  * command separators as tokens OF THEIR OWN KIND, unwrapping one level of
  * quoting, and skipping heredoc bodies.
  *
- * NOT A SHELL, and the gap is the point: no expansion, no substitution, no
- * operator precedence. A `$VAR` or a `$(…)` survives as literal text and is
- * dropped downstream (see `bashWriteTargets`), because a path this cannot resolve
- * is worse than no path — it would file a row under a literal `$TMP/out.txt`
- * that matches nothing and looks like a real answer.
+ * NOT A SHELL, and the gap is the point: no expansion (a leading `~` is only
+ * flagged, see `Tok.tilde`), no substitution, no operator precedence. A `$VAR`
+ * or a `$(…)` survives as literal text and is dropped downstream (see
+ * `bashWriteTargets`), because a path this cannot resolve is worse than no
+ * path — it would file a row under a literal `$TMP/out.txt` that matches
+ * nothing and looks like a real answer.
+ *
+ * WHAT IT DOES MODEL, each because leaving it out filed rows under the wrong
+ * directory on the corpus replay (fix round 1 of #215):
+ *
+ *   * A newline ends a simple command like `;` does (a `\n` sep), unless the
+ *     line ends in `|`, `&` or `;`. `\`-newline joins two lines. Read as
+ *     whitespace, a `cd` on line 2 was an argument of line 1, and every later
+ *     relative target resolved against a directory the command had left.
+ *   * Inside double quotes, `\` escapes `"`, `\`, `$` and `` ` `` (POSIX), and
+ *     `$(` is shell again up to its `)`, so a `"$(cat <<'EOF' … EOF)"` body is
+ *     skipped like any other. Before, `\"` ended the string and the prose
+ *     after it was read as commands.
+ *   * An unquoted `#` at the start of a word begins a comment. Its apostrophes
+ *     would otherwise open a quote that swallows the next lines.
+ *   * `Tok.depth` counts the unclosed `(`, `$(` and backticks around a token.
  */
 function tokenize(command: string): Tok[] {
   const out: Tok[] = [];
   let cur = "";
   let has = false;
   let quote: '"' | "'" | null = null;
+  /** The current word began with an unquoted `~`. See `Tok.tilde`. */
+  let tilde = false;
+  /** The current word has a quoted or escaped character. See `Tok.lit`. */
+  let lit = false;
+  /** The current word began with an unquoted `(`. See `Tok.open`. */
+  let open: number | undefined;
+  /** Unclosed unquoted `(` and `$(`. */
+  let depth = 0;
+  let backtick = false;
+  /**
+   * Each `$(` opened inside double quotes: its depth, and the word it
+   * interrupted. Its `)` resumes that word, so the whole `"a$(…)b"` stays ONE
+   * word of the command around it, as it is to a shell.
+   */
+  const quotedSubst: Array<{ depth: number; cur: string; tilde: boolean }> = [];
   /** Delimiters whose bodies begin at the next newline, in the order opened. */
-  const heredocs: Array<{ delim: string; strip: boolean }> = [];
+  const heredocs: Heredoc[] = [];
+  const level = (): number => depth + (backtick ? 1 : 0);
   const push = () => {
-    if (has) out.push({ text: cur, kind: "word" });
+    if (has) {
+      const t: Tok = { text: cur, kind: "word", depth: level() };
+      if (tilde) t.tilde = true;
+      if (lit) t.lit = true;
+      if (open !== undefined) t.open = open;
+      if (quotedSubst.length) t.sub = true;
+      out.push(t);
+    }
     cur = "";
     has = false;
+    tilde = false;
+    lit = false;
+    open = undefined;
+  };
+  const sep = (text: string, extra: Partial<Tok> = {}): void => {
+    out.push({ text, kind: "sep", depth: level(), ...(quotedSubst.length ? { sub: true } : {}), ...extra });
   };
   for (let i = 0; i < command.length; i++) {
     const c = command[i]!;
-    if (quote) {
-      if (c === quote) quote = null;
+    if (quote === "'") {
+      if (c === "'") quote = null;
       else {
         cur += c;
         has = true;
       }
       continue;
     }
+    if (quote === '"') {
+      if (c === '"') {
+        quote = null;
+        continue;
+      }
+      if (c === "\\" && i + 1 < command.length) {
+        const n = command[i + 1]!;
+        if (n === "\n") {
+          i++;
+          continue;
+        }
+        if (n === '"' || n === "\\" || n === "$" || n === "`") {
+          cur += n;
+          i++;
+          has = true;
+          continue;
+        }
+      }
+      if (c === "$" && command[i + 1] === "(" && command[i + 2] !== "(") {
+        i++;
+        depth++;
+        quotedSubst.push({ depth, cur: `${cur}$(`, tilde });
+        cur = "";
+        has = false;
+        tilde = false;
+        quote = null;
+        continue;
+      }
+      cur += c;
+      has = true;
+      continue;
+    }
     if (c === '"' || c === "'") {
       quote = c;
       has = true;
+      lit = true;
       continue;
     }
     if (c === "\\" && i + 1 < command.length) {
-      cur += command[++i]!;
+      if (command[i + 1] === "\n") i++;
+      else {
+        cur += command[++i]!;
+        has = true;
+        lit = true;
+      }
+      continue;
+    }
+    if (c === "#" && !has) {
+      while (i + 1 < command.length && command[i + 1] !== "\n") i++;
+      continue;
+    }
+    if (c === "\n") {
+      push();
+      const last = out.at(-1);
+      if (last && !(last.kind === "sep" && /^[|&;\n]$/.test(last.text))) sep("\n");
+      if (heredocs.length) i = skipHeredocBodies(command, i, heredocs);
+      continue;
+    }
+    if (c === " " || c === "\t" || c === "\r") {
+      push();
+      continue;
+    }
+    if (c === "(" || c === ")" || c === "`") {
+      if (c === ")" && quotedSubst.at(-1)?.depth === depth) {
+        // The `)` of a `"$(…)"`: back inside the double quotes and the word.
+        push();
+        const outer = quotedSubst.pop()!;
+        depth--;
+        quote = '"';
+        cur = outer.cur;
+        tilde = outer.tilde;
+        lit = true;
+      } else if (c === "(") {
+        if (!has) open = level();
+        depth++;
+      } else if (c === ")") depth = Math.max(0, depth - 1);
+      else backtick = !backtick;
+      cur += c;
       has = true;
-      continue;
-    }
-    if (c === "\n" && heredocs.length) {
-      push();
-      i = skipHeredocBodies(command, i, heredocs);
-      continue;
-    }
-    if (c === " " || c === "\t" || c === "\n" || c === "\r") {
-      push();
       continue;
     }
     // `>` and `>>` are separators AND tokens: `foo>bar` and `foo > bar` are the
@@ -268,13 +410,25 @@ function tokenize(command: string): Tok[] {
         cur = "";
         has = false;
       } else push();
-      out.push({ text: `${fd}${doubled ? ">>" : clobber ? ">|" : ">"}`, kind: "redirect" });
+      out.push({
+        text: `${fd}${doubled ? ">>" : clobber ? ">|" : ">"}`,
+        kind: "redirect",
+        depth: level(),
+        ...(quotedSubst.length ? { sub: true as const } : {}),
+      });
       continue;
     }
     if (c === "<") {
-      push();
-      // `<<WORD` opens a heredoc; `<<<` is a here-STRING and opens nothing.
-      if (command[i + 1] === "<" && command[i + 2] !== "<") {
+      // `3<<EOF` feeds descriptor 3, not stdin; the digit is the operator's.
+      const fd = /^[0-9]$/.test(cur) ? cur : undefined;
+      if (fd) {
+        cur = "";
+        has = false;
+      } else push();
+      const extra = fd ? { fd } : {};
+      // `<<WORD` opens a heredoc. A `<<<` here-string leaves an empty word
+      // (`<` ends one), so it opens nothing.
+      if (command[i + 1] === "<") {
         let j = i + 2;
         let strip = false;
         if (command[j] === "-") {
@@ -284,6 +438,7 @@ function tokenize(command: string): Tok[] {
         while (command[j] === " " || command[j] === "\t") j++;
         let delim = "";
         let q: string | null = null;
+        let quoted = false;
         for (; j < command.length; j++) {
           const d = command[j]!;
           if (q) {
@@ -293,28 +448,34 @@ function tokenize(command: string): Tok[] {
           }
           if (d === '"' || d === "'") {
             q = d;
+            quoted = true;
             continue;
           }
           if (d === "\\" && j + 1 < command.length) {
             delim += command[++j]!;
+            quoted = true;
             continue;
           }
           if (HEREDOC_DELIM_END.test(d)) break;
           delim += d;
         }
         i = j - 1;
-        if (delim) heredocs.push({ delim, strip });
-        out.push({ text: "<<", kind: "sep" });
+        if (delim) {
+          const heredoc: Heredoc = { delim, strip, quoted, body: -1 };
+          heredocs.push(heredoc);
+          sep("<<", { heredoc, ...extra });
+        } else sep("<<", extra);
         continue;
       }
-      out.push({ text: "<", kind: "sep" });
+      sep("<", extra);
       continue;
     }
     if (c === "|" || c === ";" || c === "&") {
       push();
-      out.push({ text: c, kind: "sep" });
+      sep(c);
       continue;
     }
+    if (c === "~" && !has) tilde = true;
     cur += c;
     has = true;
   }
@@ -342,9 +503,10 @@ function unusableTarget(tok: string): boolean {
     !tok ||
     tok.startsWith("-") ||
     tok.startsWith("&") ||
-    // `~` IS NEITHER EXPANDED NOR RESOLVED. Left alone it produced 115 corpus
-    // rows spelled `<cwd>/~/source/…/log.md`, a path that exists nowhere;
-    // expanding it would guess at whose home directory the command ran in.
+    // A `~` still here was NOT expanded (see `homeFromCwd`): quoted, `~user`,
+    // a bare `~` (the home is a directory, not a page), or a cwd that names no
+    // home. Resolved as relative, it produced 115 corpus rows spelled
+    // `<cwd>/~/source/…/log.md`, a path that exists nowhere.
     tok.startsWith("~") ||
     // Unexpanded shell syntax — see `tokenize`.
     tok.includes("$") ||
@@ -386,6 +548,9 @@ function unusableTarget(tok: string): boolean {
  */
 const SED_SCRIPT_RE = /^[a-z][/#|:@%!~^]/;
 
+/** Commands that run another command, so a `cd` after them is not followed (`sudo cd`). */
+const PREFIX_COMMANDS = new Set(["sudo", "doas", "command", "builtin", "exec", "eval", "nohup", "env", "xargs"]);
+
 /** Flags that make a `mv`/`cp` destination a DIRECTORY whatever it is spelled like. */
 const RECURSIVE_FLAG_RE = /^-[A-Za-z]*[rRa]/;
 
@@ -410,12 +575,549 @@ function cdTarget(tok: string | undefined): string | null {
 }
 
 /**
+ * The home directory an entry's own `cwd` names: `/Users/<u>` or `/home/<u>`.
+ *
+ * An unquoted `~` expands to it (`Tok.tilde`). Taken from the ENTRY, never from
+ * this process: the mini ingests the laptop's transcripts too, and each cwd
+ * spells its own machine's home. Any other cwd (a `/private/tmp` worktree, or
+ * none) keeps the refusal, because the home is then a guess. The plan's
+ * measurement (mimir `plans/claude-usage-bash-write-attribution.mdx`,
+ * 2026-09-22): `~` alone took mimir content commits seen through a bash row
+ * from 41 to 102.
+ */
+function homeFromCwd(cwd: string | null | undefined): string | null {
+  const home = cwd && /^(\/(?:Users|home)\/[^/]+)(?:\/|$)/.exec(cwd)?.[1];
+  // A directory every account shares is nobody's home.
+  return home && home !== "/Users/Shared" ? home : null;
+}
+
+// ------------------------------------------------ the python stdin heredoc
+
+/** `python`, `python3`, `python3.12`: the programs whose stdin heredoc is read as code. */
+const PYTHON_RE = /^python(?:3(?:\.\d+)?)?$/;
+
+/**
+ * Longest python heredoc body read, in characters from the body's start.
+ *
+ * Separate from `BASH_SCAN_MAX` because the sink sits at the END of the body:
+ * `p=…; s=open(p).read()`, the edits, then `open(p,"w").write(s)`. Measured
+ * 2026-09-22 on 16,422 python heredoc commands from both machines: a cut at
+ * 8 KB loses 319 of 9,928 targets; the longest command with one is 37,868 chars.
+ */
+const PY_BODY_MAX = 64 * 1024;
+
+/**
+ * Whether a python argv (after the program) runs code from stdin: a `-`
+ * operand (later words are `sys.argv`), or no operand at all. A script path,
+ * `-c` or `-m` means the heredoc is DATA for someone else's code, and `-V`,
+ * `-h`, `--version` and every `--help…` exit before reading it.
+ */
+function pythonReadsStdin(args: string[]): boolean {
+  for (const a of args) {
+    if (a === "-") return true;
+    if (!a.startsWith("-") || a === "--version" || a.startsWith("--help")) return false;
+    // A short-flag cluster (`-uc`) carrying any of those letters refuses. So
+    // does `-X`/`-W` with a value holding one, or with a separate value (read
+    // as a script operand above): a miss, on the safe side.
+    if (!a.startsWith("--") && /[cmVh?]/.test(a)) return false;
+  }
+  return true;
+}
+
+/**
+ * The body of the heredoc that is python's stdin, for the simple command whose
+ * program word is `toks[c]`, or null when it has none. `complete` is false when
+ * `PY_BODY_MAX` cut it.
+ *
+ * Read from the FULL command, not the tokenizer's 8 KB slice: the slice is a
+ * prefix, so `Heredoc.body` is an offset into both. The `<<` and the newline
+ * after it must fall inside the slice, or the tokenizer never reaches them.
+ */
+function pythonStdinBody(
+  toks: Tok[],
+  c: number,
+  command: string,
+): { body: string; complete: boolean } | null {
+  /** The heredoc stdin reads, if the last stdin redirection was one. */
+  let heredoc: Heredoc | undefined;
+  const args: string[] = [];
+  for (let k = c + 1; k < toks.length; k++) {
+    const t = toks[k]!;
+    if (t.sub) continue;
+    if (t.kind === "redirect") {
+      // Skip the target, and the `&` of a `2>&1`.
+      if (toks[k + 1]?.kind === "sep" && toks[k + 1]!.text === "&") k++;
+      k++;
+      continue;
+    }
+    if (t.kind === "sep") {
+      // `|`, `;`, `&`, a newline end the command. Of `<` and `<<`, the LAST one
+      // is stdin: `< in.py <<EOF` reads the heredoc, `<<EOF < in.py` the file.
+      if (t.text !== "<<" && t.text !== "<") break;
+      if (t.text === "<") k++;
+      if (t.fd === undefined || t.fd === "0") heredoc = t.heredoc;
+      continue;
+    }
+    args.push(t.text);
+  }
+  if (!heredoc || heredoc.body < 0 || !pythonReadsStdin(args)) return null;
+  const lines: string[] = [];
+  const read = (complete: boolean): { body: string; complete: boolean } | null => {
+    const body = lines.join("\n");
+    // Behind an UNQUOTED delimiter the shell rewrites `\` and backticks before
+    // python reads the body, so its text is not the program's.
+    return !heredoc!.quoted && /[\\`]/.test(body) ? null : { body, complete };
+  };
+  const limit = Math.min(command.length, heredoc.body + PY_BODY_MAX);
+  let i = heredoc.body;
+  while (i < limit) {
+    let end = command.indexOf("\n", i);
+    if (end === -1 || end > limit) end = limit;
+    let line = command.slice(i, end).replace(/\r$/, "");
+    if (heredoc.strip) line = line.replace(/^\t+/, "");
+    if (line === heredoc.delim) return read(true);
+    lines.push(line);
+    i = end + 1;
+  }
+  return read(limit === command.length);
+}
+
+/** One python token: a name, a string literal, or an operator (numbers too). */
+interface PyTok {
+  k: "name" | "str" | "op";
+  v: string;
+  /** An f-string: its text is a template, never a path. */
+  f?: boolean;
+}
+
+/** One logical python statement. */
+interface PyStmt {
+  toks: PyTok[];
+  /** Leading whitespace of the line it starts on. */
+  indent: number;
+  /** It follows a `;` on the same line. */
+  cont: boolean;
+}
+
+const PY_OPEN = new Set(["(", "[", "{"]);
+const PY_CLOSE = new Set([")", "]", "}"]);
+/** Augmented assignments, which rebind their left-hand name. */
+const PY_AUG = ["**=", "//=", ">>=", "<<=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@="];
+/** Multi-character operators, longest first, so `==` is never read as `=`. */
+const PY_OPS = [...PY_AUG, "==", "!=", "<=", ">=", ":=", "->", "**", "//", "<<", ">>"];
+const PY_PREFIX = /^(?:[rbuf]|rb|br|fr|rf)$/i;
+
+/**
+ * Split python source into logical statements of tokens. A statement ends at a
+ * newline or a `;` outside brackets, and what is inside a string literal
+ * (single, double or triple quoted, any prefix) or a `#` comment is never a
+ * code token.
+ *
+ * THAT IS THE PRECISION GUARD. A plan edit's replacement text routinely carries
+ * sample code, such as a `new='''…'''` holding `open("log.md","w")`, and a
+ * regex over the body files a row for it. A backslash skips the next character
+ * in every string, raw ones included: a raw string cannot end at `\"` either.
+ *
+ * `broken` is a one-line string still open at its newline: a syntax error, so
+ * python runs none of it. `openAtEnd` is a string still open at the end of the
+ * body, which is an error too unless the body was cut there.
+ */
+function pyStatements(src: string): { stmts: PyStmt[]; broken: boolean; openAtEnd: boolean } {
+  const stmts: PyStmt[] = [];
+  let cur: PyTok[] = [];
+  let depth = 0;
+  let i = 0;
+  let broken = false;
+  let openAtEnd = false;
+  let lineStart = true;
+  let lineIndent = 0;
+  let stmtIndent = 0;
+  let cont = false;
+  let stmtCont = false;
+  const emit = (t: PyTok): void => {
+    if (!cur.length) {
+      stmtIndent = lineIndent;
+      stmtCont = cont;
+    }
+    cur.push(t);
+  };
+  const end = (): void => {
+    if (cur.length) stmts.push({ toks: cur, indent: stmtIndent, cont: stmtCont });
+    cur = [];
+  };
+  const str = (prefix: string): void => {
+    const q = src[i]!;
+    const close = src[i + 1] === q && src[i + 2] === q ? q + q + q : q;
+    let j = i + close.length;
+    let v = "";
+    let closed = false;
+    while (j < src.length) {
+      const ch = src[j]!;
+      if (ch === "\\") {
+        v += src.slice(j, j + 2);
+        j += 2;
+        continue;
+      }
+      if (close.length === 1 && ch === "\n") break;
+      if (src.startsWith(close, j)) {
+        j += close.length;
+        closed = true;
+        break;
+      }
+      v += ch;
+      j++;
+    }
+    if (!closed && j >= src.length) openAtEnd = true;
+    else if (!closed) broken = true;
+    emit(/f/i.test(prefix) ? { k: "str", v, f: true } : { k: "str", v });
+    i = j;
+  };
+  while (i < src.length) {
+    const c = src[i]!;
+    if (lineStart) {
+      if (c === " " || c === "\t") {
+        lineIndent++;
+        i++;
+        continue;
+      }
+      lineStart = false;
+    }
+    if (c === "#") {
+      while (i < src.length && src[i] !== "\n") i++;
+    } else if (c === "\\" && src[i + 1] === "\n") {
+      i += 2;
+    } else if (c === "\n") {
+      if (depth === 0) {
+        end();
+        lineStart = true;
+        lineIndent = 0;
+        cont = false;
+      }
+      i++;
+    } else if (c === ";" && depth === 0) {
+      end();
+      cont = true;
+      i++;
+    } else if (c === " " || c === "\t" || c === "\r" || c === "\f") {
+      i++;
+    } else if (c === '"' || c === "'") {
+      str("");
+    } else if (/[A-Za-z_]/.test(c) || c > "\x7f") {
+      let j = i + 1;
+      while (j < src.length && (/[A-Za-z0-9_]/.test(src[j]!) || src[j]! > "\x7f")) j++;
+      const name = src.slice(i, j);
+      i = j;
+      if ((src[i] === '"' || src[i] === "'") && PY_PREFIX.test(name)) str(name);
+      else emit({ k: "name", v: name });
+    } else {
+      const op = /[0-9]/.test(c)
+        ? /^[0-9][0-9A-Za-z_.]*/.exec(src.slice(i, i + 64))![0]
+        : (PY_OPS.find((o) => src.startsWith(o, i)) ?? c);
+      if (PY_OPEN.has(op)) depth++;
+      else if (PY_CLOSE.has(op)) depth = Math.max(0, depth - 1);
+      emit({ k: "op", v: op });
+      i += op.length;
+    }
+  }
+  end();
+  return { stmts, broken, openAtEnd };
+}
+
+const isOp = (t: PyTok | undefined, v: string): boolean => t?.k === "op" && t.v === v;
+const isName = (t: PyTok | undefined, v: string): boolean => t?.k === "name" && t.v === v;
+
+/** For each bracket in `st`, the index of its partner; -1 for everything else. */
+function pyPairs(st: PyTok[]): Int32Array {
+  const pair = new Int32Array(st.length).fill(-1);
+  const open: number[] = [];
+  st.forEach((t, j) => {
+    if (t.k !== "op") return;
+    if (PY_OPEN.has(t.v)) open.push(j);
+    else if (PY_CLOSE.has(t.v) && open.length) {
+      const o = open.pop()!;
+      pair[o] = j;
+      pair[j] = o;
+    }
+  });
+  return pair;
+}
+
+/** `Path(X)` or `pathlib.Path(X)` as the WHOLE of `a`, X one token: that token. */
+function pathCallInner(a: PyTok[]): PyTok | null {
+  const j = isName(a[0], "pathlib") && isOp(a[1], ".") ? 2 : 0;
+  if (a.length !== j + 4 || !isName(a[j], "Path") || !isOp(a[j + 1], "(") || !isOp(a[j + 3], ")")) {
+    return null;
+  }
+  const x = a[j + 2]!;
+  return x.k === "str" || x.k === "name" ? x : null;
+}
+
+/**
+ * The arguments of the call whose brackets are `st[open]` and `st[pair[open]]`,
+ * split at its own commas. A nested bracket longer than a `Path(…)` becomes one
+ * `…` placeholder, so each call reads its own tokens once and no argument can
+ * make another call's scan longer.
+ */
+function pyCallArgs(st: PyTok[], open: number, pair: Int32Array): PyTok[][] {
+  const args: PyTok[][] = [[]];
+  for (let k = open + 1; k < pair[open]!; k++) {
+    const t = st[k]!;
+    if (isOp(t, ",")) {
+      args.push([]);
+      continue;
+    }
+    const a = args.at(-1)!;
+    if (t.k === "op" && PY_OPEN.has(t.v) && pair[k]! > k) {
+      if (pair[k]! - k < 8) a.push(...st.slice(k, pair[k]! + 1));
+      else a.push({ k: "op", v: "…" });
+      k = pair[k]!;
+      continue;
+    }
+    a.push(t);
+  }
+  if (!args.at(-1)!.length) args.pop();
+  return args;
+}
+
+/** An `open()` call's mode when it is a plain literal, positional or `mode=`; else null. */
+function openMode(args: PyTok[][]): string | null {
+  const lit = (a: PyTok[] | undefined): string | null =>
+    a?.length === 1 && a[0]!.k === "str" && !a[0]!.f ? a[0]!.v : null;
+  const keyword = (a: PyTok[]): boolean => a[0]?.k === "name" && isOp(a[1], "=");
+  if (args[1] && !keyword(args[1])) return lit(args[1]);
+  for (const a of args.slice(1)) if (isName(a[0], "mode") && isOp(a[1], "=")) return lit(a.slice(2));
+  return null;
+}
+
+/**
+ * Keywords whose following names are bound, and where that run of names ends:
+ * `in` for `for`, `:` or `,` for `as`, `:` for a `case` pattern and a lambda's
+ * parameters, the end of the statement for `del` and `import`.
+ */
+const PY_BINDERS: Record<string, "for" | "as" | "case" | "lambda" | "rest"> = {
+  for: "for",
+  as: "as",
+  del: "rest",
+  import: "rest",
+  case: "case",
+  lambda: "lambda",
+};
+
+/**
+ * The literal paths a python stdin heredoc WRITES, and whether it `chdir`s.
+ *
+ * A NARROW GRAMMAR, not a python parser. Two sinks: `open(ARG, MODE)` with a
+ * literal mode holding `w`, `a`, `x` or `+`, and `ARG.write_text(` /
+ * `ARG.write_bytes(`. ARG is a string literal, `Path(lit)` /
+ * `pathlib.Path(lit)`, `Path(NAME)`, or a NAME bound earlier in the body by a
+ * whole statement `NAME = lit` or `NAME = Path(lit)`. The plan's prototype of
+ * this grammar measured 96.7% of the (session, page) pairs it named followed by
+ * a commit to that page within 72 h (mimir
+ * `plans/claude-usage-bash-write-attribution.mdx`); this code is stricter.
+ *
+ * BINDINGS ARE SEQUENTIAL, and any other assignment unbinds: a different
+ * right-hand side, an augmented, tuple, attribute or subscript assignment,
+ * `for`, `as`, `:=`, `del`, `import`, a `case` pattern, a `def` or `class` of
+ * that name. SCOPE IS APPROXIMATED CONSERVATIVELY, never modelled:
+ *
+ *   * A name assigned at two indentations (`p = …` at the top and again under
+ *     an `if`), bound to two different literals inside indented blocks
+ *     (`try`/`except`, `if`/`else`), or assigned anywhere inside a
+ *     `def`/`class` body, is unresolvable for the rest of the body.
+ *   * A `def`/`lambda` parameter is unresolvable for good: a sink inside a
+ *     helper writes its argument, not the global of the same name.
+ *   * A sink inside a `def` or `lambda` body runs when it is CALLED, so it
+ *     resolves a name only if nothing assigns that name after the def.
+ *
+ * A body that is a syntax error runs nothing and names nothing. A body cut at
+ * `PY_BODY_MAX` is read up to the cut, since a string open at the cut is
+ * the cut's doing; a one-line string open at its newline is an error anywhere.
+ */
+function pythonWriteTargets(body: string, complete = true): { targets: string[]; chdir: boolean } {
+  const { stmts, broken, openAtEnd } = pyStatements(body);
+  const targets: string[] = [];
+  let chdir = false;
+  if (broken || (openAtEnd && complete)) return { targets, chdir };
+  const binds = new Map<string, PyTok>();
+  const poisoned = new Set<string>();
+  const indentOf = new Map<string, number>();
+  const lastAssign = new Map<string, number>();
+  /** The literal a name was last bound to inside an indented block. */
+  const blockValue = new Map<string, string>();
+  const deferred: Array<{ v: string; name: string; since: number }> = [];
+  /** Open `def`/`class` bodies: the header's indentation and statement index. */
+  const scopes: Array<{ indent: number; at: number }> = [];
+  /** A `def x(): …` whose body continues after `;` on the same line. */
+  let inlineDef = -1;
+
+  /** The names in `a` that are not attributes: `x.p = 1` binds nothing called `p`. */
+  const names = (a: PyTok[]): string[] =>
+    a.filter((t, j) => t.k === "name" && !isOp(a[j - 1], ".")).map((t) => t.v);
+
+  const run = (st: PyTok[], k: number, indent: number, since: number): void => {
+    const assign = (name: string): void => {
+      lastAssign.set(name, k);
+      binds.delete(name);
+      if (since >= 0) poisoned.add(name);
+      else {
+        const was = indentOf.get(name);
+        if (was !== undefined && was !== indent) poisoned.add(name);
+        indentOf.set(name, indent);
+      }
+    };
+    const pair = pyPairs(st);
+    // A lambda's sinks run when it is called, like a def's.
+    const sinkSince = since >= 0 ? since : st.some((t) => isName(t, "lambda")) ? k : -1;
+    const target = (a: PyTok[]): void => {
+      let one: PyTok | null = a.length === 1 ? a[0]! : pathCallInner(a);
+      let name: string | null = null;
+      if (one?.k === "name") {
+        name = one.v;
+        one = poisoned.has(name) ? null : (binds.get(name) ?? null);
+      }
+      // An f-string is a template and an escape is not the path's text. `add`
+      // refuses the rest: empty, `{}`, `$`, a glob, and `~`, which python does
+      // not expand.
+      if (one?.k !== "str" || one.f || /[\\\n]/.test(one.v)) return;
+      if (name && sinkSince >= 0) deferred.push({ v: one.v, name, since: sinkSince });
+      else targets.push(one.v);
+    };
+
+    // 1. What the statement unbinds before its own sinks run. One pass: a
+    //    binder opens a run of names that ends at its stop token, and a
+    //    parameter run (a def's brackets, a lambda's names) makes them
+    //    unresolvable for good.
+    let mode: (typeof PY_BINDERS)[string] | "params" | null = null;
+    let modeDepth = 0;
+    let d = 0;
+    for (let i = 0; i < st.length; i++) {
+      const t = st[i]!;
+      if (t.k === "op" && PY_OPEN.has(t.v)) d++;
+      else if (t.k === "op" && PY_CLOSE.has(t.v)) d--;
+      if (mode) {
+        const at = d === modeDepth;
+        if (
+          d < modeDepth ||
+          (at && mode === "for" && isName(t, "in")) ||
+          (at && (mode === "as" || mode === "case" || mode === "lambda") && isOp(t, ":")) ||
+          (at && mode === "as" && isOp(t, ","))
+        ) {
+          mode = null;
+        } else if (t.k === "name" && !isOp(st[i - 1], ".")) {
+          if (mode === "params" || mode === "lambda") poisoned.add(t.v);
+          else assign(t.v);
+          continue;
+        }
+      }
+      if (t.k !== "name") continue;
+      if (t.v === "chdir" && isOp(st[i + 1], "(")) chdir = true;
+      if (isOp(st[i - 1], ".")) continue;
+      if (isOp(st[i + 1], ":=")) assign(t.v);
+      if ((t.v === "def" || t.v === "class") && st[i + 1]?.k === "name") {
+        assign(st[i + 1]!.v);
+        i++;
+        if (t.v === "def" && isOp(st[i + 1], "(")) {
+          mode = "params";
+          modeDepth = d + 1;
+        }
+      } else if (t.v in PY_BINDERS) {
+        mode = PY_BINDERS[t.v]!;
+        modeDepth = d;
+      }
+    }
+    // 2. The sinks.
+    for (let i = 0; i < st.length; i++) {
+      const t = st[i]!;
+      if (isName(t, "open") && !isOp(st[i - 1], ".") && isOp(st[i + 1], "(") && pair[i + 1]! > i) {
+        const args = pyCallArgs(st, i + 1, pair);
+        const mode = args.length ? openMode(args) : null;
+        if (mode && /[wax+]/.test(mode)) target(args[0]!);
+      } else if (
+        isOp(t, ".") &&
+        (isName(st[i + 1], "write_text") || isName(st[i + 1], "write_bytes")) &&
+        isOp(st[i + 2], "(")
+      ) {
+        const prev = st[i - 1];
+        if (prev?.k === "name" && !isOp(st[i - 2], ".")) target([prev]);
+        else if (isOp(prev, ")") && pair[i - 1]! >= 0) {
+          // Back to the matching `(`; `pathCallInner` then checks what calls it.
+          const j = pair[i - 1]!;
+          const start = isOp(st[j - 2], ".") ? j - 3 : j - 1;
+          if (start >= 0 && i - start <= 6 && !isOp(st[start - 1], ".")) target(st.slice(start, i));
+        }
+      }
+    }
+    // 3. The statement's own assignment, after its right-hand side ran.
+    const segs: PyTok[][] = [[]];
+    let aug = -1;
+    d = 0;
+    st.forEach((t, j) => {
+      if (t.k === "op" && PY_OPEN.has(t.v)) d++;
+      else if (t.k === "op" && PY_CLOSE.has(t.v)) d = Math.max(0, d - 1);
+      if (d === 0 && isOp(t, "=")) segs.push([]);
+      else segs.at(-1)!.push(t);
+      if (d === 0 && aug < 0 && t.k === "op" && PY_AUG.includes(t.v)) aug = j;
+    });
+    if (segs.length > 1) {
+      const rhs = segs.at(-1)!;
+      const lit = rhs.length === 1 ? rhs[0]! : pathCallInner(rhs);
+      for (const lhs of segs.slice(0, -1)) {
+        const single = lhs.length === 1 && lhs[0]!.k === "name";
+        for (const n of names(lhs)) assign(n);
+        if (!single || lit?.k !== "str") continue;
+        const n = lhs[0]!.v;
+        // Two blocks binding it to different literals (`try`/`except`,
+        // `if`/`else`): which one ran is not known here.
+        if (indent > 0) {
+          const was = blockValue.get(n);
+          if (was !== undefined && was !== lit.v) poisoned.add(n);
+          blockValue.set(n, lit.v);
+        }
+        if (!poisoned.has(n)) binds.set(n, lit);
+      }
+    } else if (aug >= 0) {
+      for (const n of names(st.slice(0, aug))) assign(n);
+    }
+  };
+
+  stmts.forEach(({ toks: st, indent, cont }, k) => {
+    if (!cont) {
+      inlineDef = -1;
+      while (scopes.length && scopes.at(-1)!.indent >= indent) scopes.pop();
+    }
+    const since = inlineDef >= 0 ? inlineDef : (scopes[0]?.at ?? -1);
+    const head = isName(st[0], "async") ? 1 : 0;
+    if (!isName(st[head], "def") && !isName(st[head], "class")) return run(st, k, indent, since);
+    // A def/class header runs where it stands; its body runs inside it.
+    let colon = -1;
+    let d = 0;
+    for (let j = 0; j < st.length && colon < 0; j++) {
+      const t = st[j]!;
+      if (t.k === "op" && PY_OPEN.has(t.v)) d++;
+      else if (t.k === "op" && PY_CLOSE.has(t.v)) d--;
+      else if (d === 0 && isOp(t, ":")) colon = j;
+    }
+    run(colon < 0 ? st : st.slice(0, colon), k, indent, since);
+    if (colon < 0) return;
+    if (colon === st.length - 1) scopes.push({ indent, at: since >= 0 ? since : k });
+    else {
+      inlineDef = since >= 0 ? since : k;
+      run(st.slice(colon + 1), k, indent, inlineDef);
+    }
+  });
+  for (const { v, name, since } of deferred) {
+    if ((lastAssign.get(name) ?? -1) < since) targets.push(v);
+  }
+  return { targets, chdir };
+}
+
+/**
  * The paths a shell command looks like it WRITES, best effort.
  *
  * THE MARKER LIST, and it is a list rather than a rule because there is no rule:
- * a shell command writes wherever the program it runs decides to. These five
- * shapes are the ones that carry their destination in the argv where this can
- * see it, and they are pinned by `test/session-files.test.ts` so the set is a
+ * a shell command writes wherever the program it runs decides to. These
+ * shapes are the ones that carry their destination where this can see it, and
+ * they are pinned by `test/session-files.test.ts` so the set is a
  * decision somebody made rather than whatever the regexes happen to do today:
  *
  *   * `> path` / `>> path` / `>| path` — a redirection, and the one shape that
@@ -429,13 +1131,20 @@ function cdTarget(tok: string | undefined): string | null {
  *   * `mv src dst` / `cp src dst` — the destination, and ONLY with exactly two
  *     operands and no recursive flag. Three operands means the last is a
  *     directory whatever it is spelled like, and so does `-r`.
+ *   * `python3 - <<EOF` — a python program read from a stdin heredoc, and only
+ *     its LITERAL write targets (`pythonWriteTargets`). A heredoc fed to a
+ *     script (`python3 x.py <<EOF`), `python3 -c`, `bun`/`node`, and a target
+ *     built from a variable, a join or a loop yield nothing.
  *   * `install`/`rsync` are deliberately NOT here: both routinely name a
  *     DIRECTORY destination, and a directory row would claim the session wrote
  *     a path it only wrote inside of.
  *
- * FALSE NEGATIVES ARE THE DESIGNED FAILURE. A python script that opens a file
- * for writing yields nothing here and never will. That is survivable because of
- * what the `bash` op is FOR: a page with a bash row is excluded from a recall
+ * An unquoted leading `~` expands to the home the entry's cwd names (see
+ * `homeFromCwd`), in a target and in a `cd` argument.
+ *
+ * FALSE NEGATIVES ARE THE DESIGNED FAILURE. A script that opens a file by any
+ * route the list above does not name yields nothing here. That is survivable
+ * because of what the `bash` op is FOR: a page with a bash row is excluded from a recall
  * measurement, so a miss costs one page's worth of precision in that measurement
  * and a false positive costs an excluded page. Neither is free; the miss is the
  * cheaper one, and it is the direction this leans.
@@ -452,19 +1161,36 @@ function cdTarget(tok: string | undefined): string | null {
  *
  *   | shape                        | here      | why                            |
  *   |------------------------------|-----------|--------------------------------|
- *   | `cd /abs`                     | `/abs`    | the one form this can follow   |
+ *   | `cd /abs`                     | `/abs`    | an absolute directory          |
+ *   | `cd ~` / `cd ~/x`, the cwd    | `$HOME/x` | the home the entry's cwd names |
+ *   |  names a home                 |           |                                |
+ *   | `cd ~…`, the cwd names none   | lost      | whose home is a guess          |
  *   | `cd rel`                      | lost      | relative to what it left       |
- *   | `cd` (bare)                   | lost      | `$HOME`, which is not ours     |
+ *   | `cd` (bare)                   | lost      | `$HOME`, not yet followed      |
  *   | `cd -`                        | lost      | the previous dir, unknown here |
- *   | `cd $VAR` / `cd ~`            | lost      | unexpanded; never guessed      |
+ *   | `cd $VAR`, `cd "~"`, `cd ~u`  | lost      | unexpanded; never guessed      |
  *   | `pushd` / `popd`              | lost      | a stack this does not model    |
- *   | `( … )` subshell              | lost      | the cd inside it is invisible  |
- *   | `{ …; }` brace group          | lost      | same, and it does NOT revert   |
+ *   | inside `( … )`, before a cd   | outer     | a subshell inherits the cwd    |
+ *   | after the `)` of `( … )`      | outer     | a subshell cannot change it    |
+ *   | a cd inside `( )`, `$( )`,    | lost      | it may not have run, or ran in |
+ *   |  backticks, `{ }`, an `if`,   |  (until   |  a subshell; a block's reserved|
+ *   |  loop, `case` or function body|  a `)`)   |  words are counted to know     |
+ *   | after a `{ …; }` holding a cd | lost      | a brace group does NOT revert  |
+ *   | `{ …; } > log`                | pre-group | the group's redirect opens     |
+ *   |                               |           |  before the group runs         |
+ *   | `"$(cd /x; … > rel)"`         | refused   | the redirect after its cd      |
+ *   | `cd /abs | …`, `… | cd /abs`, | lost      | a pipeline or background job   |
+ *   |  `cd /abs &`                  |           |  runs in a subshell            |
+ *   | `sudo cd`, `command cd`, …    | lost      | a `cd` that is not the command |
+ *   | `grep cd notes.md`            | unchanged | an argument, not a command     |
  *   | `FOO=1 cd /abs`               | lost      | an assignment prefix hides it  |
  *   | `cd /abs > log`               | `/abs`,   | but the redirect is opened in  |
  *   |                               |  after    |  the PRE-cd cwd — see below    |
  *   | `… || cd /abs`                | lost      | the branch may not have run    |
  *   | `… && cd /abs`                | `/abs`    | it ran if anything after did   |
+ *
+ * Every row holds across lines: a newline ends a simple command like `;`
+ * (see `tokenize`), and after `|`, `&&` or `||` it continues the list.
  *
  * THE CD IS APPLIED AT THE END OF ITS OWN SIMPLE COMMAND, which is what the
  * `cd /abs > log` row is about: a shell performs a command's redirections
@@ -472,17 +1198,11 @@ function cdTarget(tok: string | undefined): string | null {
  * standing in when it reads the line. Applying the move eagerly filed it under
  * `/abs`.
  *
- * `(`, `{`, `pushd` and `popd` REFUSE rather than model. A subshell restores
- * the cwd on exit and a brace group does not, `pushd`/`popd` is a stack, and
- * each of them is one more thing to get wrong in a module whose designed
- * failure is the false NEGATIVE. The cost is that everything after such a
- * construct loses its relative targets until an absolute `cd` restores a known
- * base — measured on the corpus as 30 rows (full replay with and without the
- * refusal). Shapes this table does NOT cover, all of which still resolve a
- * relative target against a cwd the shell never used: `cd /x & …` and
- * `cd /x | …` (a backgrounded or piped `cd` runs in a subshell), a `cd` after
- * `do`/`then` inside a loop or `if`, and `command`/`builtin`/`eval`/`sudo`/
- * `nohup`/`time` in front of `cd`. About 30 rows on the corpus; a follow-up.
+ * `pushd` and `popd` REFUSE rather than model: a stack is one more thing to
+ * get wrong in a module whose designed failure is the false NEGATIVE. Blocks
+ * are modelled only as far as the table says: a subshell gives its cwd back at
+ * its `)`, and a brace group keeps whatever a cd inside it did, so that is
+ * refused until an absolute `cd` restores a known base.
  *
  * `cwd` is the entry's own, the base before any `cd`. Absent (an entry with no
  * `cwd`), a relative target is stored AS WRITTEN — an honest half-answer that a
@@ -492,6 +1212,19 @@ function cdTarget(tok: string | undefined): string | null {
 export function bashWriteTargets(command: string, cwd?: string | null): string[] {
   if (!command) return [];
   const toks = tokenize(command.length > BASH_SCAN_MAX ? command.slice(0, BASH_SCAN_MAX) : command);
+  const home = homeFromCwd(cwd);
+  /**
+   * A word's text with an unquoted leading `~/` expanded. A bare `~` expands
+   * only as a `cd` argument (`dir`): as a write target it names a directory.
+   */
+  const expand = (t: Tok, dir = false): string =>
+    !t.tilde || !home
+      ? t.text
+      : t.text.startsWith("~/")
+        ? home + t.text.slice(1)
+        : dir && t.text === "~"
+          ? home
+          : t.text;
   const out: string[] = [];
   const seen = new Set<string>();
   /** The directory a relative target resolves against; null = none known. */
@@ -501,8 +1234,8 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
   /**
    * A cwd change the CURRENT simple command has decided but not yet made — see
    * the docblock's `cd /abs > log` row. Applied when the command ends at the
-   * next `|`/`;`/`&`; nothing reads `here` after the last token, so the end of
-   * the line needs no apply.
+   * next `|`/`;`/`&`/newline; nothing reads `here` after the last token, so the
+   * end of the command needs no apply.
    */
   let pending: { here: string | null; lost: boolean } | null = null;
   const applyPending = (): void => {
@@ -514,12 +1247,14 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
     }
     pending = null;
   };
-  const add = (tok: string | undefined): void => {
+  type Cwd = { here: string | null; lost: boolean };
+  /** A relative target resolves against `base`, the current cwd unless given. */
+  const add = (tok: string | undefined, base: Cwd = { here, lost }): void => {
     if (!tok || unusableTarget(tok)) return;
     let path = tok;
     if (!isAbsolute(tok)) {
-      if (lost) return;
-      if (here) path = resolvePath(here, tok);
+      if (base.lost) return;
+      if (base.here) path = resolvePath(base.here, tok);
     }
     if (seen.has(path)) return;
     seen.add(path);
@@ -527,42 +1262,154 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
   };
   /** The token at `i` when it is a WORD — a redirect's target can be nothing else. */
   const wordAt = (i: number): string | undefined =>
-    toks[i]?.kind === "word" ? toks[i]!.text : undefined;
+    toks[i]?.kind === "word" ? expand(toks[i]!) : undefined;
+
+  /**
+   * The sep at `j` is a lone `|` or `&`: a pipe or a background job — not
+   * `||`/`&&`, and not the `&` of a `2>&1`, `&>` or `>&2` redirection.
+   */
+  const lone = (j: number, text: string): boolean =>
+    toks[j]?.kind === "sep" &&
+    toks[j]!.text === text &&
+    !(toks[j - 1]?.kind === "sep" && toks[j - 1]!.text === text) &&
+    !(toks[j + 1]?.kind === "sep" && toks[j + 1]!.text === text) &&
+    !(text === "&" && (toks[j - 1]?.kind === "redirect" || toks[j + 1]?.kind === "redirect"));
+  /** Open compound commands: `if`, loops, `case`, `{ }` — see the docblock's table. */
+  const blocks: string[] = [];
+  /** The cwd each open `{` started in: its closing `}`'s redirects open there. */
+  const groups: Cwd[] = [];
+  /** Open `( … )` subshells: the depth outside each, and the cwd to restore at its `)`. */
+  const subshells: Array<Cwd & { depth: number }> = [];
+  /** The cwd a `} > file` redirect opens in, for the rest of that command. */
+  let redirBase: Cwd | undefined;
+  /** A `cd` has run inside the current `"$(…)"`, so its later relative redirects are refused. */
+  let subCd = false;
+  const LOST: Cwd = { here: null, lost: true };
+  const pushGroup = (): void => {
+    blocks.push("{");
+    groups.push({ here, lost });
+  };
 
   // Where the current simple command starts, so `tee`/`sed`/`mv` are recognised
   // as the COMMAND and not as an argument of something else (`echo tee x`).
   let cmdStart = 0;
   for (let i = 0; i < toks.length; i++) {
     const t = toks[i]!;
+    // Past a subshell's `)`: the cwd it inherited comes back, whatever it did.
+    const sh = subshells.at(-1);
+    if (sh && t.kind !== "word" && t.depth <= sh.depth) {
+      subshells.pop();
+      here = sh.here;
+      lost = sh.lost;
+      pending = null;
+    }
+    if (!t.sub) subCd = false;
+    else if (t.kind === "word" && (t.text === "cd" || t.text === "pushd" || t.text === "popd")) subCd = true;
     if (t.kind === "redirect") {
-      add(wordAt(i + 1));
+      add(wordAt(i + 1), t.sub && subCd ? LOST : redirBase);
       continue;
     }
+    // Inside a `"$(…)"`: part of one argument (see `Tok.sub`).
+    if (t.sub) continue;
     if (t.kind === "sep") {
       // `<` and `<<` end the argument run without starting a new command.
-      if (t.text === "|" || t.text === ";" || t.text === "&") {
+      if (t.text === "|" || t.text === ";" || t.text === "&" || t.text === "\n") {
+        // A `cd` piped or sent to the background runs in a subshell.
+        if (pending && (lone(i, "|") || lone(i, "&"))) pending = { here: null, lost: true };
         applyPending();
         cmdStart = i + 1;
+        redirBase = undefined;
       }
       continue;
     }
     if (i !== cmdStart) continue;
+    // RESERVED WORDS in front of the command: a block opener or closer, `then`,
+    // `do`, a `case` pattern. Each is stepped over so the command after it is
+    // recognised, and the blocks it opens are counted.
+    let c = i;
+    let header = false;
+    for (;;) {
+      const tc = toks[c];
+      const w = tc?.kind === "word" && !tc.lit ? tc.text : null;
+      if (w === null) break;
+      if (w === "{") pushGroup();
+      else if (w === "(") subshells.push({ here, lost, depth: tc!.open! });
+      else if (w === "if" || w === "while" || w === "until") blocks.push(w);
+      else if (w === "for" || w === "select" || w === "case") {
+        blocks.push(w);
+        header = true;
+      } else if (w === "fi" || w === "done" || w === "esac" || w === "}") {
+        const opens = { fi: ["if"], done: ["while", "until", "for", "select"], esac: ["case"], "}": ["{"] }[w]!;
+        if (opens.includes(blocks.at(-1)!)) {
+          blocks.pop();
+          // A group's own redirect (`{ …; } > log`) is opened where it started.
+          if (w === "}") redirBase = groups.pop();
+        }
+      } else if (!(w === "then" || w === "else" || w === "elif" || w === "do" || w === "!" || w === "time")) {
+        if (!(blocks.at(-1) === "case" && w.endsWith(")"))) break;
+      }
+      c++;
+      if (header) break;
+    }
+    // `for x in …`, `case x in`: the words after are not a command.
+    if (header) continue;
+    // A FUNCTION HEADER — `f() {`, `f(){`, `f () {`, `function f {` — opens a
+    // block (its body), and the body's first command follows the `{`.
+    const hw = toks[c];
+    if (hw?.kind === "word" && !hw.lit) {
+      const fn = hw.text === "function";
+      const nameAt = fn ? c + 1 : c;
+      const nameTok = toks[nameAt];
+      const paren = toks[c + 1]?.kind === "word" && toks[c + 1]!.text === "()";
+      if ((fn || paren || /\(\)\{?$/.test(hw.text)) && nameTok?.kind === "word") {
+        let b = -1;
+        if (nameTok.text.endsWith("{") && nameTok.text !== "{") b = nameAt;
+        else {
+          let k = nameAt + 1;
+          if (toks[k]?.kind === "word" && toks[k]!.text === "()") k++;
+          if (toks[k]?.kind === "word" && !toks[k]!.lit && toks[k]!.text === "{") b = k;
+        }
+        if (b >= 0) {
+          pushGroup();
+          cmdStart = b + 1;
+        }
+        // Without its `{` yet, the body's `{` opens the block on a later line.
+        i = Math.max(b, c);
+        continue;
+      }
+    }
     // An ASSIGNMENT PREFIX hides the command word behind it (`FOO=1 cd /x`).
     // Skipped to FIND the command word, never to run it: a `cd` behind one is
     // refused rather than followed (see the docblock's table).
-    let c = i;
+    const bare = c;
     while (c < toks.length && toks[c]!.kind === "word" && ASSIGNMENT_RE.test(toks[c]!.text)) c++;
-    const envPrefixed = c > i;
-    const cmdWord = toks[c]?.kind === "word" ? toks[c]!.text : "";
+    const envPrefixed = c > bare;
+    let cmdWord = toks[c]?.kind === "word" ? toks[c]!.text : "";
+    // `(cd /x && …)`: a subshell glued to its first command. It inherits the
+    // cwd, and its `)` gives the outer one back (see the loop's top).
+    if (toks[c]?.open !== undefined && cmdWord.startsWith("(")) {
+      subshells.push({ here, lost, depth: toks[c]!.open! });
+      cmdWord = cmdWord.replace(/^\(+/, "");
+    }
     // The command word itself. `/usr/bin/tee` and `tee` are the same program.
     const name = cmdWord.slice(cmdWord.lastIndexOf("/") + 1);
     // The rest of this simple command, up to the next non-word token.
     let end = c + 1;
-    while (end < toks.length && toks[end]!.kind === "word") end++;
-    const args = toks.slice(c + 1, end).map((a) => a.text);
+    while (end < toks.length && (toks[end]!.kind === "word" || toks[end]!.sub)) end++;
+    const argToks = toks.slice(c + 1, end).filter((a) => !a.sub);
+    const args = argToks.map((a) => expand(a));
     const positional = args.filter((a) => !a.startsWith("-"));
-    if (cmdWord.startsWith("(") || cmdWord.startsWith("{") || name === "pushd" || name === "popd") {
+    // Resume after the command word. With none (`X=1` alone), the token at
+    // `c` is the separator, which the loop must still see.
+    i = toks[c]?.kind === "word" ? c : c - 1;
+    if (name === "pushd" || name === "popd") {
       // A cwd change this does not model. Refuse from here on.
+      pending = { here: null, lost: true };
+    } else if (
+      PREFIX_COMMANDS.has(name) &&
+      argToks.some((a) => a.text === "cd" || a.text === "pushd" || a.text === "popd")
+    ) {
+      // `sudo cd`, `command cd`: a cwd change this cannot follow as one.
       pending = { here: null, lost: true };
     } else if (name === "cd") {
       // `a || cd /x` — `||` is two `|` separators to the tokenizer, and the
@@ -573,8 +1420,16 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
         toks[cmdStart - 1]!.text === "|" &&
         toks[cmdStart - 2]?.kind === "sep" &&
         toks[cmdStart - 2]!.text === "|";
+      // Inside a block or a `(…)`/`$(…)`/backtick, or after a lone `|`: the cd
+      // may not have run, or ran in a subshell.
+      const nested = blocks.length > 0 || toks[c]!.depth > 0 || lone(cmdStart - 1, "|");
+      const only = argToks.filter((a) => !a.text.startsWith("-"));
       const dir =
-        envPrefixed || afterOr ? null : positional.length === 1 ? cdTarget(positional[0]) : null;
+        envPrefixed || afterOr || nested
+          ? null
+          : only.length === 1
+            ? cdTarget(expand(only[0]!, true))
+            : null;
       pending = dir ? { here: dir, lost: false } : { here: null, lost: true };
     } else if (name === "tee") {
       for (const a of args) add(a);
@@ -602,6 +1457,13 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
       if (args.some((a) => RECURSIVE_FLAG_RE.test(a))) continue;
       if (positional.length !== 2) continue;
       add(positional[1]);
+    } else if (PYTHON_RE.test(name)) {
+      const stdin = pythonStdinBody(toks, c, command);
+      if (stdin === null) continue;
+      // Resolved like a shell target, against the cwd AT this command. A body
+      // that `chdir`s moves python somewhere this does not follow.
+      const py = pythonWriteTargets(stdin.body, stdin.complete);
+      for (const t of py.targets) if (!py.chdir || isAbsolute(t)) add(t);
     }
   }
   return out;
