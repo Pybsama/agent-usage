@@ -27,6 +27,7 @@
 // from here, and this decomposition is meant to be invisible to them.
 
 import { join } from "node:path";
+import type { OpencodeReportedReading } from "./config";
 import type { AgentTypeRecord } from "./parse";
 import { makeScanner, type RootConfig } from "./scan";
 import type { SqliteStore } from "./store";
@@ -214,6 +215,8 @@ export interface StartServerOptions {
    * `SyncConfig.opencodeMonthlyBudgetUSD`). Omit to draw no opencode gauge.
    */
   opencodeMonthlyBudgetUSD?: number;
+  /** The seat's own spend readings (see `SyncConfig.opencodeReportedUSD`). */
+  opencodeReportedUSD?: Record<string, OpencodeReportedReading>;
   /**
    * Optional baseline offset for the Fable gauge (see
    * `SyncConfig.fableWeeklyOffsetUSD`); 0/omitted keeps the origin model.
@@ -640,6 +643,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const intervalMinutes = opts.intervalMinutes ?? 5;
   const fableWeeklyBudgetUSD = opts.fableWeeklyBudgetUSD;
   const opencodeMonthlyBudgetUSD = opts.opencodeMonthlyBudgetUSD;
+  const opencodeReportedUSD = opts.opencodeReportedUSD;
   const fableWeeklyOffsetUSD = opts.fableWeeklyOffsetUSD;
   const weeklyResetPath = opts.weeklyResetPath;
   // The clamp every weekly figure reads: the config's `weeklyWindowStartISO`
@@ -1167,6 +1171,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     opencodeDbPath,
     fableWeeklyBudgetUSD,
     opencodeMonthlyBudgetUSD,
+    opencodeReportedUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
     weeklyResetPath,

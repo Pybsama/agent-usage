@@ -7,6 +7,7 @@ import { startServer, type RunningServer } from "../src/server";
 import { buildOpencodeBudget, PACE_MIN_ELAPSED_SECONDS } from "../src/opencode-budget";
 import { monthEndInstant, monthStartInstant } from "../src/format";
 import { OPENCODE_PROVIDER } from "../src/opencode-ingest";
+import { parseConfig } from "../src/config";
 import type { UsageRow } from "../src/parse";
 
 // $50/1M output on claude-fable-5, $25/1M on claude-opus-4-8 — so a row's cost
@@ -433,5 +434,98 @@ describe("/api/limits carries the block", () => {
     });
     const body = await (await fetch(`http://127.0.0.1:${running.port}/api/limits`)).json();
     expect(body.opencodeBudget).toBeNull();
+  });
+});
+
+describe("the seat's own reading (opencodeReportedUSD)", () => {
+  const sep = (usd: number, atDate: Date) => ({
+    "2026-09": { usd, at: atDate.toISOString() },
+  });
+
+  // The gap is measured AT the reading. Spend after it is not in the seat's
+  // figure yet, so it must land on top of the gap rather than cancel it.
+  test("adds the gap at the reading, and later spend on top", () => {
+    const s = freshStore();
+    s.upsert(row("before", 2_000_000, at(2026, 8, 3), OPENCODE_PROVIDER)); // $50
+    s.upsert(row("after", 400_000, at(2026, 8, 20), OPENCODE_PROVIDER)); // $10
+    const b = buildOpencodeBudget(s, at(2026, 8, 24), 800, sep(64, at(2026, 8, 10)))!;
+    expect(b.measuredUSD).toBeCloseTo(60, 6);
+    expect(b.reported!.gapUSD).toBeCloseTo(14, 6);
+    expect(b.spentUSD).toBeCloseTo(74, 6);
+    expect(b.usedPercentage).toBeCloseTo((74 / 800) * 100, 6);
+    expect(b.remainingUSD).toBeCloseTo(726, 6);
+    s.close();
+  });
+
+  test("a reading under the fold pulls the gauge down", () => {
+    const s = freshStore();
+    s.upsert(row("m1", 2_000_000, at(2026, 8, 3), OPENCODE_PROVIDER)); // $50
+    const b = buildOpencodeBudget(s, at(2026, 8, 24), 800, sep(45, at(2026, 8, 10)))!;
+    expect(b.reported!.gapUSD).toBeCloseTo(-5, 6);
+    expect(b.spentUSD).toBeCloseTo(45, 6);
+    s.close();
+  });
+
+  test("another month's reading is ignored", () => {
+    const s = freshStore();
+    s.upsert(row("m1", 2_000_000, at(2026, 9, 3), OPENCODE_PROVIDER)); // $50
+    const b = buildOpencodeBudget(s, at(2026, 9, 8), 800, sep(500, at(2026, 8, 10)))!;
+    expect(b.reported).toBeNull();
+    expect(b.spentUSD).toBeCloseTo(50, 6);
+    s.close();
+  });
+
+  // A reading stamped ahead of this clock must not fold in rows from after now.
+  test("a reading dated after now is measured at now", () => {
+    const s = freshStore();
+    s.upsert(row("m1", 2_000_000, at(2026, 8, 3), OPENCODE_PROVIDER)); // $50
+    s.upsert(row("future", 400_000, at(2026, 8, 28), OPENCODE_PROVIDER)); // $10, skewed clock
+    const now = at(2026, 8, 24);
+    const b = buildOpencodeBudget(s, now, 800, sep(64, at(2026, 8, 29)))!;
+    expect(b.reported!.at).toBe(now.toISOString());
+    expect(b.reported!.gapUSD).toBeCloseTo(14, 6);
+    s.close();
+  });
+
+  test("no reading leaves the block null and spend unchanged", () => {
+    const s = freshStore();
+    s.upsert(row("m1", 2_000_000, at(2026, 8, 3), OPENCODE_PROVIDER));
+    const b = buildOpencodeBudget(s, at(2026, 8, 8), 800)!;
+    expect(b.reported).toBeNull();
+    expect(b.spentUSD).toBe(b.measuredUSD);
+    s.close();
+  });
+
+  test("parseConfig refuses a malformed reading", () => {
+    const parse = (r: unknown) => () => parseConfig(JSON.stringify({ opencodeReportedUSD: r }));
+    expect(parse([])).toThrow(/keyed by YYYY-MM/);
+    expect(parse({ "2026-9": { usd: 1, at: "2026-09-24T14:00" } })).toThrow(/YYYY-MM/);
+    expect(parse({ "2026-09": { usd: -1, at: "2026-09-24T14:00" } })).toThrow(/non-negative/);
+    expect(parse({ "2026-09": { usd: 1 } })).toThrow(/YYYY-MM-DDTHH:MM/);
+    expect(parse({ "2026-09": { usd: 1, at: "2026-10-02T14:00" } })).toThrow(/falls in 2026-10/);
+    // Only the zoneless local form: a date-only string parses as UTC midnight,
+    // and an offset can land in another local month than its key.
+    expect(parse({ "2026-09": { usd: 1, at: "2026-09-30" } })).toThrow(/YYYY-MM-DDTHH:MM/);
+    expect(parse({ "2026-09": { usd: 1, at: "2026-09-24T14:00Z" } })).toThrow(/YYYY-MM-DDTHH:MM/);
+    expect(parse({ "2026-09": { usd: 1, at: "2026-09-24 14:00" } })).toThrow(/YYYY-MM-DDTHH:MM/);
+    // `Date` rolls these over rather than refusing them.
+    expect(parse({ "2026-09": { usd: 1, at: "2026-09-24T24:00" } })).toThrow(/not a real local time/);
+    expect(parse({ "2026-09": { usd: 1, at: "2026-09-31T10:00" } })).toThrow(/not a real local time/);
+    // Same-day, minute-level rollover: Oslo skips 02:00-03:00 on 2027-03-28.
+    inZone("Europe/Oslo", () =>
+      expect(parse({ "2027-03": { usd: 1, at: "2027-03-28T02:30" } })).toThrow(
+        /not a real local time/,
+      ),
+    );
+    expect(() =>
+      parseConfig(
+        JSON.stringify({ opencodeReportedUSD: { "2026-09": { usd: 1, at: "2026-09-24T14:00:30" } } }),
+      ),
+    ).not.toThrow();
+    expect(
+      parseConfig(
+        JSON.stringify({ opencodeReportedUSD: { "2026-09": { usd: 214, at: "2026-09-24T14:00" } } }),
+      ).opencodeReportedUSD,
+    ).toEqual({ "2026-09": { usd: 214, at: "2026-09-24T14:00" } });
   });
 });

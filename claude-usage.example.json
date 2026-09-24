@@ -5,6 +5,7 @@
   "localHost": "mac",
   "fableWeeklyBudgetUSD": 1434,
   "opencodeMonthlyBudgetUSD": 400,
+  "opencodeReportedUSD": { "2026-09": { "usd": 214, "at": "2026-09-24T14:00" } },
   "fableWeeklyOffsetUSD": 1098,
   "hostAliases": {
     "example-mini": "mac",

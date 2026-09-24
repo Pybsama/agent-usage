@@ -1054,9 +1054,9 @@ price is what the tokens *would* cost at published rates, not a receipt.
 | Field | Source |
 |---|---|
 | The percentage and fill | `spentUSD / budgetUSD`, **unclamped** — a month past its allowance reads over 100 and the fill pins at the track's end. A capped 100 cannot be told apart from landing exactly on the allowance. |
-| `$50.00 of $400.00 · $350.00 left` | The measured fold and the configured budget. Past the cap the wording flips to `$60.00 over`. |
+| `$50.00 of $400.00 · $350.00 left` | `spentUSD` and the configured budget. `spentUSD` is the measured fold, plus the gap to a seat reading when one is configured (see [Spend opencode cannot see](#spend-opencode-cannot-see)). Past the cap the wording flips to `$60.00 over`. |
 | The even-burn tick | Top-level `elapsedFraction` — how much of the calendar month has passed. Deliberately *not* read off `pace`, so it survives the window in which `pace` is withheld. |
-| The projection ghost and the verdict | `pace`, through the same `paceNotes` the Claude cards use. Absent for the first 48 h of the month — see the next section. |
+| The projection ghost and the verdict | `pace`, through the same `paceNotes` the Claude cards use. Absent for the first 48 h of the month — see [The first 48 hours](#the-first-48-hours-why-a-young-month-reports-no-pace). |
 | The hover's "tokens since …" date | `windowStartDate`, the LOCAL calendar date. `windowStart` is a UTC rendering of a local midnight, so east of UTC its first ten characters name the last day of the previous month. |
 | `resets …` in the corner | Countdown to local midnight on the 1st of the next month. |
 
@@ -1074,6 +1074,44 @@ month's gauge while the burn slice — which ends at `now` — excluded it, so t
 two would disagree without either looking wrong. One row dated three months out
 raised a probed September gauge from 6% to 31%. No such row exists in the corpus;
 a skewed clock on an ingest source is all it would take.
+
+### Spend opencode cannot see
+
+The seat also meters usage that never reaches opencode's database. Copilot code
+review on a PR is one example. On 2026-09-24 the seat's own dashboard read $214
+against opencode's measured $199.48. To close that gap, type the dashboard's
+figure into the config, keyed by local month:
+
+```json
+{ "opencodeReportedUSD": { "2026-09": { "usd": 214, "at": "2026-09-24T14:00" } } }
+```
+
+The gauge adds `usd` minus what opencode had measured by `at`. It measures at
+the reading rather than now, because opencode spend after `at` is not in the
+dashboard's figure yet. That gap stays fixed, and later opencode spend adds on
+top. The card shows it on its own line: `incl. +$14.52 outside opencode · seat
+read $214.00 25m ago`. The gap is signed: a reading below the measured spend
+pulls the gauge down, and the line reads `correction to the seat's figure`.
+
+Only the current month's entry is read. `at` must be zoneless local time,
+`YYYY-MM-DDTHH:MM`: a date-only string would parse as UTC midnight. `parseConfig`
+refuses any other form, a clock time that did not happen (`T24:00`, `09-31`),
+and an `at` outside its month key. The config is read when `serve` starts, so
+restart it after a new reading: `make restart` on a service host, or a fresh
+`make preview` on macpro.
+
+The gap is whatever the two figures disagree by, not only code review. It also
+absorbs list-price error in the estimated `src/pricing.ts` entries, and any
+offset between the seat's month start and local midnight on the 1st. If the
+seat's month starts at UTC midnight, then east of UTC the opencode fold holds
+the first local hours of the month that the seat's figure leaves out, and the
+gap absorbs them as a negative amount.
+
+The pace verdict extrapolates opencode's own burn rate, so it under-forecasts
+when spend outside opencode keeps growing after the reading. A fresh reading
+corrects the gauge; the projection stays opencode-only. The overview's `MONTH`
+total stays opencode's measured spend. The payload carries both figures:
+`measuredUSD` and `reported.gapUSD`.
 
 ### The first 48 hours: why a young month reports no pace
 

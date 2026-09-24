@@ -216,8 +216,21 @@ export interface LimitWindow {
 export interface OpencodeBudget {
   /** The configured allowance, in list-price dollars per calendar month. */
   budgetUSD: number;
-  /** Measured opencode spend since local midnight on the 1st, list price. */
+  /**
+   * Spend since local midnight on the 1st: `measuredUSD`, plus `reported.gapUSD`
+   * when the seat's own figure was typed in.
+   */
   spentUSD: number;
+  /** Measured opencode spend since local midnight on the 1st, list price. */
+  measuredUSD: number;
+  /**
+   * The seat's own reading for this month (`config.opencodeReportedUSD`), or
+   * null when none was given. `gapUSD` is that reading minus what opencode had
+   * measured by `at`: spend the seat metered that opencode never saw (Copilot
+   * code review, for one). Signed, so a reading under the fold pulls the gauge
+   * down. Optional: absent on a payload from an older server.
+   */
+  reported?: { usd: number; at: string; gapUSD: number } | null;
   /** Raw tokens behind `spentUSD` — the hover figure, not a second gauge. */
   totalTokens: number;
   /** `spentUSD / budgetUSD * 100`, UNCLAMPED: past the cap it reads past 100. */

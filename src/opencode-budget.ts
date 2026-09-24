@@ -33,6 +33,7 @@
 // bundle; the payload TYPE it builds lives in `liveview.ts` with the rest of the
 // `/api/limits` envelope, which is the half `webclient.ts` imports.
 
+import type { OpencodeReportedReading } from "./config";
 import { monthEndInstant, monthStartInstant, monthStartStr } from "./format";
 import { recentBurn } from "./limits";
 import type { OpencodeBudget } from "./liveview";
@@ -123,6 +124,7 @@ export function buildOpencodeBudget(
   store: SqliteStore,
   now: Date,
   budgetUSD: number | undefined,
+  reported?: Record<string, OpencodeReportedReading>,
 ): OpencodeBudget | null {
   if (budgetUSD === undefined || !Number.isFinite(budgetUSD) || budgetUSD <= 0) return null;
 
@@ -149,12 +151,38 @@ export function buildOpencodeBudget(
   // `test/provider-scope.test.ts` groups), so a gauge for the other provider
   // has to name it or it silently draws Claude's spend under a Copilot heading.
   const usage = store.usageBetween(windowStart, windowEnd, undefined, OPENCODE_PROVIDER);
-  const spentUSD = usage.costUSD;
+  const measuredUSD = usage.costUSD;
+
+  // The seat's own figure for this month, when one was typed in. The gap is
+  // measured AT THE READING, not now: opencode spend after `at` is not in the
+  // dashboard's figure yet, so subtracting today's fold would cancel it out.
+  // Clamped into [month start, now] so a reading stamped a little ahead of
+  // this clock cannot fold in spend from the future.
+  const reading = reported?.[monthStartStr(now).slice(0, 7)];
+  let reportedBlock: OpencodeBudget["reported"] = null;
+  if (reading) {
+    const atMs = Math.min(Math.max(Date.parse(reading.at), start.getTime()), nowMs);
+    const at = new Date(atMs).toISOString();
+    const measuredAtReadingUSD = store.usageBetween(
+      windowStart,
+      at,
+      undefined,
+      OPENCODE_PROVIDER,
+    ).costUSD;
+    reportedBlock = {
+      usd: reading.usd,
+      at,
+      gapUSD: reading.usd - measuredAtReadingUSD,
+    };
+  }
+  const spentUSD = measuredUSD + (reportedBlock?.gapUSD ?? 0);
   const usedPercentage = (spentUSD / budgetUSD) * 100;
 
   return {
     budgetUSD,
     spentUSD,
+    measuredUSD,
+    reported: reportedBlock,
     totalTokens: usage.totalTokens,
     usedPercentage,
     remainingUSD: budgetUSD - spentUSD,

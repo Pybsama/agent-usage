@@ -72,6 +72,7 @@ import {
   readOpencodeSessionParts,
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
+import type { OpencodeReportedReading } from "./config";
 import { buildOpencodeBudget } from "./opencode-budget";
 import type {
   LiveAgent,
@@ -579,6 +580,8 @@ export interface ServerContext {
    * `/api/limits` carries no `opencodeBudget` block.
    */
   readonly opencodeMonthlyBudgetUSD?: number;
+  /** The seat's own spend readings (`SyncConfig.opencodeReportedUSD`). */
+  readonly opencodeReportedUSD?: Record<string, OpencodeReportedReading>;
   readonly fableWeeklyBudgetUSD?: number;
   readonly fableWeeklyOffsetUSD?: number;
   /**
@@ -844,6 +847,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     codexSessionsDir,
     opencodeDbPath,
     opencodeMonthlyBudgetUSD,
+    opencodeReportedUSD,
     fableWeeklyBudgetUSD,
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
@@ -3307,7 +3311,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     // this block shares none of that machinery. It is folded straight from the
     // database against a configured allowance, and null on every host that has
     // not configured one.
-    opencodeBudget: buildOpencodeBudget(store, now, opencodeMonthlyBudgetUSD),
+    opencodeBudget: buildOpencodeBudget(
+      store,
+      now,
+      opencodeMonthlyBudgetUSD,
+      opencodeReportedUSD,
+    ),
     weeklyReset: weeklyResetBlock(Math.floor(now.getTime() / 1000)),
   });
   table.set("/api/limits", {

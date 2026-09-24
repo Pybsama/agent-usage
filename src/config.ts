@@ -84,6 +84,21 @@ export interface OpencodeDbConfig {
   host: string;
 }
 
+/**
+ * One reading of the Copilot seat's own "used" figure, typed in from the
+ * provider's dashboard. See `SyncConfig.opencodeReportedUSD`.
+ */
+export interface OpencodeReportedReading {
+  /** The dashboard's month-to-date spend, in dollars. */
+  usd: number;
+  /**
+   * When it was read, as zoneless local time: `2026-09-24T14:00` (seconds
+   * optional). Nothing else parses: a date-only string is UTC midnight, and an
+   * offset can land in another local month than its key.
+   */
+  at: string;
+}
+
 export interface RemoteConfig {
   /** Host label attributed to this machine's rows (e.g. "macpro"). */
   host: string;
@@ -174,6 +189,16 @@ export interface SyncConfig {
    * states. Do not bend it to make a gauge agree with something.
    */
   opencodeMonthlyBudgetUSD?: number;
+  /**
+   * The seat's own month-to-date spend, keyed by local month (`YYYY-MM`), as
+   * read off the provider's dashboard. The seat also meters usage opencode
+   * never sees (Copilot code review on a PR, for one), so the measured fold
+   * runs under the dashboard's figure. The gauge adds `usd` minus what opencode
+   * had measured by `at`: a constant gap that later opencode spend adds on
+   * top of. Only the current month's entry is read; omit it to show opencode's
+   * spend alone.
+   */
+  opencodeReportedUSD?: Record<string, OpencodeReportedReading>;
   /** Host label for local rows (default this machine's short hostname). */
   localHost?: string;
   /** Remote machines to pull + ingest. */
@@ -483,6 +508,47 @@ export function parseConfig(text: string): SyncConfig {
   ) {
     throw new Error("config.opencodeMonthlyBudgetUSD must be a positive number");
   }
+  if (o.opencodeReportedUSD !== undefined) {
+    const r = o.opencodeReportedUSD;
+    if (typeof r !== "object" || r === null || Array.isArray(r)) {
+      throw new Error("config.opencodeReportedUSD must be an object keyed by YYYY-MM");
+    }
+    for (const [month, v] of Object.entries(r as Record<string, unknown>)) {
+      const where = `config.opencodeReportedUSD["${month}"]`;
+      if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+        throw new Error(`${where}: key must be a month, YYYY-MM`);
+      }
+      const e = v as Record<string, unknown> | null;
+      if (
+        typeof e !== "object" || e === null ||
+        typeof e.usd !== "number" || !Number.isFinite(e.usd) || e.usd < 0
+      ) {
+        throw new Error(`${where}.usd must be a non-negative number`);
+      }
+      const at =
+        typeof e.at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(e.at)
+          ? new Date(e.at)
+          : null;
+      if (!at || Number.isNaN(at.getTime())) {
+        throw new Error(`${where}.at must be local time, YYYY-MM-DDTHH:MM`);
+      }
+      // `Date` rolls `T24:00`, `09-31` and a DST-gap time over instead of
+      // refusing them; a reading must name a clock time that happened.
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const back =
+        `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}` +
+        `T${pad(at.getHours())}:${pad(at.getMinutes())}`;
+      if (back !== (e.at as string).slice(0, 16)) {
+        throw new Error(`${where}.at is not a real local time: ${e.at as string}`);
+      }
+      // A reading dated in another month is a typo, and silently measuring the
+      // gap against the wrong month's fold would hide it.
+      const atMonth = `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}`;
+      if (atMonth !== month) {
+        throw new Error(`${where}.at falls in ${atMonth}, not ${month}`);
+      }
+    }
+  }
   if (o.localHost !== undefined && typeof o.localHost !== "string") {
     throw new Error("config.localHost must be a string");
   }
@@ -740,6 +806,9 @@ export function parseConfig(text: string): SyncConfig {
     codexRoot: o.codexRoot as string | undefined,
     opencodeDb: o.opencodeDb as string | OpencodeDbConfig | undefined,
     opencodeMonthlyBudgetUSD: o.opencodeMonthlyBudgetUSD as number | undefined,
+    opencodeReportedUSD: o.opencodeReportedUSD as
+      | Record<string, OpencodeReportedReading>
+      | undefined,
     localHost: o.localHost as string | undefined,
     remotes,
     fableWeeklyBudgetUSD: o.fableWeeklyBudgetUSD as number | undefined,

@@ -14231,6 +14231,45 @@ describe("the provider switch's other side draws a budget gauge", () => {
       (c) => c.querySelector(".limit-label")?.textContent === OPENCODE_BUDGET_LABEL,
     )!;
 
+  test("a seat reading adds a line naming the gap and the reading", () => {
+    const panel = client.renderLimits(
+      limitsWith({
+        ...BUDGET,
+        spentUSD: 64,
+        measuredUSD: 50,
+        reported: { usd: 64, at: new Date(Date.now() - 3 * HOUR).toISOString(), gapUSD: 14 },
+      }),
+      null,
+      "opencode",
+    ) as HTMLElement;
+    const text = budgetCard(panel).textContent;
+    expect(text).toContain("incl. +$14.00 outside opencode");
+    expect(text).toContain("seat read $64.00 3h ago");
+    expect(budgetCard(panel).title).toContain("seat's own reading");
+    // No reading, no line.
+    const plain = client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement;
+    expect(budgetCard(plain).textContent).not.toContain("outside opencode");
+    expect(budgetCard(plain).title).not.toContain("seat's own reading");
+  });
+
+  // A reading under the fold is not negative spend outside opencode; it
+  // corrects opencode's list-price estimate down.
+  test("a seat reading under the fold reads as a correction", () => {
+    const panel = client.renderLimits(
+      limitsWith({
+        ...BUDGET,
+        spentUSD: 45,
+        measuredUSD: 50,
+        reported: { usd: 45, at: new Date(Date.now() - 3 * HOUR).toISOString(), gapUSD: -5 },
+      }),
+      null,
+      "opencode",
+    ) as HTMLElement;
+    const text = budgetCard(panel).textContent;
+    expect(text).toContain("incl. −$5.00 correction to the seat's figure");
+    expect(text).not.toContain("outside opencode");
+  });
+
   test("the first slot becomes a gauge and the other two keep their n/a", () => {
     const panel = client.renderLimits(limitsWith(BUDGET), null, "opencode") as HTMLElement;
     // THE PANEL SET DOES NOT CHANGE, which is the switch's own rule: three

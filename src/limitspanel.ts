@@ -1422,6 +1422,17 @@ export function opencodeBudgetCard(b: Limits["opencodeBudget"]): HTMLElement | n
       ? `${formatUsd(b.remainingUSD)} left`
       : `${formatUsd(-b.remainingUSD)} over`);
   const notes: (string | Node)[] = [spend];
+  if (b.reported) {
+    const gap = b.reported.gapUSD;
+    // Under the fold the gap is not spend elsewhere: it corrects opencode's
+    // list-price estimate down to what the seat metered.
+    notes.push(
+      (gap >= 0
+        ? `incl. +${formatUsd(gap)} outside opencode`
+        : `incl. −${formatUsd(-gap)} correction to the seat's figure`) +
+        ` · seat read ${formatUsd(b.reported.usd)} ${formatRelative(b.reported.at)}`,
+    );
+  }
   if (b.pace) notes.push(...paceNotes(b.pace));
   return limitCard({
     label: OPENCODE_BUDGET_LABEL,
@@ -1436,7 +1447,11 @@ export function opencodeBudgetCard(b: Limits["opencodeBudget"]): HTMLElement | n
       `${formatTokens(b.totalTokens)} tokens since ${b.windowStartDate}, ` +
       `costed at published API list prices — the unit this subscription's ` +
       `monthly allowance is metered in. Four model entries are priced by ` +
-      `estimate (see the non-Anthropic block in src/pricing.ts).`,
+      `estimate (see the non-Anthropic block in src/pricing.ts).` +
+      (b.reported
+        ? ` The gauge adds the gap to the seat's own reading, which is not ` +
+          `costed from tokens.`
+        : ""),
   });
 }
 
