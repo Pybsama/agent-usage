@@ -89,6 +89,7 @@ import {
   type Provider,
 } from "./providers";
 import type { RootConfig } from "./scan";
+import { JIRA_KEY_PREFIXES } from "./session-files";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   type AgentTypeRecord,
@@ -424,6 +425,27 @@ export const FILES_SUMMARY_BULK = 10;
 export const JIRA_SESSIONS_LIMIT = 2_000;
 /** Ids one `/api/sessions-by-id` or `/api/merges` call may name. */
 export const SESSION_IDS_MAX = 200;
+/**
+ * Keys one `/api/jira/keys` call may name.
+ *
+ * ITS OWN CONSTANT, not `SESSION_IDS_MAX`, although the numbers agree today:
+ * that one bounds a list of ids, this one bounds how many `JIRA_SESSIONS_LIMIT`
+ * windows one request folds. The caller is a wiki's key board (a real wiki
+ * holds ~90 keys), and 200 keys of ~13 characters stay far under the 16 KiB
+ * header block `idList` describes.
+ */
+export const JIRA_KEYS_MAX = 200;
+/**
+ * Session ids per `sessionFacts` call inside `/api/jira/keys`.
+ *
+ * The bound is SQLite's host-parameter limit: measured on bun 1.3.10 (SQLite
+ * 3.51.0), an `IN` of 65,535 parameters runs and 65,536 fails. The batch's
+ * union of session ids reaches `JIRA_KEYS_MAX × JIRA_SESSIONS_LIMIT` = 400,000
+ * in the worst case, so one `IN` cannot carry it. `JIRA_SESSIONS_LIMIT` per
+ * call is what `/api/jira` already sends in one `IN`, so a batch whose union
+ * fits one key's cap reads its facts in one call; the worst case is 200.
+ */
+export const JIRA_FACTS_CHUNK = JIRA_SESSIONS_LIMIT;
 
 /**
  * THE OVERVIEW SWITCH'S `?provider=`, parsed once for the eleven routes it
@@ -1305,6 +1327,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // is `sessionDetail`'s own so `/api/files` and `/api/session?id=` cannot
   // disagree about a session.
   //
+  // `/api/jira/keys`, `/api/jira`'s batch form, reads the same facts and
+  // answers with NO per-session block: one row of `/api/jira`'s totals per key.
+  // Its cost is one windowed `IN (...)` on `idx_session_jira_key` (at most
+  // `JIRA_SESSIONS_LIMIT` rows per key), then `sessionFacts` — two queries —
+  // once per `JIRA_FACTS_CHUNK` of the union of session ids.
+  //
   // NONE OF THEM IS CACHED, and that is a decision rather than an omission.
   // The six folds behind `FOLD_CACHE_MS` are whole-corpus GROUP BYs with no
   // time bound; these are indexed seeks — a point lookup on
@@ -1659,6 +1687,72 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // a wrong number, not a partial one.
         truncated: rows.length >= JIRA_SESSIONS_LIMIT,
         limit: JIRA_SESSIONS_LIMIT,
+      });
+    },
+  });
+
+  table.set("/api/jira/keys", {
+    GET: async (req, q) => {
+      // SPELLED ONCE, the `summary=` rule: `q.get` reads the first of a
+      // repeated param, so `keys=A&keys=B` answered A alone.
+      if (q.getAll("keys").length > 1) {
+        return json({ error: "keys may be given once — separate keys with commas" }, 400);
+      }
+      const raw = (q.get("keys") ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+      if (!raw.length) return json({ error: "keys is required" }, 400);
+      const all: string[] = [];
+      for (const v of raw) {
+        const key = jiraKey(v);
+        // A malformed key fails the WHOLE request, `/api/jira`'s rule: a typo
+        // must not come back as a "0 sessions, $0" row.
+        if (!key) {
+          return json({ error: `"${v}" is not an issue key — the form is PROJECT-123` }, 400);
+        }
+        all.push(key);
+      }
+      // Deduped AFTER normalizing, so `meadow-1` and `MEADOW-1` are one row.
+      const unique = [...new Set(all)];
+      const keys = unique.slice(0, JIRA_KEYS_MAX);
+      const byKey = store.sessionsForJiraKeys(keys, JIRA_SESSIONS_LIMIT);
+      // Keys share sessions, so the facts are read once over the union.
+      const ids = [...new Set([...byKey.values()].flat())];
+      const facts = new Map<string, SessionFacts>();
+      for (let i = 0; i < ids.length; i += JIRA_FACTS_CHUNK) {
+        for (const [k, f] of store.sessionFacts(ids.slice(i, i + JIRA_FACTS_CHUNK))) facts.set(k, f);
+      }
+      const prefixes: readonly string[] = JIRA_KEY_PREFIXES;
+      return json({
+        // One row per key, in request order. NO TOTAL ACROSS KEYS: a session
+        // counts in full under every key it names, so a sum double-counts.
+        keys: keys.map((key) => {
+          const sessionIds = byKey.get(key) ?? [];
+          let totalCost = 0;
+          let costedSessions = 0;
+          let lastSeen: string | null = null;
+          // `/api/jira`'s arithmetic, in its row order: a reaped session adds
+          // nothing and is left out of `costedSessions`.
+          for (const id of sessionIds) {
+            const f = facts.get(id);
+            if (!f) continue;
+            totalCost += f.costUSD;
+            costedSessions++;
+            if (lastSeen === null || f.last > lastSeen) lastSeen = f.last;
+          }
+          return {
+            key,
+            // False for a prefix ingest never records: its zeros mean "not
+            // tracked", not "no sessions".
+            tracked: prefixes.includes(key.slice(0, key.indexOf("-"))),
+            sessionCount: sessionIds.length,
+            totalCost,
+            costedSessions,
+            lastSeen,
+            truncated: sessionIds.length >= JIRA_SESSIONS_LIMIT,
+          };
+        }),
+        sessionsLimit: JIRA_SESSIONS_LIMIT,
+        limit: JIRA_KEYS_MAX,
+        truncated: unique.length > JIRA_KEYS_MAX,
       });
     },
   });

@@ -4183,6 +4183,35 @@ export class SqliteStore
   }
 
   /**
+   * `sessionsForJira` for many keys in ONE query: key -> its session ids, at
+   * most `limitPerKey` each.
+   *
+   * THE SAME ROWS IN THE SAME ORDER as one `sessionsForJira(key, limit)` per
+   * key — the window's `ORDER BY` is that query's — so the cap keeps the same
+   * sessions and `/api/jira/keys` sums their cost in the same order as
+   * `/api/jira`. A key with no rows is absent from the map.
+   */
+  sessionsForJiraKeys(keys: readonly string[], limitPerKey: number): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (!keys.length) return out;
+    const rows = this.db
+      .query(
+        `SELECT key, session_id AS sessionId FROM (
+           SELECT key, session_id,
+                  ROW_NUMBER() OVER (PARTITION BY key ORDER BY refs DESC, session_id) AS rn
+             FROM session_jira WHERE key IN (${keys.map(() => "?").join(", ")})
+         ) WHERE rn <= ? ORDER BY key, rn`,
+      )
+      .all(...(keys as never[]), limitPerKey) as Array<{ key: string; sessionId: string }>;
+    for (const r of rows) {
+      let ids = out.get(r.key);
+      if (!ids) out.set(r.key, (ids = []));
+      ids.push(r.sessionId);
+    }
+    return out;
+  }
+
+  /**
    * Title / provider / host / span / cost for a set of session ids, in ONE
    * query per fact.
    *
