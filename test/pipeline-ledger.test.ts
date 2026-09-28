@@ -12,8 +12,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
-import { makeScanner } from "../src/scan";
-import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
+import { makeScanner, UsageScanner, type PipelineEventStore } from "../src/scan";
+import { PIPELINE_MARKERS_VERSION, type PipelineEvent } from "../src/pipeline-markers";
 import {
   buildPipelineLedger,
   coverageCount,
@@ -43,6 +43,7 @@ import {
   MERGE_CONFIRM_REFS,
   MergeConfirmRefresher,
   parseGitLog,
+  refreshFromServe,
   resolveRepoPath,
 } from "../src/merge-confirm";
 
@@ -1642,7 +1643,7 @@ describe("merge confirmation from git", () => {
   test("an unresolvable repo is REPORTED, never silently skipped", async () => {
     const written: LedgerConfirm[] = [];
     const report = await new MergeConfirmRefresher(0).refresh({
-      sink: { upsertMergeConfirm: (c) => written.push(c) },
+      sink: { upsertMergeConfirm: (c) => void written.push(c) },
       repos: ["acme-org/nope", join(dir, "not-a-checkout")],
       repoPaths: undefined,
       sinceIso: at(0),
@@ -1774,6 +1775,134 @@ describe("merge confirmation from git", () => {
     release();
     expect((await first).throttled).toBeNull();
     expect(runs).toBe(1);
+  });
+});
+
+/**
+ * THE SERVE PROCESS'S TRIGGER (v15, round-11 R11-3). The mini's `merge_confirm`
+ * table was last written on 2026-08-07 because only the CLI ever called the
+ * refresher; the ingest tick now fires it through `refreshFromServe`.
+ */
+describe("the serve tick fires the merge_confirm refresh (v15)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-serveconfirm-"));
+    mkdirSync(join(dir, ".git"), { recursive: true });
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const storeFor = (written: LedgerConfirm[], repos: string[], seen: string[] = []) => ({
+    upsertMergeConfirm: (c: LedgerConfirm) => void written.push(c),
+    pipelineRepoKeys: (sinceIso: string) => {
+      seen.push(sinceIso);
+      return repos;
+    },
+  });
+
+  test("a due tick scrapes the store's repos and writes what it finds", async () => {
+    const written: LedgerConfirm[] = [];
+    const logs: string[] = [];
+    const run = refreshFromServe(new MergeConfirmRefresher(60_000), {
+      store: storeFor(written, [dir]),
+      repoPaths: undefined,
+      runGit: async () => ({ ok: true, out: "abc\x1fShip it (#571)\x1e" }),
+      log: (l) => logs.push(l),
+    });
+    expect(run).not.toBeNull();
+    const report = await run!;
+    expect(report.throttled).toBeNull();
+    expect(written.map((c) => c.prNumber)).toEqual([571]);
+    expect(logs).toEqual(["[merge-confirm] 1 new or changed confirmation from 1 of 1 repos"]);
+  });
+
+  test("it RETURNS before git runs, so the tick never waits on it", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let gitDone = false;
+    const run = refreshFromServe(new MergeConfirmRefresher(0), {
+      store: storeFor([], [dir]),
+      repoPaths: undefined,
+      runGit: async () => {
+        await gate;
+        gitDone = true;
+        return { ok: true, out: "" };
+      },
+      log: () => {},
+    });
+    // Back on the caller's stack with git still blocked: nothing awaited it.
+    expect(run).not.toBeNull();
+    expect(gitDone).toBe(false);
+    release();
+    await run;
+    expect(gitDone).toBe(true);
+  });
+
+  test("a tick inside the interval asks the store NOTHING", async () => {
+    const refresher = new MergeConfirmRefresher(60_000);
+    const seen: string[] = [];
+    const opts = {
+      store: storeFor([], [dir], seen),
+      repoPaths: undefined,
+      runGit: async () => ({ ok: true, out: "" }),
+      log: () => {},
+    };
+    await refreshFromServe(refresher, opts);
+    expect(seen).toHaveLength(1);
+    // The second tick is inside the ten-minute limit: no query, no run.
+    expect(refreshFromServe(refresher, opts)).toBeNull();
+    expect(seen).toHaveLength(1);
+  });
+
+  test("...and while one is in flight, a second tick starts nothing", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let runs = 0;
+    const refresher = new MergeConfirmRefresher(0);
+    const opts = {
+      store: storeFor([], [dir]),
+      repoPaths: undefined,
+      runGit: async () => {
+        runs++;
+        await gate;
+        return { ok: true, out: "" };
+      },
+      log: () => {},
+    };
+    const first = refreshFromServe(refresher, opts);
+    expect(refreshFromServe(refresher, opts)).toBeNull();
+    release();
+    await first;
+    expect(runs).toBe(1);
+  });
+
+  test("a store that throws is a log line, never a thrown tick", () => {
+    const logs: string[] = [];
+    const run = refreshFromServe(new MergeConfirmRefresher(0), {
+      store: {
+        upsertMergeConfirm: () => {},
+        pipelineRepoKeys: () => {
+          throw new Error("database is locked");
+        },
+      },
+      repoPaths: undefined,
+      log: (l) => logs.push(l),
+    });
+    expect(run).toBeNull();
+    expect(logs).toEqual(["[merge-confirm] repo list failed: database is locked"]);
+  });
+
+  test("the window is the pipeline page's widest, read back from now", async () => {
+    const seen: string[] = [];
+    const nowMs = Date.parse("2026-09-28T12:00:00.000Z");
+    await refreshFromServe(new MergeConfirmRefresher(0), {
+      store: storeFor([], [], seen),
+      repoPaths: undefined,
+      nowMs,
+      log: () => {},
+    });
+    expect(seen).toEqual([new Date(nowMs - 90 * 86_400_000).toISOString()]);
   });
 });
 
@@ -2689,6 +2818,133 @@ describe("the fix-round verify counts (R9-2)", () => {
 });
 
 /**
+ * THE INJECTED COUNT (v15, round-11 R11-5). D counts every production defect or
+ * inert fix a verify pass found, pre-existing ones included, so the D-rate
+ * overstated injection by an amount the line could not express. The line now
+ * carries `D defects (I injected)`, and I > 0 over the I-bearing rounds is the
+ * injection rate.
+ */
+describe("the injected slot (R11-5)", () => {
+  const verify = (quote: string, sessionId: string | null = "s1") => ({ sessionId, quote });
+  const one = (q: string) => parseVerifyStatements(q)[0]!;
+
+  test("I is read off the token after D, and D keeps its meaning", () => {
+    const st = one("verify pass (fix round 3): 6 findings, 2 defects (1 injected) — red→green 4/4 — fixed.");
+    expect(st).toMatchObject({ findings: 6, defects: 2, injected: 1 });
+    // The slot is consumed, so the disposition starts where it did before v15.
+    expect(st.disposition).toBe("— red→green 4/4 — fixed.");
+  });
+
+  test("the Norwegian slot mirrors D's", () => {
+    expect(one("verify pass (fix round 1): 4 funn, 1 defekt (0 innført) — rød→grønn 2/2 — fikset.")).toMatchObject({
+      defects: 1,
+      injected: 0,
+    });
+  });
+
+  test("a line with no slot parses exactly as before", () => {
+    expect(one("verify pass (fix round 2): 4 findings, 1 defect — red→green 3/3 — merged.")).toMatchObject({
+      defects: 1,
+      injected: null,
+    });
+  });
+
+  test("I > D is refused as unreadable, not stored", () => {
+    const st = one("verify pass (fix round 2): 4 findings, 1 defect (3 injected) — red→green 3/3 — merged.");
+    expect(st.defects).toBe(1);
+    expect(st.injected).toBeNull();
+  });
+
+  test("an I with no D beside it is no slot", () => {
+    // `(1 injected)` after the FINDINGS count names nothing I can be a subset of.
+    expect(one("verify pass (fix round 2): 4 findings (1 injected) — red→green 3/3 — merged.").injected).toBeNull();
+  });
+
+  test("I is compared with D AFTER the inert fold", () => {
+    // The contract counts inert fixes inside D, so `0 defects (1 injected), 2
+    // inert fixes` states D = 2 and I = 1 — a subset, not a contradiction.
+    expect(one("verify pass (fix round 1): 3 findings, 0 defects (1 injected), 2 inert fixes — merged.")).toMatchObject({
+      defects: 2,
+      inertFixes: 2,
+      injected: 1,
+    });
+  });
+
+  test("the compliance counts: I-bearing rounds and I > 0 beside the D numbers", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 5 findings, 2 defects (1 injected) — red→green 3/3 — fixed."),
+        // Found a defect that was already on main: D > 0 and I = 0.
+        verify("verify pass (fix round 2): 4 findings, 1 defect (0 injected) — red→green 2/2 — merged."),
+        verify("verify pass (fix round 3): 2 findings, 1 defect — red→green 1/1 — merged."),
+      ],
+    });
+    expect(l.compliance.verifyWithDefectSlot).toBe(3);
+    expect(l.compliance.verifyDefectRounds).toBe(3);
+    expect(l.compliance.verifyWithInjectedSlot).toBe(2);
+    expect(l.compliance.verifyInjectedRounds).toBe(1);
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    expect(md).toContain("| **Injected by the fix round** (I > 0, over the I-bearing rounds) | 1 | 2 with an I slot |");
+  });
+
+  test("a restatement that ADDS the slot is the same round, and the later one wins", () => {
+    // Fix round 1: with I in the key the two became two rounds, and every
+    // verify count doubled for a round stated once and recapped once.
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 3 findings, 1 defect — red→green 2/2 — fixed."),
+        verify("verify pass (fix round 1): 3 findings, 1 defect (1 injected) — red→green 2/2 — fixed."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyWithDefectSlot).toBe(1);
+    expect(l.compliance.verifyDefectRounds).toBe(1);
+    expect(l.compliance.verifyWithInjectedSlot).toBe(1);
+    expect(l.compliance.verifyInjectedRounds).toBe(1);
+  });
+
+  test("a slotless restatement AFTER the slotted one keeps the I (fix round 2)", () => {
+    // Last-wins with I out of the key dropped the I when the recap came second,
+    // and kept it when it came first: the count depended on statement order.
+    const orders = [
+      ["verify pass (fix round 1): 3 findings, 1 defect (1 injected) — red→green 2/2 — fixed.",
+        "verify pass (fix round 1): 3 findings, 1 defect — red→green 2/2 — fixed."],
+      ["verify pass (fix round 1): 3 findings, 1 defect — red→green 2/2 — fixed.",
+        "verify pass (fix round 1): 3 findings, 1 defect (1 injected) — red→green 2/2 — fixed."],
+    ];
+    for (const lines of orders) {
+      const l = ledger({ merges: [merged(0, 10)], verifyEvents: lines.map((q) => verify(q)) });
+      expect(l.compliance.verifyRounds).toBe(1);
+      expect(l.compliance.verifyWithInjectedSlot).toBe(1);
+      expect(l.compliance.verifyInjectedRounds).toBe(1);
+    }
+  });
+
+  test("two restatements with different I: the last slotted one wins (fix round 2)", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        verify("verify pass (fix round 1): 3 findings, 2 defects (1 injected) — red→green 2/2 — fixed."),
+        verify("verify pass (fix round 1): 3 findings, 2 defects (0 injected) — red→green 2/2 — fixed."),
+        verify("verify pass (fix round 1): 3 findings, 2 defects — red→green 2/2 — fixed."),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyWithInjectedSlot).toBe(1);
+    expect(l.compliance.verifyInjectedRounds).toBe(0);
+  });
+
+  test("the slot must sit right after D", () => {
+    // Anywhere later in the line it is prose, not the slot.
+    expect(
+      one("verify pass (fix round 1): 3 findings, 2 defects — red→green 2/2 — fixed; see (1 injected) above.").injected,
+    ).toBeNull();
+  });
+});
+
+/**
  * ...and the statement parser itself. `parseVerifyStatements` is pure and
  * TOTAL — `[]` for a quote that states none — because the population is three
  * revisions of one mandate and a parser that read an unparseable line as a zero
@@ -2709,6 +2965,8 @@ describe("parseVerifyStatements", () => {
         defects: 1,
         // The mandated line states D whole, so nothing is folded into it.
         inertFixes: null,
+        // ...and predates the v15 injected slot, so it states no I.
+        injected: null,
         disposition: "— red→green 7/7 (2 existence) — fixed.".slice(0, 60).toLowerCase(),
       },
     ]);
@@ -5957,5 +6215,143 @@ describe("fix round 3 — every subject spelling inside a compound", () => {
     // scan rather than becoming a subject.
     expect(mergeSubjectArg(`${V} 551 --squash --subject=Plain`)).toBe("Plain");
     expect(mergeSubjectArg(`${V} 551 --squash --subject=Plain; echo done`)).toBeNull();
+  });
+});
+
+/**
+ * v15 FIX ROUND 1 — the serve refresh's log and `merge_confirm`'s first-seen
+ * time. The tick fires every few minutes, so a log line and a `confirmed_at`
+ * that restated every existing row every ten minutes said nothing new.
+ */
+describe("merge_confirm writes only what changed (v15 fix round 1)", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-fr1-"));
+    mkdirSync(join(dir, ".git"), { recursive: true });
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an identical row keeps its first confirmation time; a changed one is rewritten", () => {
+    const store = new SqliteStore(join(dir, "c.db"), { host: "h" });
+    try {
+      const row = { project: "/repo", prNumber: 42, sha: "abc", subject: "s (#42)", confirmedAt: at(0) };
+      expect(store.upsertMergeConfirm(row)).toBe(true);
+      expect(store.upsertMergeConfirm({ ...row, confirmedAt: at(600) })).toBe(false);
+      expect(store.db.query("SELECT confirmed_at AS t FROM merge_confirm").all()).toEqual([{ t: at(0) }]);
+      expect(store.upsertMergeConfirm({ ...row, sha: "def", confirmedAt: at(1200) })).toBe(true);
+      expect(store.db.query("SELECT sha, confirmed_at AS t FROM merge_confirm").all()).toEqual([
+        { sha: "def", t: at(1200) },
+      ]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("the serve log counts new or changed confirmations, and is quiet when there are none", async () => {
+    const store = new SqliteStore(join(dir, "c.db"), { host: "h" });
+    const logs: string[] = [];
+    const opts = {
+      store: { upsertMergeConfirm: (c: LedgerConfirm) => store.upsertMergeConfirm(c), pipelineRepoKeys: () => [dir] },
+      repoPaths: undefined,
+      runGit: async () => ({ ok: true, out: "abc\x1fShip it (#571)\x1edef\x1fShip that (#572)\x1e" }),
+      log: (l: string) => logs.push(l),
+    };
+    try {
+      await refreshFromServe(new MergeConfirmRefresher(0), opts);
+      await refreshFromServe(new MergeConfirmRefresher(0), opts);
+      expect(logs).toEqual(["[merge-confirm] 2 new or changed confirmations from 1 of 1 repos"]);
+    } finally {
+      store.close();
+    }
+  });
+
+  test("quiet when the store names no repos", async () => {
+    const logs: string[] = [];
+    await refreshFromServe(new MergeConfirmRefresher(0), {
+      store: { upsertMergeConfirm: () => true, pipelineRepoKeys: () => [] },
+      repoPaths: undefined,
+      runGit: async () => ({ ok: true, out: "abc\x1fShip it (#1)\x1e" }),
+      log: (l) => logs.push(l),
+    });
+    expect(logs).toEqual([]);
+  });
+
+  test("a run that fails as a whole says so", async () => {
+    const logs: string[] = [];
+    await refreshFromServe(new MergeConfirmRefresher(0), {
+      store: { upsertMergeConfirm: () => true, pipelineRepoKeys: () => [dir] },
+      repoPaths: undefined,
+      // An `out` that is not a string fails outside any per-repo guard.
+      runGit: async () => ({ ok: true, out: undefined as unknown as string }),
+      log: (l) => logs.push(l),
+    });
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toStartWith("[merge-confirm] refresh failed: ");
+  });
+
+  test("the repo list is asked through the configured aliases", async () => {
+    const seen: (ReadonlyMap<string, string> | undefined)[] = [];
+    await refreshFromServe(new MergeConfirmRefresher(0), {
+      store: {
+        upsertMergeConfirm: () => true,
+        pipelineRepoKeys: (_since: string, aliases?: ReadonlyMap<string, string>) => {
+          seen.push(aliases);
+          return [];
+        },
+      },
+      repoPaths: { "acme/widget": dir },
+      log: () => {},
+    });
+    expect(seen[0]?.get("acme/widget")).toBe(dir);
+  });
+});
+
+/**
+ * ...and the pending-merge SEED, both sinks: only this session's merge
+ * commands, and only those with no `merge-ok` yet.
+ */
+describe("the pending-merge seed (v15 fix round 1)", () => {
+  const ev = (over: Partial<PipelineEvent>): PipelineEvent => ({
+    host: "h",
+    sessionId: "s1",
+    uuid: `u-${over.kind}-${over.toolUseId}-${over.sessionId ?? "s1"}`,
+    timestamp: at(0),
+    project: "/repo",
+    kind: "merge-cmd",
+    seq: 0,
+    toolUseId: "tu1",
+    prNumber: 1,
+    repo: "/repo",
+    quote: "q",
+    markersVersion: PIPELINE_MARKERS_VERSION,
+    ...over,
+  });
+  const rows = [
+    ev({ toolUseId: "tu1", prNumber: 1 }),
+    ev({ toolUseId: "tu2", prNumber: 2 }),
+    ev({ kind: "merge-ok", toolUseId: "tu2", prNumber: 2 }),
+    ev({ sessionId: "s2", toolUseId: "tu3", prNumber: 3 }),
+  ];
+
+  test("in SQLite", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-seed-"));
+    const store = new SqliteStore(join(dir, "s.db"), { host: "h" });
+    try {
+      for (const r of rows) store.upsertPipelineEvent(r);
+      expect(store.pendingMergeCommands("s1")).toEqual([{ toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q" }]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("in memory", () => {
+    // The in-memory sink is private to the scanner; reached as the scanner does.
+    const scanner = new UsageScanner({ isProjectRoot: () => false });
+    const sink = (scanner as unknown as { pipelineEventStore: PipelineEventStore }).pipelineEventStore;
+    for (const r of rows) sink.upsertPipelineEvent(r);
+    expect(sink.pendingMergeCommands!("s1")).toEqual([{ toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q" }]);
   });
 });

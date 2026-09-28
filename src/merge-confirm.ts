@@ -12,8 +12,8 @@
 // WHY IT IS A REFRESH AND NOT A ROUTE. Shelling out to git is slow, unbounded in
 // the number of repos, and pointless to repeat per request. The refresher below
 // owns its own rate limit and its own in-flight guard, so the CLI can await it
-// and a later page-load trigger (B2) can fire it without ever making an HTTP
-// request wait for git. That is why the interval lives HERE and not at the call
+// and the serve process's ingest tick fires it (`refreshFromServe`, v15)
+// without ever making an HTTP request wait for git. That is why the interval lives HERE and not at the call
 // site: two call sites with two intervals is two rate limits.
 //
 // WHAT IT DELIBERATELY DOES NOT DO. It never runs `git fetch`. Fetching is a
@@ -25,14 +25,15 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
-import type { LedgerConfirm } from "./pipeline-ledger";
+import { PIPELINE_MAX_DAYS, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
 
 /**
  * Minimum gap between two refreshes of the same refresher.
  *
- * Sized for the page-load trigger B2 will add rather than for the CLI: a
- * dashboard open in three tabs polls every few seconds, and a `git log` per
- * repo per poll would be a self-inflicted denial of service on the audited
+ * Sized for a trigger that fires far more often than the CLI — it was sized
+ * for a page-load trigger that never shipped, and since v15 binds the serve
+ * process's ingest tick (`refreshFromServe`), which runs every few minutes.
+ * A `git log` per repo per tick would be needless load on the audited
  * checkouts. Confirmations do not change on a minute scale — a merge that
  * happened in the UI is in the history for good — so ten minutes is generous.
  */
@@ -81,6 +82,8 @@ export interface RepoConfirmResult {
   scanned: number;
   /** Subjects that named a PR — the rows written. */
   confirmed: number;
+  /** ...of which new or changed since the last scrape (v15 fix round 1). */
+  changed: number;
   error?: string;
 }
 
@@ -190,6 +193,10 @@ export const spawnGitLog: GitRunner = async (path, sinceIso) => {
     const proc = Bun.spawn(
       [
         "git",
+        // A user's `log.showSignature` would print gpg output into the framed
+        // records; the scrape reads subjects, never signatures.
+        "-c",
+        "log.showSignature=false",
         "-C",
         path,
         "log",
@@ -263,7 +270,8 @@ export function confirmationsFrom(
 
 /** What the refresher needs to write what it found. */
 export interface ConfirmSink {
-  upsertMergeConfirm(c: LedgerConfirm): void;
+  /** False when the row was already there unchanged; void counts as written. */
+  upsertMergeConfirm(c: LedgerConfirm): boolean | void;
 }
 
 export interface RefreshOptions {
@@ -354,6 +362,7 @@ export class MergeConfirmRefresher {
           skipped: "unresolved",
           scanned: 0,
           confirmed: 0,
+          changed: 0,
           error: (e as Error).message,
         });
         continue;
@@ -362,11 +371,11 @@ export class MergeConfirmRefresher {
       // stay "composed, unconfirmed", and a reader has to be able to tell that
       // apart from "we looked and it was not there".
       if (!path) {
-        repos.push({ repo, path: null, skipped: "unresolved", scanned: 0, confirmed: 0 });
+        repos.push({ repo, path: null, skipped: "unresolved", scanned: 0, confirmed: 0, changed: 0 });
         continue;
       }
       if (!existsSync(join(path, ".git"))) {
-        repos.push({ repo, path, skipped: "not-a-checkout", scanned: 0, confirmed: 0 });
+        repos.push({ repo, path, skipped: "not-a-checkout", scanned: 0, confirmed: 0, changed: 0 });
         continue;
       }
       const res = await runGit(path, opts.sinceIso);
@@ -377,6 +386,7 @@ export class MergeConfirmRefresher {
           skipped: "git-failed",
           scanned: 0,
           confirmed: 0,
+          changed: 0,
           ...(res.error ? { error: res.error } : {}),
         });
         continue;
@@ -388,10 +398,11 @@ export class MergeConfirmRefresher {
       // scrape. This is the failure a page-load trigger would otherwise turn
       // into an unhandled rejection while the ingest tick holds a write lock.
       let written = 0;
+      let changed = 0;
       let sinkError: string | undefined;
       for (const c of confirms) {
         try {
-          opts.sink.upsertMergeConfirm(c);
+          if (opts.sink.upsertMergeConfirm(c) !== false) changed++;
           written++;
         } catch (e) {
           sinkError = (e as Error).message;
@@ -404,9 +415,82 @@ export class MergeConfirmRefresher {
         skipped: sinkError ? "sink-failed" : null,
         scanned: commits.length,
         confirmed: written,
+        changed,
         ...(sinkError ? { error: sinkError } : {}),
       });
     }
     return { ranAt, repos, throttled: null, caveat: MERGE_CONFIRM_STALE_CAVEAT };
   }
+}
+
+/** What the serve process hands `refreshFromServe`: the store's two halves. */
+export interface ServeConfirmStore extends ConfirmSink {
+  pipelineRepoKeys(sinceIso: string, aliases?: ReadonlyMap<string, string>): string[];
+}
+
+/**
+ * THE SERVE PROCESS'S TRIGGER (v15, round-11 R11-3), called once per ingest
+ * tick and returning at once.
+ *
+ * Until v15 only the CLI called the refresher, and the mini's `merge_confirm`
+ * table was last written on 2026-08-07: seven weeks of UI merges and of merges
+ * whose result half was lost read `merge-unconfirmed`. The tick is the clock
+ * because it is the one the rows move on; the refresher's own interval
+ * (`MERGE_CONFIRM_MIN_INTERVAL_MS`) and single-flight guard are what bound it,
+ * so a tick that is not due pays one comparison and no query. It never
+ * fetches (see the header).
+ *
+ * NEVER BLOCKS AND NEVER THROWS: the repo-key query runs synchronously on the
+ * tick (one indexed read), the `git log`s run on the event loop, and anything
+ * that fails lands on `log` rather than on the tick. Returns the in-flight
+ * run, or null when it was not due, so a test can await the one it started.
+ */
+export function refreshFromServe(
+  refresher: MergeConfirmRefresher,
+  opts: {
+    store: ServeConfirmStore;
+    repoPaths: RepoPaths;
+    nowMs?: number;
+    runGit?: GitRunner;
+    log?: (line: string) => void;
+  },
+): Promise<MergeConfirmReport> | null {
+  const nowMs = opts.nowMs ?? Date.now();
+  if (!refresher.dueAt(nowMs)) return null;
+  const log = opts.log ?? ((line: string) => console.log(line));
+  const sinceIso = new Date(nowMs - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
+  let repos: string[];
+  try {
+    repos = opts.store.pipelineRepoKeys(sinceIso, repoAliasMap(opts.repoPaths));
+  } catch (e) {
+    log(`[merge-confirm] repo list failed: ${(e as Error).message}`);
+    return null;
+  }
+  return refresher
+    .refresh({
+      sink: opts.store,
+      repos,
+      repoPaths: opts.repoPaths,
+      sinceIso,
+      ...(opts.runGit ? { runGit: opts.runGit } : {}),
+    })
+    .then((report) => {
+      // A failed run first: it carries no repos, so the quiet rule below
+      // swallowed it (fix round 1).
+      if (report.failed) {
+        log(`[merge-confirm] refresh failed: ${report.failed}`);
+        return report;
+      }
+      // Quiet when nothing is NEW: the tick fires every few minutes, and a
+      // line restating every existing confirmation says nothing.
+      const changed = report.repos.reduce((n, r) => n + r.changed, 0);
+      if (report.throttled || changed === 0) return report;
+      const skipped = report.repos.filter((r) => r.skipped).length;
+      log(
+        `[merge-confirm] ${changed} new or changed confirmation${changed === 1 ? "" : "s"} from ` +
+          `${report.repos.length - skipped} of ${report.repos.length} repos` +
+          (skipped ? ` (${skipped} skipped)` : ""),
+      );
+      return report;
+    });
 }

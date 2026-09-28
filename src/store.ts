@@ -31,6 +31,7 @@ import {
 } from "./parse";
 import {
   PIPELINE_MARKERS_VERSION,
+  type PendingMergeCommand,
   type PipelineEvent,
   type ReviewRun,
 } from "./pipeline-markers";
@@ -2033,6 +2034,7 @@ export class SqliteStore
   private readonly upsertSessionFileStmt;
   private readonly upsertSessionJiraStmt;
   private readonly upsertPipelineEventStmt;
+  private readonly pendingMergeCommandsStmt;
   private readonly upsertReviewRunStmt;
   private readonly upsertMergeConfirmStmt;
   private readonly getCursorStmt;
@@ -2329,6 +2331,17 @@ export class SqliteStore
           $kind, $pr_number, $repo, $quote, $markers_version)
        ON CONFLICT (uuid, kind, tool_use_id, seq) DO NOTHING`,
     ));
+    // The unpaired merge commands an append-resume read seeds its pairing with
+    // (v15, `PipelineScanState`). Both halves are indexed: the session index
+    // finds the commands and the tool_use_id index answers the NOT EXISTS.
+    this.pendingMergeCommandsStmt = this.own(this.db.query(
+      `SELECT p.tool_use_id AS toolUseId, p.pr_number AS prNumber, p.repo AS repo,
+              p.quote AS quote
+         FROM pipeline_event p
+        WHERE p.session_id = ?1 AND p.kind = 'merge-cmd' AND p.tool_use_id <> ''
+          AND NOT EXISTS (SELECT 1 FROM pipeline_event ok
+                           WHERE ok.kind = 'merge-ok' AND ok.tool_use_id = p.tool_use_id)`,
+    ));
     // Latest-timestamp-wins for the whole record (see the review_run schema
     // comment). Strictly greater, so a rescan-from-0 re-offering the same
     // verdict entry writes nothing and a tie keeps the first observation — the
@@ -2350,16 +2363,20 @@ export class SqliteStore
          markers_version = excluded.markers_version
        WHERE excluded.timestamp > review_run.timestamp`,
     ));
-    // Newest scrape wins, unconditionally: a refresh re-reads a repo whose
-    // history has moved on, and an amended subject or a rewritten sha for the
-    // same PR number must replace the old answer rather than be ignored.
+    // Newest scrape wins WHEN IT SAYS SOMETHING NEW: an amended subject or a
+    // rewritten sha for the same PR number replaces the old answer, and an
+    // identical re-read writes nothing (v15 fix round 1) — so `confirmed_at`
+    // stays the first time this commit was seen, and `changes` tells the serve
+    // log what was new.
     this.upsertMergeConfirmStmt = this.own(this.db.query(
       `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at)
        VALUES ($project, $pr_number, $sha, $subject, $confirmed_at)
        ON CONFLICT(project, pr_number) DO UPDATE SET
          sha = excluded.sha,
          subject = excluded.subject,
-         confirmed_at = excluded.confirmed_at`,
+         confirmed_at = excluded.confirmed_at
+       WHERE excluded.sha IS NOT merge_confirm.sha
+          OR excluded.subject IS NOT merge_confirm.subject`,
     ));
     this.getCursorStmt = this.own(this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -4585,6 +4602,11 @@ export class SqliteStore
     });
   }
 
+  /** See `PipelineEventStore.pendingMergeCommands`. */
+  pendingMergeCommands(sessionId: string): PendingMergeCommand[] {
+    return this.pendingMergeCommandsStmt.all(sessionId) as PendingMergeCommand[];
+  }
+
   // --- ReviewRunStore ---------------------------------------------------------
 
   upsertReviewRun(run: ReviewRun): void {
@@ -6134,17 +6156,17 @@ export class SqliteStore
   }
 
   /**
-   * Record a git-log confirmation. ON CONFLICT DO UPDATE — see the table's
-   * schema comment: the newest scrape of a repo is the truth.
+   * Record a git-log confirmation; true when the row is new or changed. ON
+   * CONFLICT DO UPDATE only on a changed sha or subject — see the statement.
    */
-  upsertMergeConfirm(c: LedgerConfirm): void {
-    this.upsertMergeConfirmStmt.run({
+  upsertMergeConfirm(c: LedgerConfirm): boolean {
+    return this.upsertMergeConfirmStmt.run({
       $project: c.project,
       $pr_number: c.prNumber,
       $sha: c.sha,
       $subject: c.subject,
       $confirmed_at: c.confirmedAt,
-    });
+    }).changes > 0;
   }
 
 

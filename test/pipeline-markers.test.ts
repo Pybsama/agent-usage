@@ -31,7 +31,7 @@
 // pass on a machine with no corpus at all.
 
 import { expect, test, describe } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { UsageScanner, makeScanner, type RootConfig } from "../src/scan";
@@ -82,10 +82,7 @@ describe("pipeline marker events", () => {
   test("a merge-shaped session yields one row per marker, tool ids and all", () => {
     const ship = inSession("p_ship");
     expect(keysOf(ship)).toEqual([
-      "s-apostrophe:merge-cmd",
-      "s-apostrophecd:merge-cmd",
-      "s-apostrophecreate:merge-cmd",
-      "s-block:merge-cmd",
+            "s-block:merge-cmd",
       "s-block:squash-composed",
       "s-blockok:merge-ok",
       "s-body:ci-paused",
@@ -634,41 +631,17 @@ describe("pipeline marker events", () => {
     expect(clause.map((e) => e.kind)).toEqual(["gate-review-floor"]);
   });
 
-  test("a merge whose command carries an apostrophe is still a merge", () => {
-    // The masked verb locator LOST the row when the mask desynced: `don't` opens
-    // a single-quoted span `sh` never closes and no escape may close, so the mask
-    // blanked the rest of the command — the real `gh pr merge` included — and
-    // `exec` on it found nothing. A lost merge row is fail-OPEN for compliance:
-    // the merge is not unreviewed in the ledger, it is not there at all, so no
-    // gate is ever asked for. The raw command is the fallback, which is the exact
-    // reading this locator replaced and is only reached when the mask lost it.
-    const apo = inSession("p_ship").find((e) => e.uuid === "s-apostrophe");
-    expect(apo).toMatchObject({
-      kind: "merge-cmd",
-      toolUseId: "tu_apostrophe",
-      // No number on the verb and no `gh pr create` in scope, so the honest null.
-      prNumber: null,
-    });
-    expect(apo!.quote).toContain("gh pr merge --squash");
-    // ...and the fallback reading is the WHOLE reading, not just the verb: the
-    // `cd` before the desync still aims the row, and the verb's own number is
-    // still the number. A desynced mask is unreadable, not partly readable.
-    expect(inSession("p_ship").find((e) => e.uuid === "s-apostrophecd")).toMatchObject({
-      kind: "merge-cmd",
-      toolUseId: "tu_apostrophecd",
-      prNumber: 3,
-      repo: MIMIR,
-    });
-    // ...including the create&&merge scope gate, whose own mask is desynced by
-    // the same apostrophe: read on the masked view the `gh pr create` is blanked
-    // and this merge is NULL, which is a second row of the same fail-to-NULL the
-    // subject rule exists to close. On the fallback path the raw command is the
-    // reading — see the N8 note in `subjectPrNumber`.
-    expect(inSession("p_ship").find((e) => e.uuid === "s-apostrophecreate")).toMatchObject({
-      kind: "merge-cmd",
-      toolUseId: "tu_apostrophecreate",
-      prNumber: 9,
-    });
+  test("a merge on a line the shell rejects is no merge (v15 fix round 2)", () => {
+    // Through v14 a raw-text fallback, and in fix round 1 a contraction
+    // recovery, minted these three. The shell mints nothing: `don't` leaves a
+    // quote open, the line is a syntax error, and `bash -c "echo don't && echo
+    // RAN"` prints only the error (zsh too). The three fixture commands are
+    // invented; strict lexing leaves a quote open in 0 of the corpus's
+    // merge-bearing commands (1,311 laptop, 396 mini).
+    const ship = inSession("p_ship");
+    for (const id of ["tu_apostrophe", "tu_apostrophecd", "tu_apostrophecreate"]) {
+      expect(ship.filter((e) => e.toolUseId === id && e.kind === "merge-cmd")).toEqual([]);
+    }
   });
 
   test("...but a quoted merge is still not a merge, mask or no mask", () => {
@@ -2522,6 +2495,9 @@ describe("the mandated statements still mint (markers v12)", () => {
     "verify pass (fix round 2): 4 findings, 0 defects — red→green 3/3 — merged.",
     "verify pass (fix round 2): 4 funn, 2 defekter — rød→grønn 3/3 — fikset.",
     "verify pass (fix round 2): 4 findings — red→green 3/3 — merged.",
+    // v15: the injected slot rides after D and is free text to the marker too.
+    "verify pass (fix round 2): 4 findings, 1 defect (1 injected) — red→green 3/3 — merged.",
+    "verify pass (fix round 2): 4 funn, 2 defekter (1 innført) — rød→grønn 3/3 — fikset.",
   ];
   test.each(VERIFY_SLOT_LINES)("the defect slot is free text to the marker: %p", (line) => {
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
@@ -2998,5 +2974,492 @@ describe("fix round 1 — reading the handback", () => {
     // ...and the same report inside the cap IS read, so the null above is the
     // cap and not the shape.
     expect(run([handback("Verdict: 5 findings, 0 defects — empirical pass ran.")])?.findingsCount).toBe(5);
+  });
+});
+
+/**
+ * MARKERS v15 — MERGE STATE (round-11 R11-3).
+ *
+ * Three instrument defects, each measured in the round-11 window: a hook-test
+ * payload minted a "skills #551" merge, two landed merges lost their result
+ * half at a scan increment, and the mini keyed laptop merges from a sibling
+ * worktree to muninn (claude-usage #210).
+ */
+describe("merge state (v15)", () => {
+  const eventsFor = (
+    command: string,
+    isProjectRoot: (p: string) => boolean = (p) => p === "/repo",
+    fallbackProject = "/repo",
+  ) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v15-probe",
+        timestamp: "2026-09-28T00:00:00.000Z",
+        sessionId: "v15-probe",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_v15", name: "Bash", input: { command } }],
+        },
+      },
+      { sourceFile: "probe", isProjectRoot, fallbackProject, host: "h" },
+      newPipelineScanState(),
+    );
+  const merges = (command: string) =>
+    eventsFor(command)
+      .filter((e) => e.kind === "merge-cmd")
+      .map((e) => e.prNumber);
+
+  test("a heredoc opener inside a quoted string opens no body (the 499cc4fe phantom)", () => {
+    // The shape session 499cc4fe ran against the deny hook, reduced: the last
+    // string holds `<<'EOF'`, whose "body" never meets a bare EOF line and so
+    // swallowed the closing quote; the desynced mask then fell back to the raw
+    // text and read the first string's `then gh pr merge 551` as a merge.
+    const cmd =
+      'for c in "if true; then gh pr merge 551 --squash; fi" "python3 - <<\'EOF\'\n' +
+      'gh pr merge 9\nEOF"; do echo "$c"; done';
+    expect(merges(cmd)).toEqual([]);
+  });
+
+  test("...nor does one in a single-quoted JSON test payload", () => {
+    const cmd =
+      "printf '{\"tool_input\":{\"command\":\"if true; then gh pr merge 551 --squash; fi\"}," +
+      "\"transcript_path\":\"/nonexistent\"}' | bash hooks/merge-gate-deny.sh";
+    expect(merges(cmd)).toEqual([]);
+  });
+
+  test("a desynced mask no longer re-reads BALANCED quotes", () => {
+    // `don't` runs the mask off the end; the raw fallback then read the
+    // double-quoted test string as a merge. The v15 view steps over the stray
+    // apostrophe and keeps the balanced string blanked.
+    expect(merges('echo don\'t; printf "if true; then gh pr merge 5; fi"')).toEqual([]);
+    // ...and the merge on the same line never ran either (fix round 2): the
+    // shell rejects the line, so this is no merge, not a rescued one.
+    expect(merges("echo don't && gh pr merge 3 --squash")).toEqual([]);
+  });
+
+  test("a heredoc inside `\"$(cat <<'EOF'` is still a heredoc", () => {
+    // The dominant squash shape: the opener sits inside a double-quoted
+    // argument, in a `$(…)` that is a fresh quoting context.
+    const cmd =
+      'gh pr merge 216 --squash --subject "Ship it (#216)" --body "$(cat <<\'EOF\'\n' +
+      "The body mentions gh pr merge 999 and it's fine.\nEOF\n)\"";
+    expect(merges(cmd)).toEqual([216]);
+    // ...and the body is still a BODY, which is where a composed subject is
+    // read: lose the `$(` context and this composition mints nothing.
+    const composed = eventsFor(
+      'MSG="$(cat <<\'EOF\'\nShip it (#216)\n\nIt\'s the body.\nEOF\n)" && printf \'%s\' "$MSG" | pbcopy',
+    );
+    expect(composed.filter((e) => e.kind === "squash-composed").map((e) => e.prNumber)).toEqual([216]);
+  });
+
+  test("an apostrophe in a mid-command comment does not un-strip a body", () => {
+    // Read as a quote, the comment's apostrophe would pair with the body's and
+    // leave the body's merge line at command position, balanced.
+    const cmd = "cd /repo # don't worry\ncat <<EOF > plan.md\nit's the plan\ngh pr merge 5 --squash\nEOF";
+    expect(merges(cmd)).toEqual([]);
+  });
+
+  test("a result that prints the merge's own squash commit is merge-ok beside a failure line", () => {
+    // Seeded as a resumed read is: the stored command window is what says the
+    // result's last line is this merge's own `git log -1` (fix round 1).
+    const quote = ["gh", "pr", "merge"].join(" ") + " 5 --squash && git pull && git log --oneline -1";
+    const state = newPipelineScanState([{ toolUseId: "tu_ok", prNumber: 5, repo: "/repo", quote }]);
+    const result = (text: string, id = "tu_ok") =>
+      pipelineEventsFromEntry(
+        {
+          type: "user",
+          uuid: `r-${text.length}`,
+          timestamp: "2026-09-28T00:00:01.000Z",
+          sessionId: "v15-probe",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: id, content: text }],
+          },
+        },
+        { sourceFile: "probe", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" },
+        state,
+      ).map((e) => `${e.kind}:${e.prNumber}`);
+    // A compound command: this PR landed, a later one was refused.
+    expect(result("GraphQL: Pull request #6 is not mergeable\nab3d6c7f Ship five (#5)")).toEqual([
+      "merge-ok:5",
+    ]);
+    // Another PR's commit is not this merge's evidence.
+    expect(result("GraphQL: Pull request #6 is not mergeable\nab3d6c7f Ship six (#6)")).toEqual([]);
+  });
+
+  test("a sibling worktree this host cannot see keys to its checkout (#210)", () => {
+    const cu = "/src/claude-usage";
+    const cmd = "cd /src/claude-usage-wt-r10 && gh pr merge 209 --squash";
+    // The mini: neither the worktree nor anything above it is a root, and the
+    // session's project is muninn.
+    const mini = eventsFor(cmd, (p) => p === cu || p === "/src", "/src/muninn");
+    expect(mini.find((e) => e.kind === "merge-cmd")).toMatchObject({ prNumber: 209, repo: cu });
+    // The laptop, while the worktree exists: the key stays the worktree and the
+    // ledger folds it (`canonRepoKey`), as through v14.
+    const laptop = eventsFor(cmd, (p) => p === cu || p === "/src/claude-usage-wt-r10", "/src/muninn");
+    expect(laptop.find((e) => e.kind === "merge-cmd")!.repo).toBe("/src/claude-usage-wt-r10");
+  });
+});
+
+/**
+ * ...and the pairing across a SCAN INCREMENT, through the real scanner and both
+ * sinks: the command in one read, its result in the next. Through v14 the
+ * pending map died with the first read, and muninn #571 and claude-usage #217
+ * read `merge-unconfirmed` on the mini for it.
+ */
+describe("merge-ok pairs across a scan increment (v15)", () => {
+  const SID = "a1b2c3d4-0000-4000-8000-000000000571";
+  const cmdLine = JSON.stringify({
+    type: "assistant",
+    uuid: "inc-cmd",
+    timestamp: "2026-09-23T06:48:14.484Z",
+    sessionId: SID,
+    cwd: "/repo",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "tool_use", id: "tu_inc", name: "Bash", input: { command: "gh pr merge 571 --squash" } },
+      ],
+    },
+  });
+  const resultLine = JSON.stringify({
+    type: "user",
+    uuid: "inc-res",
+    timestamp: "2026-09-23T06:48:20.647Z",
+    sessionId: SID,
+    message: {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "tu_inc", content: "ab3d6c7f Date a page (#571)" }],
+    },
+  });
+
+  const runIncrements = (scanner: UsageScanner, dir: string) => {
+    const proj = join(dir, "-repo");
+    mkdirSync(proj, { recursive: true });
+    const file = join(proj, `${SID}.jsonl`);
+    writeFileSync(file, cmdLine + "\n");
+    scanner.scan([{ dir, host: "h" }]);
+    // The result lands after the first read: an append, so the second read
+    // resumes at the stored offset rather than re-reading from 0.
+    appendFileSync(file, resultLine + "\n");
+    const later = new Date(Date.now() + 5_000);
+    utimesSync(file, later, later);
+    scanner.scan([{ dir, host: "h" }]);
+  };
+
+  test("in memory", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cu-inc-"));
+    try {
+      const scanner = new UsageScanner({ isProjectRoot: (p) => p === "/repo" });
+      runIncrements(scanner, dir);
+      const ok = [...scanner.pipelineEvents.values()].filter((e) => e.kind === "merge-ok");
+      expect(ok.map((e) => [e.toolUseId, e.prNumber])).toEqual([["tu_inc", 571]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("in SQLite, where the seed is a query", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cu-inc-"));
+    const store = new SqliteStore(join(dir, "inc.db"), { host: "h" });
+    try {
+      const scanner = makeScanner(store, (p) => p === "/repo");
+      runIncrements(scanner, join(dir, "tree"));
+      const rows = store.db
+        .query("SELECT kind, tool_use_id AS id, merge_ok AS ok FROM pipeline_merge_event")
+        .all();
+      expect(rows).toEqual([{ kind: "merge-cmd", id: "tu_inc", ok: 1 }]);
+      // ...and the seed is only what is still waiting: once paired, nothing.
+      expect(store.pendingMergeCommands(SID)).toEqual([]);
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * MARKERS v15, FIX ROUND 1 — ONE LEXER, and the merge-ok evidence narrowed.
+ *
+ * The verb search read a second quote mask that knew no comments, escapes or
+ * `$'…'` quotes, so an apostrophe in any of them paired with the `'` of the
+ * standard `--body "$(cat <<'EOF'` and blanked a real merge (aksje-trader #23
+ * on the mini). The verb view now comes from the same walk that splits heredocs.
+ */
+describe("v15 fix round 1: one lexer", () => {
+  // Built by concatenation: the verb is what a deny hook greps commands for.
+  const V = ["gh", "pr", "merge"].join(" ");
+  const heredocMerge = (n: number) => `${V} ${n} --squash --body "$(cat <<'EOF'\nbody, it's done\nEOF\n)"`;
+  const run = (
+    command: string,
+    isRoot: (p: string) => boolean = (p) => p === "/repo",
+    fallbackProject = "/repo",
+    state = newPipelineScanState(),
+    id = "tu_fr1",
+  ) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: `fr1-${id}`,
+        timestamp: "2026-09-28T00:00:00.000Z",
+        sessionId: "fr1",
+        message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] },
+      },
+      { sourceFile: "probe", isProjectRoot: isRoot, fallbackProject, host: "h" },
+      state,
+    );
+  const merges = (command: string) =>
+    run(command)
+      .filter((e) => e.kind === "merge-cmd")
+      .map((e) => e.prNumber);
+
+  test.each<[string, string, number[]]>([
+    ["an apostrophe in a mid-command comment line", `git pull\n# it's green\n${heredocMerge(12)}`, [12]],
+    ["...and in a trailing comment", `cd /x/muninn # Rune's checkout\n${heredocMerge(13)}`, [13]],
+    ["a backslash-escaped apostrophe", `echo don\\'t && ${heredocMerge(19)}`, [19]],
+    ["...before a single-quoted subject", `echo don\\'t && ${V} 20 --subject 'X (#20)'`, [20]],
+    ["an escaped quote inside $'…'", `printf $'it\\'s\\n' && ${heredocMerge(22)}`, [22]],
+    ["...before a single-quoted subject", `printf $'it\\'s\\n' && ${V} 23 --subject 'X (#23)'`, [23]],
+    // Fix round 2: an unclosed quote is a syntax error, and the shell runs
+    // nothing from the line that opened it (`bash -c "echo don't && echo RAN"`
+    // prints only the error).
+    ["a bare contraction the shell would reject", `echo it's ok && ${heredocMerge(40)}`, []],
+    ["a verb inside a quote after a bare contraction", `echo don't; printf '\n${V} 907'`, []],
+    [
+      "aksje-trader #23, as the mini stored it",
+      "cd /Users/rune/source/private/aksje-trader\n# Strip the (#N) suffix so gh doesn't duplicate it\n" +
+        `gh pr edit 23 --title "Fix launchd"\n${V} 23 --squash --body "$(cat <<'EOF'\n` +
+        "the generator's bare \"uv run\" never resolved\nEOF\n)\" 2>&1 | tail -8",
+      [23],
+    ],
+  ])("%s mints its number", (_name, command, expected) => {
+    expect(merges(command)).toEqual(expected);
+  });
+
+  test("a heredoc opener inside a string opens no body, so the next line runs", () => {
+    // The lexer-unique effect: a quote-blind split reads `<<EOF` in the string
+    // as an opener and swallows the merge on the next line as its body.
+    expect(merges(`"use <<EOF to start"\n${V} 5`)).toEqual([5]);
+  });
+
+  test("a stray quote on the verb's line runs nothing (fix round 2)", () => {
+    // Round 1 read the open `"` as a literal and minted #31; the shell rejects
+    // the whole line.
+    expect(merges(`printf %s " && ${V} 31 --squash`)).toEqual([]);
+  });
+
+  test("a create&&merge on a line the shell rejects mints nothing (fix round 2)", () => {
+    expect(merges(`echo it's && gh pr create --fill && ${V} --squash --subject "Compound (#9)"`)).toEqual([]);
+  });
+
+  test("`<<\\EOF` opens a heredoc", () => {
+    expect(merges(`cat <<\\EOF > plan.md\n${V} 6 --squash\nEOF`)).toEqual([]);
+  });
+
+  test("the #210 fold needs its checkout to be a project root", () => {
+    // Only `/x` is a root: folding `tools-wt-old` onto `/x/tools` would name a
+    // repository this host has never seen.
+    const cmd = `cd /x/tools-wt-old && ${V} 9 --squash`;
+    const e = run(cmd, (p) => p === "/x", "/elsewhere").find((x) => x.kind === "merge-cmd")!;
+    expect(e.repo).not.toBe("/x/tools");
+    expect(e.repo).toBe("/x");
+  });
+
+  test("the #210 fold strips a harness worktree first", () => {
+    const cu = "/src/claude-usage";
+    const cmd = `cd /src/claude-usage-wt-r10/.claude/worktrees/abc && ${V} 209 --squash`;
+    const e = run(cmd, (p) => p === cu || p === "/src", "/src/muninn").find((x) => x.kind === "merge-cmd")!;
+    expect(e.repo).toBe(cu);
+  });
+
+  describe("merge-ok beside a failure phrase", () => {
+    const resultFor = (command: string, text: string) => {
+      const state = newPipelineScanState();
+      run(command, undefined, undefined, state, "tu_ok");
+      return pipelineEventsFromEntry(
+        {
+          type: "user",
+          uuid: "fr1-result",
+          timestamp: "2026-09-28T00:00:01.000Z",
+          sessionId: "fr1",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_ok", content: text }] },
+        },
+        { sourceFile: "probe", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" },
+        state,
+      ).map((e) => `${e.kind}:${e.prNumber}`);
+    };
+    const refused = "GraphQL: Pull request #6 is not mergeable";
+
+    test("with --subject, only that exact subject line is evidence", () => {
+      const cmd = `${V} 5 --squash --subject "Ship five (#5)" && git log --oneline -20`;
+      expect(resultFor(cmd, `${refused}\nab3d6c7f Ship five (#5)`)).toEqual(["merge-ok:5"]);
+      // Another commit that happens to carry (#5) is not this merge's.
+      expect(resultFor(cmd, `${refused}\nab3d6c7f An older five (#5)`)).toEqual([]);
+    });
+
+    test("without --subject, only a `git log -1` that ends the command, on its last line", () => {
+      const ok = `${V} 5 --squash && git pull && git log --oneline -1`;
+      expect(resultFor(ok, `${refused}\nUpdating 1..2\nab3d6c7f Ship five (#5)`)).toEqual(["merge-ok:5"]);
+      // The sha anchor is the evidence: a bare subject line is not a commit.
+      expect(resultFor(ok, `${refused}\nShip five (#5)`)).toEqual([]);
+      // A wider log, or one read in another repo, may print an old (#5) of its own.
+      expect(resultFor(`${V} 5 --squash && git log --oneline -20`, `${refused}\nab3d6c7f Old (#5)`)).toEqual([]);
+      expect(
+        resultFor(`${V} 5 --squash && cd /other && git log --oneline -1`, `${refused}\nab3d6c7f Old (#5)`),
+      ).toEqual([]);
+    });
+
+    test("the Projects (classic) deprecation warning is not a failure", () => {
+      const warn =
+        "GraphQL: Projects (classic) is being deprecated in favor of the new Projects experience, see: " +
+        "https://github.blog/changelog/2024-05-23-sunset-notice-projects-classic/. (repository.pullRequest.projectCards)";
+      expect(resultFor(`${V} 5 --squash`, warn)).toEqual(["merge-ok:5"]);
+      // ...while a real GraphQL refusal beside it still vetoes.
+      expect(resultFor(`${V} 5 --squash`, `${warn}\n${refused}`)).toEqual([]);
+    });
+  });
+});
+
+/**
+ * MARKERS v15, FIX ROUND 2 — the seed window reads the ledger's truncation
+ * rule, the lexer reads an unclosed quote as the shell does, and heredoc
+ * terminators match as bash matches them.
+ */
+describe("v15 fix round 2", () => {
+  // Built by concatenation: the verb is what a deny hook greps commands for.
+  const V = ["gh", "pr", "merge"].join(" ");
+  const heredocMerge = (n: number) => `${V} ${n} --squash --body "$(cat <<'EOF'\nbody, it's done\nEOF\n)"`;
+  const ctx = (isRoot: (p: string) => boolean = (p) => p === "/repo") => ({
+    sourceFile: "probe",
+    isProjectRoot: isRoot,
+    fallbackProject: "/repo",
+    host: "h",
+  });
+  const run = (command: string, state = newPipelineScanState(), isRoot?: (p: string) => boolean) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "fr2-cmd",
+        timestamp: "2026-09-28T00:00:00.000Z",
+        sessionId: "fr2",
+        message: { role: "assistant", content: [{ type: "tool_use", id: "tu_fr2", name: "Bash", input: { command } }] },
+      },
+      ctx(isRoot),
+      state,
+    );
+  const merges = (command: string) =>
+    run(command)
+      .filter((e) => e.kind === "merge-cmd")
+      .map((e) => e.prNumber);
+  const result = (state: ReturnType<typeof newPipelineScanState>, text: string) =>
+    pipelineEventsFromEntry(
+      {
+        type: "user",
+        uuid: "fr2-result",
+        timestamp: "2026-09-28T00:00:01.000Z",
+        sessionId: "fr2",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_fr2", content: text }] },
+      },
+      ctx(),
+      state,
+    ).map((e) => `${e.kind}:${e.prNumber}`);
+  /** The merge-ok a resumed read mints, seeded from the command's STORED quote. */
+  const seededResult = (command: string, text: string) => {
+    const stored = run(command).find((e) => e.kind === "merge-cmd")!;
+    const state = newPipelineScanState([{ toolUseId: "tu_fr2", prNumber: stored.prNumber, repo: "/repo", quote: stored.quote }]);
+    return { bytes: Buffer.byteLength(stored.quote, "utf8"), ok: result(state, text) };
+  };
+  const refused = "GraphQL: Pull request #6 is not mergeable";
+
+  describe("finding 1: a window cut through a multi-byte character is a cut window", () => {
+    // `truncateMessageText` backs off to a character boundary, so a window cut
+    // through `æ` is 511 bytes, and `>= 512` read it as whole: the window then
+    // ENDED in the first `git log -1`, whose repo is not the one the last log
+    // printed from.
+    const head = `${V} 5 --squash --body "`;
+    const tail = `" && git log --oneline -1 -- docs/`;
+    const pad = "x".repeat(511 - Buffer.byteLength(head + tail, "utf8"));
+    const cmd = `${head}${pad}${tail}æøå.md; cd ../other && git log --oneline -1`;
+
+    test("the cut window keeps no git-log evidence", () => {
+      const { bytes, ok } = seededResult(cmd, `${refused}\nabc1234 An old commit in the other repo (#5)`);
+      expect(bytes).toBe(511);
+      expect(ok).toEqual([]);
+    });
+
+    test("an ASCII window at the cap is cut too", () => {
+      const ascii = `${V} 5 --squash --body "${"x".repeat(520)}" && git pull && git log --oneline -1`;
+      const { bytes, ok } = seededResult(ascii, `${refused}\nabc1234 Ship five (#5)`);
+      expect(bytes).toBe(512);
+      expect(ok).toEqual([]);
+    });
+
+    test("...while a cut window keeps its --subject evidence", () => {
+      // The cut leaves `--body "` open: that quote is the cap's, not a line the
+      // shell rejected, so the verb before it is still read.
+      const subj = `${V} 5 --squash --subject "Ship five (#5)" --body "${"x".repeat(520)}" && git log --oneline -1`;
+      const { bytes, ok } = seededResult(subj, `${refused}\nabc1234 Ship five (#5)`);
+      expect(bytes).toBeGreaterThanOrEqual(509);
+      expect(ok).toEqual(["merge-ok:5"]);
+    });
+
+    test("an uncut window keeps its git-log evidence", () => {
+      const short = `${V} 5 --squash && git pull && git log --oneline -1`;
+      expect(seededResult(short, `${refused}\nabc1234 Ship five (#5)`).ok).toEqual(["merge-ok:5"]);
+    });
+  });
+
+  describe("finding 3: an unclosed quote runs nothing from its line on", () => {
+    test.each<[string, string, number[]]>([
+      ["a merge after an unclosed quote on its own line", `echo a; ${V} 6 && echo don't`, []],
+      ["a merge on a line before the unclosed quote", `${V} 8 --squash\necho don't`, [8]],
+      ["a verb on the line after one that opens an unclosed quote", `echo ok\nprintf %s "\n${V} 9`, []],
+      ["an unclosed quote on the verb's line", `echo "it is\n${V} 7`, []],
+    ])("%s", (_name, command, expected) => {
+      expect(merges(command)).toEqual(expected);
+    });
+
+    test("the cut starts at the OUTERMOST open quote, so a rejected line names no repo", () => {
+      // `-R` is read off the whole `cd` view; the lines from `echo "$(` on
+      // never run, including the `gh pr view -R` nested inside it.
+      const e = run(`${V} 5 --squash\necho "$(\ngh pr view -R acme/other\necho 'x`).find(
+        (x) => x.kind === "merge-cmd",
+      )!;
+      expect(e.repo).toBe("/repo");
+    });
+  });
+
+  describe("finding 5: surviving mutants", () => {
+    test("M12: the landed line must be the LAST line of a `git log -1` result", () => {
+      const state = newPipelineScanState();
+      run(`${V} 5 --squash && git pull && git log --oneline -1`, state);
+      expect(result(state, `${refused}\nabc1234 Ship five (#5)\nAlready up to date.`)).toEqual([]);
+    });
+
+    test("M09b: --subject evidence is the exact subject, not a line containing it", () => {
+      const state = newPipelineScanState();
+      run(`${V} 5 --squash --subject "Ship five (#5)" && git log --oneline -3`, state);
+      expect(result(state, `${refused}\nabc1234 Revert "Ship five (#5)" (#9)`)).toEqual([]);
+    });
+
+    test("M24: the repo key reads the comment-blanked view", () => {
+      const e = run(`cd /x/muninn # Rune's checkout\n${heredocMerge(13)}`, undefined, (p) => p === "/x/muninn").find(
+        (x) => x.kind === "merge-cmd",
+      )!;
+      expect(e.repo).toBe("/x/muninn");
+    });
+  });
+
+  describe("finding 6: heredoc terminators match as bash matches them", () => {
+    test.each<[string, string, number[]]>([
+      ["`<<` needs the exact line: an indented EOF is body", `cat <<EOF > p.md\n  EOF\n${V} 6 --squash\nEOF`, []],
+      ["...and so is one with trailing blanks", `cat <<EOF > p.md\nEOF \n${V} 6 --squash\nEOF`, []],
+      ["`<<-` strips leading tabs", `cat <<-EOF > p.md\nbody\n\tEOF\n${V} 7 --squash`, [7]],
+      ["...and only tabs", `cat <<-EOF > p.md\nbody\n  EOF\n${V} 7 --squash\nEOF`, []],
+      ["the exact line closes `<<`", `cat <<'EOF' > p.md\nbody\nEOF\n${V} 8 --squash`, [8]],
+    ])("%s", (_name, command, expected) => {
+      expect(merges(command)).toEqual(expected);
+    });
   });
 });

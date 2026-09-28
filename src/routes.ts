@@ -3212,10 +3212,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       }
       // NO `merge_confirm` refresh here, deliberately. Scraping `git log` across
       // every audited repo is seconds of work that a request must never wait
-      // for; the refresh is the CLI's job today and will be page-load-TRIGGERED
-      // (not request-blocking) when the dashboard panel lands. So this route
-      // reports the confirmations that exist and carries the caveat that says
-      // what their absence does and does not mean.
+      // for; the serve process runs it off the ingest tick (`refreshFromServe`,
+      // v15) and the CLI on demand. So this route reports the confirmations
+      // that exist and carries the caveat that says what their absence does and
+      // does not mean.
       const ledger = buildPipelineLedger(
         store.pipelineLedgerInput(sinceIso, {
           repoPaths: ctx.repoPaths,

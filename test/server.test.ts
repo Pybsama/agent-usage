@@ -9227,3 +9227,146 @@ describe("GET /api/pipeline", () => {
     expect(r.headers.get("allow")).toBe("GET, HEAD");
   });
 });
+
+/**
+ * THE SERVE PROCESS RUNS THE `merge_confirm` REFRESH (v15, round-11 R11-3).
+ *
+ * Only the CLI called the refresher until v15, and the mini's table was last
+ * written on 2026-08-07. This drives the deployed path end to end: a stored
+ * merge command, a real git checkout carrying its squash commit, and a server
+ * start whose first tick writes the confirmation without anyone asking.
+ */
+describe("serve writes merge_confirm off its ingest tick (v15)", () => {
+  test("a server start confirms a merge from the local checkout", async () => {
+    const sdir = mkdtempSync(join(tmpdir(), "claude-usage-serveconfirm-"));
+    const repo = join(sdir, "repo");
+    mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const r = Bun.spawnSync(["git", "-C", repo, ...args], {
+        env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+      });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    };
+    git("init", "-q", "-b", "main");
+    git("commit", "-q", "--allow-empty", "-m", "Ship the thing (#7)");
+    const sstore = new SqliteStore(join(sdir, "s.db"), { host: "test-host" });
+    sstore.upsertPipelineEvent({
+      host: "test-host",
+      sessionId: "s1",
+      uuid: "u1",
+      timestamp: new Date().toISOString(),
+      project: repo,
+      kind: "merge-cmd",
+      seq: 0,
+      toolUseId: "tu1",
+      prNumber: 7,
+      repo,
+      quote: "gh pr merge 7 --squash",
+      markersVersion: 15,
+    });
+    const srv = await startServer({
+      store: sstore,
+      port: 0,
+      host: "127.0.0.1",
+      rateLimitsDir: join(sdir, "no-ratelimits"),
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    try {
+      // The tick FIRED the refresh and returned; git runs on the event loop.
+      const deadline = Date.now() + 10_000;
+      let confirmed: { pr_number: number; subject: string }[] = [];
+      while (Date.now() < deadline) {
+        confirmed = sstore.db
+          .query("SELECT pr_number, subject FROM merge_confirm")
+          .all() as typeof confirmed;
+        if (confirmed.length) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(confirmed).toEqual([{ pr_number: 7, subject: "Ship the thing (#7)" }]);
+    } finally {
+      srv.stop();
+      sstore.close();
+      rmSync(sdir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * ...and a tick that THROWS still fires it (v15 fix round 1). Every stage on
+ * the tick guards itself, so the throw here is the one a guard cannot absorb:
+ * the ingest catch's own `console.error` failing (EPIPE on a closed stderr).
+ */
+describe("a tick that throws still fires the merge_confirm refresh (v15 fix round 1)", () => {
+  test("the refresh runs in the tick's finally", async () => {
+    const sdir = mkdtempSync(join(tmpdir(), "claude-usage-throwconfirm-"));
+    const repo = join(sdir, "repo");
+    mkdirSync(repo);
+    const git = (...args: string[]) => {
+      const r = Bun.spawnSync(["git", "-C", repo, ...args], {
+        env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
+      });
+      if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+    };
+    git("init", "-q", "-b", "main");
+    git("commit", "-q", "--allow-empty", "-m", "Ship the thing (#8)");
+    mkdirSync(join(sdir, "tree"));
+    const sstore = new SqliteStore(join(sdir, "s.db"), { host: "test-host" });
+    sstore.upsertPipelineEvent({
+      host: "test-host",
+      sessionId: "s1",
+      uuid: "u1",
+      timestamp: new Date().toISOString(),
+      project: repo,
+      kind: "merge-cmd",
+      seq: 0,
+      toolUseId: "tu1",
+      prNumber: 8,
+      repo,
+      quote: "q",
+      markersVersion: 15,
+    });
+    // Tick 1 is clean and its refresh finds the repo list locked, so the
+    // refresher is still due on tick 2 — the tick that throws.
+    const realKeys = sstore.pipelineRepoKeys.bind(sstore);
+    let keyCalls = 0;
+    sstore.pipelineRepoKeys = (...a: Parameters<typeof realKeys>) => {
+      if (++keyCalls === 1) throw new Error("database is locked (fixture)");
+      return realKeys(...a);
+    };
+    let ingests = 0;
+    const realError = console.error;
+    console.error = (...a: unknown[]) => {
+      if (a[0] === "ingest failed:" && ingests >= 2) throw new Error("EPIPE (fixture)");
+      realError(...a);
+    };
+    const srv = await startServer({
+      store: sstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: join(sdir, "tree"), host: "test-host" }],
+      rateLimitsDir: join(sdir, "no-ratelimits"),
+      heartbeatPath: null,
+      intervalMinutes: 0.02,
+      onIngest: () => {
+        if (++ingests >= 2) throw new Error("ingest logger refused (fixture)");
+      },
+    });
+    try {
+      const deadline = Date.now() + 3_000;
+      let confirmed: { pr_number: number }[] = [];
+      while (Date.now() < deadline) {
+        confirmed = sstore.db.query("SELECT pr_number FROM merge_confirm").all() as typeof confirmed;
+        if (confirmed.length) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(ingests).toBeGreaterThanOrEqual(2);
+      expect(confirmed).toEqual([{ pr_number: 8 }]);
+    } finally {
+      console.error = realError;
+      srv.stop();
+      sstore.close();
+      rmSync(sdir, { recursive: true, force: true });
+    }
+  }, 15_000);
+});

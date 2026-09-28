@@ -84,6 +84,7 @@ import {
 } from "./tickloop";
 import { CodexRolloutScanner } from "./codex-ingest";
 import { ingestOpencode } from "./opencode-scan";
+import { MergeConfirmRefresher, refreshFromServe } from "./merge-confirm";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -1296,6 +1297,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // events and still owes those finishes a writer.
   let tickLoop: TickLoopHandle | undefined;
   const tickIntervalMs = intervalMinutes * 60_000;
+  // ONE refresher per process, as `MergeConfirmRefresher` intends: its interval
+  // and in-flight guard only bind if every trigger shares the instance.
+  const mergeConfirm = new MergeConfirmRefresher();
   // The plan stage's load shedder. It is armed with the interval the loop below
   // runs on, because "the tick did not fit in its interval" is its whole
   // trigger — see `PlanShedBackoff`. Under `--interval 0` there IS no interval
@@ -1320,7 +1324,19 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     tickStats.shed.nextRefreshInTicks = planShed.nextRefreshInTicks;
     tickStats.shed.shedding = planShed.shedding;
   };
+  // THE TICK, and the `merge_confirm` refresh in its `finally` (v15, fix round
+  // 1): FIRED and not awaited, so its `git log`s run on the event loop after
+  // the tick returns and cannot hold a request, and fired even when a stage
+  // above throws. Rate-limited and single-flight by the refresher itself — see
+  // `refreshFromServe`, which never throws either.
   const tick = () => {
+    try {
+      tickBody();
+    } finally {
+      refreshFromServe(mergeConfirm, { store, repoPaths: opts.repoPaths });
+    }
+  };
+  const tickBody = () => {
     const tickStartedMs = Date.now();
     // Reset per tick, not accumulated: these are "the last tick's shape", and a
     // stage that did not run this time reports 0 rather than last time's value.

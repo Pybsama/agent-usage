@@ -49,14 +49,15 @@ import {
 // exists to prevent.
 import {
   CAMPAIGN_SKILL,
-  maskQuoted,
   mergeSubjectArg,
   PIPELINE_QUOTE_MAX_BYTES,
+  quoteMayBeTruncated,
+  SIBLING_WORKTREE_RE,
   VERIFY_NOT_PROMISED,
   VERIFY_ROUND_SCOPE,
   VERIFY_TERMINATED_BY_COUNT,
 } from "./pipeline-ledger";
-import { normalizeProject } from "./project";
+import { normalizeProject, stripWorktree } from "./project";
 
 /**
  * Bumped whenever a phrase's SHAPE changes (not when a comment does), and
@@ -148,7 +149,8 @@ import { normalizeProject } from "./project";
  * - and the verb locator falls back to the RAW command when the mask DESYNCED —
  *   an apostrophe in a bare word (`echo don't && gh pr merge`) blanks the merge
  *   and LOSES the row, and a merge with no row is asked for no gate at all,
- *   which is the fail-open direction wearing a missing-data face. Gated on the
+ *   which is the fail-open direction wearing a missing-data face (retired in
+ *   v15 fix round 2: the shell runs nothing on that line, so no row is right). Gated on the
  *   desync and not on "the mask found nothing": the second fired on a correctly
  *   masked `echo "\ngh pr merge 999 --squash"` too, minting phantom merges of
  *   PRs nobody merged.
@@ -329,8 +331,36 @@ import { normalizeProject } from "./project";
  * to reach history — the `merge-cmd` rows it recovers have no rows to be absent
  * from, and the `review_run` rows it fixes are stamped v13 so
  * `markersVersionCaveat` says which tables are still behind.
+ *
+ * 15 — the round-11 audit's merge-state and injected-count round (mimir
+ * `blogs/2026-09-28-shipping-pipeline-review-11.mdx`, R11-3 and R11-5). It
+ * stacks on 14, the review-join round, which is a separate PR.
+ *
+ * (a) ONE LEXER READS A COMMAND (`lexCommand`): heredoc openers count only
+ * outside quotes, and the verb view comes from the same walk, knowing comments,
+ * escapes and `$'…'`. A `<<'EOF'` inside a test STRING minted a "skills #551"
+ * merge (session 499cc4fe); a second mask that knew no comments lost
+ * aksje-trader #23 (fix round 1). A command the shell would reject is read as
+ * the shell reads it: nothing from the line that opens the unclosed quote
+ * (fix round 2), never as raw text.
+ *
+ * (b) `merge-ok` PAIRS ACROSS SCAN INCREMENTS — an append-resume read seeds
+ * its pending merges from the store (`PipelineScanState`) — and a result that
+ * prints the merge's own landed commit outvotes a failure phrase
+ * (`landedExpectation`; the Projects-classic deprecation warning is no failure).
+ *
+ * (c) A `cd` INTO A `<checkout>-wt-<name>` SIBLING THAT IS NOT A PROJECT ROOT
+ * ON THIS HOST keys the row to `<checkout>` when that IS one (claude-usage
+ * #210, `mergeRepo`).
+ *
+ * (d) The verify line's optional `(I injected)` slot after D is read by the
+ * ledger (`parseVerifyStatements`); the marker is unchanged, since the slot
+ * sits in free text it never read.
+ *
+ * Rows keep what the extractor that wrote them produced: `make backup && make
+ * backfill-pipeline ARGS="--force --rebuild"` reaches history.
  */
-export const PIPELINE_MARKERS_VERSION = 13;
+export const PIPELINE_MARKERS_VERSION = 15;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -1655,9 +1685,10 @@ export const SQUASH_SUBJECT_RE = /^\S.{0,90}\(#(\d+)\)$/;
  * the scan increment landing between the invocation and the composition.
  *
  * `<<<` (herestring) and `1 << 3` (shift) are both rejected by the delimiter
- * having to be a bare word.
+ * having to be a bare word. `<<\EOF` is the third quoting of the delimiter
+ * (v15 fix round 1). Sticky: `lexShell` asks it at one offset, outside quotes.
  */
-const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(['"]?)([A-Za-z_]\w*)\1/g;
+const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(?:\\([A-Za-z_]\w*)|(['"]?)([A-Za-z_]\w*)\2)/y;
 
 /**
  * `gh pr merge`, at COMMAND POSITION, with the PR number only when it
@@ -1693,18 +1724,6 @@ export const GH_PR_MERGE_RE =
   /(?:^|[\n;&|(`{]|\b(?:then|do|else)[ \t])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
 
 /**
- * The merge verb this command really runs, located on the QUOTE-MASKED view —
- * and on the raw text only when the mask DESYNCED. The whole reasoning is at the
- * call site; this is the one place the two views are chosen between.
- */
-function commandPositionMerge(command: string): RegExpExecArray | null {
-  const { masked, unterminated } = maskQuoted(command);
-  return (
-    GH_PR_MERGE_RE.exec(masked) ?? (unterminated ? GH_PR_MERGE_RE.exec(command) : null)
-  );
-}
-
-/**
  * `gh pr create`, at COMMAND POSITION — the same anchor the merge verb uses, for
  * the same reason (this repo composes PR bodies that name the command). It is
  * the SCOPE GATE of `subjectPrNumber` below, and nothing else reads it.
@@ -1714,7 +1733,7 @@ function commandPositionMerge(command: string): RegExpExecArray | null {
  * argument is in it. `echo "checklist:\ngh pr create --fill\n" && gh pr merge
  * --squash --subject "Revert the ledger change (#118)"` therefore passed the
  * gate on a create that never ran, and numbered the merge 118 — the reference-
- * shaped subject the scope exists to refuse. `maskQuoted` blanks quoted
+ * shaped subject the scope exists to refuse. `lexCommand`'s view blanks quoted
  * spans without moving any offset, and can only remove a match, never invent
  * one, so the gate's failure direction stays NULL.
  */
@@ -1787,26 +1806,19 @@ const GH_PR_CREATE_RE = /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+create\b/;
  * against this corpus (0 instances) and, by the squash convention that composes
  * that subject, not the shape the message is written in.
  */
-export function subjectPrNumber(command: string, verbAt: number): number | null {
+export function subjectPrNumber(
+  command: string,
+  verbAt: number,
+  view: string = lexCommand(command, false).view,
+): number | null {
   // THE SCOPE GATE, and it reads what runs BEFORE the merge: `gh pr merge …
-  // && gh pr create …` creates a PR the merge cannot have been merging. Masked
-  // BEFORE slicing, so the quote state is read from the start of the command
-  // and not from the middle of one — see `GH_PR_CREATE_RE`. The mask preserves
-  // length, so `verbAt` still points at the verb.
-  //
-  // N8, decided with the locator's fallback above: on a DESYNCED mask this gate
-  // reads the RAW command. The two readings have to agree, and they are the same
-  // question — a mask that ran off the end blanks the `gh pr create` exactly as
-  // it blanks the merge verb, so `echo it's && gh pr create --fill && gh pr
-  // merge --squash --subject "Compound (#9)"` would take the row from the raw
-  // text and then number it NULL off the mask. That is a second copy of the
-  // fail-to-NULL this rule exists to close, on a command that really ran; the
-  // desync is a property of the MASK, not evidence about the command. What it
-  // costs is the quoted-create hole the mask closed (`echo "; gh pr create"`
-  // satisfying the scope) reopening on desynced commands only — and the number
-  // still has to be a squash SUBJECT of the merge's own stage to be read at all.
-  const view = maskQuoted(command);
-  const before = (view.unterminated ? command : view.masked).slice(0, verbAt);
+  // && gh pr create …` creates a PR the merge cannot have been merging. It
+  // reads the SAME view the verb was located on (`lexCommand`, v15 fix round
+  // 1), sliced at the verb, so the two cannot disagree about what ran: a
+  // create the view blanks is no create, and a command the shell would reject
+  // is cut at the same line in both places (`lexCommand`) — N8's rule, with
+  // one reading instead of two.
+  const before = view.slice(0, verbAt);
   if (!GH_PR_CREATE_RE.test(before)) return null;
   const subject = mergeSubjectArg(command, verbAt);
   if (subject === null) return null;
@@ -1826,9 +1838,64 @@ export function subjectPrNumber(command: string, verbAt: number): number | null 
  * corpus is "failed to delete local branch …", which is a successful merge
  * whose branch cleanup lost a race with a worktree. `CONFLICTING` is likewise
  * absent on purpose — it appears in these results as the state of a DIFFERENT,
- * later PR being reported in the same compound command.
+ * later PR being reported in the same compound command. And `GraphQL:
+ * Projects (classic) is being deprecated …` is a warning gh prints beside a
+ * merge that LANDED, so it is excluded — which covers 18 of the 46 laptop merge
+ * results that print it. The other 28 carry `is_error: true` / `Exit code 1`
+ * and are vetoed above, before this text is read: an is_error result is not
+ * evidence either way, and what confirms those merges is the serve-side
+ * `merge_confirm` refresh against the repo's git history (fix round 2).
  */
-const MERGE_FAILURE_RE = /\bGraphQL:|\bnot mergeable\b|\bwas already merged\b/i;
+const MERGE_FAILURE_RE =
+  /\bGraphQL:(?![ \t]*Projects \(classic\) is being deprecated)|\bnot mergeable\b|\bwas already merged\b/i;
+
+/**
+ * What a merge's result must print to count as its OWN landed commit (v15,
+ * round-11 R11-3, narrowed in fix round 1) — the one evidence that outvotes a
+ * failure phrase in the same output. The practice chains `&& git pull && git
+ * log --oneline -1` onto the merge; muninn #571's result is exactly `ab3d6c7f
+ * Date a worked page … (#571)`.
+ *
+ * Decided at COMMAND time, because a result line alone cannot say which repo or
+ * which log printed it (a `git log -20` shows old `(#N)` commits of its own):
+ * - with `--subject "<s>"`: the line `<sha> <s>`, exactly;
+ * - without: the command must END in a `git log … -1` with no `cd` after the
+ *   verb, and the result's LAST line must be `<sha> <subject> (#N)` for the
+ *   merge's own number.
+ * Null when neither applies: a failure phrase then vetoes, as through v14.
+ */
+interface LandedExpectation {
+  subject: string | null;
+  logLast: boolean;
+}
+
+/** `git log … -1` as a command's LAST stage (a trailing `2>&1` allowed). */
+const GIT_LOG_ONE_LAST_RE =
+  /(?:^|[\n;&|(])[ \t]*git[ \t]+log\b(?:[^\n;&|]|\d?>&\d)*?[ \t](?:-1|-n[ \t]*1|--max-count=1)(?![\w-])(?:[^\n;&|]|\d?>&\d)*$/;
+/** A `cd` at command position — the log after it reads another repo. */
+const CD_AT_COMMAND_RE = /(?:^|[\n;&|(])[ \t]*cd\b/;
+
+function landedExpectation(outside: string, verbAt: number, view: string): LandedExpectation | null {
+  const subject = mergeSubjectArg(outside, verbAt)?.trim() || null;
+  const tail = view.slice(verbAt + 2).trimEnd();
+  const logLast = GIT_LOG_ONE_LAST_RE.test(tail) && !CD_AT_COMMAND_RE.test(tail);
+  return subject || logLast ? { subject, logLast } : null;
+}
+
+/** A `git log --oneline` line: `<sha> <subject>`. */
+const ONELINE_RE = /^[0-9a-f]{7,40}[ \t]+(.+)$/;
+
+/** Whether a result prints the landed commit `landedExpectation` asked for. */
+function landedIn(text: string, landed: LandedExpectation | null, prNumber: number | null): boolean {
+  if (!landed) return false;
+  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (landed.subject !== null) {
+    return lines.some((l) => ONELINE_RE.exec(l)?.[1]!.trim() === landed.subject);
+  }
+  const last = ONELINE_RE.exec(lines.at(-1) ?? "");
+  const s = last ? SQUASH_SUBJECT_RE.exec(last[1]!.trim()) : null;
+  return !!s && prNumber !== null && Number(s[1]) === prNumber;
+}
 
 /**
  * A PR number named in a reviewer launch prompt. The `#` is REQUIRED.
@@ -1948,20 +2015,78 @@ const EMPIRICAL_RE = /\bempiric(?:al|ally)\b/i;
  * tool_result that claims one of those ids — no merge-shaped guessing over the
  * other 19,000 tool results in that sample.
  *
- * The bound this accepts: a merge command and its result that fall on either
- * side of a scan increment lose the pairing (the map lives for one read of one
- * file). Whole-file reads — every backfill, every rescan-from-0 — never can, so
- * the historical replay the ledger is built for is unaffected, and a live miss
- * renders as an UNCONFIRMED merge rather than a wrong one.
+ * ACROSS SCAN INCREMENTS SINCE v15 (round-11 R11-3). Through v14 the map lived
+ * for one read of one file, so a merge command and its result that fell on
+ * either side of an increment lost the pairing. On the mini, which reads the
+ * laptop's trees as rsync lands them, that is not rare: muninn #571 and
+ * claude-usage #217 each printed their own squash commit and read
+ * `merge-unconfirmed`, and so ungated. An append-resume read now seeds the map
+ * from the STORE (`PipelineEventStore.pendingMergeCommands`: the session's
+ * merge commands with no `merge-ok` row yet), so the result half pairs in
+ * whichever increment it lands. The store rather than a cursor column, because
+ * the rows already carry every field the pairing needs, and a restart between
+ * the two halves is covered too.
  */
 export interface PipelineScanState {
-  /** tool_use_id -> the merge command's PR number and repo, for this read. */
-  pendingMerges: Map<string, { prNumber: number | null; repo: string | null }>;
+  /** tool_use_id -> the merge command's PR number, repo and landed evidence. */
+  pendingMerges: Map<
+    string,
+    { prNumber: number | null; repo: string | null; landed: LandedExpectation | null }
+  >;
 }
 
-/** A fresh per-file state, one per read. */
-export function newPipelineScanState(): PipelineScanState {
-  return { pendingMerges: new Map() };
+/**
+ * A stored merge command with no `merge-ok` yet — what an APPEND-RESUME read
+ * seeds `PipelineScanState.pendingMerges` with (v15), so the pairing survives
+ * the scan increment it used to die at. See `PipelineEventStore.pendingMergeCommands`.
+ */
+export interface PendingMergeCommand {
+  toolUseId: string;
+  prNumber: number | null;
+  repo: string | null;
+  /** The stored command window — the seed re-derives `landedExpectation` from it. */
+  quote?: string;
+}
+
+/**
+ * `landedExpectation` re-read off a STORED merge-cmd quote, for the seed. The
+ * quote is `outside` (bodies already cut) or a 512-byte window of it: a window
+ * that may have lost its end cannot say the command ENDS in `git log -1`, and a
+ * window the lexer cannot follow yields nothing — a failure phrase then vetoes.
+ * "May have lost its end" is the ledger's own rule (`quoteMayBeTruncated`, fix
+ * round 2): the cut backs off to a character boundary, so a window cut through
+ * `æ` is 511 bytes, and `>= 512` read it as whole.
+ */
+function landedFromQuote(q: string): LandedExpectation | null {
+  // A cut window ends wherever the cap fell, often inside a `--body "…`: that
+  // open quote is the cut's, not a line the shell rejected, so it is read
+  // without `lexCommand`'s cut and the verb before it stays visible.
+  const r = quoteMayBeTruncated(q) ? lexShell(q, false) : lexCommand(q, false);
+  const m = GH_PR_MERGE_RE.exec(r.view);
+  if (!m) return null;
+  const landed = landedExpectation(r.outside, m.index + m[0].indexOf("gh"), r.view);
+  if (landed && quoteMayBeTruncated(q)) {
+    return landed.subject ? { subject: landed.subject, logLast: false } : null;
+  }
+  return landed;
+}
+
+/**
+ * A fresh per-file state, one per read — seeded with the merge commands an
+ * earlier increment stored unpaired, when the read resumes mid-file.
+ */
+export function newPipelineScanState(
+  seed: Iterable<PendingMergeCommand> = [],
+): PipelineScanState {
+  const pendingMerges: PipelineScanState["pendingMerges"] = new Map();
+  for (const m of seed) {
+    pendingMerges.set(m.toolUseId, {
+      prNumber: m.prNumber,
+      repo: m.repo,
+      landed: m.quote ? landedFromQuote(m.quote) : null,
+    });
+  }
+  return { pendingMerges };
 }
 
 /** A trimmed quote, cut the same way the searchable-text sink cuts its corpus. */
@@ -2020,41 +2145,157 @@ function quoteAround(text: string, at: number): string {
 }
 
 /**
- * A command split into what is OUTSIDE heredoc bodies and the bodies themselves.
+ * ONE READING OF A COMMAND (v15 fix round 1): what is OUTSIDE heredoc bodies,
+ * the bodies, and the VERB VIEW — all from one walk of one lexer.
  *
- * Both halves are load bearing, in opposite directions. The outside is where a
- * command actually RUNS, so it is the only place a merge or a CI-paused
- * statement may be found — `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` is a
- * file write that succeeds, and reading its body as a merge invents one. The
- * bodies are the only place a squash SUBJECT may be found, because that is what
- * composing a message into the clipboard means.
+ * `outside` is where a command RUNS, so it is the only place a merge or a
+ * CI-paused statement may be found: `cat > plan.md <<'EOF' … gh pr merge 113 …
+ * EOF` is a file write. The bodies are the only place a squash SUBJECT may be
+ * found. `view` is `outside` with every quoted span, comment and escaped
+ * character blanked, LENGTH PRESERVED, so an offset in it indexes `outside`;
+ * the merge verb and `subjectPrNumber`'s scope gate are read on it. `code`
+ * blanks comments only, for `mergeRepo`'s `cd` search, which reads quoted paths.
+ *
+ * WHY ONE WALK. Through v15's first cut the verb was read on a second mask
+ * that knew no comments, escapes or `$'…'`; where the two disagreed, an
+ * apostrophe the lexer skipped paired with the `'` of `--body "$(cat <<'EOF'`
+ * and blanked a real merge (aksje-trader #23: `# … gh doesn't duplicate it`).
  */
-function splitHeredocs(command: string): {
+interface ShellReading {
   outside: string;
+  view: string;
+  code: string;
   bodies: { opener: string; body: string[] }[];
-} {
+}
+
+/**
+ * The reading, as the SHELL reads a command it would reject (fix round 2).
+ *
+ * A quote left open at the end is a syntax error, and the shell runs nothing
+ * from the line that opened it: `bash -c "echo don't && echo RAN"` exits 2
+ * and prints only the error. So the view and the `cd` view keep the lines
+ * BEFORE that line and blank the rest, which is where a verb may still be
+ * found. Round 1's recovery (a contraction is a literal, then one open quote
+ * at a time) minted merges the shell never ran; strict lexing leaves a quote
+ * open in 0 of 1,311 laptop and 0 of 396 mini merge-bearing commands.
+ * `heredocs: false` reads a text whose bodies are already gone.
+ */
+function lexCommand(command: string, heredocs = true): ShellReading {
+  const r = lexShell(command, heredocs);
+  if (r.openLine === null) return r;
+  const cut = (text: string) =>
+    text
+      .split("\n")
+      .map((l, i) => (i < r.openLine! ? l : " ".repeat(l.length)))
+      .join("\n");
+  return { ...r, view: cut(r.view), code: cut(r.code) };
+}
+
+/**
+ * The walk. Quotes: `'…'` (no escapes), `"…"` and `$'…'` (backslash escapes),
+ * with `$(…)` inside double quotes a fresh unquoted context (`--body "$(cat
+ * <<'EOF'` is a real heredoc, and the dominant squash shape). Outside quotes: a
+ * backslash escapes the next character, `#` at a word start comments out the
+ * rest of the line, `<<<` is a herestring, and `<<WORD` opens a heredoc whose
+ * body lines are cut out and never lexed. The state carries ACROSS lines,
+ * because a quoted string may span them.
+ */
+function lexShell(command: string, heredocs: boolean): ShellReading & { openLine: number | null } {
   const lines = command.split("\n");
+  // `line`: the index in `outside` of the line that opened the context.
+  const stack: { kind: string; line: number }[] = [];
   const outside: string[] = [];
-  const bodies: { opener: string; body: string[] }[] = [];
+  const view: string[] = [];
+  const code: string[] = [];
+  const bodies: ShellReading["bodies"] = [];
   let i = 0;
   while (i < lines.length) {
-    const opener = lines[i]!;
-    outside.push(opener);
-    i++;
-    // Every delimiter opened on this line, in the order bash consumes them.
-    const delims: string[] = [];
-    HEREDOC_OPEN_RE.lastIndex = 0;
-    for (let m = HEREDOC_OPEN_RE.exec(opener); m; m = HEREDOC_OPEN_RE.exec(opener)) {
-      delims.push(m[2]!);
+    const line = lines[i]!;
+    const at = outside.length;
+    const delims: { word: string; tabs: boolean }[] = [];
+    let v = "";
+    let c2 = "";
+    let k = 0;
+    // `ch` chars copied to `code`, and to `view` blanked when `blank`.
+    const take = (n: number, blank: boolean) => {
+      const s = line.slice(k, k + n);
+      c2 += s;
+      v += blank ? " ".repeat(s.length) : s;
+      k += s.length;
+    };
+    while (k < line.length) {
+      const c = line[k]!;
+      const top = stack.at(-1)?.kind;
+      if (top === "'" || top === "$'") {
+        if (top === "$'" && c === "\\") take(2, true);
+        else {
+          if (c === "'") stack.pop();
+          take(1, true);
+        }
+        continue;
+      }
+      if (top === '"') {
+        if (c === "\\") take(2, true);
+        else if (c === '"') {
+          stack.pop();
+          take(1, true);
+        } else if (c === "$" && line[k + 1] === "(") {
+          stack.push({ kind: "(", line: at });
+          take(2, true);
+        } else take(1, true);
+        continue;
+      }
+      // Unquoted: the top level, or inside `$(…)` / `(…)` — blanked in the
+      // view when that context sits inside a double quote.
+      const inQuote = stack.some((s) => s.kind === '"');
+      if (c === "\\") {
+        take(2, true);
+      } else if (c === "'" || c === '"') {
+        stack.push({ kind: c === "'" && line[k - 1] === "$" ? "$'" : c, line: at });
+        take(1, true);
+      } else if (c === "(") {
+        stack.push({ kind: "(", line: at });
+        take(1, inQuote);
+      } else if (c === ")") {
+        if (top === "(") stack.pop();
+        take(1, inQuote);
+      } else if (c === "#" && (k === 0 || /[\s;&|(]/.test(line[k - 1]!))) {
+        // A comment runs to the end of the line: blanked in BOTH views.
+        v += " ".repeat(line.length - k);
+        c2 += " ".repeat(line.length - k);
+        k = line.length;
+      } else if (c === "<" && line[k + 1] === "<") {
+        if (line[k + 2] === "<") {
+          take(3, inQuote); // `<<<` is a herestring
+          continue;
+        }
+        HEREDOC_OPEN_RE.lastIndex = k;
+        const m = HEREDOC_OPEN_RE.exec(line);
+        if (m && heredocs) delims.push({ word: (m[1] ?? m[3])!, tabs: m[0][2] === "-" });
+        take(m ? m[0].length : 2, inQuote);
+      } else take(1, inQuote);
     }
-    for (const delim of delims) {
+    outside.push(line);
+    view.push(v);
+    code.push(c2);
+    i++;
+    // The body lines of every delimiter this line opened, in the order bash
+    // consumes them; the terminator line is neither body nor command. The
+    // terminator is the delimiter ALONE on its line, as bash reads it: `<<-`
+    // strips leading tabs first, and nothing strips spaces or trailing blanks
+    // (fix round 2; an indented `  EOF` under `<<EOF` is body).
+    for (const { word, tabs } of delims) {
       const body: string[] = [];
-      while (i < lines.length && lines[i]!.trim() !== delim) body.push(lines[i++]!);
-      i++; // the terminator line itself is neither body nor command
-      bodies.push({ opener, body });
+      while (i < lines.length && (tabs ? lines[i]!.replace(/^\t+/, "") : lines[i]!) !== word) {
+        body.push(lines[i++]!);
+      }
+      i++;
+      bodies.push({ opener: line, body });
     }
   }
-  return { outside: outside.join("\n"), bodies };
+  // The OUTERMOST quote left open: the shell rejects the command from its line.
+  const openLine = stack.find((s) => s.kind !== "(")?.line ?? null;
+  return { outside: outside.join("\n"), view: view.join("\n"), code: code.join("\n"), bodies, openLine };
 }
 
 /**
@@ -2184,6 +2425,18 @@ function mergeRepo(
       : (m[1] ?? m[2] ?? m[3]);
   }
   if (!path) return fallback;
+  // A HAND-MADE SIBLING WORKTREE THIS HOST CANNOT SEE folds onto its checkout
+  // by path shape (v15, round-11 R11-3, claude-usage #210). The mini reads the
+  // laptop's `cd …/claude-usage-wt-r10 && gh pr merge 209`: no such directory
+  // exists there, so `normalizeProject` walked up to a parent of the session's
+  // project and the rule below filed claude-usage #209 and #212 under muninn —
+  // a key no ledger-side fold can recover. Where the worktree IS a project root
+  // on this host (the laptop, while it exists) the key stays the worktree path
+  // and the ledger folds it (`canonRepoKey`), as through v14. Same last-segment
+  // shape as the ledger's fold, one regex.
+  const stripped = stripWorktree(path);
+  const sibling = SIBLING_WORKTREE_RE.exec(stripped);
+  if (sibling && !ctx.isProjectRoot(stripped) && ctx.isProjectRoot(sibling[1]!)) return sibling[1]!;
   const key = normalizeProject(path, ctx.isProjectRoot);
   // A `cd` to a strict PARENT of the entry's own project is a MIS-KEY, not a
   // repo (v12, round-9 R9-5). `cd /Users/rune/source/private && gh pr merge 513`
@@ -2215,12 +2468,12 @@ function mergeRepo(
  * were. Since R9-1 the gate line rides on the merge command as its first line,
  * and an apostrophe in that line (`the slate's last PR`) opened a single-quoted
  * span that the `--body`'s own apostrophe CLOSED — so the mask did not desync,
- * the raw-text fallback that rescues `echo don't && gh pr merge …` never fired,
+ * the raw-text fallback (retired in v15) never fired,
  * and the real verb sat inside the blanked span. Replayed 2026-09-18: muninn
  * #550's stored command mints nothing as-is and mints `merge-cmd:550` with the
  * comment blanked.
  *
- * BLANKED, NOT REMOVED, for the reason `maskQuoted` gives: every offset taken
+ * BLANKED, NOT REMOVED, for the reason `lexCommand` gives: every offset taken
  * downstream — the quote window, `mergeRepo`'s `cd` search, `subjectPrNumber`'s
  * scan — indexes this string, so the replacement preserves length and newlines.
  *
@@ -2430,8 +2683,11 @@ export function pipelineEventsFromEntry(
       if (typeof tur === "string" && /^Error\b/i.test(tur)) continue;
       if (tur && typeof tur === "object" && tur.interrupted === true) continue;
       const text = messageContentText(block.content, false) ?? "";
-      if (MERGE_FAILURE_RE.test(text)) continue;
       const pending = state.pendingMerges.get(id)!;
+      // A failure line does not veto the merge's OWN landed commit (v15): a
+      // compound command reports a later PR's `GraphQL:` refusal in the same
+      // result that printed this one's `<sha> <subject> (#N)` off `git log`.
+      if (MERGE_FAILURE_RE.test(text) && !landedIn(text, pending.landed, pending.prNumber)) continue;
       push("merge-ok", seq, quote(text || "(no output)"), {
         toolUseId: id,
         prNumber: pending.prNumber,
@@ -2549,54 +2805,31 @@ export function pipelineEventsFromEntry(
     if (typeof raw !== "string" || !raw) continue;
     const command = raw.slice(0, MAX_MARKER_TEXT_LEN);
     // THE LEADING `#` COMMENTS COME OUT FIRST (v13) — before the heredoc split
-    // and before the quote mask, because a comment is neither. See
+    // and before the lexer, because a leading comment is neither. See
     // `maskLeadingComments` for the two merges this lost.
     const { text: uncommented, gateComment } = maskLeadingComments(command);
-    const { outside, bodies } = splitHeredocs(uncommented);
+    const reading = lexCommand(uncommented);
+    const { outside, bodies } = reading;
 
-    // THE VERB IS LOCATED ON A QUOTE-MASKED VIEW, exactly as the scope gate
-    // inside `subjectPrNumber` reads command position on one, and for the same
-    // reason: command position is a character class, and a quoted argument may
-    // contain every character in it. `gh pr create --fill && echo "\ngh pr merge
-    // --subject 'Fake subject (#42)'" && gh pr merge --squash` matched the verb
-    // INSIDE the echo string, wrote the row for it, took the fake subject's
-    // number, and never saw the real merge at the end of the command at all.
+    // THE VERB IS LOCATED ON THE LEXER'S VIEW (`lexCommand`), which blanks
+    // quoted spans, comments and escapes: command position is a character
+    // class, and a quoted argument may contain every character in it. `gh pr
+    // create --fill && echo "\ngh pr merge --subject 'Fake subject (#42)'" && gh
+    // pr merge --squash` matched the verb INSIDE the echo string and never saw
+    // the real merge at the end. The view preserves LENGTH, so every offset
+    // taken from it — the quote window, `mergeRepo`'s `cd` search,
+    // `subjectPrNumber`'s scan — indexes `outside`.
     //
-    // The raw exec first is a pre-filter, not a second reading: masking only
-    // ever REMOVES text, so a command with no command-position merge in the raw
-    // text can have none in the mask either, and the overwhelming majority of
-    // Bash blocks in a transcript never pay for the mask. The mask preserves
-    // LENGTH, so every offset taken from it — the quote window, `mergeRepo`'s
-    // `cd` search, `subjectPrNumber`'s scan — indexes the original.
-    //
-    // ...AND THE RAW EXEC IS THE FALLBACK WHEN THE MASK DESYNCED, because that
-    // miss direction is not benign either. When the mask loses a merge it loses
-    // the whole ROW, and a merge with no row is not an unreviewed merge in the
-    // ledger — it is not a merge at all, so no gate is ever asked for it and
-    // nothing counts it anywhere. `echo don't && gh pr merge --squash` is the
-    // proven shape: `sh` has no escape inside single quotes, so the apostrophe
-    // opens a span the mask must run to the end of the text, blanking the real
-    // merge behind it.
-    //
-    // THE GATE IS `unterminated`, NOT "the mask found nothing", and the
-    // difference is a whole class of phantom rows. A command whose only
-    // command-position verb sits INSIDE a balanced quotation is also a mask that
-    // found nothing — it is the case the mask exists for — and falling back
-    // there re-reads the very text the mask removed: `echo "\ngh pr merge 999
-    // --squash"` minted a merge of #999, the same string with a `cd` in it
-    // aimed the phantom at another repo, and `echo "Step 4:\ngh pr merge 998 …"
-    // >> plan.md` minted #998 for a line appended to a file. So the fallback is
-    // reached only where a quote ran off the end of the text, which is the one
-    // state in which the masked view is not a reading of this command at all.
-    const merge = GH_PR_MERGE_RE.test(outside) ? commandPositionMerge(outside) : null;
+    // A command the shell would reject (a quote left open) is read as the
+    // shell reads it (fix round 2): nothing from the line that opened the
+    // quote runs, so `echo don't && gh pr merge --squash` is no merge. A
+    // re-read of raw text is the phantom class (`echo "\ngh pr merge 999"`, 499cc4fe).
+    const merge = GH_PR_MERGE_RE.exec(reading.view);
     if (merge) {
       // ...and the number comes off that same match, so a number that is itself
       // inside quotes (`gh pr merge "113"`) is no number: 0 of the corpus's 751
       // stored merge commands have that shape, and the honest NULL is the same
-      // failure direction as the rest of this rule. On the DESYNCED path the
-      // match is the raw one and its number is the raw text's — see N8 in
-      // `subjectPrNumber`: a desynced mask is unreadable, not half-readable, and
-      // the command behind it is a real command that really ran.
+      // failure direction as the rest of this rule.
       const pr = merge[1] ?? merge[2];
       // The offset of the VERB, not of the match. `GH_PR_MERGE_RE` opens by
       // CONSUMING the separator it hangs off, so `merge.index` on
@@ -2610,10 +2843,16 @@ export function pipelineEventsFromEntry(
       // ...and the number, from the verb when it has one and otherwise from the
       // merge's own `--subject` — see `subjectPrNumber` for why the paired
       // result's `/pull/N` is NOT the third source it looks like.
-      const prNumber = pr ? Number(pr) : subjectPrNumber(outside, verbAt);
-      const repo = mergeRepo(outside, verbAt, ctx, project());
+      const prNumber = pr ? Number(pr) : subjectPrNumber(outside, verbAt, reading.view);
+      const repo = mergeRepo(reading.code, verbAt, ctx, project());
       // Remembered for the result half — see `PipelineScanState`.
-      if (id) state.pendingMerges.set(id, { prNumber, repo });
+      if (id) {
+        state.pendingMerges.set(id, {
+          prNumber,
+          repo,
+          landed: landedExpectation(outside, verbAt, reading.view),
+        });
+      }
       push("merge-cmd", seq, quoteAround(outside, merge.index), {
         toolUseId: id,
         prNumber,

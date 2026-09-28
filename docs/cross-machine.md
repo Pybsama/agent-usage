@@ -118,7 +118,8 @@ cp claude-usage.example.json claude-usage.json
   "notifyCommand": ["/usr/bin/curl", "-sS", "-X", "POST", "-d@-", "https://ntfy.sh/my-private-topic"]
   ```
 - `repoPaths` (optional) — repo key → the checkout on **this** machine, for the
-  shipping-pipeline ledger's `merge_confirm` refresh (`usage report --pipeline`;
+  shipping-pipeline ledger's `merge_confirm` refresh (`usage report --pipeline`
+  and, since markers v15, the serve process's ingest tick;
   see [ingest](./ingest.md#the-ledger-pipeline_merge_event--pipeline_gate_event--merge_confirm)).
   A key is whatever a merge event recorded as its repo: a GitHub `owner/repo`
   coordinate when the command carried `-R`, and a normalized checkout path

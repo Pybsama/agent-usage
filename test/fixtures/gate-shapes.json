@@ -176,7 +176,7 @@
       "anchor": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (fix round N): X findings, D defects — red→green Y/Y — <disposition>\"* (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing).",
       "expectCount": 1,
       "kinds": ["gate-verify"],
-      "line": "verify pass (fix round 2): 4 findings, 0 defects — red→green 3/3 — merged."
+      "line": "verify pass (fix round 2): 4 findings, 1 defect (0 injected) — red→green 3/3 — merged."
     },
     {
       "name": "verify pass (skipped)",

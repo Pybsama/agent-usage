@@ -16,6 +16,7 @@ import {
   type Dirent,
   type Stats,
 } from "node:fs";
+import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
   agentCompletionFromEntry,
@@ -41,6 +42,7 @@ import {
   newPipelineScanState,
   pipelineEventsFromEntry,
   reviewRunFromEntry,
+  type PendingMergeCommand,
   type PipelineEvent,
   type ReviewRun,
 } from "./pipeline-markers";
@@ -206,6 +208,13 @@ export interface SessionFileStore {
  */
 export interface PipelineEventStore {
   upsertPipelineEvent(event: PipelineEvent): void;
+  /**
+   * One session's stored `merge-cmd` rows that have no `merge-ok` row yet —
+   * what an append-resume read seeds its pairing state with (v15; see
+   * `PipelineScanState`). Optional so a sink that stores nothing can say so;
+   * without it the pairing is per read, as it was through v14.
+   */
+  pendingMergeCommands?(sessionId: string): PendingMergeCommand[];
 }
 
 /**
@@ -449,6 +458,17 @@ class MapPipelineEventStore implements PipelineEventStore {
   upsertPipelineEvent(event: PipelineEvent) {
     const key = `${event.uuid} ${event.kind} ${event.toolUseId} ${event.seq}`;
     if (!this.map.has(key)) this.map.set(key, event);
+  }
+  pendingMergeCommands(sessionId: string): PendingMergeCommand[] {
+    const ok = new Set<string>();
+    for (const e of this.map.values()) if (e.kind === "merge-ok") ok.add(e.toolUseId);
+    const out: PendingMergeCommand[] = [];
+    for (const e of this.map.values()) {
+      if (e.kind !== "merge-cmd" || e.sessionId !== sessionId) continue;
+      if (!e.toolUseId || ok.has(e.toolUseId)) continue;
+      out.push({ toolUseId: e.toolUseId, prNumber: e.prNumber, repo: e.repo, quote: e.quote });
+    }
+    return out;
   }
 }
 
@@ -700,7 +720,16 @@ export class UsageScanner {
     // which is the only way their tool_result half can be recognised) and for
     // the bound that carries — a whole-file read never loses a pairing, an
     // increment that lands between the command and its result does.
-    const pipeline = newPipelineScanState();
+    //
+    // ...EXCEPT ACROSS INCREMENTS, since v15: an append-resume read of a main
+    // transcript starts from the session's stored merge commands that are
+    // still waiting for a result, so the result half pairs in whichever
+    // increment it lands. A main transcript is named after its session.
+    const pipeline = newPipelineScanState(
+      start > 0 && !subagentFile
+        ? (this.pipelineEventStore.pendingMergeCommands?.(basename(file, ".jsonl")) ?? [])
+        : [],
+    );
 
     // The structured file-touch and Jira-key rows for THIS read, folded here and
     // flushed once below. Per-read rather than per-entry because that is the

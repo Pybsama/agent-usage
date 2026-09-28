@@ -539,8 +539,9 @@ export interface LedgerVerifyEvent {
  * `merged` — a `gh pr merge` whose own tool_use_id got a non-error result, or a
  *   composition whose subject is in the repo's git history.
  * `merge-unconfirmed` — the command ran, no result was paired with it and git
- *   confirms nothing. Usually the command and its result fell either side of a
- *   scan increment; occasionally the merge really did fail.
+ *   confirms nothing: the merge failed or was refused, or its result was lost
+ *   where the v15 increment seed cannot reach (rows written before v15, a
+ *   resumed file not named after its session).
  * `composed-unconfirmed` — a squash message was composed and nothing else. Never
  *   rendered as a merge: it is either a UI merge this box cannot see or an
  *   abandoned PR, and the two are only told apart by `merge_confirm`.
@@ -1043,6 +1044,17 @@ export interface PipelineCompliance {
   verifyWithDefectSlot: number;
   verifyDefectRounds: number;
   verifyInertFolded: number;
+  /**
+   * v15 (round-11 R11-5): passes stating `D defects (I injected)`, and of
+   * those the ones with I > 0. THE INJECTION RATE ON I is
+   * `verifyInjectedRounds / verifyWithInjectedSlot`, undefined while the slot
+   * is empty for the reason `verifyDefectRounds` gives; the D-rate beside it
+   * keeps counting pre-existing defects a pass found, which is what made it
+   * overstate injection. A round whose restatements disagree about the slot
+   * keeps the last slotted I, whatever the order (fix round 2).
+   */
+  verifyWithInjectedSlot: number;
+  verifyInjectedRounds: number;
 }
 
 export interface PipelineLedger {
@@ -1108,97 +1120,6 @@ const SUBJECT_EQ = "--subject=";
 
 /** Shell metacharacters that END one command stage and begin the next. */
 const STAGE_BREAK_CHARS = ";&|";
-
-/**
- * `text` with the CONTENTS of every quoted span — and its quote characters —
- * replaced by spaces, LENGTH PRESERVED, so an offset found in the mask is an
- * offset in the original.
- *
- * A double-quoted span runs to the next `"` THAT IS NOT BACKSLASH-ESCAPED; a
- * single-quoted one runs to the next `'`, full stop, because `sh` has no escape
- * inside single quotes. Both run to the end of the text when they never close.
- *
- * THE ESCAPE HALF IS NOT A REFINEMENT — it is the difference between a mask that
- * is desynced and one that is not, and it fails OPEN. `echo "a \" ; gh pr create
- * --fill \" b" && gh pr merge --squash --subject "Revert the ledger change
- * (#118)"` is one double-quoted argument, one `&&`, and one merge; masked
- * without escapes it closes at the `\"`, re-opens at the next one, and hands
- * `subjectPrNumber`'s scope gate a ` ; gh pr create --fill ` at command
- * position that no shell ever ran — numbering the merge 118 off a
- * reference-shaped subject, which is the exact class the scope exists to refuse.
- * 69 of the corpus's 771 merge-bearing commands contain a real `\"` (2026-08-13,
- * the extractor's own predicate — `PIPELINE_CORPUS_MEASURED` names the three
- * populations these counts used to get quoted against interchangeably).
- *
- * ...AND ITS CALLER MUST SURVIVE A DESYNC THIS CANNOT FIX. A single quote has
- * no escape in `sh`, so an apostrophe in a bare word (`echo don't && gh pr merge
- * …`) opens a span that runs to the end of the text and blanks a real command
- * behind it. That is why the verb locator in `pipeline-markers.ts` falls back to
- * the raw command when the mask DESYNCED: losing the row loses the merge from
- * the ledger entirely, which is worse than reading it unmasked. Which span ran
- * off is not knowable from the masked string — a blanked span and a run of real
- * spaces are the same characters — so `maskQuoted` below reports it, and the
- * fallback is gated on that answer rather than on "the mask found nothing"
- * (which is ALSO what a correctly-masked quoted command looks like: `echo "\ngh
- * pr merge 999 --squash"` minted a phantom merge of a PR nobody merged).
- *
- * ONLY SOUND ON A WHOLE COMMAND, which is why this is exported for
- * `pipeline-markers.ts` (handed the extractor's whole command) and NOT used by
- * this module's own confirm side: the mask reads quote state left to right from
- * byte 0, so pointed at a stored 512-byte WINDOW it reads the closing quote of a
- * truncated string as an opening one and blanks the real command after it.
- *
- * Masking can only REMOVE text, never manufacture a command position — spaces
- * are not separators — so every caller's failure direction is a missed match.
- *
- * WHERE IT DELIBERATELY DIVERGES FROM `nextToken` BELOW, which used to be the
- * same model spelled once: the token scan still ends a token at an escaped
- * quote. The two answer different questions and fail in the same direction from
- * opposite rules — the mask decides WHAT IS COMMAND (so it must swallow the
- * whole quoted argument, or text becomes a command), the token scan decides
- * WHERE THIS MERGE'S ARGUMENTS END (so a value it cannot read cleanly must end
- * the scan, and `argValue`'s escape-blind reading, pinned by its own test, is
- * what makes an escaped subject NULL rather than half-read).
- *
- * IT RETURNS ITS DESYNC SIGNAL WITH THE MASK, because the caller cannot
- * re-derive it: a blanked span and a run of real spaces are the same characters.
- * `unterminated` is true when a quote opened a span that never closed — exactly
- * when the mask blanked the rest of the text on a guess — and it is a property
- * of THIS scan's rules (single quotes take no escape, double quotes do), so it
- * is spelled here rather than beside the caller that branches on it.
- */
-export function maskQuoted(text: string): { masked: string; unterminated: boolean } {
-  let out = "";
-  let i = 0;
-  let unterminated = false;
-  while (i < text.length) {
-    const c = text[i]!;
-    if (c === '"' || c === "'") {
-      let j = i + 1;
-      let closed = false;
-      while (j < text.length) {
-        if (c === '"' && text[j] === "\\") {
-          j += 2;
-          continue;
-        }
-        if (text[j] === c) {
-          j++;
-          closed = true;
-          break;
-        }
-        j++;
-      }
-      if (!closed) unterminated = true;
-      const end = Math.min(j, text.length);
-      out += " ".repeat(end - i);
-      i = end;
-      continue;
-    }
-    out += c;
-    i++;
-  }
-  return { masked: out, unterminated };
-}
 
 /**
  * The end of the command SUBSTITUTION starting at `at` (`$(…)` or a backtick
@@ -1616,7 +1537,7 @@ const FOLDED_ALIAS_PREFIX = "\x1flc:";
  * `/repo/x-wt-a-wt-b` as a worktree of `/repo/x-wt-a`, which is not a root, so
  * the fold it was written for did not happen.
  */
-const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
+export const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
 
 /**
  * The repo key one merge row is filed under: worktree folded (both shapes),
@@ -2129,6 +2050,18 @@ function candidatesFor(
 export const PIPELINE_QUOTE_MAX_BYTES = 512;
 
 /**
+ * Whether a stored quote may be a cut PREFIX. The threshold is the cap minus
+ * the widest UTF-8 code unit, because the cut backs off to a character boundary
+ * and a 4-byte glyph can leave the string three bytes short. It over-refuses a
+ * quote that is genuinely 509-512 bytes and was never cut: nothing in the
+ * stored row can tell the two apart. `soleNamedPr` and the extractor's merge
+ * seed (`landedFromQuote`) both ask it.
+ */
+export function quoteMayBeTruncated(quote: string): boolean {
+  return Buffer.byteLength(quote, "utf8") >= PIPELINE_QUOTE_MAX_BYTES - 3;
+}
+
+/**
  * A `#N` the gate line NAMES, when it names exactly one AND the quote is in a
  * state to answer — the key the PR-SCOPED association below is made on. Null for
  * a line that names none, a line that names several, and a quote that was
@@ -2552,17 +2485,13 @@ export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
 }
 
 export function soleNamedPr(quote: string): number | null {
-  // A head-capped quote cannot be asked whether it names ONE PR. The threshold
-  // is the cap minus the widest UTF-8 code unit, because the cut backs off to a
-  // character boundary and a 4-byte glyph can leave the string three bytes short.
-  //
-  // It OVER-REFUSES by design: a quote that is genuinely 509-512 bytes and was
-  // never cut is refused too, because nothing in the stored row can tell the two
-  // apart. The cost today is zero — every at-cap sole-named gate quote in the
-  // corpus is exactly 512 bytes, and the 509-511 byte gate quotes that exist name
-  // no sole PR — and the direction is the safe one: an over-refusal hands the
-  // event to the clock, which is where it was before this rule.
-  if (Buffer.byteLength(quote, "utf8") >= PIPELINE_QUOTE_MAX_BYTES - 3) return null;
+  // A head-capped quote cannot be asked whether it names ONE PR
+  // (`quoteMayBeTruncated`). The over-refusal costs nothing today — every
+  // at-cap sole-named gate quote in the corpus is exactly 512 bytes, and the
+  // 509-511 byte gate quotes that exist name no sole PR — and the direction is
+  // the safe one: an over-refusal hands the event to the clock, which is where
+  // it was before this rule.
+  if (quoteMayBeTruncated(quote)) return null;
   const seen = new Set<number>();
   GATE_PR_RE.lastIndex = 0;
   for (let m = GATE_PR_RE.exec(quote); m; m = GATE_PR_RE.exec(quote)) {
@@ -2875,6 +2804,14 @@ export interface VerifyStatement {
    * is what makes the fold auditable, not a second number to add.
    */
   inertFixes: number | null;
+  /**
+   * `(I injected)` right after D — the defects the fix round ITSELF introduced
+   * (v15, round-11 R11-5), where D keeps counting every production defect or
+   * inert fix the pass found, pre-existing ones included. Null when the line
+   * carries no slot, or states I > D, which is refused as unreadable rather
+   * than stored as data: I is a subset of D by definition.
+   */
+  injected: number | null;
   /** The first 60 characters of what follows the counts, folded for the key. */
   disposition: string;
 }
@@ -2978,6 +2915,17 @@ const VERIFY_DEFECTS_AFTER_RE =
  * optional `r`, so the singular `1 inert fiks` was the one shape the Norwegian
  * half could not read.
  */
+/**
+ * THE INJECTED SLOT, `(I injected)`, read off the token that follows D (v15,
+ * round-11 R11-5) — the same adjacency D is held to, for the same reason.
+ *
+ * D mixed two quantities: a round-3 pass that found a defect already on
+ * `origin/main` scored as an injection. The line now splits them without
+ * changing D's meaning: `X findings, D defects (I injected)`. Norwegian
+ * mirrors D's `defekt(er)`: `(I innført)`.
+ */
+const VERIFY_INJECTED_AFTER_RE = /^[ \t]*\([ \t]*(\d{1,4})[ \t]+(?:injected|innført)[ \t]*\)/i;
+
 const VERIFY_INERT_AFTER_RE =
   /^[ \t]*(?:[,;—–][ \t]*(?:(?:and|og)[ \t]+)?|(?:and|og)[ \t]+)(\d{1,4})[ \t]*inerte?[ \t]+(?:fix(?:es)?|fiks(?:er?)?)\b/i;
 /**
@@ -3044,6 +2992,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
         findings: null,
         defects: null,
         inertFixes: null,
+        injected: null,
         disposition: foldDisposition(rest),
       });
       continue;
@@ -3079,6 +3028,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
           findings: null,
           defects: null,
           inertFixes: null,
+          injected: null,
           disposition: foldDisposition(reason),
         });
       }
@@ -3087,19 +3037,30 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     const f = VERIFY_FINDINGS_CAP_RE.exec(rest)!;
     const afterFindings = rest.slice(f[0].length);
     const d = VERIFY_DEFECTS_AFTER_RE.exec(afterFindings);
-    const afterDefects = d ? afterFindings.slice(d[0].length) : afterFindings;
+    // The injected slot rides on D and only on D: with no D there is nothing
+    // for I to be a subset of.
+    const inj = d ? VERIFY_INJECTED_AFTER_RE.exec(afterFindings.slice(d[0].length)) : null;
+    const afterDefects = d
+      ? afterFindings.slice(d[0].length + (inj ? inj[0].length : 0))
+      : afterFindings;
     // READ WHEREVER IT SITS, and folded into D only where a D was stated (fix
     // round 1). The `d &&` guard that used to stand here claimed it stopped a D
     // being invented from the tail; `defects` is null with no slot either way,
     // so all the guard bought was an inert count the payload could not show.
     const inert = VERIFY_INERT_AFTER_RE.exec(afterDefects);
+    const defects = d ? Number(d[1]) + (inert ? Number(inert[1]) : 0) : null;
+    // I > D is refused, not clamped: a line that says it injected more defects
+    // than it found is misstated, and either number could be the wrong one.
+    // Compared against the FOLDED D, since the contract counts inert fixes in D.
+    const injected = inj && defects !== null && Number(inj[1]) <= defects ? Number(inj[1]) : null;
     out.push({
       skip: false,
       round,
       scope,
       findings: Number(f[1]),
-      defects: d ? Number(d[1]) + (inert ? Number(inert[1]) : 0) : null,
+      defects,
       inertFixes: inert ? Number(inert[1]) : null,
+      injected,
       disposition: foldDisposition(inert ? afterDefects.slice(inert[0].length) : afterDefects),
     });
   }
@@ -3178,7 +3139,8 @@ export function normalizeVerifyScope(scope: string | null): string {
  * pass of the same round collided, and last-wins kept whichever came second.
  *
  * LAST-WINS on a genuine collision, which is the same rule `review_run` settles
- * a verdict with: the closing statement is the corrected one. It makes the read
+ * a verdict with: the closing statement is the corrected one — except for the
+ * I slot, which a slotless restatement never erases (`complianceOf`). It makes the read
  * ORDER load-bearing, which is why the query that feeds this sorts by
  * (timestamp, seq, rowid) — a total order (`store.ts`, `pipelineLedgerInput`).
  *
@@ -3199,6 +3161,10 @@ const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): strin
     s.skip ? "skip" : "pass",
     s.findings ?? "",
     s.defects ?? "",
+    // NOT the injected count (v15 fix round 1): a slotless statement and its
+    // slotted recap are one round. Keyed on I, the pair counted as two rounds
+    // in every verify count. `complianceOf` merges the slot across the
+    // restatements (fix round 2), so a slotless recap never drops an I.
     // A statement with NO round number has no round identity either, so its
     // disposition is all that keeps two of them apart: `verify pass skipped:
     // comments only` and `verify pass skipped: pure revert` are two decisions
@@ -3825,7 +3791,8 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
        * spelled it `row.via === "merge-cmd" && row.mergeOk`, which fires on the
        * SCAN-INCREMENT TRUNCATION class as well as on the denial class: a merge
        * command whose `merge-ok` result landed in a later increment has
-       * `mergeOk` 0 and a `merge_confirm` row, and `PipelineScanState`'s header
+       * `mergeOk` 0 and a `merge_confirm` row (rows written before v15, which
+       * pairs across increments — see `PipelineScanState`), and its header
        * promises that class renders as UNCONFIRMED, never as wrong. Under the
        * round-1 spelling it rendered as `merged` with the gate its own command
        * states dropped and `silentUnreviewed` raised — the truncation class,
@@ -3889,8 +3856,8 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // unconfirmed rows are still reported — as their own state — but they do
       // not inflate the alarm with PRs that may have been abandoned on purpose.
       // `merge-unconfirmed` is the same class for the same reason: the command
-      // ran and its result was lost across a scan increment, so the ledger does
-      // not know that anything landed.
+      // ran and no result says it landed, so the ledger does not know that
+      // anything did.
       const landed = state === "merged";
       const exempt = counts(gatesFor["triviality"]);
       const unreviewed = landed && !reviewed && !exempt;
@@ -4177,7 +4144,12 @@ function complianceOf(
     // one is a round — see `parseVerifyStatements`.
     for (const st of parseVerifyStatements(e.quote)) {
       verifyStatements++;
-      byStatement.set(verifyStatementKey(e.sessionId, st), st);
+      const key = verifyStatementKey(e.sessionId, st);
+      const prev = byStatement.get(key);
+      // Restatements of one round MERGE the I slot (fix round 2): a slotless
+      // recap keeps the I an earlier statement carried, so the count does not
+      // depend on which came last. Two different slotted I: the last one wins.
+      byStatement.set(key, st.injected === null && prev?.injected != null ? { ...st, injected: prev.injected } : st);
     }
   }
   let verifyRounds = 0;
@@ -4185,6 +4157,8 @@ function complianceOf(
   let verifyWithDefectSlot = 0;
   let verifyDefectRounds = 0;
   let verifyInertFolded = 0;
+  let verifyWithInjectedSlot = 0;
+  let verifyInjectedRounds = 0;
   for (const st of byStatement.values()) {
     if (st.skip) {
       verifySkips++;
@@ -4197,6 +4171,9 @@ function complianceOf(
     // The fold, counted only where it happened: a statement that names inert
     // fixes and no D at all states no D, so nothing was folded into one.
     if (st.inertFixes !== null) verifyInertFolded++;
+    if (st.injected === null) continue;
+    verifyWithInjectedSlot++;
+    if (st.injected > 0) verifyInjectedRounds++;
   }
   // Only sessions that put a merge in the REPORTED window are scored; the map
   // itself is built from each session's whole history, so a session that reached
@@ -4259,6 +4236,8 @@ function complianceOf(
     verifyWithDefectSlot,
     verifyDefectRounds,
     verifyInertFolded,
+    verifyWithInjectedSlot,
+    verifyInjectedRounds,
   };
 }
 
@@ -4473,6 +4452,20 @@ export function renderPipelineMarkdown(
   // fold is correct (the contract counts an inert fix inside D) and otherwise
   // invisible, which is the whole reason for the row.
   out.push(`| ...D folded in a stated inert-fix count | ${c.verifyInertFolded} | | |`);
+  row(
+    "...stating the injected slot (`D defects (I injected)`)",
+    c.verifyWithInjectedSlot,
+    c.verifyWithDefectSlot,
+    " with a D slot",
+    coverageCount(c.verifyWithInjectedSlot, c.verifyWithDefectSlot),
+  );
+  row(
+    "**Injected by the fix round** (I > 0, over the I-bearing rounds)",
+    c.verifyInjectedRounds,
+    c.verifyWithInjectedSlot,
+    " with an I slot",
+    coverageCount(c.verifyInjectedRounds, c.verifyWithInjectedSlot),
+  );
   row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one
