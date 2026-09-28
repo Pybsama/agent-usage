@@ -44,6 +44,7 @@ import {
   type LedgerReview,
   type LedgerVerifyEvent,
   PIPELINE_ASSOC_WINDOW_SEC,
+  PIPELINE_REVIEW_CROSS_SESSION_DAYS,
   canonRepoKey,
   repoAliasMap,
   repoFoldRoots,
@@ -789,6 +790,11 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_event_tool_use ON pipeline_event(tool_us
 -- once -- so a stamp on one table alone can only ever answer half of "were these
 -- rows produced by the current extractor". NULL on a row written before the
 -- column existed, which the readers count as 0 (i.e. stale).
+--
+-- source (v16) is 'handback' or 'text': which text the verdict was read from.
+-- A handback row is never replaced by a later text row of the same agent -- the
+-- "Report delivered: ..." closer that follows every handback -- so the rule is
+-- source first, then timestamp. NULL (a row older than the column) ranks as text.
 CREATE TABLE IF NOT EXISTS review_run (
   agent_id        TEXT PRIMARY KEY,
   host            TEXT NOT NULL,
@@ -797,7 +803,8 @@ CREATE TABLE IF NOT EXISTS review_run (
   findings_count  INTEGER,
   empirical       INTEGER NOT NULL DEFAULT 0,
   verdict_quote   TEXT NOT NULL,
-  markers_version INTEGER
+  markers_version INTEGER,
+  source          TEXT
 );
 
 -- A git-log CONFIRMATION that a composed squash message actually landed: the
@@ -2342,17 +2349,18 @@ export class SqliteStore
           AND NOT EXISTS (SELECT 1 FROM pipeline_event ok
                            WHERE ok.kind = 'merge-ok' AND ok.tool_use_id = p.tool_use_id)`,
     ));
-    // Latest-timestamp-wins for the whole record (see the review_run schema
-    // comment). Strictly greater, so a rescan-from-0 re-offering the same
+    // Handback-over-text, then latest-timestamp-wins for the whole record (see
+    // the review_run schema comment and `reviewRunSupersedes`, which the Map
+    // sink calls). Strictly greater, so a rescan-from-0 re-offering the same
     // verdict entry writes nothing and a tie keeps the first observation — the
-    // Map sink compares the same way, which is what the differential test pins.
+    // differential test pins that both sinks agree.
     this.upsertReviewRunStmt = this.own(this.db.query(
       `INSERT INTO review_run
          (agent_id, host, session_id, timestamp, findings_count, empirical,
-          verdict_quote, markers_version)
+          verdict_quote, markers_version, source)
        VALUES
          ($agent_id, $host, $session_id, $timestamp, $findings_count, $empirical,
-          $verdict_quote, $markers_version)
+          $verdict_quote, $markers_version, $source)
        ON CONFLICT(agent_id) DO UPDATE SET
          host = excluded.host,
          session_id = excluded.session_id,
@@ -2360,8 +2368,11 @@ export class SqliteStore
          findings_count = excluded.findings_count,
          empirical = excluded.empirical,
          verdict_quote = excluded.verdict_quote,
-         markers_version = excluded.markers_version
-       WHERE excluded.timestamp > review_run.timestamp`,
+         markers_version = excluded.markers_version,
+         source = excluded.source
+       WHERE (excluded.source IS 'handback') > (review_run.source IS 'handback')
+          OR ((excluded.source IS 'handback') = (review_run.source IS 'handback')
+              AND excluded.timestamp > review_run.timestamp)`,
     ));
     // Newest scrape wins WHEN IT SAYS SOMETHING NEW: an amended subject or a
     // rewritten sha for the same PR number replaces the old answer, and an
@@ -2511,6 +2522,12 @@ export class SqliteStore
       name: "session-files",
       phase: "post-schema",
       run: (s) => s.migrateSessionFiles(),
+    },
+    {
+      version: 13,
+      name: "review-run-source",
+      phase: "post-schema",
+      run: (s) => s.migrateReviewRunSource(),
     },
   ];
 
@@ -2846,6 +2863,27 @@ export class SqliteStore
         return true;
       }
       this.db.exec("ALTER TABLE review_run ADD COLUMN markers_version INTEGER");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Thirteenth upgrade: add `review_run.source` (markers v16), so a handback's
+   * row survives the "Report delivered" closer. Post-SCHEMA and forward-only for
+   * the reasons `migrateReviewRunMarkersVersion` gives; existing rows keep NULL
+   * (ranked as text) until `make backfill-pipeline ARGS="--force --rebuild"`.
+   */
+  private migrateReviewRunSource(): boolean {
+    if (this.hasColumn("review_run", "source")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("review_run", "source")) {
+        this.db.exec("ALTER TABLE review_run ADD COLUMN source TEXT");
+      }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -4621,6 +4659,7 @@ export class SqliteStore
       $empirical: run.empirical ? 1 : 0,
       $verdict_quote: run.verdictQuote,
       $markers_version: run.markersVersion,
+      $source: run.source,
     });
   }
 
@@ -5415,28 +5454,86 @@ export class SqliteStore
     // `review_run` is the "launched, no verdict" state and must survive the join
     // (an INNER join here would delete exactly the reviews that crashed, which
     // is the population the silent-unreviewed count exists to catch).
-    const launches = bySession<
-      Omit<LedgerReview, "empirical" | "hasVerdict"> & {
-        empiricalInt: number;
-        hasVerdictInt: number;
-      }
-    >(
-      `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp,
-              p.pr_number AS prNumber, l.agent_id AS agentId,
+    const launchCols = `p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp,
+              p.seq AS seq, p.pr_number AS prNumber, p.repo AS repo, p.project AS project,
+              l.agent_id AS agentId,
               r.findings_count AS findingsCount, r.empirical AS empiricalInt,
               COALESCE(r.verdict_quote, '') AS verdictQuote,
               r.agent_id IS NOT NULL AS hasVerdictInt
          FROM pipeline_event p
          LEFT JOIN agent_links l ON l.tool_use_id = p.tool_use_id
-         LEFT JOIN review_run r ON r.agent_id = l.agent_id
+         LEFT JOIN review_run r ON r.agent_id = l.agent_id`;
+    type LaunchRow = Omit<LedgerReview, "empirical" | "hasVerdict"> & {
+      empiricalInt: number;
+      hasVerdictInt: number;
+    };
+    const launches = bySession<LaunchRow>(
+      `SELECT ${launchCols}
         WHERE p.kind = 'review-launch' AND p.session_id IN (${holes})`,
     );
+    // ...plus launches from OTHER sessions that name a PR these sessions merged
+    // (markers v16, R11-2): the review-before-handoff shape. Bounded by
+    // `PIPELINE_REVIEW_CROSS_SESSION_DAYS` before the earliest such merge. A
+    // launch is read WHOLE — every event of its `tool_use_id`, since one naming
+    // several PRs is several events and which of them count is decided across
+    // all of them (fix round 1) — see `associateReviews`.
+    const earliest = (
+      bySession<{ t: string | null }>(
+        `SELECT MIN(timestamp) AS t FROM pipeline_merge_event
+          WHERE pr_number IS NOT NULL AND session_id IN (${holes})`,
+      )[0]?.t ?? null
+    );
+    const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
+    if (earliest) {
+      const reachFrom = new Date(Date.parse(earliest) - reachMs).toISOString();
+      launches.push(
+        ...(this.db
+          .query(
+            `SELECT ${launchCols}
+              WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+                AND p.tool_use_id IN (
+                  SELECT q.tool_use_id FROM pipeline_event q
+                   WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''
+                     AND q.pr_number IN (SELECT pr_number FROM pipeline_merge_event
+                                          WHERE session_id IN (${holes})))
+                AND p.session_id NOT IN (${holes})`,
+          )
+          .all(...([reachFrom, ...sessionIds, ...sessionIds] as never[])) as LaunchRow[]),
+      );
+    }
+    // ...and the REACH merges (fix round 1): every merge event of a PR any
+    // loaded launch names, from any session, inside the forward reach of the
+    // earliest such launch. The ledger chooses THE row of a (repo, PR) among
+    // them, so it has to see them all whichever sessions this caller loaded.
+    const namedPrs = [...new Set(launches.map((l) => l.prNumber).filter((n): n is number => n !== null))];
+    let reachMerges: LedgerEvent[] = [];
+    if (namedPrs.length) {
+      const firstLaunch = launches.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), launches[0]!.timestamp);
+      reachMerges = this.db
+        .query(
+          `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
+            WHERE timestamp >= ? AND session_id IS NOT NULL
+              AND pr_number IN (${namedPrs.map(() => "?").join(", ")})
+            ORDER BY timestamp`,
+        )
+        .all(...([firstLaunch, ...namedPrs] as never[])) as LedgerEvent[];
+    }
+    // ...and every repo the merge table has ever named, for resolving the repo
+    // word a launch writes (`huginn #5`) the same way on every route.
+    const knownRepos = (
+      this.db
+        .query(
+          `SELECT DISTINCT repo AS r FROM pipeline_merge_event WHERE repo IS NOT NULL
+           UNION SELECT DISTINCT project FROM pipeline_merge_event WHERE project IS NOT NULL`,
+        )
+        .all() as { r: string }[]
+    ).map((r) => r.r);
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because
     // losing one understates the alarm rather than overstating it.
     const orphans = bySession<(typeof launches)[number]>(
       `SELECT '' AS toolUseId, r.session_id AS sessionId, r.timestamp,
-              NULL AS prNumber, r.agent_id AS agentId,
+              0 AS seq, NULL AS prNumber, NULL AS repo, NULL AS project, r.agent_id AS agentId,
               r.findings_count AS findingsCount, r.empirical AS empiricalInt,
               r.verdict_quote AS verdictQuote, 1 AS hasVerdictInt
          FROM review_run r
@@ -5451,7 +5548,10 @@ export class SqliteStore
       toolUseId: r.toolUseId,
       sessionId: r.sessionId,
       timestamp: r.timestamp,
+      seq: r.seq ?? 0,
       prNumber: r.prNumber,
+      repo: r.repo ?? null,
+      project: r.project ?? null,
       agentId: r.agentId,
       findingsCount: r.findingsCount,
       empirical: !!r.empiricalInt,
@@ -5518,6 +5618,8 @@ export class SqliteStore
         ...sessionsTagged(CAMPAIGN_SKILL),
         ...sessionsWithCampaignMarker,
       ]),
+      reachMerges,
+      knownRepos,
       repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
       // Read in REVERSE by the enumeration's name index — see
       // `LedgerInput.repoUrls`.

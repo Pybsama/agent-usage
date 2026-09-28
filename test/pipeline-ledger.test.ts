@@ -13,7 +13,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { makeScanner, UsageScanner, type PipelineEventStore } from "../src/scan";
-import { PIPELINE_MARKERS_VERSION, type PipelineEvent } from "../src/pipeline-markers";
+import {
+  newPipelineScanState,
+  pipelineEventsFromEntry,
+  PIPELINE_MARKERS_VERSION,
+  type PipelineEvent,
+} from "../src/pipeline-markers";
 import {
   buildPipelineLedger,
   coverageCount,
@@ -442,6 +447,7 @@ describe("one Bash block is one merge", () => {
           sessionId: "s1",
           timestamp: at(-600),
           prNumber: 3,
+          project: "/repo",
           agentId: "ag1",
           findingsCount: 2,
           empirical: true,
@@ -675,6 +681,7 @@ describe("review association", () => {
     sessionId: "s1",
     timestamp: at(-1500),
     prNumber: null,
+    project: "/repo",
     agentId: "ag1",
     findingsCount: 3,
     empirical: true,
@@ -937,6 +944,7 @@ describe("mode, campaigns and compliance", () => {
           sessionId: "s1",
           timestamp: at(-60),
           prNumber: 10,
+          project: "/repo",
           agentId: "ag1",
           findingsCount: 3,
           empirical: true,
@@ -950,6 +958,7 @@ describe("mode, campaigns and compliance", () => {
           sessionId: "s1",
           timestamp: at(3540),
           prNumber: 11,
+          project: "/repo",
           agentId: "ag2",
           findingsCount: null,
           empirical: false,
@@ -1105,6 +1114,7 @@ describe("the exact assignment, the alarm, and the window guards", () => {
           sessionId: "s1",
           timestamp: at(-60),
           prNumber: 51,
+          project: "/repo",
           agentId: "ag1",
           findingsCount: 0,
           empirical: true,
@@ -1239,6 +1249,7 @@ describe("markdown report", () => {
           sessionId: "s1",
           timestamp: at(-900),
           prNumber: 42,
+          project: "/repo",
           agentId: "ag",
           findingsCount: 2,
           empirical: true,
@@ -1337,6 +1348,127 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     });
     return store;
   }
+
+  test("a launch in a session that merged nothing is read when it names a merged PR (v16)", () => {
+    // The handoff shape: the review session merged nothing, so the session
+    // membership read never saw its launches. It reaches #42 by (repo, PR);
+    // a launch naming another PR, or one past the reach, is not read at all.
+    const store = seed();
+    const launch = (uuid: string, pr: number, sec: number, sessionId = "s_review") => {
+      store.upsertPipelineEvent({
+        host: "mini",
+        sessionId,
+        uuid,
+        toolUseId: `tu_${uuid}`,
+        seq: 0,
+        timestamp: at(sec),
+        project: "/repo",
+        kind: "review-launch",
+        prNumber: pr,
+        repo: "acme/repo",
+        quote: `Review PR https://github.com/acme/repo/pull/${pr}`,
+        markersVersion: PIPELINE_MARKERS_VERSION,
+      });
+      store.upsertLink({ toolUseId: `tu_${uuid}`, agentId: `ag_${uuid}` });
+      store.upsertReviewRun({
+        agentId: `ag_${uuid}`,
+        sessionId,
+        timestamp: at(sec + 60),
+        findingsCount: 1,
+        empirical: true,
+        verdictQuote: "Verdict: 1 finding",
+        source: "handback",
+        markersVersion: PIPELINE_MARKERS_VERSION,
+      });
+    };
+    launch("near", 42, -3600);
+    launch("other", 41, -3600);
+    launch("far", 42, -16 * 86_400);
+    // ...and the merging session's own launch is read ONCE, not again as a
+    // cross-session one.
+    launch("own", 42, -600, "s_merge");
+    const input = store.pipelineLedgerInput(at(-60));
+    expect(input.reviews.map((r) => [r.toolUseId, r.repo, r.project]).sort()).toEqual([
+      ["tu_near", "acme/repo", "/repo"],
+      ["tu_own", "acme/repo", "/repo"],
+    ]);
+    const l = buildPipelineLedger(input);
+    expect(l.merges[0]!.review.verdicts).toBe(2);
+    store.close();
+  });
+
+  test("a merge's review verdict does not depend on which sessions the route loaded (fix round 1)", () => {
+    // sA merges muninn #5 and launches reviews of netgate #8 and huginn #5.
+    // sB's attempt at netgate #8 FAILED and sC's retry landed; sH merged
+    // huginn #5. Every route must place each launch on the same row: the
+    // landed #8 in sC, huginn #5 in sH — never sA's own muninn #5.
+    const store = new SqliteStore(join(dir, "route.db"), { host: "mini" });
+    const ev = (sessionId: string, uuid: string, sec: number, over: Record<string, unknown>) =>
+      store.upsertPipelineEvent({
+        host: "mini",
+        sessionId,
+        uuid,
+        toolUseId: `tu_${uuid}`,
+        seq: 0,
+        timestamp: at(sec),
+        project: "/repo",
+        kind: "merge-cmd",
+        prNumber: null,
+        repo: "/repo",
+        quote: "q",
+        markersVersion: PIPELINE_MARKERS_VERSION,
+        ...over,
+      } as never);
+    const NET = "/src/netgate-monitoring";
+    const MUN = "/src/muninn";
+    const HUG = "/src/huginn";
+    ev("sB", "mB", 0, { prNumber: 8, repo: NET, project: NET, quote: "gh pr merge 8" });
+    ev("sC", "mC", 3600, { prNumber: 8, repo: NET, project: NET, quote: "gh pr merge 8" });
+    ev("sC", "okC", 3605, { kind: "merge-ok", toolUseId: "tu_mC", prNumber: 8, repo: NET, project: NET });
+    ev("sA", "mA", 600, { prNumber: 5, repo: MUN, project: MUN, quote: "gh pr merge 5" });
+    ev("sA", "okA", 605, { kind: "merge-ok", toolUseId: "tu_mA", prNumber: 5, repo: MUN, project: MUN });
+    ev("sH", "mH", 7200, { prNumber: 5, repo: HUG, project: HUG, quote: "gh pr merge 5" });
+    ev("sH", "okH", 7205, { kind: "merge-ok", toolUseId: "tu_mH", prNumber: 5, repo: HUG, project: HUG });
+    const launch = (uuid: string, sec: number, pr: number, repo: string) => {
+      ev("sA", uuid, sec, { kind: "review-launch", prNumber: pr, repo, project: MUN, quote: "Review" });
+      store.upsertLink({ toolUseId: `tu_${uuid}`, agentId: `ag_${uuid}` });
+      store.upsertReviewRun({
+        agentId: `ag_${uuid}`,
+        sessionId: "sA",
+        timestamp: at(sec + 60),
+        findingsCount: 1,
+        empirical: true,
+        verdictQuote: "Verdict: 1 finding",
+        source: "handback",
+        markersVersion: PIPELINE_MARKERS_VERSION,
+      });
+    };
+    launch("l8", -600, 8, "RuneLind/netgate-monitoring");
+    launch("l5", -300, 5, "huginn");
+    // ...and sA's muninn #6, with a launch naming RuneLind/yggdrasil #6, never
+    // merged. yggdrasil merged only #9, in sY, which no route loads for
+    // association — but the store reads the repos WHOLE, so the slug resolves
+    // on every route, and with no yggdrasil #6 in reach the mis-keyed
+    // fallback takes sA's own #6. Unresolved, a slug reaches nothing.
+    ev("sA", "mA6", 900, { prNumber: 6, repo: MUN, project: MUN, quote: "gh pr merge 6" });
+    ev("sA", "okA6", 905, { kind: "merge-ok", toolUseId: "tu_mA6", prNumber: 6, repo: MUN, project: MUN });
+    ev("sY", "mY", 100, { prNumber: 9, repo: "/src/yggdrasil", project: "/src/yggdrasil", quote: "gh pr merge 9" });
+    launch("l6", -200, 6, "RuneLind/yggdrasil");
+
+    const reviewed = (input: LedgerInput) =>
+      buildPipelineLedger(input)
+        .merges.filter((m) => m.reviewed)
+        .map((m) => `${m.sessionId}:${m.prNumber}`)
+        .sort();
+    // The whole ledger...
+    expect(reviewed(store.pipelineLedgerInput(at(-3600)))).toEqual(["sA:6", "sC:8", "sH:5"]);
+    // ...and every one-session route agrees with it about its own rows.
+    const routes: [string, string[]][] = [["sA", ["sA:6"]], ["sB", []], ["sC", ["sC:8"]], ["sH", ["sH:5"]], ["sY", []]];
+    for (const [sid, want] of routes) {
+      expect([sid, reviewed(store.ledgerInputForSessions([sid]))]).toEqual([sid, want]);
+    }
+    store.close();
+  });
 
   test("pipeline_gate_event hides gates from sessions that merged nothing", () => {
     const store = seed();
@@ -1454,6 +1586,7 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
       findingsCount: 0,
       empirical: true,
       verdictQuote: "Verdict: no findings",
+      source: "text",
       markersVersion: 3,
     });
     expect(
@@ -6353,5 +6486,494 @@ describe("the pending-merge seed (v15 fix round 1)", () => {
     const sink = (scanner as unknown as { pipelineEventStore: PipelineEventStore }).pipelineEventStore;
     for (const r of rows) sink.upsertPipelineEvent(r);
     expect(sink.pendingMergeCommands!("s1")).toEqual([{ toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q" }]);
+  });
+});
+
+/**
+ * THE REVIEW JOIN, LEDGER HALF (markers v16, round-11 R11-2): a launch goes to
+ * the merge of the PR it NAMES, in its own session or — the handoff shape — in
+ * a later one; the clock is the fallback only for a launch that names none.
+ */
+describe("v16: reviews keyed by the PR they name", () => {
+  const MUNINN = "/Users/rune/source/private/muninn";
+  const MIMIR = "/Users/rune/source/private/mimir";
+  const NETGATE = "/Users/rune/source/private/netgate-monitoring";
+  const review = (over: Partial<LedgerReview> = {}): LedgerReview => ({
+    toolUseId: `tu_r${++seq}`,
+    sessionId: "s1",
+    timestamp: at(0),
+    prNumber: null,
+    repo: null,
+    project: MUNINN,
+    agentId: `ag${seq}`,
+    findingsCount: 2,
+    empirical: true,
+    verdictQuote: "Verdict: 2 findings",
+    hasVerdict: true,
+    ...over,
+  });
+  const onRepo = (repo: string) => ({ repo, project: repo });
+  const by = (l: ReturnType<typeof ledger>, pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+
+  test("overlapping reviews in one session land on the PR each names (a3239870)", () => {
+    // #591's launch at 13:05, #592's at 14:01; the merges run 588 → 591 → 592.
+    // v13 read the URL as no PR and gave each launch the next merge in time.
+    const l = ledger({
+      merges: [merged(0, 585, onRepo(MUNINN)), merged(120, 591, onRepo(MUNINN)), merged(1100, 588, onRepo(MUNINN)), merged(1160, 592, onRepo(MUNINN))],
+      reviews: [
+        review({ timestamp: at(-2700), prNumber: 591, repo: "RuneLind/muninn" }),
+        review({ timestamp: at(660), prNumber: 592, repo: "RuneLind/muninn" }),
+      ],
+      repoAliases: repoAliasMap({ "RuneLind/muninn": MUNINN }),
+    });
+    expect([585, 591, 588, 592].map((pr) => by(l, pr).reviewed)).toEqual([false, true, false, true]);
+  });
+
+  test("a review in one session reaches its merge in a later one (netgate-monitoring #8)", () => {
+    // Launched from a mimir-cwd session naming the PR by URL; merged 42 min
+    // later from the next session. No `repoPaths` entry names netgate.
+    const l = ledger({
+      merges: [merged(0, 8, { sessionId: "s-merge", repo: NETGATE, project: MIMIR })],
+      reviews: [
+        review({ sessionId: "s-review", timestamp: at(-2500), prNumber: 8, repo: "RuneLind/netgate-monitoring", project: MIMIR }),
+      ],
+    });
+    expect(l.merges[0]!.reviewed).toBe(true);
+    expect(l.merges[0]!.review.empirical).toBe(true);
+  });
+
+  test("...and with no repo named, the launching session's project is the repo", () => {
+    const l = ledger({
+      merges: [merged(0, 3508, { sessionId: "s-ui", repo: "/acme/meadow-api", project: "/acme/meadow-api" })],
+      reviews: [review({ sessionId: "s-rev", timestamp: at(-2 * 86_400), prNumber: 3508, project: "/acme/meadow-api" })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(true);
+  });
+
+  test("a launch naming PR N never reaches a different PR, another repo, a later day or an earlier merge", () => {
+    const base = { sessionId: "s-merge", ...onRepo(NETGATE) };
+    const cases: [string, Partial<LedgerReview>][] = [
+      ["another PR", { prNumber: 9, repo: "RuneLind/netgate-monitoring" }],
+      ["another repo", { prNumber: 8, repo: "RuneLind/huginn" }],
+      ["another repo by project", { prNumber: 8, project: MUNINN }],
+      ["past the reach", { prNumber: 8, repo: "RuneLind/netgate-monitoring", timestamp: at(-15 * 86_400) }],
+      ["after the merge", { prNumber: 8, repo: "RuneLind/netgate-monitoring", timestamp: at(60) }],
+    ];
+    for (const [name, over] of cases) {
+      const l = ledger({
+        merges: [merged(0, 8, base), merged(30, 9, { ...base, sessionId: "s-other" })],
+        reviews: [review({ sessionId: "s-review", timestamp: at(-600), ...over })],
+      });
+      const reviewedPrs = l.merges.filter((m) => m.reviewed).map((m) => m.prNumber);
+      expect([name, reviewedPrs]).toEqual([name, name === "another PR" ? [9] : []]);
+    }
+  });
+
+  test("in one session, a named repo picks between two repos' PR #5", () => {
+    const HUGINN = "/Users/rune/source/private/huginn";
+    const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN, "RuneLind/huginn": HUGINN });
+    const named = ledger({
+      merges: [merged(0, 5, onRepo(HUGINN)), merged(30, 5, onRepo(MUNINN))],
+      repoAliases: aliases,
+      // Nearer to muninn's merge in time; the URL names huginn's.
+      reviews: [review({ timestamp: at(-600), prNumber: 5, repo: "RuneLind/huginn" })],
+    });
+    expect(named.merges.filter((m) => m.reviewed).map((m) => m.repo)).toEqual([HUGINN]);
+  });
+
+  test("the mis-keyed row: a resolved repo with no row of its own in reach reaches the session's same-numbered row", () => {
+    // claude-usage #209, merged from `cd …/claude-usage-wt-r10` and keyed muninn
+    // (R10-4). The URL names claude-usage, which has rows elsewhere, so it
+    // RESOLVES — and no claude-usage #209 row exists within reach.
+    const CU = "/Users/rune/source/private/claude-usage";
+    const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN, "RuneLind/claude-usage": CU });
+    const build = (extra: LedgerEvent[] = []) =>
+      ledger({
+        merges: [
+          merged(0, 209, { ...onRepo(MUNINN), quote: "cd /Users/rune/source/private/claude-usage-wt-r10 && gh pr merge 209" }),
+          merged(-9000, 7, { ...onRepo(CU), sessionId: "s-cu" }),
+          ...extra,
+        ],
+        repoAliases: aliases,
+        reviews: [review({ timestamp: at(-600), prNumber: 209, repo: "RuneLind/claude-usage" })],
+      });
+    expect(build().merges.find((m) => m.prNumber === 209)!.reviewed).toBe(true);
+    // ...and a claude-usage #209 row anywhere in reach takes it instead.
+    const real = build([merged(3600, 209, { ...onRepo(CU), sessionId: "s-cu2" })]);
+    expect(real.merges.filter((m) => m.reviewed).map((m) => m.sessionId)).toEqual(["s-cu2"]);
+  });
+
+  test("a slug nothing resolves reaches nothing — not even the session's own #5", () => {
+    const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN });
+    for (const repo of ["anthropics/claude-code", "RuneLind/gadget", "someone/muninn"]) {
+      const l = ledger({
+        merges: [merged(0, 5, onRepo(MUNINN))],
+        repoAliases: aliases,
+        reviews: [review({ timestamp: at(-600), prNumber: 5, repo })],
+      });
+      expect([repo, l.merges[0]!.reviewed]).toEqual([repo, false]);
+    }
+  });
+
+  test("a launch naming huginn #5 in a session that merged muninn #5 reaches huginn's later merge elsewhere", () => {
+    const HUGINN = "/Users/rune/source/private/huginn";
+    const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN, "RuneLind/huginn": HUGINN });
+    for (const repo of ["RuneLind/huginn", "huginn"]) {
+      const l = ledger({
+        merges: [merged(0, 5, onRepo(MUNINN)), merged(7200, 5, { ...onRepo(HUGINN), sessionId: "s-h" })],
+        repoAliases: aliases,
+        reviews: [review({ timestamp: at(-600), prNumber: 5, repo })],
+      });
+      expect([repo, l.merges.filter((m) => m.reviewed).map((m) => m.repo)]).toEqual([repo, [HUGINN]]);
+    }
+  });
+
+  test("a bare word that resolves to nothing is no repo: the launching session's project", () => {
+    for (const word of ["Code-review", "then", "round"]) {
+      const l = ledger({
+        merges: [merged(0, 5, onRepo(MUNINN)), merged(30, 6, onRepo(MUNINN))],
+        reviews: [review({ timestamp: at(-600), prNumber: 5, repo: word })],
+      });
+      expect([word, l.merges.filter((m) => m.reviewed).map((m) => m.prNumber)]).toEqual([word, [5]]);
+    }
+  });
+
+  test("an earlier landed row beats a later failed attempt (a re-run of a merged PR)", () => {
+    const reviews = [review({ sessionId: "s-rev", timestamp: at(-600), prNumber: 8, repo: "RuneLind/netgate-monitoring", project: MIMIR })];
+    const landed = merged(0, 8, { sessionId: "s-a", ...onRepo(NETGATE) });
+    const rerun = merged(3600, 8, { sessionId: "s-b", ...onRepo(NETGATE), mergeOk: 0 });
+    for (const merges of [[landed, rerun], [rerun, landed]]) {
+      const l = ledger({ merges, reviews });
+      expect(l.merges.filter((m) => m.reviewed).map((m) => m.sessionId)).toEqual(["s-a"]);
+    }
+  });
+
+  test("the landed row wins over a failed attempt, in any session and any input order; with none landed, the last attempt", () => {
+    const reviews = [review({ sessionId: "s-rev", timestamp: at(-600), prNumber: 8, repo: "RuneLind/netgate-monitoring", project: MIMIR })];
+    const failed = merged(0, 8, { sessionId: "s-a", ...onRepo(NETGATE), mergeOk: 0 });
+    const landed = merged(3600, 8, { sessionId: "s-b", ...onRepo(NETGATE) });
+    for (const merges of [[failed, landed], [landed, failed]]) {
+      const l = ledger({ merges, reviews });
+      expect(l.merges.filter((m) => m.reviewed).map((m) => m.sessionId)).toEqual(["s-b"]);
+    }
+    const retry = merged(3600, 8, { sessionId: "s-b", ...onRepo(NETGATE), mergeOk: 0 });
+    for (const merges of [[failed, retry], [retry, failed]]) {
+      const l = ledger({ merges, reviews });
+      expect(l.merges.filter((m) => m.reviewed).map((m) => m.sessionId)).toEqual(["s-b"]);
+    }
+  });
+
+  test("a launch reaches only FORWARD, in its own session too", () => {
+    const l = ledger({
+      merges: [merged(0, 5, onRepo(MUNINN))],
+      reviews: [review({ timestamp: at(60), prNumber: 5, repo: "muninn" })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(false);
+  });
+
+  test("one launch naming two PRs as a list credits both; else only the target (fix round 2)", () => {
+    const HUGINN = "/Users/rune/source/private/huginn";
+    const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN, "RuneLind/huginn": HUGINN });
+    const merges = [merged(0, 130, onRepo(HUGINN)), merged(30, 591, onRepo(MUNINN)), merged(60, 217, onRepo(MUNINN))];
+    const launch = (refs: [number, string | null][]) =>
+      refs.map(([pr, repo], k) => review({ toolUseId: "tu_multi", agentId: "ag_multi", seq: 1 + k * 10_000, timestamp: at(-600), prNumber: pr, repo }));
+    // "huginn #130 and muninn #591": the second ref is joined (`+`).
+    const both = ledger({ merges, repoAliases: aliases, reviews: launch([[130, "huginn"], [591, "+muninn"]]) });
+    expect(both.merges.filter((m) => m.reviewed).map((m) => m.prNumber).sort()).toEqual([130, 591]);
+    // "Follow-up to #217 … round #3 of muninn #591": `to` and `round` resolve
+    // to nothing, so only muninn #591 counts.
+    const resolved = ledger({ merges, repoAliases: aliases, reviews: launch([[217, "to"], [591, "muninn"]]) });
+    expect(resolved.merges.filter((m) => m.reviewed).map((m) => m.prNumber)).toEqual([591]);
+    // A ref the brief MARKS as a PR qualifies whatever its word: "Review PR
+    // #217 … the sender PR muninn #591" is the target #217 and a context ref.
+    const marked = ledger({ merges, repoAliases: aliases, reviews: launch([[217, "Review PR"], [591, "muninn"]]) });
+    expect(marked.merges.filter((m) => m.reviewed).map((m) => m.prNumber)).toEqual([217]);
+    // No word resolves: the LEFTMOST ref, whatever order the events arrive in.
+    const leftmost = ledger({ merges, repoAliases: aliases, reviews: launch([[217, null], [591, "Review"]]).reverse() });
+    expect(leftmost.merges.filter((m) => m.reviewed).map((m) => m.prNumber)).toEqual([217]);
+  });
+
+  test("a named PR the session did not merge still does not fall back to the clock", () => {
+    const l = ledger({
+      merges: [merged(0, 52, onRepo(MUNINN))],
+      reviews: [review({ timestamp: at(-300), prNumber: 51, repo: "RuneLind/muninn" })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(false);
+  });
+});
+
+describe("v16 fix round 2: a launch reaches the merge from where it LANDED", () => {
+  const MUNINN = "/Users/rune/source/private/muninn";
+  const onRepo = { repo: MUNINN, project: MUNINN };
+  const aliases = repoAliasMap({ "RuneLind/muninn": MUNINN });
+  const launch = (sec: number, sessionId = "s1"): LedgerReview => ({
+    toolUseId: `tu_l${sec}`,
+    sessionId,
+    timestamp: at(sec),
+    seq: 1,
+    prNumber: 3475,
+    repo: "muninn",
+    project: MUNINN,
+    agentId: `ag_l${sec}`,
+    findingsCount: 2,
+    empirical: true,
+    verdictQuote: "Verdict: 2 findings",
+    hasVerdict: true,
+  });
+  const reviewed = (merges: LedgerEvent[], reviews: LedgerReview[]) =>
+    ledger({ merges, reviews, repoAliases: aliases }).merges.map((m) => [m.prNumber, m.reviewed]);
+
+  test("composed, reviewed, composed again: the review is before the row's last composition", () => {
+    // meadow-api #3475: compositions 08:09 → 08:43:40 → 09:28 → 09:48, the
+    // round-5 verify launched 08:43:26. The row's time is its FIRST event.
+    const merges = [
+      ev("squash-composed", 0, { prNumber: 3475, ...onRepo }),
+      ev("squash-composed", 1200, { prNumber: 3475, ...onRepo }),
+    ];
+    expect(reviewed(merges, [launch(600)])).toEqual([[3475, true]]);
+  });
+
+  test("a failed merge, a review, then a retry that git confirms landed", () => {
+    // Neither command's result reached the transcript; `git log` confirms the
+    // PR. The row is the first attempt's, and the retry is its landing.
+    const merges = [
+      ev("merge-cmd", 0, { prNumber: 3475, mergeOk: 0, toolUseId: "tu_m1", ...onRepo }),
+      ev("merge-cmd", 1200, { prNumber: 3475, mergeOk: 0, toolUseId: "tu_m2", ...onRepo }),
+    ];
+    const confirms = [{ project: MUNINN, prNumber: 3475, sha: "abc", subject: "x (#3475)", confirmedAt: at(1300) }];
+    const l = ledger({ merges, reviews: [launch(600)], repoAliases: aliases, confirms });
+    expect(l.merges.map((m) => [m.prNumber, m.state, m.reviewed])).toEqual([[3475, "merged", true]]);
+  });
+
+  // PIN (green at 490d537): a retry whose own result landed is the row's time
+  // already, because the confirmed command wins the dedupe.
+  test("pin: a failed merge, a review, then the retry whose result landed", () => {
+    const merges = [
+      ev("merge-cmd", 0, { prNumber: 3475, mergeOk: 0, toolUseId: "tu_m1", ...onRepo }),
+      ev("merge-cmd", 1200, { prNumber: 3475, mergeOk: 1, toolUseId: "tu_m2", ...onRepo }),
+    ];
+    expect(reviewed(merges, [launch(600)])).toEqual([[3475, true]]);
+  });
+
+  // PINS: a launch after the landing still reaches nothing, and the earliest
+  // landing is the one that counts when a row landed twice.
+  test("pin: a launch after the landed merge reaches nothing, whatever is composed later", () => {
+    const merges = [
+      ev("squash-composed", 0, { prNumber: 3475, ...onRepo }),
+      ev("merge-cmd", 600, { prNumber: 3475, mergeOk: 1, toolUseId: "tu_m", ...onRepo }),
+      ev("squash-composed", 1500, { prNumber: 3475, ...onRepo }),
+    ];
+    expect(reviewed(merges, [launch(900)])).toEqual([[3475, false]]);
+  });
+});
+
+describe("v16 fix round 2: a launch reviews its target list, not the PRs it mentions", () => {
+  const MUNINN = "/Users/rune/source/private/muninn";
+  const HUGINN = "/Users/rune/source/private/huginn";
+  const CONSOLE = "/Users/rune/source/acme/meadow-console";
+  const E2E = "/Users/rune/source/acme/meadow-e2e-tests";
+  const aliases = repoAliasMap({
+    "RuneLind/muninn": MUNINN,
+    "RuneLind/huginn": HUGINN,
+    "example-org/meadow-console": CONSOLE,
+    "example-org/meadow-e2e-tests": E2E,
+  });
+  /** The launch events the extractor stores for `prompt`, as the store reads them back. */
+  const launched = (prompt: string, project: string): LedgerReview[] =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-l",
+        sessionId: "s-rev",
+        timestamp: at(-600),
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu-l", name: "Agent", input: { subagent_type: "opus-finder", prompt } }],
+        },
+      },
+      { sourceFile: "main", isProjectRoot: () => false, fallbackProject: project, host: "h" },
+      newPipelineScanState(),
+    )
+      .filter((e) => e.kind === "review-launch")
+      .map((e) => ({
+        toolUseId: e.toolUseId,
+        sessionId: e.sessionId,
+        timestamp: e.timestamp,
+        seq: e.seq,
+        prNumber: e.prNumber,
+        repo: e.repo,
+        project,
+        agentId: "ag-l",
+        findingsCount: 1,
+        empirical: true,
+        verdictQuote: "Verdict: 1 finding",
+        hasVerdict: true,
+      }));
+  const credited = (prompt: string, project: string, merges: LedgerEvent[]) =>
+    ledger({ merges, reviews: launched(prompt, project), repoAliases: aliases })
+      .merges.filter((m) => m.reviewed)
+      .map((m) => m.prNumber)
+      .sort((a, b) => a! - b!);
+
+  test.each<[string, string, string, number[]]>([
+    [
+      "meadow-console #243's brief names the e2e PR that writes it",
+      "Adversarial verify of the UNREVIEWED delta on meadow-console PR #243, branch `x`. " +
+        "meadow-e2e-tests #326 (which writes it) is still open.",
+      CONSOLE,
+      [243],
+    ],
+    [
+      "muninn #514's brief says what is running on huginn",
+      "Repo /Users/rune/source/private/muninn, PR #514 (`gh pr view 514`). Huginn is live " +
+        "(huginn PR #125 code is what is RUNNING there — do NOT restart it).",
+      MUNINN,
+      [514],
+    ],
+    [
+      "a URL the target depends on",
+      "Review https://github.com/RuneLind/muninn/pull/600 — it depends on https://github.com/RuneLind/huginn/pull/131.",
+      MUNINN,
+      [600],
+    ],
+    [
+      "an unresolvable slug falls through to the next form",
+      // ...past a bare ref that is not the target either: `step #2` is no PR.
+      "Context: see anthropics/claude-code#1234 upstream (its step #2 fails); review muninn #5.",
+      MUNINN,
+      [5],
+    ],
+  ])("%s", (_name, prompt, project, want) => {
+    const merges = [
+      merged(0, 243, { repo: CONSOLE, project: CONSOLE, sessionId: "s-a" }),
+      merged(0, 326, { repo: E2E, project: E2E, sessionId: "s-b" }),
+      merged(0, 514, { repo: MUNINN, project: MUNINN, sessionId: "s-c" }),
+      merged(0, 125, { repo: HUGINN, project: HUGINN, sessionId: "s-d" }),
+      merged(0, 600, { repo: MUNINN, project: MUNINN, sessionId: "s-e" }),
+      merged(0, 131, { repo: HUGINN, project: HUGINN, sessionId: "s-f" }),
+      merged(0, 5, { repo: MUNINN, project: MUNINN, sessionId: "s-g" }),
+    ];
+    expect(credited(prompt, project, merges)).toEqual(want);
+  });
+
+  test("a ref later on the target's own list item is context", () => {
+    const merges = [3, 5].map((pr) => merged(0, pr, { repo: MUNINN, project: MUNINN, sessionId: `s-${pr}` }));
+    expect(credited("Targets:\n- Review muninn #5 (it reverts muninn #3)", MUNINN, merges)).toEqual([5]);
+  });
+
+  test("a context list after the target credits the target only", () => {
+    const merges = [3, 4, 5].map((pr) => merged(0, pr, { repo: MUNINN, project: MUNINN, sessionId: `s-${pr}` }));
+    expect(credited("Review muninn #5.\nContext:\n- muninn #3 added the cache\n- muninn #4 added the flag", MUNINN, merges)).toEqual([5]);
+  });
+
+  // PIN (green at 490d537): a list of bare numbers with no repo word credits
+  // its first number only — yggdrasil's "follow-up ranks 7-12" are no PRs.
+  test("pin: a list of bare numbers credits the first alone", () => {
+    const merges = [7, 8].map((pr) => merged(0, pr, { repo: MUNINN, project: MUNINN, sessionId: `s-${pr}` }));
+    expect(credited("The diff fixes ranks 7-12:\n- #7 src/a.ts: depth\n- #8 src/b.ts: parser", MUNINN, merges)).toEqual([7]);
+  });
+
+  // PIN (green at 490d537): a markdown list of the PRs under review credits
+  // each (huginn #104 + muninn #378, huginn-jarvis #8 + huginn #96).
+  test("pin: a list whose items each lead with a PR credits every item", () => {
+    const merges = [merged(0, 104, { repo: HUGINN, project: HUGINN, sessionId: "s-a" }), merged(0, 378, { repo: MUNINN, project: MUNINN, sessionId: "s-b" })];
+    const brief = "Two related PRs:\n- huginn #104, branch `x-include-scores`, repo /r/huginn\n- muninn #378, branch `x-score-ordered`";
+    expect(credited(brief, MUNINN, merges)).toEqual([104, 378]);
+  });
+
+  // PINS (green at 490d537): the URL outranks a slug of prior art, and a
+  // direct list credits every PR in it.
+  test("pin: a URL target, with a slug as prior art, credits the URL only", () => {
+    const merges = [merged(0, 591, { repo: MUNINN, project: MUNINN, sessionId: "s-a" }), merged(0, 130, { repo: HUGINN, project: HUGINN, sessionId: "s-b" })];
+    expect(credited("Review https://github.com/RuneLind/muninn/pull/591 (prior art RuneLind/huginn#130)", MUNINN, merges)).toEqual([591]);
+  });
+
+  test("pin: a direct list credits every PR in it", () => {
+    const merges = [merged(0, 591, { repo: MUNINN, project: MUNINN, sessionId: "s-a" }), merged(0, 130, { repo: HUGINN, project: HUGINN, sessionId: "s-b" })];
+    expect(credited("Review huginn #130 and muninn #591", MUNINN, merges)).toEqual([130, 591]);
+  });
+});
+
+/**
+ * THE CLOSING GATE ON THE LAST MERGE COMMAND (markers v16). The ruled shape
+ * appends it after the campaign gate on the campaign's last `# gate:` line.
+ */
+describe("v16: a closing gate on the last merge command enumerates the slate", () => {
+  const MUNINN = "/Users/rune/source/private/muninn";
+  const line = (ref: (pr: number) => string) =>
+    "# gate: campaign gate PR 3/3: reviewed by 3 opus-finders incl. empirical; split check: 3 PRs / ~4h — " +
+    `continuing because it is the last PR; closing gate: PR 1/3 — ${ref(601)} — reviewed by code-reviewer incl. empirical; ` +
+    `PR 2/3 — ${ref(602)} — reviewed by 3 opus-finders incl. empirical; PR 3/3 — ${ref(603)} — reviewed by 3 opus-finders incl. empirical`;
+  const build = (quote: string, lastLanded = 1) =>
+    ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: repoAliasMap({ "RuneLind/muninn": MUNINN }),
+      merges: [601, 602, 603].map((pr, i) =>
+        merged(i * 3600, pr, { toolUseId: `tu-${pr}`, repo: MUNINN, project: MUNINN, mergeOk: pr === 603 ? lastLanded : 1 }),
+      ),
+      gates: [
+        ev("gate-campaign", 7200, { toolUseId: "tu-603", quote, prNumber: 3, repo: MUNINN, project: MUNINN }),
+        ev("gate-closing", 7200, { toolUseId: "tu-603", quote, repo: MUNINN, project: MUNINN }),
+      ],
+    });
+  const by = (l: ReturnType<typeof ledger>, pr: number) => l.merges.find((m) => m.prNumber === pr)!;
+
+  for (const [form, ref] of [
+    ["bare", (pr: number) => `muninn #${pr}`],
+    ["URL", (pr: number) => `https://github.com/RuneLind/muninn/pull/${pr}`],
+  ] as const) {
+    test(`${form} form: the campaign's closing gate is stated and every PR is covered`, () => {
+      const l = build(line(ref));
+      expect(l.campaigns[0]!.closingGate).toBe(true);
+      expect(by(l, 603).gatedBy).toBe("gate");
+      expect(by(l, 601).gatedBy).toBe("closing-enumerated");
+      expect(by(l, 602).gatedBy).toBe("closing-enumerated");
+      expect(by(l, 601).gateChannel).toBe("command");
+    });
+  }
+
+  test("a closing gate on an EARLIER merge's command does not reach the merges after it", () => {
+    const quote = line((pr) => `muninn #${pr}`);
+    const l = ledger({
+      campaignSessions: new Set(["s1"]),
+      repoAliases: repoAliasMap({ "RuneLind/muninn": MUNINN }),
+      merges: [601, 602, 603].map((pr, i) => merged(i * 3600, pr, { toolUseId: `tu-${pr}`, repo: MUNINN, project: MUNINN })),
+      gates: [ev("gate-closing", 0, { toolUseId: "tu-601", quote, repo: MUNINN, project: MUNINN })],
+    });
+    expect(by(l, 602).gatedBy).toBeNull();
+    expect(by(l, 603).gatedBy).toBeNull();
+  });
+
+  test("a last command that did not land reaches none of the earlier merges", () => {
+    const l = build(line((pr) => `muninn #${pr}`), 0);
+    expect(by(l, 601).gatedBy).toBeNull();
+    expect(by(l, 602).gatedBy).toBeNull();
+  });
+});
+
+describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", () => {
+  const MUNINN = "/Users/rune/source/private/muninn";
+  // PIN (green at 490d537): one launch whose two refs reach one row counts once.
+  test("pin: a launch naming one PR twice is one verdict on its row", () => {
+    const base = {
+      toolUseId: "tu_twice",
+      sessionId: "s1",
+      timestamp: at(-600),
+      project: MUNINN,
+      agentId: "ag_twice",
+      findingsCount: 2,
+      empirical: true,
+      verdictQuote: "Verdict: 2 findings",
+      hasVerdict: true,
+    };
+    const l = ledger({
+      merges: [merged(0, 5, { repo: MUNINN, project: MUNINN })],
+      repoAliases: repoAliasMap({ "RuneLind/muninn": MUNINN }),
+      reviews: [
+        { ...base, seq: 1, prNumber: 5, repo: "muninn" },
+        { ...base, seq: 10_001, prNumber: 5, repo: "+PR" },
+      ],
+    });
+    expect([l.merges[0]!.review.verdicts, l.merges[0]!.review.findings]).toEqual([1, 2]);
   });
 });

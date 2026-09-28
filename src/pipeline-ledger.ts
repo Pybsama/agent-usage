@@ -134,6 +134,18 @@ export const CAMPAIGN_SKILL = "fable-orchestrate";
 export const PIPELINE_REVIEW_TYPED_WINDOW_SEC = 3600;
 
 /**
+ * How far FORWARD from a review launch the merge of the PR it names may lie
+ * (markers v16, round-11 R11-2), in any session, its own included — the reach
+ * is `[launch, launch + this]`, so a launch never reaches a merge that happened
+ * before it. A review before a handoff and a merge after it is the
+ * PR-per-session shape; the window's longest real gap is meadow-api #3508,
+ * reviewed 2026-09-17 → 09-22 and composed 09-24. Fourteen days, the ledger's
+ * default report window: further on is a PR number reused by a repo's next
+ * life, which the repo check alone cannot tell apart.
+ */
+export const PIPELINE_REVIEW_CROSS_SESSION_DAYS = 14;
+
+/**
  * How far back the ledger looks when no window is given — shared by
  * `report --pipeline` and `GET /api/pipeline` so the CLI and the API cannot
  * default to two different reports.
@@ -410,8 +422,21 @@ export interface LedgerReview {
   sessionId: string | null;
   /** The launch's own timestamp, or the verdict's for an orphan run. */
   timestamp: string;
-  /** The PR the launch prompt named (`#N`), or null when it named none. */
+  /** The PR the launch prompt named (`#N` or URL), or null when it named none. */
   prNumber: number | null;
+  /**
+   * The repo the launch prompt named its PR in — a URL's `owner/repo`, or the
+   * word before a bare `#N` — else null (v16); a leading `+` marks a ref
+   * list-joined to the one before it. See `launchPrRefs`, `parseLaunchRepoToken`.
+   */
+  repo?: string | null;
+  /** The LAUNCHING session's project, the repo of a ref that names none. */
+  project?: string | null;
+  /**
+   * The launch event's `seq`: one launch naming several PRs is several events
+   * under one `tool_use_id`, and `seq` orders them as the text did.
+   */
+  seq?: number;
   agentId: string | null;
   /** Null when the launch produced no verdict — see `ReviewState`. */
   findingsCount: number | null;
@@ -525,6 +550,20 @@ export interface LedgerInput {
   verifyEvents?: LedgerVerifyEvent[];
   /** Merges before this instant are context only and are not reported. */
   sinceIso?: string;
+  /**
+   * Merge events of the PRs the loaded launches name, from ANY session within
+   * reach (markers v16, fix round 1) — association targets only, never
+   * reported. What makes a row's review verdict independent of which sessions
+   * the caller loaded: the rule picks THE row of a (repo, PR), and it has to
+   * see the rows it is choosing between. See `associateReviews`.
+   */
+  reachMerges?: LedgerEvent[];
+  /**
+   * Every repo key and project the merge table has ever named — the known
+   * repos a launch's repo token must resolve to (fix round 1). Read whole for
+   * the same route-independence reason.
+   */
+  knownRepos?: string[];
 }
 
 /** One `gate-verify` row: the two columns the verify counts are derived from. */
@@ -1650,7 +1689,20 @@ interface MergeRow {
    * cross-block reconciliation below runs on — see `reconcileRepos`.
    */
   repoExplicit: boolean;
+  /**
+   * When the merge LANDED, for a review launch's forward reach (fix round 2):
+   * the earliest `merge-ok` event of the row, else its LATEST attempt or
+   * composition. `ev` is the earliest event, which for a merge composed four
+   * times before it ran is the first composition, not the merge.
+   */
+  landMs: number;
 }
+
+/** `landMs` of rows folded into one: the earliest landing, else the latest event. */
+const foldLandMs = (rows: { landMs: number; mergeOk: boolean }[]): number => {
+  const ok = rows.filter((r) => r.mergeOk).map((r) => r.landMs);
+  return ok.length ? Math.min(...ok) : Math.max(...rows.map((r) => r.landMs));
+};
 
 /**
  * The repo ONE Bash block was aimed at.
@@ -1781,6 +1833,7 @@ function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): 
       mergeCmdToolUseIds: new Set(keep.mergeCmdToolUseIds),
       repo: winner.repo,
       repoExplicit: keep.repoExplicit || winner.repoExplicit,
+      landMs: foldLandMs(sorted),
       key: `${winner.repo}\x1f${keep.prNumber}`,
       mergeOk: sorted.some((r) => r.mergeOk),
       subject: sorted.map((r) => r.subject).find((s) => s) ?? null,
@@ -1852,6 +1905,8 @@ function dedupeMerges(
       subject: comp?.quote ?? subjectArg ?? null,
       via: cmd ? "merge-cmd" : "squash-composed",
       repoExplicit: block.explicit,
+      // One block is one tool call, so its events share one timestamp.
+      landMs: msOf(ev.timestamp),
     };
     const prev = byKey.get(row.key);
     if (!prev) {
@@ -1872,6 +1927,7 @@ function dedupeMerges(
       // gate on whichever attempt the author wrote it on.
       toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
       mergeCmdToolUseIds: new Set([...prev.mergeCmdToolUseIds, ...row.mergeCmdToolUseIds]),
+      landMs: foldLandMs([prev, row]),
     });
   }
   // Deterministic order for everything downstream, including the exact
@@ -3174,6 +3230,203 @@ const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): strin
   ].join("\x1f");
 
 /**
+ * A launch event's stored repo token (`launchPrRefs` in pipeline-markers.ts),
+ * read back: the word it names, or null; whether the brief marked the number
+ * as a PR (`muninn PR #5` is stored `muninn PR`); and whether the ref is
+ * list-joined to the one before it (a leading `+`, fix round 2).
+ */
+export function parseLaunchRepoToken(token: string | null): {
+  word: string | null;
+  marked: boolean;
+  joined: boolean;
+} {
+  if (token === null) return { word: null, marked: false, joined: false };
+  const joined = token.startsWith("+");
+  const rest = joined ? token.slice(1) : token;
+  if (!rest) return { word: null, marked: false, joined };
+  const m = /^(?:(\S+) )?PR$/.exec(rest);
+  return m ? { word: m[1] ?? null, marked: true, joined } : { word: rest, marked: false, joined };
+}
+
+/**
+ * Every review launch placed on the merge row it reviewed (markers v16,
+ * round-11 R11-2, rebuilt as ONE rule in fix round 1), keyed session → row
+ * index.
+ *
+ * A LAUNCH THAT NAMES A PR goes to THE merge row of that (repo, PR) within
+ * reach — the row LANDED (`MergeRow.landMs`: its first `merge-ok`, else its
+ * latest attempt or composition) inside `[launch, launch +
+ * PIPELINE_REVIEW_CROSS_SESSION_DAYS]` — in whichever session it is: the
+ * earliest LANDED row (merge-ok or git-confirmed) if one exists, else the LAST
+ * attempt. No session gets a preference, so a launch naming `huginn #5` in a
+ * session that merged `muninn #5` still reaches huginn's row, and a failed
+ * attempt never beats the retry that landed.
+ *
+ * WHICH PRs A LAUNCH REVIEWS (fix round 2): ONE list of refs, the target. The
+ * refs arrive strongest form first (URL, `owner/repo#N`, bare `#N`), in text
+ * order within a form, each flagged when a direct list (`A and B`, `A, B`,
+ * `A + B`, `A & B`) joins it to the ref before it. The target is the first
+ * list whose head qualifies — a URL or slug whose repo resolves to a known
+ * repo, a bare ref whose word resolves or that is PR-marked (`PR #5`) — else
+ * the first bare ref alone, with no repo. An unresolvable head
+ * falls through to the next list rather than eating the launch. Every other
+ * ref the brief names is context and credits nothing. Within the target a
+ * slug that does not resolve reaches nothing, and a bare word that does not
+ * resolve means no repo. A ref with no repo means the repo the launch works
+ * in: rows of its session's project, or that number's row in its own session.
+ *
+ * ONE number-only fallback: a ref whose repo RESOLVED, with no row of that
+ * (repo, PR) anywhere in reach, reaches a same-numbered row of its OWN
+ * session filed under another repo — the mis-keyed row (claude-usage #209
+ * recorded under muninn from a `-wt-` sibling, R10-4).
+ *
+ * A launch that names NO PR is placed by the clock inside its own session,
+ * exactly as v13 did.
+ *
+ * ROUTE-INDEPENDENT by input: `reachRows` holds every merge row of every PR a
+ * loaded launch names, from sessions the caller did not report, so a row's
+ * verdict does not depend on which sessions a route loaded.
+ * `resolveRepo` answers the canonical repo a token names, or `undefined`.
+ */
+function associateReviews(
+  reviews: LedgerReview[],
+  rowsBySession: Map<string, MergeRow[]>,
+  reachRows: Map<string, MergeRow[]>,
+  resolveRepo: (token: string) => string | undefined,
+  canon: (repo: string) => string,
+  landed: (row: MergeRow) => boolean,
+): Map<string, Map<number, LedgerReview[]>> {
+  const out = new Map<string, Map<number, LedgerReview[]>>();
+  const placed = new Set<string>();
+  const place = (sessionKey: string, i: number, r: LedgerReview, group: string) => {
+    // One launch, several refs resolving to one row: counted once there.
+    const k = `${group}\x1f${sessionKey}\x1f${i}`;
+    if (placed.has(k)) return;
+    placed.add(k);
+    let byRow = out.get(sessionKey);
+    if (!byRow) out.set(sessionKey, (byRow = new Map()));
+    const list = byRow.get(i);
+    if (list) list.push(r);
+    else byRow.set(i, [r]);
+  };
+  const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
+  const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
+  const sameRepo = (a: string, b: string) => a === b || repoLeaf(a) === repoLeaf(b);
+
+  // Every row a named PR can reach, by number. A reported session's rows are
+  // its whole history; a reach session contributes only the named PRs' rows.
+  type Candidate = { key: string; i: number; row: MergeRow; ms: number };
+  const byNumber = new Map<number, Candidate[]>();
+  const index = (key: string, rows: MergeRow[], reported: boolean) =>
+    rows.forEach((row, i) => {
+      if (row.prNumber === null) return;
+      const c = { key, i: reported ? i : -1, row, ms: row.landMs };
+      const list = byNumber.get(row.prNumber);
+      if (list) list.push(c);
+      else byNumber.set(row.prNumber, [c]);
+    });
+  for (const [key, rows] of rowsBySession) index(key, rows, true);
+  for (const [key, rows] of reachRows) if (!rowsBySession.has(key)) index(key, rows, false);
+  // THE row among candidates: the earliest landed one, else the last attempt.
+  // Ties fall to the session key, then the entry uuid, so the choice never
+  // depends on input order.
+  const order = (a: Candidate, b: Candidate) =>
+    a.ms - b.ms || a.key.localeCompare(b.key) || a.row.ev.uuid.localeCompare(b.row.ev.uuid);
+  const choose = (cands: Candidate[]): Candidate | null => {
+    if (!cands.length) return null;
+    const sorted = [...cands].sort(order);
+    return sorted.find((c) => landed(c.row)) ?? sorted[sorted.length - 1]!;
+  };
+  const inReach = (c: Candidate, at: number) => c.ms >= at && c.ms - at <= reachMs;
+
+  // One launch is one GROUP: `launchPrRefs` writes one event per named PR,
+  // all under the launch's `tool_use_id`, the k-th at `seq + k * stride`.
+  const groups = new Map<string, LedgerReview[]>();
+  reviews.forEach((r, n) => {
+    const g = r.toolUseId ? `${r.sessionId ?? ""}\x1f${r.toolUseId}` : `\x1forphan\x1f${n}`;
+    const list = groups.get(g);
+    if (list) list.push(r);
+    else groups.set(g, [r]);
+  });
+
+  for (const [group, members] of groups) {
+    members.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+    const first = members[0]!;
+    const sessionKey = first.sessionId ?? "";
+    const at = msOf(first.timestamp);
+
+    const numbered = members.filter((r) => r.prNumber !== null);
+    if (!numbered.length) {
+      const rows = rowsBySession.get(sessionKey) ?? [];
+      if (!rows.length || Number.isNaN(at)) continue;
+      // The UNNUMBERED fallback, bounded by ORDER rather than by a window. A
+      // review reviews what comes after it, so it attaches to the first merge
+      // at or after it — which is a real bound (no merge can hold a review
+      // stated after a later merge) and does not cut off the legitimate long
+      // waits: a real fan-out runs 10 to 337 minutes before its merge, so a
+      // ±20-minute window would have dropped most of them. The only reach
+      // BACKWARDS is a review with no merge after it at all, which is
+      // window-bounded because there is nothing else to bound it.
+      const after = rows.findIndex((row) => msOf(row.ev.timestamp) >= at);
+      if (after >= 0) place(sessionKey, after, first, group);
+      else {
+        const last = rows.length - 1;
+        if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) <= windowMs) place(sessionKey, last, first, group);
+      }
+      continue;
+    }
+    if (Number.isNaN(at)) continue;
+
+    // THE TARGET (fix round 2): refs come strongest form first, then in text
+    // order, and a `joined` ref extends the list before it. The target is the
+    // first list whose head qualifies — a URL or slug whose repo resolves, a
+    // bare ref whose word resolves or is PR-marked — else the first bare ref,
+    // with no repo. Only that list is credited: a brief's context mentions
+    // ("#326 (which writes it) is still open") are not reviews of those PRs.
+    const lists: { r: LedgerReview; word: string | null; marked: boolean }[][] = [];
+    for (const r of numbered) {
+      const { word, marked, joined } = parseLaunchRepoToken(r.repo ?? null);
+      const ref = { r, word, marked };
+      if (joined && lists.length) lists.at(-1)!.push(ref);
+      else lists.push([ref]);
+    }
+    const isSlug = (x: { word: string | null }) => (x.word ?? "").includes("/");
+    const resolves = (x: { word: string | null }) => x.word !== null && resolveRepo(x.word) !== undefined;
+    // With no qualifying head, the first bare ref ALONE: a list of bare `#7`,
+    // `#8` with no repo word is as likely ranks or steps as PRs (yggdrasil).
+    const target =
+      lists.find(([h]) => resolves(h!) || (!isSlug(h!) && h!.marked)) ??
+      lists.find(([h]) => !isSlug(h!))?.slice(0, 1);
+    if (!target) continue;
+    const refs = target
+      .map((x) => ({ r: x.r, named: x.word === null ? undefined : resolveRepo(x.word), slug: isSlug(x) }))
+      // A slug that names no known repo reaches nothing; a bare word that
+      // resolves to none means no repo.
+      .filter((x) => !x.slug || x.named !== undefined);
+
+    for (const { r, named } of refs) {
+      const pr = r.prNumber!;
+      const cands = (byNumber.get(pr) ?? []).filter((c) => inReach(c, at));
+      const project = r.project ? canon(r.project) : null;
+      // A ref that names no repo means the one the launch works in: its
+      // session's project, or a merge of that number in its own session.
+      let hit = choose(
+        named !== undefined
+          ? cands.filter((c) => sameRepo(c.row.repo, named))
+          : cands.filter((c) => c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project))),
+      );
+      // The mis-keyed fallback: a resolved repo with NO row of that (repo, PR)
+      // anywhere in reach reaches a same-numbered row of the launching session
+      // under another key (`cd …/claude-usage-wt-r10 && gh pr merge 209`, keyed
+      // muninn). A (repo, PR) row that exists elsewhere always wins.
+      if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
+      if (hit && hit.i >= 0) place(hit.key, hit.i, r, group);
+    }
+  }
+  return out;
+}
+
+/**
  * Build the ledger.
  *
  * The gate association runs per SESSION and is GLOBAL NEAREST-FIRST within it:
@@ -3215,10 +3468,11 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   );
   // ...and the bases a `<checkout>-wt-<name>` sibling may fold onto — see
   // `repoFoldRoots`, which the two store-side surfaces read too.
-  const foldRoots = repoFoldRoots(
-    repoAliases,
-    mergeEvents.map((e) => e.project),
-  );
+  const foldRoots = repoFoldRoots(repoAliases, [
+    ...mergeEvents.map((e) => e.project),
+    ...(input.reachMerges ?? []).map((e) => e.project),
+    ...(input.knownRepos ?? []),
+  ]);
   const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots);
   const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   const confirmByKey = new Map<string, LedgerConfirm>();
@@ -3238,6 +3492,84 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   for (const e of gates) bucket(e.sessionId).gates.push(e);
   for (const e of reviewTyped) bucket(e.sessionId).typed.push(e);
 
+  // Every session's merge rows, built once: the review join (v16) reaches
+  // across sessions, so it needs them all before any session is scored.
+  const rowsBySession = new Map<string, MergeRow[]>();
+  for (const [key, b] of sessions) {
+    if (b.merges.length) rowsBySession.set(key, dedupeMerges(b.merges, canon, anchored));
+  }
+  // ...and the REACH rows: the merges of the PRs a loaded launch names, from
+  // sessions this ledger does not report (fix round 1). Association only.
+  const reachBySession = new Map<string, LedgerEvent[]>();
+  for (const e of input.reachMerges ?? []) {
+    const key = e.sessionId ?? "";
+    if (sessions.has(key)) continue;
+    const list = reachBySession.get(key);
+    if (list) list.push(e);
+    else reachBySession.set(key, [e]);
+  }
+  const reachRows = new Map<string, MergeRow[]>();
+  for (const [key, evs] of reachBySession) reachRows.set(key, dedupeMerges(evs, canon, anchored));
+
+  // A launch's repo token → a canonical repo. The KNOWN repos are every repo
+  // the merge table has ever named (`LedgerInput.knownRepos`, read whole so
+  // the answer does not depend on which sessions were loaded) plus the rows
+  // here. A token resolves by whole key, by a configured slug (`repoPaths`
+  // keys, `repoUrls` values) or by its last segment — a SLUG by last segment
+  // only onto a repo that has no configured slug, so `anthropics/muninn` is
+  // not RuneLind's. An ambiguous name resolves to nothing, as in the
+  // closing-gate index below.
+  const knownRepos = new Set<string>();
+  for (const r of input.knownRepos ?? []) knownRepos.add(canon(r));
+  for (const rows of [...rowsBySession.values(), ...reachRows.values()]) {
+    for (const r of rows) knownRepos.add(r.repo);
+  }
+  const byLeaf = new Map<string, string | null>();
+  const bySlug = new Map<string, string | null>();
+  const slugged = new Set<string>();
+  const learn = (m: Map<string, string | null>, name: string, repo: string) => {
+    const k = name.toLowerCase();
+    if (!k) return;
+    const prior = m.get(k);
+    m.set(k, prior === undefined || prior === repo ? repo : null);
+  };
+  for (const repo of knownRepos) {
+    learn(bySlug, repo, repo);
+    learn(byLeaf, repo.slice(repo.lastIndexOf("/") + 1), repo);
+  }
+  const learnSlug = (spelling: string, canonical: string) => {
+    if (!knownRepos.has(canonical) || spelling.startsWith("/")) return;
+    learn(bySlug, spelling, canonical);
+    if (spelling.includes("/")) slugged.add(canonical);
+    else learn(byLeaf, spelling, canonical);
+  };
+  for (const [spelling, canonical] of repoAliases ?? []) {
+    learnSlug(
+      spelling.startsWith(FOLDED_ALIAS_PREFIX) ? spelling.slice(FOLDED_ALIAS_PREFIX.length) : spelling,
+      canonical,
+    );
+  }
+  for (const [key, slug] of Object.entries(repoUrls ?? {})) learnSlug(slug, canon(key));
+  const resolveLaunchRepo = (token: string): string | undefined => {
+    const direct = canon(token);
+    if (knownRepos.has(direct)) return direct;
+    const exact = bySlug.get(token.toLowerCase());
+    if (exact !== undefined) return exact ?? undefined;
+    const leaf = byLeaf.get(token.slice(token.lastIndexOf("/") + 1).toLowerCase());
+    if (!leaf) return undefined;
+    if (token.includes("/") && slugged.has(leaf)) return undefined;
+    return leaf;
+  };
+  const landed = (row: MergeRow) => row.mergeOk || confirmOf(row, confirmByKey) !== null;
+  const reviewsBySession = associateReviews(
+    reviews,
+    rowsBySession,
+    reachRows,
+    resolveLaunchRepo,
+    canon,
+    landed,
+  );
+
   const out: PipelineMerge[] = [];
   /** Split-check compliance, scored per session from the RAW gate list. */
   const splitCompliance = new Map<string, { past2nd: boolean; stated: boolean }>();
@@ -3248,7 +3580,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // The session's WHOLE merge history, not the window's slice — see
     // `PipelineMerge.indexInSession`. The store reads merges by session
     // membership for exactly this reason.
-    const rows = dedupeMerges(b.merges, canon, anchored);
+    const rows = rowsBySession.get(sessionKey) ?? [];
     if (!rows.length) continue;
     // --- the COMMAND channel: a fact, not an association (v13, fix round 3) ---
     //
@@ -3535,11 +3867,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       if (!named) continue;
       const sessionRepo = canon(gate.project);
       // WHICH MERGE'S COMMAND THIS ENUMERATION RODE ON, or null for a prose
-      // line. A command statement reaches ITS OWN merge and no other (fix round
-      // 3) — the identity is the whole strength of the channel, and handing the
-      // comment written on one invocation to a second merge is the leak this
-      // rebuild removed from the passes above. `-1` is an id that names no merge
-      // command of this session: it reaches nothing.
+      // line. A command statement reaches its own merge by identity (fix round
+      // 3), and since v16 the EARLIER merges its items name — never by the
+      // clock, which is the leak that round removed. `-1` is an id that names
+      // no merge command of this session: it reaches nothing.
       const owner = gate.toolUseId ? (rowByMergeCmd.get(gate.toolUseId) ?? -1) : null;
       for (const entry of named) {
         // AN UNRECOGNISED TOKEN IS NOT "NAMES NONE" (fix round 2). The first cut
@@ -3577,7 +3908,16 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         const hits = rows.flatMap((r, i) => (r.prNumber === entry.pr && r.repo === repo ? [i] : []));
         if (hits.length !== 1) continue;
         const m = hits[0]!;
-        if (owner !== null && owner !== m) continue;
+        if (owner !== null && owner !== m) {
+          // THE CLOSING GATE ON THE CAMPAIGN'S LAST MERGE COMMAND (v16): the
+          // ruled shape appends it to that command's `# gate:` line, naming
+          // every PR of the slate. An item naming an EARLIER merge of this
+          // session reaches it as command evidence — by name, not by the clock,
+          // and only from a command that itself landed.
+          const ownerMs = owner >= 0 ? msOf(rows[owner]!.ev.timestamp) : NaN;
+          if (!landedCmdIds.has(gate.toolUseId) || !(msOf(rows[m]!.ev.timestamp) <= ownerMs)) continue;
+          if (!commandGateEvents[m]!.has("gate-closing")) commandGateEvents[m]!.set("gate-closing", gate);
+        }
         // A command statement is already this row's command evidence, read off
         // its `tool_use_id` above; the enumeration adds only the MECHANISM this
         // item names. A prose line is an association and is placed like one.
@@ -3655,55 +3995,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     const campaignSessionMode: "campaign" | "ad-hoc" =
       campaignDeclared || closingStated ? "campaign" : "ad-hoc";
 
-    // --- review association --------------------------------------------------
-    // By PR NUMBER first — the launch prompt names one in 147 of 152 real briefs
-    // — and only then by nearest merge, which is what an UNNUMBERED brief or an
-    // orphan verdict has to fall back to. A review that names a PR this session
-    // never merged falls back to NOTHING: attaching it to the nearest merge is
-    // how a review of #51 came to clear the alarm on #52.
-    const sessionReviews = reviews.filter((r) => (r.sessionId ?? "") === sessionKey);
-    const reviewByRow = new Map<number, LedgerReview[]>();
+    // --- review association (v16: by the PR the launch names, across sessions) --
+    // See `associateReviews`.
+    const reviewByRow = reviewsBySession.get(sessionKey) ?? new Map<number, LedgerReview[]>();
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
-    for (const r of sessionReviews) {
-      const at = msOf(r.timestamp);
-      let target: number | undefined;
-      if (r.prNumber !== null) {
-        // Two repos, one PR number, one session: the nearest in time. `repo` is
-        // the discriminator one would want, and `review-launch` rows do not
-        // carry one — the launch names a PR, not a checkout. A review that names
-        // a PR this session did NOT merge attaches to nothing.
-        const byPr = rows.flatMap((row, i) => (row.prNumber === r.prNumber ? [i] : []));
-        if (byPr.length && !Number.isNaN(at)) {
-          target = byPr.reduce((best, i) =>
-            Math.abs(msOf(rows[i]!.ev.timestamp) - at) <
-            Math.abs(msOf(rows[best]!.ev.timestamp) - at)
-              ? i
-              : best,
-          );
-        } else {
-          target = byPr[0];
-        }
-      } else if (!Number.isNaN(at)) {
-        // The UNNUMBERED fallback, bounded by ORDER rather than by a window. A
-        // review reviews what comes after it, so it attaches to the first merge
-        // at or after it — which is a real bound (no merge can hold a review
-        // stated after a later merge) and does not cut off the legitimate long
-        // waits: a real fan-out runs 10 to 337 minutes before its merge, so a
-        // ±20-minute window would have dropped most of them. The only reach
-        // BACKWARDS is a review with no merge after it at all, which is
-        // window-bounded because there is nothing else to bound it.
-        const after = rows.findIndex((row) => msOf(row.ev.timestamp) >= at);
-        if (after >= 0) target = after;
-        else {
-          const last = rows.length - 1;
-          if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) <= windowMs) target = last;
-        }
-      }
-      if (target === undefined) continue;
-      const list = reviewByRow.get(target);
-      if (list) list.push(r);
-      else reviewByRow.set(target, [r]);
-    }
 
     // Split-check compliance, from the RAW session gate list rather than from
     // the associations. A compliant three-merge session whose single split-check

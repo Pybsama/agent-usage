@@ -946,6 +946,7 @@ export function seedReviewedRoundsLegs(store: SqliteStore): void {
       findingsCount: opts.findings,
       empirical: opts.empirical,
       verdictQuote: `Verdict: ${opts.findings} findings`,
+      source: "text",
       markersVersion: 5,
     });
   };

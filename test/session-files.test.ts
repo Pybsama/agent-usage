@@ -1865,7 +1865,7 @@ describe("fix round 1 — the sinks, the migration and the backfill's bounds", (
     const migrated = new SqliteStore(path, { host: "macpro", knownHosts: ["mini", "macpro"] });
     expect(
       (migrated.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
-    ).toBe(12);
+    ).toBe(SqliteStore.latestVersion());
     expect(countTargets(migrated)).toEqual({ files: 0, jira: 0 });
     // The cursors are the thing a migration must never clear: clearing them
     // replays all of history through every sink, host relabelling included.

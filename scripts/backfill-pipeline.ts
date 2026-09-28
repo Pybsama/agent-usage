@@ -89,6 +89,8 @@ import {
   PIPELINE_MARKERS_VERSION,
   isReviewerTranscriptHead,
   newPipelineScanState,
+  addReviewerActivity,
+  type ReviewerActivity,
   pipelineEventsFromEntry,
   reviewRunFromEntry,
   type PipelineEvent,
@@ -199,6 +201,16 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   // `entries[0]` is the SECOND entry and the two sinks would disagree about
   // whether the transcript belongs to a reviewer.
   const launchedAsReviewer = subagent && isReviewerTranscriptHead(read.firstLine);
+  // What the subagent DID, over the whole file — see `ReviewerActivity`. The
+  // scanner reads the same fact off the same bytes.
+  let activity: ReviewerActivity | undefined;
+  const activityOf = () => {
+    if (!activity) {
+      activity = { toolUses: 0, executing: 0 };
+      for (const entry of read.entries) addReviewerActivity(activity, entry);
+    }
+    return activity;
+  };
   // Per FILE, matching the scanner's per-READ state: it is what lets a
   // `merge-ok` be recognised at all (a tool_result carries no reference to the
   // command that produced it), and a whole-file read never splits a pair.
@@ -206,7 +218,7 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   const out: FileMarkers = { events: [], runs: [] };
   for (const entry of read.entries) {
     if (subagent) {
-      const run = reviewRunFromEntry(entry, read.ctx, f.file, launchedAsReviewer);
+      const run = reviewRunFromEntry(entry, read.ctx, f.file, launchedAsReviewer, activityOf);
       if (run) out.runs.push(run);
     } else {
       out.events.push(...pipelineEventsFromEntry(entry, read.ctx, state));

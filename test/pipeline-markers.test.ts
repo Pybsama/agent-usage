@@ -48,8 +48,16 @@ import {
   pipelineEventsFromEntry,
   isReviewLaunchPrompt,
   isReviewerTranscriptHead,
+  addReviewerActivity,
+  bashExecutes,
+  launchPrRef,
+  launchPrRefs,
+  LAUNCH_REF_SEQ_STRIDE,
+  reviewerActivityOf,
   parseVerdict,
+  reportShowsExecution,
   reviewRunFromEntry,
+  reviewRunSupersedes,
   subjectPrNumber,
   type PipelineEvent,
   type PipelineEventKind,
@@ -3461,5 +3469,552 @@ describe("v15 fix round 2", () => {
     ])("%s", (_name, command, expected) => {
       expect(merges(command)).toEqual(expected);
     });
+  });
+});
+
+
+/**
+ * THE REVIEW JOIN, EXTRACTION HALF (markers v16, round-11 R11-1 and R11-2).
+ */
+describe("v16: the handback row survives the closer", () => {
+  const ctx = { sourceFile: "sub", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  const at = (min: number) => `2026-09-26T13:${String(min).padStart(2, "0")}:00.000Z`;
+  const entry = (min: number, blocks: unknown[]) => ({
+    type: "assistant",
+    uuid: `u-${min}`,
+    sessionId: "s-hb",
+    isSidechain: true,
+    agentId: "abbd2e209f51bfb8b",
+    attributionAgent: "opus-finder",
+    timestamp: at(min),
+    message: { role: "assistant", content: blocks },
+  });
+  const file = "agent-abbd2e209f51bfb8b.jsonl";
+  // The measured shape: the handback carries the report (and its empirical
+  // evidence), the closer after it restates the count and nothing else.
+  const handback = entry(10, [
+    {
+      type: "tool_use",
+      id: "tu_hb",
+      name: "SubagentHandback",
+      input: { message: "**Verdict: 11 findings, 7 of them production defects.**\n\n## What I executed\n- `bun test` on the branch." },
+    },
+  ]);
+  const closer = entry(11, [
+    { type: "text", text: "Report delivered to the orchestrator: 11 findings, 7 production defects." },
+  ]);
+
+  test("both entries parse, and the sources say which is which", () => {
+    const hb = reviewRunFromEntry(handback, ctx, file)!;
+    const tx = reviewRunFromEntry(closer, ctx, file)!;
+    expect([hb.source, hb.empirical]).toEqual(["handback", true]);
+    expect([tx.source, tx.empirical]).toEqual(["text", false]);
+  });
+
+  test("the later text row does NOT replace the handback row — Map and SQLite agree", () => {
+    const hb = reviewRunFromEntry(handback, ctx, file)!;
+    const tx = reviewRunFromEntry(closer, ctx, file)!;
+    expect(reviewRunSupersedes(hb, tx)).toBe(false);
+    // ...while a later handback still replaces an earlier one, and a handback
+    // replaces a text row whatever the order.
+    expect(reviewRunSupersedes(hb, { ...hb, timestamp: at(20) })).toBe(true);
+    expect(reviewRunSupersedes(tx, hb)).toBe(true);
+    expect(reviewRunSupersedes({ ...tx, source: "text" }, { ...tx, timestamp: at(30) })).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), "cu-r11-"));
+    try {
+      const store = new SqliteStore(join(dir, "u.db"), { host: "h" });
+      store.upsertReviewRun(hb);
+      store.upsertReviewRun(tx);
+      const row = () =>
+        store.db.query("SELECT source, empirical, verdict_quote AS q FROM review_run").get() as {
+          source: string;
+          empirical: number;
+          q: string;
+        };
+      expect(row().source).toBe("handback");
+      expect(row().empirical).toBe(1);
+      expect(row().q.startsWith("**Verdict: 11 findings")).toBe(true);
+      // A pre-v16 row (NULL source) ranks as text: a handback replaces it.
+      store.db.exec("UPDATE review_run SET source = NULL, timestamp = '2026-09-26T14:00:00.000Z'");
+      store.upsertReviewRun(hb);
+      expect(row().source).toBe("handback");
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the R10-2 fall-through is kept: a verdict-less handback lets the text parse", () => {
+    const run = reviewRunFromEntry(
+      entry(12, [
+        { type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: "Handing back." } },
+        { type: "text", text: "Verdict: 3 findings." },
+      ]),
+      ctx,
+      file,
+    );
+    expect(run?.source).toBe("text");
+    expect(run?.findingsCount).toBe(3);
+  });
+});
+
+describe("v16: empirical is what the reviewer RAN (fix round 1)", () => {
+  // The prose rules survive as the fallback for a transcript with no tool
+  // calls at all (a legacy or foreign one).
+  test.each([
+    "## What I executed\n- the red tree",
+    "**F1 — HIGH.** Failure scenario (measured, not argued): the row drops.",
+    "Measured in the scratch copy with a probe spec: 3 of 3 fail.",
+    "All five probes ran against the branch.",
+    "Tally: 4 findings, 1 defect. Red→green 18/18.",
+  ])("the prose fallback counts %p", (report) => {
+    expect(reportShowsExecution(report)).toBe(true);
+  });
+
+  test.each([
+    "I measured nothing; the diff is doc-only.",
+    "Perf not measured. Verdict: 2 findings.",
+    "Verdict: 3 findings. I read the diff and the two callers.",
+    "I did not run anything.",
+  ])("the prose fallback does not count %p", (report) => {
+    expect(reportShowsExecution(report)).toBe(false);
+  });
+
+  test.each<[string, boolean]>([
+    ["cd /r && bun test test/a.test.ts", true],
+    ["timeout 60 npx tsc -b", true],
+    ["pwsh -File scripts/probe.ps1", true],
+    ["./scripts/probe.sh --x", true],
+    ["ssh example-mini 'cd ~/x && bun test'", true],
+    ["bash scripts/a.sh", true],
+    ["xargs -I{} sh -c 'python3 /tmp/p.py'", true],
+    ["X=$(bun run y.ts)", true],
+    ["curl -s localhost:3010/api/live", true],
+    ["cat > /tmp/p.py <<'EOF'\nimport os\nEOF\npython3 /tmp/p.py", true],
+    // Reading, searching and moving files runs no code.
+    ['grep -rn "basename\\|split(/[\\\\/]" src/ --include="*.ts" | grep -v test', false],
+    ["git diff origin/main...HEAD -- src/a.ts", false],
+    ["B=/Users/rune/.local/bin/x; ls -la $B; file $B", false],
+    ["cat > /tmp/findings.json << 'EOF'\n[\"bun test\"]\nEOF", false],
+    // A heredoc's body is data, and a quoted `|` separates nothing.
+    ["cat > /tmp/notes.md <<'EOF'\nbun test\nEOF", false],
+    ['grep -n "foo|./scripts/probe.sh" notes.md', false],
+    ['echo "run bun test later"', false],
+    ["bash -n scripts/a.sh", false],
+    ["find . -name '*.ts' | xargs grep -l foo", false],
+  ])("bashExecutes(%p) is %p", (command, want) => {
+    expect(bashExecutes(command)).toBe(want);
+  });
+
+  const ctx = { sourceFile: "sub", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  const f = "agent-a1234567890abcdef.jsonl";
+  const entry = (content: unknown[]) => ({
+    type: "assistant",
+    uuid: "u",
+    sessionId: "s",
+    isSidechain: true,
+    agentId: "a1234567890abcdef",
+    attributionAgent: "opus-finder",
+    timestamp: "2026-09-26T13:00:00.000Z",
+    message: { role: "assistant", content },
+  });
+  const said = (text: string) => entry([{ type: "text", text }]);
+  const ran = (command: string) => entry([{ type: "tool_use", id: "tu", name: "Bash", input: { command } }]);
+  const read = entry([{ type: "tool_use", id: "tu_r", name: "Read", input: { file_path: "/r/a.ts" } }]);
+  const activity = (...entries: unknown[]) => reviewerActivityOf(entries.map((e) => JSON.stringify(e)).join("\n"));
+
+  test.each([
+    // The round-11 false positives: the word, a quoted tally, a code
+    // discussion, a declined angle, an empty execution section.
+    "Verdict: 2 findings. No empirical pass possible on a docs-only diff.",
+    "Verdict: 2 findings. That check belongs to the empirical angle.",
+    "Verdict: 2 findings. The PR body claims 4,704 pass / 4 fail.",
+    "Verdict: 2 findings. The hook exits with `exit 0` on a skip.",
+    "## What I executed\nNothing.\n\nVerdict: 2 findings.",
+  ])("a reviewer that only READ is not empirical, whatever it wrote: %p", (report) => {
+    const run = reviewRunFromEntry(said(report), ctx, f, false, activity(read, ran("git diff main")));
+    expect(run?.empirical).toBe(false);
+  });
+
+  test.each([
+    ["Jeg kjørte testene. Verdict: 2 findings.", "cd /r && bun test"],
+    ["Verdict: 2 findings.", "npx tsc -b"],
+    ["Verdict: 2 findings.", "pwsh -File probe.ps1"],
+  ])("a reviewer that RAN code is empirical, whatever it wrote: %p", (report, command) => {
+    const run = reviewRunFromEntry(said(report), ctx, f, false, activity(read, ran(command)));
+    expect(run?.empirical).toBe(true);
+  });
+
+  test("the handback is not an action, and the lazy form is read the same", () => {
+    const handback = entry([
+      { type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: "Verdict: 1 finding. I ran bun test." } },
+    ]);
+    const acc = { toolUses: 0, executing: 0 };
+    addReviewerActivity(acc, handback);
+    expect(acc).toEqual({ toolUses: 0, executing: 0 });
+    // No tool call at all: the prose decides ("I ran …").
+    expect(reviewRunFromEntry(handback, ctx, f, false, acc)?.empirical).toBe(true);
+    expect(reviewRunFromEntry(said("Verdict: 1 finding."), ctx, f, false, () => activity(ran("bun test")))?.empirical).toBe(true);
+  });
+});
+
+describe("v16: bold `**F1 …**` findings are a verdict", () => {
+  test("the two shapes the round-11 window missed parse, counted by distinct number", () => {
+    const colon = parseVerdict(
+      "## Findings\n\n**F1: HIGH. The gate is bypassed.**\nbody\n\n**F2: LOW. Other forms.** body\n\n" +
+        "## Summary\n- **F1, high: bypass.**\n- **F2, low: forms.**",
+    );
+    expect(colon?.findingsCount).toBe(2);
+    expect(colon?.quote).toBe("**F1: HIGH. The gate is bypassed.**");
+    const dash = parseVerdict(
+      "## Findings\n\n**F1 — Medium, regression vs main.** `a.ts:72`\n- **Repro:** steps\n" +
+        "   1. write once\n   2. write twice\n   3. count\n\n**F2 — Medium, not a regression.**\n**F3 — Low.**",
+    );
+    expect(dash?.findingsCount).toBe(3);
+  });
+
+  test("an explicit count still wins over the bold paragraphs", () => {
+    expect(parseVerdict("**Verdict: 5 findings.**\n\n**F1 — a.**\n**F2 — b.**")?.findingsCount).toBe(5);
+  });
+
+  test("with no findings section, bold paragraphs win a TIE with the numbered steps", () => {
+    const v = parseVerdict("**F1 — a stale cache.**\n1. write once\n**F2 — a lost row.**\n2. read twice");
+    expect(v).toEqual({ findingsCount: 2, quote: "**F1 — a stale cache.**" });
+  });
+});
+
+/**
+ * THE COUNT, fix round 1: the handback now wins, so the report's first line
+ * is read — and "no <qualifier> defect" there is not a count.
+ */
+describe("v16: parseVerdict reads the findings list, not the qualified clean line", () => {
+  test.each<[string, string, number | null]>([
+    [
+      "a93c3dda: 'Verdict: no production defect' over a Findings list",
+      "**Verdict:** no production defect found in the SQL.\n\n## What I ran\n1. bun test\n2. a probe\n\n" +
+        "## Findings\n\n1. **routes.ts:1684** a param is dropped.\n2. **routes.ts:1734** off by one.\n3. **docs/api.md** wrong.",
+      3,
+    ],
+    [
+      "aec3fc6b: 'no defects that let a write through'",
+      "**Verdict: the gate is correct. I found no defects that let a write through.**\n\n## Findings\n\n" +
+        "1. **LOW: ordering.**\n   - a\n2. **LOW: preflight.**\n3. **INFO: 415 before 413.**\n\n## Verified clean\n1. pure move",
+      3,
+    ],
+    [
+      "a0b90696: a nested 'Result: all 47 tests still pass', and the count under '## Verdict'",
+      "## Findings (most severe first)\n\n1. **Test gap.**\n   - **Result:** all 47 tests still pass.\n" +
+        "2. **Stale doc.**\n3. **Nit.**\n\n## Verdict\n3 findings (1 test gap, 1 stale doc, 1 nit), 0 production defects.",
+      3,
+    ],
+    [
+      "ac0f036a: 'Result: no blocking defect' over bold bullets",
+      "**Result: no blocking defect.**\n\n## Checks run\n1. Setup.\n2. Run twice.\n3. Restore.\n\n" +
+        "## Findings, all low severity, none blocking\n- **setup.sh:38**: the password command.\n" +
+        "  - Reproduction: …\n- **Setup `:57`**: backups pile up.\n- **Not tested, by rule:**\n  - launchctl",
+      2,
+    ],
+    [
+      "aca5428b: a 'Checks run' list is not findings",
+      "## Checks run\n1. a\n2. b\n3. c\n4. d\n5. e\n\n## Findings\n1. x\n2. y",
+      2,
+    ],
+    [
+      "affee8f9: '61 findings removed' is a lint diff, not the count",
+      "### Findings\n1. **lint-series.ts:521** a culled page counts.\n2. **lint.ts:479** orphan.\n3. **store.ts** aliases.\n\n" +
+        "### Regression sweep\n- 61 findings removed, all on culled subjects. 1 added (finding 1).",
+      3,
+    ],
+    ["ab3db1c8: a spelled count", "Verdict: I found no production defect. The six findings below are minor.", 6],
+    [
+      "a nested 'Result: all … pass' inside a finding is not the bottom line",
+      "## Findings\n\n1. **Test gap.**\n   - **Result:** all 47 tests still pass.\n2. **Stale doc.**",
+      2,
+    ],
+    [
+      "a count stated under '## Verdict' beats a later count in the notes",
+      "## Verdict\n2 findings.\n\n## Notes\n- 5 findings in the old run were stale.",
+      2,
+    ],
+    [
+      "a qualified clean verdict over a list of CHECKS is 0",
+      "## Verdict: no significant findings\n\n### 1. AgentKind — consistent\n### 2. SSE contract — exact match",
+      0,
+    ],
+    ["a report whose only list is its method has no count", "## What I executed\n1. `bunx tsc --noEmit` → exit 0.\n2. `bun test` → 49 pass.", null],
+  ])("%s", (_name, report, want) => {
+    const v = parseVerdict(report);
+    expect(v).not.toBeNull();
+    expect(v!.findingsCount).toBe(want);
+  });
+
+  test("a412a6c0: an explicit '0 findings' verdict stays 0", () => {
+    expect(parseVerdict("**Verdict:** 0 findings, 0 production defects.\n\n### 1. Corpus\n### 2. Fuzz")?.findingsCount).toBe(0);
+  });
+});
+
+describe("v16: the launch names its PR by URL, and its repo", () => {
+  // Every candidate ref, strongest form first; which one is the TARGET is the
+  // ledger's call (fix round 2), see "v16 fix round 2" below.
+  const refs = (prompt: string) => launchPrRefs(prompt).map((r) => [r.pr, r.repo, r.form, ...(r.joined ? ["joined"] : [])]);
+  test.each<[string, (string | number | null)[][]]>([
+    ["Review muninn PR https://github.com/RuneLind/muninn/pull/591 (branch x)", [[591, "RuneLind/muninn", "url"]]],
+    // The measured mis-number: the brief reviews …/pull/588 and names #586 later.
+    [
+      "Review muninn PR https://github.com/RuneLind/muninn/pull/588 (rebuilds #586)",
+      [[588, "RuneLind/muninn", "url"], [586, "rebuilds", "bare"]],
+    ],
+    // A URL outranks a bare reference, even one to its LEFT.
+    ["Follow-up to #217. Review https://github.com/RuneLind/muninn/pull/590", [[590, "RuneLind/muninn", "url"], [217, "to", "bare"]]],
+    ["Review muninn #591 before merge", [[591, "muninn", "bare"]]],
+    // A number the brief MARKS as a PR carries the mark, with or without a word.
+    ["Review muninn PR #591 before merge", [[591, "muninn PR", "bare"]]],
+    [
+      "Review PR #331 in /r/meadow-e2e-tests with the sender PR meadow-web #3108",
+      [[331, "Review PR", "bare"], [3108, "meadow-web", "bare"]],
+    ],
+    ["Adversarial review (PR #562) of /Users/rune/x", [[562, "PR", "bare"]]],
+    ["Verify RuneLind/netgate-monitoring#8 fix round 1", [[8, "RuneLind/netgate-monitoring", "slug"]]],
+    ["Review the branch hardening-pr1 (PR 3/6)", []],
+    // A path anchor is not a PR, and a word glued to a path is not a repo.
+    ["Read src/foo.ts#12 and docs/api.md#3 first", []],
+    // Every PR a launch names in its strongest form is its own ref.
+    ["Review huginn #130 and muninn #591", [[130, "huginn", "bare"], [591, "muninn", "bare", "joined"]]],
+    [
+      "Review https://github.com/RuneLind/huginn/pull/130 and https://github.com/RuneLind/muninn/pull/591",
+      [[130, "RuneLind/huginn", "url"], [591, "RuneLind/muninn", "url", "joined"]],
+    ],
+    // A bare word before `#N` is only a CANDIDATE repo; the ledger keeps it
+    // when it resolves (`Code-review`, `then`, `round` do not).
+    ["Code-review #5", [[5, "Code-review", "bare"]]],
+    ["Verify fix round #3 of muninn #5", [[3, "round", "bare"], [5, "muninn", "bare"]]],
+  ])("%p", (prompt, want) => {
+    expect(refs(prompt)).toEqual(want);
+  });
+
+  test("launchPrRef is the first ref, form included", () => {
+    expect(launchPrRef("Review muninn #591")).toEqual({ pr: 591, repo: "muninn", form: "bare", joined: false });
+    expect(launchPrRef("Review pull request #9")).toEqual({ pr: 9, repo: "Review PR", form: "bare", joined: false });
+    expect(launchPrRef("Review the branch")).toBeNull();
+  });
+
+  const launch = (prompt: string) => ({
+    type: "assistant",
+    uuid: "u-l",
+    sessionId: "s",
+    timestamp: "2026-09-26T13:00:00.000Z",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "text", text: "x" },
+        { type: "tool_use", id: "tu-l", name: "Agent", input: { subagent_type: "opus-finder", prompt } },
+      ],
+    },
+  });
+  const mainCtx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+
+  test("the review-launch event carries both", () => {
+    const evs = pipelineEventsFromEntry(
+      launch("Review angle: LINE-BY-LINE. Repo: /r, PR https://github.com/RuneLind/netgate-monitoring/pull/8"),
+      mainCtx,
+      newPipelineScanState(),
+    );
+    const l = evs.filter((e) => e.kind === "review-launch");
+    expect(l.map((e) => [e.seq, e.prNumber, e.repo])).toEqual([[1, 8, "RuneLind/netgate-monitoring"]]);
+  });
+
+  test("a launch naming two PRs is two events under one tool_use_id, a stride apart", () => {
+    const evs = pipelineEventsFromEntry(launch("Review huginn #130 and muninn #591"), mainCtx, newPipelineScanState());
+    const l = evs.filter((e) => e.kind === "review-launch");
+    expect(l.map((e) => [e.toolUseId, e.seq, e.prNumber, e.repo])).toEqual([
+      ["tu-l", 1, 130, "huginn"],
+      // Joined to the ref before it: stored with a `+` (fix round 2).
+      ["tu-l", 1 + LAUNCH_REF_SEQ_STRIDE, 591, "+muninn"],
+    ]);
+    // ...and one naming none is one event with no PR.
+    const none = pipelineEventsFromEntry(launch("Review the working tree"), mainCtx, newPipelineScanState());
+    expect(none.filter((e) => e.kind === "review-launch").map((e) => [e.seq, e.prNumber])).toEqual([[1, null]]);
+  });
+});
+
+describe("v16: `review floor met …` states the gate", () => {
+  const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  test("on the merge command, as netgate-monitoring #8 wrote it", () => {
+    const command =
+      "# gate: review floor met on netgate-monitoring #8 by 4 opus-finder angles incl. empirical, " +
+      "verify passes for fix rounds 1 and 2 — CI paused, review is the only gate; split check: 1 PR / ~0.5h — continuing\n" +
+      'cd ~/source/private/netgate-monitoring && gh pr merge 8 --squash --subject "Add Backrest (#8)" --body "b"';
+    const evs = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-m",
+        sessionId: "s",
+        timestamp: "2026-09-25T08:01:26.930Z",
+        message: { role: "assistant", content: [{ type: "tool_use", id: "tu-m", name: "Bash", input: { command } }] },
+      },
+      ctx,
+      newPipelineScanState(),
+    );
+    const floor = evs.find((e) => e.kind === "gate-review-floor");
+    expect(floor?.toolUseId).toBe("tu-m");
+  });
+
+  const kinds = (line: string) => PROSE_GATE_MARKERS.filter((m) => m.re.test(line)).map((m) => m.kind);
+  test.each<[string, PipelineEventKind[]]>([
+    ["Review floor met — 3 opus-finders incl. empirical.", ["gate-review-floor"]],
+    ["Review floor met on muninn #5 by code-reviewer.", ["gate-review-floor"]],
+    ["**Review floor met:** code-reviewer.", ["gate-review-floor"]],
+    ["Review floor met.", ["gate-review-floor"]],
+    // Pinned like v13's "Review floor not satisfied": a stated negative verdict
+    // is a statement about the floor, and mints.
+    ["Review floor not met.", ["gate-review-floor"]],
+    // `met` is the review floor's word only, and only in a statement's shape.
+    ["Split check met.", []],
+    ["Campaign gate met on PR 2/3.", []],
+    ["Closing gate met.", []],
+    ["The review floor met resistance.", []],
+    ["Review floor met resistance.", []],
+    ["Review floor met?", []],
+    ["We merge once the review floor is met by the reviewers.", []],
+  ])("%p mints %p", (line, want) => {
+    expect(kinds(line)).toEqual(want);
+  });
+});
+
+describe("v16 fix round 2: what counts as running code", () => {
+  test.each<[string, boolean]>([
+    // A version or help probe, and a one-liner used as a `jq`, run none of the
+    // changed code (a3e82e0d, a8b5dd7b, a60f309d, a1b07500).
+    ["python3 --version", false],
+    ["bun --version", false],
+    ["node --help", false],
+    [`python3 -c "import json; print(json.load(open('/tmp/x.json'))['a'])"`, false],
+    [`python3 -c "print(open('/tmp/f').read())"`, false],
+    ["node -e 'console.log(require(\"./package.json\").version)'", false],
+    ["bun -e 'console.log(1)'", false],
+    // `sqlite3` reads data (a37c9ac2).
+    ["sqlite3 data/usage.db 'select count(*) from review_run'", false],
+    // A path is a program only when it looks like one.
+    ["/Users/rune/x/README.md", false],
+    ["grep -n foo \\\n  src/a.ts \\\n  /Users/rune/x/README.md", false],
+    // `env -u NAME` takes an argument; the program is what follows.
+    ["env -u TZ bun test test/a.test.ts", true],
+    // A substitution inside double quotes is still a command.
+    [`printf '%s\\n' "$(curl -s http://127.0.0.1:3010/api/live)"`, true],
+    // A server start that blanks a dozen variables first.
+    ['A="" B="" C="" D="" E="" F="" G="" H="" bun run src/index.ts', true],
+    // A script under a variable directory.
+    ["$S/mutate.sh m1 src/a.ts", true],
+  ])("bashExecutes(%p) is %p", (command, want) => {
+    expect(bashExecutes(command)).toBe(want);
+  });
+
+  // PINS (green at 490d537 by design): what still counts.
+  test.each([
+    "python3 scripts/probe.py",
+    "python3 -m pytest tests/",
+    "uv run pytest",
+    "bun test",
+    "bun run scripts/x.ts",
+    "npm test",
+    "npx tsc --noEmit",
+    "make test",
+    "mvn -q test",
+    "./gradlew test",
+    "npx playwright test e2e/a.spec.ts",
+    "curl -s localhost:3010/api/live",
+    "./scripts/probe.py --x",
+    "cd /r && \\\n  bun test",
+  ])("pin: bashExecutes(%p) is true", (command) => {
+    expect(bashExecutes(command)).toBe(true);
+  });
+});
+
+describe("v16 fix round 2: an empty label is not a finding", () => {
+  test.each<[string, string, number | null]>([
+    [
+      "a2261cbd: HIGH none, MEDIUM none, one LOW",
+      "All clean on the brief.\n\n## Findings\n- **HIGH:** none.\n- **MEDIUM:** none.\n- **LOW (design nuance):** `pending` is sourced from the live set, so a dismissed topic re-enters.\n",
+      1,
+    ],
+    [
+      "a30e397d: two MEDIUM headings, then a No-findings section of CLEAN bullets",
+      "## Angle: UI — PR #373\n\n### Slug parity — VERIFIED CLEAN\nParity holds.\n\n### MEDIUM — Optimistic `started` leaves a dangling link\nText.\n\n### MEDIUM — The drafting button is destroyed by a re-render\nText.\n- **Different topic_key: NOT backstopped.** Text.\n\n### LOW — No-findings and minor notes\n- **Listener leak: CLEAN.** Text.\n- **Double-click same render: CLEAN.** Text.\n- **Resize: CLEAN.** Text.\n",
+      2,
+    ],
+    [
+      "a67fa216: VERIFIED CORRECT under Findings",
+      "## Findings\n\n**No real defects found.** Details:\n\n**Critical trap (legacy slot-reinsertion) — VERIFIED CORRECT.** The sort is stable.\n\n**Sort stability — CORRECT.** Equal timestamps keep order.\n",
+      0,
+    ],
+    [
+      "a3ee1709: an empty severity heading closes the findings, it opens none",
+      "## Review\n\n### Finding 1 — TOP, operational (blocks the smoke)\nText.\n\n### Finding 2 — none (PR code is correct)\n- **Arithmetic correct**: yes.\n- **No XSS**: escaped.\n\n### Finding 3 — the test encodes the bug\nText.\n",
+      2,
+    ],
+    [
+      "a020f7a4: a LOW bullet that reports no issue",
+      "### Ranked findings\n\n- **MEDIUM — content drift the PR introduces.** Text.\n- **LOW — Ask answers are not hooked.** Text.\n- **LOW — no observed issue with the shared load Promise.** Text.\n",
+      2,
+    ],
+  ])("%s", (_name, report, want) => {
+    expect(parseVerdict(report)?.findingsCount).toBe(want);
+  });
+
+  // PINS: a bold label whose body says something is still a finding.
+  test.each<[string, number]>([
+    ["## Findings\n- **HIGH:** none of the three writers takes the lock.\n- **LOW:** a stale comment.\n", 2],
+    ["## Findings\n- **setup.sh:38**: the password is logged.\n", 1],
+  ])("pin: %p", (report, want) => {
+    expect(parseVerdict(report)?.findingsCount).toBe(want);
+  });
+});
+
+describe("v16 fix round 2: a launch's refs, and which list is joined", () => {
+  const refs = (prompt: string) => launchPrRefs(prompt).map((r) => [r.pr, r.repo, r.joined]);
+  test.each<[string, (string | number | boolean | null)[][]]>([
+    ["Review muninn #5, #6 and #7", [[5, "muninn", false], [6, null, true], [7, "and", true]]],
+    ["Review huginn #130 + muninn #591 & mimir #3", [[130, "huginn", false], [591, "muninn", true], [3, "mimir", true]]],
+    // A markdown list whose items each lead with a PR is a list too.
+    ["Two related PRs:\n- huginn #104, branch x\n- muninn #378, branch y", [[104, "huginn", false], [378, "muninn", true]]],
+    [
+      "TARGETS:\n\n1. Commit a (PR #150, branch p).\n   Worktree: /w/150\n\n2. Commit b (PR #151, branch q).",
+      [[150, "PR", false], [151, "PR", true]],
+    ],
+    ["- a #1\nplain paragraph\n- b #2", [[1, "a", false], [2, "b", false]]],
+    ["- huginn #1 and muninn #2\n- mimir #3", [[1, "huginn", false], [2, "muninn", true], [3, "mimir", true]]],
+    // Not a list: a clause, a parenthesis or a sentence between the refs.
+    [
+      "Verify meadow-console PR #243. meadow-e2e-tests #326 (which writes it) is still open",
+      [[243, "meadow-console PR", false], [326, "meadow-e2e-tests", false]],
+    ],
+  ])("%p", (prompt, want) => {
+    expect(refs(prompt)).toEqual(want);
+  });
+
+  test("one PR named again and again takes one of the eight slots", () => {
+    const prompt =
+      "Review #5. Check #5, then #5; see #5, per #5, re #5, via #5, the #5, " +
+      "and also muninn #7 and muninn #8";
+    expect(launchPrRefs(prompt).map((r) => r.pr)).toEqual([5, 7, 8]);
+  });
+});
+
+describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", () => {
+  test("a hyphenated no-findings heading is not a findings section", () => {
+    const report = "## Findings\n- **src/a.ts:3**: the lock is dropped.\n\n## No-findings notes\n- **Resize**: redraws.\n";
+    expect(parseVerdict(report)?.findingsCount).toBe(1);
+  });
+
+  // PINS (green at 490d537).
+  test.each(["Decode &#123; and &#8217; first", "Tokens x.#3, foo-#4 and path/#5"])("pin: no bare PR in %p", (text) => {
+    expect(launchPrRefs(text)).toEqual([]);
+  });
+
+  test("pin: `met` followed by a word glued to its full stop states nothing", () => {
+    const kinds = (line: string) => PROSE_GATE_MARKERS.filter((m) => m.re.test(line)).map((m) => m.kind);
+    expect(kinds("The review floor met.md page is stale.")).toEqual([]);
+    expect(kinds("Review floor met.")).toEqual(["gate-review-floor"]);
   });
 });

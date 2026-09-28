@@ -443,6 +443,10 @@ const SUBAGENT_HEAD = line({
           "**Verdict: 2 findings so far**, still reading.",
       },
       { type: "tool_use", id: "toolu_sub", name: "Read", input: { file_path: "/never/indexed.ts" } },
+      // The reviewer RUNNING code — what `empirical` is read from (v16). In
+      // the HEAD, so the appended-tail scan that finds the verdict has to read
+      // the whole file for it, as a resumed read of a real transcript does.
+      { type: "tool_use", id: "toolu_sub_run", name: "Bash", input: { command: "bun test" } },
     ],
     usage: { input_tokens: 1000, output_tokens: 100 },
   },

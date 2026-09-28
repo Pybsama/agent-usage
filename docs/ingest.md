@@ -1190,7 +1190,10 @@ that define them:
    docs-only`, markers **v7**), markdown tolerantly — optional
    bullet/**numbered-list**/heading marker, an optional short bolded
    label, an optional single short word, optional `**` runs — and then end in a
-   colon, an em dash, or an immediate `satisfied`/`not satisfied`/`closed`. So
+   colon, an em dash, or an immediate `satisfied`/`not satisfied`/`closed` — and,
+   for the review floor only, `met`/`not met` followed by `on`, `by`, a dash, a
+   colon or a full stop (markers v16: `review floor met on netgate-monitoring #8
+   by …`; "Split check met." and "The review floor met resistance." mint nothing). So
    `- **Review floor:** …`, `**Review floor**: PASSED — …`,
    `- **Split check: 3 PRs / ~2h** —`, `1. **Closing gate:** …`,
    `**Merge gate:** review floor satisfied (…)` and
@@ -1275,7 +1278,9 @@ in sessions that **also** contain a merge-shaped event are ever counted.
 **`review_run`** is one row per reviewer subagent, keyed on **`agent_id`**, with
 **latest-timestamp-wins**: a forward-only scanner cannot know which prose entry
 closes a review, so every verdict-shaped entry writes and a later one supersedes
-it whole. It is fed by the **subagent** transcripts — the exact inverse of the
+it whole — except that since **markers v16** a row read from a handback
+(`source = 'handback'`) is never replaced by a later final-text row of the same
+agent (see below). It is fed by the **subagent** transcripts — the exact inverse of the
 searchable-text corpus's file-level exclusion, and the only sink here that reads
 their prose.
 
@@ -1340,18 +1345,95 @@ laptop's transcripts by rebuilding a copy of the production database at v12 and
 at v13 (2026-09-19): `review_run` rows per day **09-15 21 → 57, 09-16 0 → 19,
 09-17 12 → 23, 09-18 10 → 21**, over an unchanged 217 `review-launch` events.
 
-`findings_count` is resolved in five steps: an explicit "N findings" count on a
-*verdict-shaped* line (last one wins), then a **labelled clean verdict**
-("Verdict: no findings", "Verdict: all 12 items pass") → 0, then an explicit
-count anywhere, then a count of **heading-numbered** findings (`## 1.`, `### 1.`,
-`## A.` — the report's own structure, which wins outright over the numbered
-method/evidence lists nested under it), then numbered items or severity headers,
-and last a **bare** clean statement ("No findings on my angle.") → 0. Read `0` and
+**THE HANDBACK KEEPS ITS ROW, AND `empirical` READS THE ACT (markers v16,
+round-11 R11-1).** After the handback the subagent writes one more line —
+*"Report delivered to the orchestrator: 11 findings, 7 production defects …"* —
+which parses as a verdict too, and at v13 its later timestamp replaced the
+handback's row with the report and its `empirical` bit (62 stored quotes on the
+mini were such closers). `review_run.source` (migration 13) records which text a
+row came from, and the upsert ranks `handback` above `text` before it compares
+timestamps. **`empirical` is what the reviewer DID** (fix round 1): true when its
+own transcript holds a Bash call that executes code (`bashExecutes`: a runtime,
+test runner, build tool or client at COMMAND position — `bun test`, `bun run`,
+`npx`, `node`, `python3 <script>`, `python3 -m pytest`, `uv run`, `mvn`,
+`gradle`, `go`, `cargo`, `make`, `curl`, `playwright`, `pwsh`, `docker`, `psql`
+and the rest of `EXECUTING_PROGRAMS` — or a path-invoked script with no
+extension or a `.sh`/`.ts`/`.js`/`.py`/`.mjs` one, `bash <file>`, and whatever
+`bash -c`, `ssh host` or `$( … )` carries, inside double quotes too). Never
+`grep`, `git`, `cat`, `sed`, `ls`, `find`, `sqlite3`, a heredoc body, `bash
+-n`, a `--version`/`-V`/`--help` probe, a `python -c`/`node -e`/`bun -e`
+one-liner (reviewers use them as a `jq`), or a path at command position whose
+extension is not a script's (`.md`, `.json` — any path, not only one a
+backslash continuation split off; fix round 2). Wrappers are peeled first, including
+`env -u NAME` and any number of `NAME=value` assignments. Only a transcript with
+**no tool call at all** falls back to the prose (the word, an execution section
+or claim, vetoed by "I ran nothing"). The launch brief's angle is not read.
+Measured per reviewer transcript against an independent classifier that
+requires the program at command position and applies the same rules:
+99.64% of 2,194 transcripts on the laptop (1,102 both
+execute, 1,084 neither, 8 the classifier alone) and 99.73% of 742 on the mini
+(1 each way). Of the 10 disagreements the code is wrong on one, `pip3 show`
+(2026-09-28). The round-2 verify's own independent classifier measured
+99.95% and 99.96% on the laptop (populations of 2,101 and 2,817 transcripts)
+and 100% on the mini (828 and 972). The populations differ from the ones
+above, so the two measurements are stated side by side, not reconciled. The one-liner rule has a known cost: a `python3 -c` or `bun -e`
+that imports the repo's own module runs changed code and does not count (3
+reviewers on the two hosts).
+
+`findings_count` is resolved in this order (fix round 1 of markers v16): an
+explicit "N findings" count on a *verdict-shaped* line or under a `## Verdict` /
+`## Result` / `## Summary` heading (last one wins; spelled numbers `one`–`twenty`
+count); a **labelled clean verdict** with no qualifier ("Verdict: no findings",
+"Verdict: all 12 items pass", top-level only) → 0; an explicit count anywhere,
+unless a participle says it counts something else ("61 findings removed"); the
+items of a **`## Findings` section** (heading-numbered, severity headers,
+top-level numbered items, bold `**F1 …**` or `**LOW — …**` paragraphs, else
+top-level bold bullets; a bold label or a severity heading whose body is
+`none`, `clean`, `n/a`, `no findings` or `verified correct` is not a finding,
+and a heading saying so, "No-findings" included, closes the section rather than
+opening one — fix round 2); a **qualified clean verdict** ("Verdict: no production
+defect", "Result: no blocking defect", "no defects that let a write through") →
+0; heading-numbered findings anywhere; bold `**F1 …**` paragraphs when at least
+as many as the numbered items; numbered items or severity headers, but not a
+numbered list under a METHOD heading ("Checks run", "What I executed",
+"Evidence", "Mutation survey"); a severity header is `### [HIGH] …`, `### F1 …`,
+`### Finding …` or, since fix round 2, `### MEDIUM — …`; a **bare** clean statement → 0; and last, a
+report whose only lists are its method → a verdict row with `NULL`. Read `0` and
 `NULL` as different things: 0 is a review that said it found nothing, NULL is a
 verdict shape with nothing countable in it.
 
 The launch side is a `review-launch` event; the two join at query time through
-`agent_links` (`tool_use_id ↔ agent_id`), and both orphan directions are real
+`agent_links` (`tool_use_id ↔ agent_id`). **Since markers v16 (R11-2)** the event
+records the PRs the brief names, with the repo in `repo`: every GitHub PR URL,
+then every `owner/repo#N`, then every bare `#N` with the word before it
+(`src/foo.ts#12` and `&#123;` are no PR), at most eight, each named once however often it
+recurs: a URL or slug keys on (repo, PR), a bare ref on its number alone, so
+`huginn #5` and `muninn #5` in one brief store only the first. A brief naming several PRs writes one event per PR
+under its `tool_use_id`, the k-th at `seq + k × LAUNCH_REF_SEQ_STRIDE`, and a ref
+joined to the one before it as a direct list — `A and B`, `A, B`, `A + B`,
+`A & B`, or the next item of the markdown list the ref before it sits on — is
+stored with a leading `+`. **A launch reviews ONE list, its target** (fix round
+2): the first list, in that order, whose head qualifies — a URL or slug whose
+repo resolves to a known repo, a bare ref whose word resolves or that is marked
+`PR #N` — else the first bare ref alone, with no repo. An unresolvable head falls
+through to the next list. Every other ref is context and credits nothing:
+"meadow-e2e-tests #326 (which writes it) is still open" in a meadow-console
+#243 brief credits #243 only, and "(prior art RuneLind/huginn#130)" after a
+URL target credits the URL only. The ledger places each ref of the target on
+**THE merge row of that (repo, PR) that LANDED within `[launch, launch + 14
+days]`** (`PIPELINE_REVIEW_CROSS_SESSION_DAYS`) — landed means the row's first
+`merge-ok`, else its latest attempt or composition, since a row's own time is
+its first event — in whichever session: the earliest landed row, else the last
+attempt. Inside the target a slug that does not resolve reaches nothing and a
+bare word that does not resolve (`Code-review #5`) means no repo, which is the
+launching session's project or that number's merge in its own session. One
+number-only fallback remains: a resolved repo with no row of its (repo, PR) in
+reach reaches a same-numbered row of the launch's own session (the mis-keyed
+claude-usage #209). The store
+reads, for every route, the other sessions' launches that name a loaded merge's
+PR, every merge of every PR a loaded launch names, and every repo the merge
+table knows, so a row's verdict does not depend on which sessions a route
+loaded. Only a launch naming no PR falls back to the clock. Both orphan directions are real
 states — a verdict with no launch still counts as a review, a launch with no
 verdict counts as **not** reviewed. And there is a third state with no row on
 either side: **a `/code-review` the user typed leaves no subagent transcript at

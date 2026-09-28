@@ -43,6 +43,9 @@ import {
   pipelineEventsFromEntry,
   reviewRunFromEntry,
   type PendingMergeCommand,
+  reviewRunSupersedes,
+  reviewerActivityOf,
+  type ReviewerActivity,
   type PipelineEvent,
   type ReviewRun,
 } from "./pipeline-markers";
@@ -473,7 +476,8 @@ class MapPipelineEventStore implements PipelineEventStore {
 }
 
 /**
- * In-memory review-run backend (default): latest-timestamp-wins per agent id.
+ * In-memory review-run backend (default): handback-over-text, then
+ * latest-timestamp-wins per agent id (`reviewRunSupersedes`, v16).
  *
  * FIELD FOR FIELD with `SqliteStore.upsertReviewRun`, including the comparison:
  * `>` and not `>=`, so re-offering the same entry (every rescan from 0 does) is
@@ -486,7 +490,7 @@ class MapReviewRunStore implements ReviewRunStore {
   constructor(private readonly map: Map<string, ReviewRun>) {}
   upsertReviewRun(run: ReviewRun) {
     const existing = this.map.get(run.agentId);
-    if (!existing || run.timestamp > existing.timestamp) this.map.set(run.agentId, run);
+    if (!existing || reviewRunSupersedes(existing, run)) this.map.set(run.agentId, run);
   }
 }
 
@@ -707,7 +711,14 @@ export class UsageScanner {
     // scanned, because a resumed read never sees it again. See
     // `isReviewerTranscriptHead`; the whole file is already in `buf`, so this
     // costs one JSON.parse of one line per changed subagent transcript.
-    const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(headLineOf(buf));
+    const head = subagentFile ? headLineOf(buf) : "";
+    const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(head);
+    // ...and what the subagent DID (v16, fix round 1): its tool calls, and how
+    // many ran code — the `empirical` bit. Over the WHOLE file for the same
+    // reason, and only once a verdict needs it: a resumed read that lands on the
+    // report never sees the Bash calls that came before it.
+    let activity: ReviewerActivity | undefined;
+    const activityOf = () => (activity ??= reviewerActivityOf(buf.toString("utf8")));
 
     // The pipeline extractors split on the SAME file-level line, in opposite
     // directions. Marker events are a MAIN-transcript fact — the session that
@@ -807,7 +818,7 @@ export class UsageScanner {
       // the extractors gate on entry type and block type before any phrase regex
       // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
       if (subagentFile) {
-        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer);
+        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer, activityOf);
         if (run) this.reviewRunStore.upsertReviewRun(run);
       } else {
         for (const event of pipelineEventsFromEntry(entry, ctx, pipeline)) {

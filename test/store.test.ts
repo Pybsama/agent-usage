@@ -4412,6 +4412,7 @@ describe("the plan join's six queries", () => {
         findingsCount: 0,
         empirical: true,
         verdictQuote: "clean",
+        source: "text",
         markersVersion: PIPELINE_MARKERS_VERSION,
       });
     }
@@ -4420,5 +4421,50 @@ describe("the plan join's six queries", () => {
     );
     expect(store.planVerdictTimes([]).size).toBe(0);
     store.close();
+  });
+});
+
+describe("migration 13 (review-run-source, markers v16)", () => {
+  test("a v12 database gains review_run.source, keeps its rows, and ranks them as text", () => {
+    const p = join(dir, "v12.db");
+    const s0 = new SqliteStore(p, { host: "h" });
+    s0.upsertReviewRun({
+      agentId: "a_old",
+      sessionId: "s",
+      timestamp: "2026-09-20T10:00:00.000Z",
+      findingsCount: 3,
+      empirical: false,
+      verdictQuote: "Verdict: 3 findings",
+      source: "text",
+      markersVersion: 13,
+    });
+    // Rewind to the v12 schema: the table as it stood before the column.
+    s0.db.exec("ALTER TABLE review_run DROP COLUMN source");
+    s0.db.exec("PRAGMA user_version = 12");
+    s0.close();
+
+    const s = new SqliteStore(p, { host: "h" });
+    expect(
+      (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+    ).toBe(SqliteStore.latestVersion());
+    const row = () =>
+      s.db.query("SELECT source, verdict_quote AS q FROM review_run WHERE agent_id = 'a_old'").get() as {
+        source: string | null;
+        q: string;
+      };
+    expect(row()).toEqual({ source: null, q: "Verdict: 3 findings" });
+    // NULL ranks as text: an EARLIER handback still replaces it.
+    s.upsertReviewRun({
+      agentId: "a_old",
+      sessionId: "s",
+      timestamp: "2026-09-20T09:00:00.000Z",
+      findingsCount: 11,
+      empirical: true,
+      verdictQuote: "Verdict: 11 findings",
+      source: "handback",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+    expect(row()).toEqual({ source: "handback", q: "Verdict: 11 findings" });
+    s.close();
   });
 });

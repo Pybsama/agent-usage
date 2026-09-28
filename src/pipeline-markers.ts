@@ -333,8 +333,7 @@ import { normalizeProject, stripWorktree } from "./project";
  * `markersVersionCaveat` says which tables are still behind.
  *
  * 15 — the round-11 audit's merge-state and injected-count round (mimir
- * `blogs/2026-09-28-shipping-pipeline-review-11.mdx`, R11-3 and R11-5). It
- * stacks on 14, the review-join round, which is a separate PR.
+ * `blogs/2026-09-28-shipping-pipeline-review-11.mdx`, R11-3 and R11-5).
  *
  * (a) ONE LEXER READS A COMMAND (`lexCommand`): heredoc openers count only
  * outside quotes, and the verb view comes from the same walk, knowing comments,
@@ -359,8 +358,21 @@ import { normalizeProject, stripWorktree } from "./project";
  *
  * Rows keep what the extractor that wrote them produced: `make backup && make
  * backfill-pipeline ARGS="--force --rebuild"` reaches history.
+ *
+ * 16 — the round-11 review join; it follows #220's v15 (mimir
+ * `blogs/2026-09-28-shipping-pipeline-review-11.mdx`, R11-1 and R11-2). A
+ * `review_run` row minted from a handback carries `source = 'handback'` and a
+ * later final-text row of the same agent no longer replaces it (62 stored
+ * quotes were the "Report delivered: …" closer). `empirical` is what the
+ * reviewer's own transcript RAN (`bashExecutes`), and the report's prose only
+ * for a transcript with no tool call. `parseVerdict` counts bold `**F1 …**`
+ * findings and a `## Findings` section's items before a qualified clean line.
+ * A launch records every PR it names (URLs, then `owner/repo#N`, then `#N`),
+ * one event each with its list joins, so the ledger keys reviews by (repo, PR)
+ * in any session and credits the brief's target list only. `review floor met …` states a gate. Needs the
+ * same `--rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 15;
+export const PIPELINE_MARKERS_VERSION = 16;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -531,7 +543,7 @@ export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ a495918
  * error direction for a review ledger; of the 144, 7 are clean and 0 are NULL.
  *
  * REVIEW LAUNCHES — 152, of which 18 carried a campaign INDEX or a branch slug's
- * digits where a GitHub PR number belongs. `LAUNCH_PR_RE`'s `#` requirement
+ * digits where a GitHub PR number belongs. `launchPrRefs`'s `#` requirement
  * takes that to 0, at 147 of 152 still carrying a number.
  *
  * WHO IS A REVIEWER (the v4 round) — 6,009 `Agent`/`Task` dispatches in the
@@ -700,6 +712,22 @@ export type PipelineEventKind =
  * knows the agent id. The launch side's facts are a `review-launch`
  * `PipelineEvent`, and the two join at query time through `agent_links`.
  */
+export type ReviewRunSource = "handback" | "text";
+
+/**
+ * Whether `next` replaces `held` for one agent: a handback beats final text
+ * whatever their order, and within one source the later timestamp wins (`>`,
+ * so a re-offered entry is a no-op). The SQLite upsert spells the same rule.
+ */
+export function reviewRunSupersedes(
+  held: { source?: ReviewRunSource | null; timestamp: string },
+  next: { source?: ReviewRunSource | null; timestamp: string },
+): boolean {
+  const rank = (s?: ReviewRunSource | null) => (s === "handback" ? 1 : 0);
+  if (rank(next.source) !== rank(held.source)) return rank(next.source) > rank(held.source);
+  return next.timestamp > held.timestamp;
+}
+
 export interface ReviewRun {
   agentId: string;
   host?: string;
@@ -718,10 +746,20 @@ export interface ReviewRun {
    * "crashed, unreviewed", the worst direction for this ledger to be wrong in.
    */
   findingsCount: number | null;
-  /** Whether the verdict claims an empirical pass (the mandated one). */
+  /**
+   * Whether the review ran code: its own transcript holds a Bash call that
+   * executes code (`bashExecutes`), or — for a transcript with no tool calls
+   * at all — the report says so in words or shows an execution section (v16).
+   */
   empirical: boolean;
   /** The verdict line, capped at `PIPELINE_QUOTE_MAX_BYTES`. */
   verdictQuote: string;
+  /**
+   * Which text the verdict was read from (v16). A `handback` row is the
+   * delivered report, and a later `text` row of the same agent (the "Report
+   * delivered: …" closer) never replaces it — see `reviewRunSupersedes`.
+   */
+  source: ReviewRunSource;
   /**
    * `PIPELINE_MARKERS_VERSION` at the time the row was extracted — the same
    * stamp `PipelineEvent` carries, and on this table for the same reason. The
@@ -1164,7 +1202,8 @@ const LINE_OPEN =
  *
  *    The quote exclusions are alternative 1's, for alternative 1's reason.
  * 4. an IMMEDIATE verdict word: `Review floor satisfied — …`, `**Review floor
- *    not satisfied.**`, `Split check closed at 3 PRs — …`.
+ *    not satisfied.**`, `Split check closed at 3 PRs — …`, and (v16) `review
+ *    floor met on netgate-monitoring #8 by …`.
  *
  * Alternative 4 is deliberately immediate (emphasis and spaces only, no 40-char
  * budget): "the review floor gets satisfied by the code-reviewer agent" is a
@@ -1191,7 +1230,17 @@ const PHRASE_TAIL =
   // pasted bash command whose punctuation the text normalizer stripped, which
   // no prose marker is ever read from. 0 in assistant prose.
   String.raw`|[ \t]{0,3}\([^()\n:"'\`]{0,80}\):` +
-  String.raw`|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b)`;
+  String.raw`|[ \t]{0,3}(?:not[ \t]+)?(?:satisfied|closed|skipped)\b` +
+  // `review floor met on netgate-monitoring #8 by …` (v16) — the REVIEW
+  // FLOOR's verdict word only (the lookbehind), and only in the shapes a
+  // statement takes: `met` then `on`/`by`, a dash, a colon or a full stop. It
+  // sat in the shared verdict-word list at first and minted "Split check met."
+  // and "Campaign gate met on PR 2/3." (fix round 1); "The review floor met
+  // resistance." and "Review floor met?" are not statements either. `not met`
+  // mints, like v13's pinned `not satisfied`. Spelled INSIDE the shared tail
+  // so every marker keeps one suffix (`scripts/measure-markers.ts` derives the
+  // phrases by stripping it).
+  String.raw`|(?<=floor[*_]{0,3})[ \t]{1,3}(?:not[ \t]+)?met(?:[ \t]+(?:on|by)\b|[*_]{0,3}[ \t]*[—–:]|[*_]{0,3}\.(?!\w)))`;
 
 /** A gate phrase, anchored the tolerant way. Case-insensitive by construction. */
 function gateRe(phrase: string): RegExp {
@@ -1898,16 +1947,158 @@ function landedIn(text: string, landed: LandedExpectation | null, prNumber: numb
 }
 
 /**
- * A PR number named in a reviewer launch prompt. The `#` is REQUIRED.
+ * The PR references a reviewer launch prompt can carry. The `#` is REQUIRED
+ * outside a URL.
  *
  * `PR\s*#?(\d+)` looked harmless and mis-numbered 18 of 150 launches: branch
  * slugs (`hardening-pr1-correctness`, `discover-hardening-pr4-client`) and
  * campaign coordinates ("PR 3/6") match before the real "(PR #9)" later in the
- * prompt, so a campaign INDEX was stored where a GitHub number belongs. NULL
- * when the prompt names no `#N` — the launch still counts as a review, it just
- * does not claim to know which PR.
+ * prompt, so a campaign INDEX was stored where a GitHub number belongs.
  */
-const LAUNCH_PR_RE = /(?:^|[^\w#])#(\d+)\b/;
+const LAUNCH_URL_RE = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d{1,6})\b/g;
+/**
+ * `owner/repo#N`: exactly two segments, not the tail of a longer path (no `/`,
+ * `.` or word character before it), and a repo segment that is not a file name
+ * (`src/foo.ts#12` is an anchor into a file, not a PR).
+ */
+const LAUNCH_SLUG_RE = /(?<![\w./-])([A-Za-z0-9][\w-]*\/[\w.-]+)#(\d{1,6})\b/g;
+const FILE_NAME_TAIL_RE =
+  /\.(?:ts|tsx|js|jsx|mjs|cjs|md|mdx|py|go|rs|kt|kts|java|json|ya?ml|sh|zsh|css|html?|sql|toml|txt|lock)$/i;
+const LAUNCH_BARE_RE = /(?:^|[^\w#&/.-])#(\d{1,6})\b/g;
+/**
+ * The word before a bare `#N` that MAY be its repo (`muninn #591`). Letters,
+ * digits, `-` and `_` only: a token with `/` or `.` is a repo only as a whole
+ * slug or a URL, and a word glued to a path (`/x/foo #3`) is none.
+ */
+const LAUNCH_REPO_TOKEN_RE = /(?:^|[\s(\[`'"*_])([A-Za-z][\w-]{0,60})[ \t]+$/;
+/** `PR #N`, `pull request #N`: the brief SAYS the number is a PR. */
+const LAUNCH_PR_MARK_RE = /(?:^|[^\w])(?:PR|pull[ \t]+request)[ \t]*$/i;
+/** At most this many refs per launch — one `review-launch` event each. */
+export const LAUNCH_REFS_MAX = 8;
+/**
+ * The `seq` gap between one launch's per-PR events. A message has far fewer
+ * content blocks than this, so `seq % LAUNCH_REF_SEQ_STRIDE` is still the
+ * block index and `seq / LAUNCH_REF_SEQ_STRIDE` the ref's position.
+ */
+export const LAUNCH_REF_SEQ_STRIDE = 10_000;
+
+export type LaunchPrForm = "url" | "slug" | "bare";
+export interface LaunchPrRef {
+  pr: number;
+  /**
+   * The repo as the launch spelled it: a URL's or slug's `owner/repo`, the
+   * word before a bare `#N`, or null. A bare word is only a CANDIDATE — the
+   * ledger keeps it when it resolves to a known repo and reads null otherwise
+   * (`Code-review #5`), see `associateReviews`. A bare ref the brief MARKS as
+   * a PR (`PR #N`, `pull request #N`) carries the suffix ` PR` — `muninn PR`,
+   * `Review PR`, or `PR` alone — because the ledger keeps a marked ref even
+   * when its word resolves to nothing (`parseLaunchRepoToken`).
+   */
+  repo: string | null;
+  form: LaunchPrForm;
+  /**
+   * Joined to the ref before it (same form) as a direct list — `A and B`,
+   * `A, B`, `A + B`, `A & B` (fix round 2). A joined ref shares its list's
+   * fate: credited when the list's first ref is the target, never alone.
+   */
+  joined: boolean;
+}
+
+/**
+ * What may sit between two refs of one list: a conjunction, then at most two
+ * words (the next ref's repo word and a `PR` mark).
+ */
+const LAUNCH_LIST_GAP_RE = /^[ \t]*(?:,[ \t]*(?:and[ \t]+)?|and[ \t]+|\+[ \t]*|&[ \t]*)(?:[\w-]+[ \t]+){0,2}$/i;
+/**
+ * ...or a markdown list of the PRs ("Two related PRs:\n- huginn #104, branch
+ * …\n- muninn #378, branch …"): a line that is a list item, and the lines a
+ * list may hold between two items.
+ */
+const LIST_ITEM_LINE_RE = /^[ \t]*(?:[-*+]|\d{1,2}[.)])[ \t]+\S/;
+const LIST_BODY_LINE_RE = /^(?:[ \t]*$|[ \t]+\S|[ \t]*(?:[-*+]|\d{1,2}[.)])[ \t]+\S)/;
+
+/**
+ * EVERY PR a reviewer launch names, as the ledger's candidates (v16, rebuilt
+ * in fix round 2). Refs come out strongest form first — URLs, then
+ * `owner/repo#N`, then bare `#N` with the word before it — and in text order
+ * within a form, each flagged `joined` when a direct list ties it to the ref
+ * before it. The ledger picks the TARGET: the first ref, in this order, whose
+ * repo resolves (a bare ref: whose word resolves or is PR-marked), else the
+ * first bare ref alone, with no repo; it credits the target and the refs joined to
+ * it, nothing else (`associateReviews`). So "Review muninn #243 —
+ * meadow-e2e-tests #326 (which writes it) is still open" credits #243 only,
+ * and an unresolvable `anthropics/claude-code#1234` gives way to `muninn #5`.
+ *
+ * One (repo, PR) is one ref however often it is named — a bare ref keys on its
+ * number alone — so repeats do not use up `LAUNCH_REFS_MAX`. A bare `#N` is
+ * read only where no `#` word, `&`, `/`, `.` or `-` is glued to it
+ * (`src/foo.ts#12`, `&#123;`). Empty when the launch names none — it still
+ * counts as a review, it just does not claim a PR.
+ */
+export function launchPrRefs(text: string): LaunchPrRef[] {
+  const out: LaunchPrRef[] = [];
+  const seen = new Set<string>();
+  // One form's matches, in text order: [start, end, pr, repo].
+  const lineAt = (i: number) => {
+    const from = text.lastIndexOf("\n", i - 1) + 1;
+    const to = text.indexOf("\n", i);
+    return { from, to: to < 0 ? text.length : to };
+  };
+  const collect = (form: LaunchPrForm, hits: [number, number, number, string | null][]) => {
+    let prev: { end: number; line: { from: number; to: number }; onItem: boolean } | null = null;
+    for (const [start, end, pr, repo] of hits) {
+      const line = lineAt(start);
+      const onItem = LIST_ITEM_LINE_RE.test(text.slice(line.from, line.to));
+      // Joined by a conjunction, or as the next item of the markdown list the
+      // ref before it sits on.
+      const joined =
+        !!prev &&
+        (LAUNCH_LIST_GAP_RE.test(text.slice(prev.end, start)) ||
+          (prev.onItem &&
+            onItem &&
+            line.from > prev.line.to &&
+            text
+              .slice(prev.line.to + 1, line.from)
+              .split("\n")
+              .slice(0, -1)
+              .every((l) => LIST_BODY_LINE_RE.test(l))));
+      prev = { end, line, onItem };
+      const k = form === "bare" ? `#${pr}` : `${repo!.toLowerCase()}#${pr}`;
+      if (seen.has(k) || out.length >= LAUNCH_REFS_MAX) continue;
+      seen.add(k);
+      out.push({ pr, repo, form, joined });
+    }
+  };
+  collect(
+    "url",
+    [...text.matchAll(LAUNCH_URL_RE)].map((m) => [m.index, m.index + m[0].length, Number(m[2]), m[1]!]),
+  );
+  collect(
+    "slug",
+    [...text.matchAll(LAUNCH_SLUG_RE)]
+      .filter((m) => !FILE_NAME_TAIL_RE.test(m[1]!))
+      .map((m) => [m.index, m.index + m[0].length, Number(m[2]), m[1]!]),
+  );
+  collect(
+    "bare",
+    [...text.matchAll(LAUNCH_BARE_RE)].map((m) => {
+      const hash = m.index + m[0].indexOf("#");
+      const before = text.slice(Math.max(0, hash - 80), hash);
+      const marked = LAUNCH_PR_MARK_RE.test(before);
+      const head = marked ? before.replace(/(?:PR|pull[ \t]+request)[ \t]*$/i, "") : before;
+      const token = LAUNCH_REPO_TOKEN_RE.exec(head)?.[1] ?? null;
+      // The list gap is measured up to the `#`, so the words before it (a
+      // repo, a `PR` mark) sit inside the gap the list rule allows for.
+      return [hash, m.index + m[0].length, Number(m[1]), marked ? (token ? `${token} PR` : "PR") : token];
+    }),
+  );
+  return out;
+}
+
+/** The first ref `launchPrRefs` reads, or null — what a one-PR caller wants. */
+export function launchPrRef(text: string): LaunchPrRef | null {
+  return launchPrRefs(text)[0] ?? null;
+}
 
 // --- Review verdict shapes -------------------------------------------------
 
@@ -1920,8 +2111,21 @@ const LAUNCH_PR_RE = /(?:^|[^\w#])#(\d+)\b/;
  * `(?![-\w])` rather than `\b`: "Ran 3 findings-free checks" ended a `\b` and
  * was read as three findings.
  */
-const FINDINGS_COUNT_RE =
-  /\b(\d{1,3})\s+(?:confirmed\s+|real\s+|new\s+)?(?:findings?|defects?)(?![-\w])/i;
+const COUNT_WORDS =
+  "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty";
+const COUNT_WORD_VALUE = new Map(COUNT_WORDS.split("|").map((w, i) => [w, i + 1]));
+/**
+ * ...spelled out too (fix round 1): "The six findings below" is how a report
+ * with no count line states one. NOT a count of the review's findings when a
+ * participle says what happened TO other findings ("61 findings removed, 1
+ * added" is a lint diff inside the evidence).
+ */
+const FINDINGS_COUNT_RE = new RegExp(
+  String.raw`\b(\d{1,3}|${COUNT_WORDS})\s+(?:confirmed\s+|real\s+|new\s+)?(?:findings?|defects?)(?![-\w])` +
+    String.raw`(?![ \t]+(?:removed|added|dropped|fixed|resolved|culled|deleted|changed|moved|remain(?:ing)?|left|re-?messaged|before|after|on[ \t]+(?:main|origin|both|the[ \t]+branch))\b)`,
+  "i",
+);
+const countValue = (token: string): number => COUNT_WORD_VALUE.get(token.toLowerCase()) ?? Number(token);
 
 /** How a verdict/clean statement may open: indent, bullet or heading, emphasis. */
 const VERDICT_OPEN = String.raw`^[ \t]{0,8}(?:[-*+>][ \t]*|#{1,6}[ \t]*)*[*_]{0,3}`;
@@ -1931,6 +2135,14 @@ const VERDICT_WORD = String.raw`verdict|result|conclusion`;
 const NO_FINDINGS = String.raw`(?:no|zero|none|0)[ \t]+(?:\w+[ \t]+){0,2}?(?:findings?|defects?|issues?|blockers?|bugs?)`;
 /** "all 12 brief items pass", "everything passes", "clean". */
 const ALL_PASS = String.raw`(?:all|every)\b[^\n]{0,40}?\b(?:pass(?:es|ed)?)\b|\bclean\b`;
+/**
+ * The clean words a LABELLED verdict may carry (fix round 1): `no findings`,
+ * `zero defects`, `none of the issues` — with NO qualifier and no restricting
+ * clause. "Verdict: no production defect", "Result: no blocking defect" and "I
+ * found no defects that let a write through" say nothing about the other
+ * findings, and read as 0 they erased 3, 6 and 8 listed below them.
+ */
+const STRICT_NO_FINDINGS = String.raw`(?:no|zero|none|0)[ \t]+(?:of[ \t]+the[ \t]+(?:\d+[ \t]+)?)?(?:findings?|defects?|issues?|blockers?|bugs?)\b(?![ \t]+(?:that|which|in|on|for|beyond|other|except|besides|of|at|with|from|to|under)\b)`;
 
 /**
  * A LABELLED clean verdict: a line that names itself a verdict AND says there is
@@ -1942,9 +2154,26 @@ const ALL_PASS = String.raw`(?:all|every)\b[^\n]{0,40}?\b(?:pass(?:es|ed)?)\b|\b
  * regression" out: a verdict clause containing `not`/`n't`/`fail` is not a clean
  * verdict whatever else it says.
  */
+/**
+ * How a CLEAN verdict may open: as `VERDICT_OPEN`, but at the top level of its
+ * list (fix round 1). "   - **Result:** all 47 tests still pass" is a test
+ * run's result nested inside a finding, not the review's bottom line.
+ */
+const CLEAN_OPEN = String.raw`^[ \t]?(?:[-*+>][ \t]*|#{1,6}[ \t]*)*[*_]{0,3}`;
 const CLEAN_VERDICT_RE = new RegExp(
-  VERDICT_OPEN +
-    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?(?:${NO_FINDINGS}|${ALL_PASS})`,
+  CLEAN_OPEN +
+    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?(?:${STRICT_NO_FINDINGS}|${ALL_PASS})`,
+  "im",
+);
+/**
+ * ...and the QUALIFIED one — "## Verdict: no correctness defects", "Verdict:
+ * no production defect" — which says nothing about the report's `## Findings`
+ * list (fix round 1): it is read after that list's count, and before the
+ * whole-report fallbacks, which would count its checks.
+ */
+const QUALIFIED_CLEAN_VERDICT_RE = new RegExp(
+  CLEAN_OPEN +
+    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?${NO_FINDINGS}`,
   "im",
 );
 
@@ -1997,9 +2226,324 @@ const HEADING_FINDING_RE =
   /^[ \t]{0,4}#{2,6}[ \t]+(?:[*_]{0,3})?(?:\d{1,3}|[A-Z])[.)][ \t]+\S/;
 const NUMBERED_FINDING_RE = /^[ \t]{0,4}(?:[-*+][ \t]+)?[*_]{0,3}(\d{1,3})[.)][ \t]+\S/;
 const SEVERITY_HEADER_RE =
-  /^[ \t]{0,4}#{2,4}[ \t]+(?:[*_]{0,3})?(?:\[[A-Z]{2,12}\]|F\d+\b|finding\b)/i;
+  /^[ \t]{0,4}#{2,4}[ \t]+(?:[*_]{0,3})?(?:\[[A-Z]{2,12}\]|F\d+\b|finding\b|(?:critical|high|medium|low)[ \t]*(?:[—–:]|-[ \t]))/i;
+/**
+ * A finding stated as a BOLD paragraph — `**F1: HIGH. …**`, `**F1 — Medium,
+ * regression vs main.**` — the house plain-language report shape, which has no
+ * count sentence and no heading. Counted by DISTINCT number, because the same
+ * report routinely restates `- **F1, medium: …**` in a closing summary (v16).
+ */
+const BOLD_FINDING_RE = /^[ \t]{0,4}(?:[-*+][ \t]+)?\*\*F(\d{1,3})\b/;
 /** "empirical pass executed", "Empirical basis: …" — the mandated pass. */
 const EMPIRICAL_RE = /\bempiric(?:al|ally)\b/i;
+/**
+ * A report that SHOWS it ran code without the word (v16). 179 verdict rows in
+ * the round-11 window ran code and never wrote "empirical"; these are their
+ * phrasings, each refused behind a negation ("not measured", "I ran nothing").
+ *
+ * A LABEL opening a line or section: `## What I executed`, `## Tests I ran`,
+ * `### Executed`, `**Runs, all on the worktree:**`, `## Mutations run`.
+ */
+const EXECUTED_SECTION_RE =
+  /^[ \t]{0,3}(?:#{1,6}[ \t]+|[-*+][ \t]+)?[*_]{0,2}(?:(?:what|tests?|commands?|probes?|mutations?)[ \t]+(?:i[ \t]+)?(?:ran|run|executed|measured)\b|(?:executed|execution|runs|evidence[ \t]+\(executed\))[ \t]*[:*,(]|executed[ \t]*$)/im;
+/** A negation just before a claim word — "not measured", "nothing was run". */
+const NEG = String.raw`(?<!\b(?:not|nothing|never|no|n't|un|was|were|be|been|being|is|are|to|if|or|and|without)[ \t]{0,2})`;
+/**
+ * A CLAIM anywhere in the report: `measured` as the review's own word —
+ * "(measured, not argued)", "Measured in the scratch copy …", "confidence
+ * high, measured" — `I ran|executed|probed|reproduced|drove …`, `all work ran
+ * in …`, `Executed: …`, a red→green or pass tally, `exit 0`, a scratch or
+ * `git archive` copy, `probe gave …`.
+ */
+const EXECUTION_CLAIM_RE = new RegExp(
+  [
+    String.raw`${NEG}\bmeasured(?=[ \t]*[,.;:)(]|[ \t]+(?:in|on|against|with|over|across|through|under|at|by)\b)`,
+    String.raw`\bI[ \t]+(?:ran|executed|measured|probed|reproduced|re-?ran|drove|fuzzed|re-derived)\b(?![ \t]+(?:nothing|none|no\b|anything))`,
+    String.raw`\b(?:work|runs?|mutations?|probes?|tests?)[ \t]+(?:all[ \t]+)?ran[ \t]+(?:in|on|against|under)\b`,
+    String.raw`\bprobes?[ \t]+(?:ran|run|gave|shows?|returned|printed)\b`,
+    String.raw`${NEG}\bexecuted[ \t]*[:(]`,
+    String.raw`\bred[ \t]*(?:→|->|-to-|[ \t]to[ \t])[ \t]*green\b[^\n]{0,12}?\b\d+[ \t]*/[ \t]*\d+`,
+    String.raw`\b\d+[ \t]*/[ \t]*\d+[ \t]+(?:pass|passed|green)\b|\b\d+[ \t]+pass(?:ed)?[ \t]*[,/][ \t]*\d+[ \t]+fail`,
+    String.raw`\bexit(?:ed)?[ \t]+(?:code[ \t]+)?\d{1,3}\b`,
+    String.raw`\b(?:scratch|git[ \t]+archive)[ \t]+cop(?:y|ies)\b`,
+  ].join("|"),
+  "i",
+);
+
+/**
+ * A report that says it ran NOTHING — "I ran nothing", "no code was run" —
+ * vetoes the evidence rules (never the word itself,
+ * which is v13's rule unchanged): one read-only report in the window says
+ * "I ran nothing" and then lists "Measured arithmetic that no longer holds".
+ * Not "read-only review": reviewers say it of the tree, and then run tests.
+ */
+const RAN_NOTHING_RE =
+  /\bI[ \t]+(?:ran|executed|measured|ran[ \t]+and[ \t]+measured)[ \t]+nothing\b|\bI[ \t]+(?:did[ \t]+not|didn't)[ \t]+(?:run|execute)[ \t]+(?:anything|any[ \t]+code|the[ \t]+code)\b|\bno[ \t]+code[ \t]+was[ \t]+(?:run|executed)\b/i;
+
+/** Does this report state or show that the review ran code? */
+export function reportShowsExecution(report: string): boolean {
+  if (EMPIRICAL_RE.test(report)) return true;
+  if (RAN_NOTHING_RE.test(report)) return false;
+  return EXECUTED_SECTION_RE.test(report) || EXECUTION_CLAIM_RE.test(report);
+}
+
+/**
+ * What a reviewer's own transcript shows it DID (fix round 1): how many
+ * `tool_use` blocks it issued, and how many were a Bash call that EXECUTES code
+ * (`bashExecutes`). The `empirical` bit is read from this whenever the
+ * transcript has any tool call at all; the prose rules are only the fallback
+ * for a transcript with none (a legacy or foreign one).
+ */
+export interface ReviewerActivity {
+  toolUses: number;
+  executing: number;
+}
+
+/**
+ * The programs whose invocation RUNS code: runtimes, test runners, build
+ * tools, the clients a review drives a live system with, and the media tools
+ * a capture pipeline's review probes it through (`ffmpeg`). Matched on the
+ * basename of a segment's first word, after wrappers. Not `sqlite3` (fix
+ * round 2): a reviewer reads data with it, which runs none of the changed code.
+ */
+const EXECUTING_PROGRAMS = new Set(
+  (
+    "bun bunx npm npx pnpm pnpx yarn node deno tsx ts-node tsc vitest jest playwright playwright-cli " +
+    "python python3 pytest uv uvx pip pip3 poetry ruby rake java javac mvn mvnw gradle gradlew kotlin kotlinc " +
+    "go cargo rustc make swift dotnet curl wget http docker docker-compose podman psql mysql redis-cli " +
+    "pwsh powershell k6 hyperfine ffmpeg ffprobe yt-dlp"
+  ).split(" "),
+);
+/**
+ * ...and the ones that only READ, SEARCH, MOVE or ASK — what a read-only
+ * review is made of. Named so a PATH-invoked first word (`./scripts/x.sh`,
+ * `node_modules/.bin/tsc`) counts as executing unless its basename is one.
+ */
+const NON_EXECUTING_PROGRAMS = new Set(
+  (
+    "grep egrep fgrep rg ag ack cat less more head tail sed awk ls find fd wc sort uniq cut tr diff cmp comm " +
+    "echo printf pwd cd pushd popd mkdir rmdir rm cp mv ln touch chmod chown stat file du df which type command " +
+    "git gh jq yq tee test [ true false sleep date basename dirname realpath readlink env export set unset " +
+    "source . wait kill pkill ps pgrep lsof open pbcopy pbpaste tar zip unzip gzip gunzip md5 md5sum shasum " +
+    "base64 xxd od hexdump column nl paste join tree rsync scp shellcheck plutil launchctl defaults mktemp " +
+    "trash say osascript code history alias exit return read let local declare sqlite3"
+  ).split(" "),
+);
+/**
+ * Words that WRAP the command after them: `timeout 60 bun test`, `FOO=1 bun
+ * x`, `xargs -I{} sh -c …`, and the shell keywords a compound command opens
+ * with (`then python3 -c …`).
+ */
+const WRAPPER_RE =
+  /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)|sudo|time|nice|nohup|exec|command|builtin|if|then|else|elif|do|while|until|caffeinate(?:[ \t]+-\w+)*|timeout(?:[ \t]+-\w+(?:[ \t]+\S+)?)*[ \t]+\S+|env(?:[ \t]+(?:-[uCS][ \t]+\S+|-\S+))*|xargs(?:[ \t]+(?:-[InPLsEd][ \t]+\S+|-\S+))*)[ \t]+/;
+
+/**
+ * An invocation that runs none of the changed code even though its program
+ * could (fix round 2): a version or help probe, and a `python -c` / `node -e`
+ * / `bun -e` one-liner, which reviewers use as a `jq` for JSON and files.
+ */
+const PROBE_ARGS_RE = /^(?:--version|-V|--help)(?:[ \t]|$)/;
+const ONE_LINER_RE: Record<string, RegExp> = {
+  python: /^(?:-\w+[ \t]+)*?-c(?:[ \t]|$)/,
+  python3: /^(?:-\w+[ \t]+)*?-c(?:[ \t]|$)/,
+  node: /^(?:-\S+[ \t]+)*?(?:-e|--eval|-p|--print)(?:[ \t]|$)/,
+  bun: /^(?:-\S+[ \t]+)*?(?:-e|--eval|-p|--print)(?:[ \t]|$)/,
+};
+/**
+ * A path invoked as a command is a program only when it looks like one: no
+ * extension, or a script's. `/x/README.md` is not, wherever it stands.
+ */
+const EXECUTABLE_PATH_RE = /^(?:[^.]*|.*\.(?:sh|ts|js|py|mjs))$/;
+
+/**
+ * A shell command split into its simple commands, quote-aware: `;`, `&&`,
+ * `||`, `|`, `&` and newlines separate only OUTSIDE quotes (a `grep -n
+ * "a\|b"` pattern is one command), a heredoc's BODY is dropped (it is data
+ * handed to the command that opened it), and every `$( … )` substitution is
+ * returned as a command of its own.
+ */
+function shellSegments(command: string, out: string[] = [], depth = 0): string[] {
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let heredoc: string | null = null;
+  let continued = false;
+  const lines = command.split(/\r?\n/);
+  const flush = () => {
+    if (cur.trim()) out.push(cur.trim());
+    cur = "";
+  };
+  for (const line of lines) {
+    if (heredoc !== null) {
+      if (line.trim() === heredoc) heredoc = null;
+      continue;
+    }
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i]!;
+      if (c === "$" && line[i + 1] === "(" && quote !== "'") {
+        // A substitution: its body is a command, read on its own — inside
+        // double quotes too (`"$(curl …)"`, fix round 2).
+        let level = 0;
+        let j = i + 1;
+        for (; j < line.length; j++) {
+          if (line[j] === "(") level++;
+          else if (line[j] === ")" && --level === 0) break;
+        }
+        if (depth < 3) shellSegments(line.slice(i + 2, j), out, depth + 1);
+        cur += "$()";
+        i = j;
+        continue;
+      }
+      if (quote) {
+        if (c === "\\" && quote === '"') {
+          cur += c + (line[i + 1] ?? "");
+          i++;
+          continue;
+        }
+        if (c === quote) quote = null;
+        cur += c;
+        continue;
+      }
+      if (c === "\\") {
+        // A trailing `\` continues the command on the next line (fix round 2):
+        // splitting there made every continued argument a "command".
+        if (i === line.length - 1) {
+          cur += " ";
+          continued = true;
+          break;
+        }
+        cur += c + line[i + 1]!;
+        i++;
+        continue;
+      }
+      if (c === "'" || c === '"') {
+        quote = c;
+        cur += c;
+        continue;
+      }
+      if (c === ";" || c === "|" || c === "&") {
+        flush();
+        continue;
+      }
+      if (c === "<" && line[i + 1] === "<" && line[i + 2] !== "<") {
+        const m = /^<<-?[ \t]*(['"]?)([\w.-]+)\1/.exec(line.slice(i));
+        if (m) {
+          heredoc = m[2]!;
+          cur += m[0];
+          i += m[0].length - 1;
+          continue;
+        }
+      }
+      cur += c;
+    }
+    if (continued) continued = false;
+    else if (!quote) flush();
+    else cur += "\n";
+  }
+  flush();
+  return out;
+}
+
+/**
+ * Does this Bash command EXECUTE code? Split by `shellSegments`; a segment
+ * executes when its first word (after variable assignments and wrappers like
+ * `timeout`, `env`, `xargs`) is in `EXECUTING_PROGRAMS`, or is a path whose
+ * basename is not a known read-only tool (`./scripts/probe.sh`). `bash|sh|zsh
+ * <file>` executes the file (`-n` is a syntax check and does not); `bash -c
+ * '…'` and `ssh host '…'` are read for the command they carry.
+ */
+export function bashExecutes(command: string, depth = 0): boolean {
+  if (depth > 2) return false;
+  for (const raw of shellSegments(command)) {
+    let seg = raw.replace(/^[({!]+[ \t]*/, "");
+    // Not 6: a server start blanks a dozen tokens before `bun run` (fix round 2).
+    for (let i = 0; i < 64; i++) {
+      const w = WRAPPER_RE.exec(seg);
+      if (!w) break;
+      seg = seg.slice(w[0].length);
+    }
+    const first = /^\S+/.exec(seg)?.[0];
+    // A bare assignment (`B=/path`) runs nothing; its `$( … )` was split out.
+    if (!first || /^[A-Za-z_][A-Za-z0-9_]*=/.test(first)) continue;
+    const word = first.replace(/^["']|["']$/g, "");
+    const base = word.slice(word.lastIndexOf("/") + 1);
+    const rest = seg.slice(first.length).trim();
+    const unquote = (t: string) => t.trim().replace(/^(["'])([\s\S]*)\1$/, "$2");
+    if (base === "bash" || base === "sh" || base === "zsh") {
+      const c = /^(?:-\w*[ \t]+)*?-c[ \t]+([\s\S]+)$/.exec(rest);
+      if (c) {
+        if (bashExecutes(unquote(c[1]!), depth + 1)) return true;
+        continue;
+      }
+      if (/(?:^|\s)-n\b/.test(rest)) continue;
+      if (/^(?:-\w+[ \t]+)*[^-\s<]/.test(rest)) return true;
+      continue;
+    }
+    if (base === "ssh") {
+      const remote = /^(?:-\w+(?:[ \t]+[^-\s]\S*)?[ \t]+)*\S+[ \t]+([\s\S]+)$/.exec(rest);
+      if (remote && bashExecutes(unquote(remote[1]!), depth + 1)) return true;
+      continue;
+    }
+    if (EXECUTING_PROGRAMS.has(base)) {
+      if (PROBE_ARGS_RE.test(rest) || ONE_LINER_RE[base]?.test(rest)) continue;
+      return true;
+    }
+    if (
+      word.includes("/") &&
+      /^[\w.~/${}-]+$/.test(word) &&
+      base &&
+      !NON_EXECUTING_PROGRAMS.has(base) &&
+      EXECUTABLE_PATH_RE.test(base)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** One transcript entry's contribution to `ReviewerActivity`. */
+export function addReviewerActivity(acc: ReviewerActivity, entry: unknown): void {
+  const obj = entry as any;
+  if (obj?.type !== "assistant") return;
+  const content = obj?.message?.content;
+  if (!Array.isArray(content)) return;
+  for (const block of content) {
+    if (block?.type !== "tool_use") continue;
+    // The handback is the delivery of the report, not something the review DID.
+    if (block.name === "SubagentHandback") continue;
+    acc.toolUses++;
+    if (block.name === "Bash" && typeof block.input?.command === "string") {
+      if (bashExecutes(block.input.command.slice(0, MAX_MARKER_TEXT_LEN))) acc.executing++;
+    }
+  }
+}
+
+/**
+ * `ReviewerActivity` over a whole transcript's text. Only lines that can hold
+ * a tool call are parsed, so a long transcript costs one scan for the marker.
+ */
+export function reviewerActivityOf(text: string): ReviewerActivity {
+  const acc: ReviewerActivity = { toolUses: 0, executing: 0 };
+  for (const line of text.split("\n")) {
+    if (!line.includes('"tool_use"')) continue;
+    try {
+      addReviewerActivity(acc, JSON.parse(line));
+    } catch {
+      // A torn last line is not a tool call.
+    }
+  }
+  return acc;
+}
+
+/**
+ * The `empirical` bit of a verdict row: what the reviewer DID when its
+ * transcript records any tool call, else what the report says (fix round 1).
+ * The launch prompt's angle is no longer read: "Empirical review is NOT your
+ * job" set it as surely as "EMPIRICAL review of …" did.
+ */
+function reviewRanCode(report: string, activity: ReviewerActivity | undefined): boolean {
+  if (activity && activity.toolUses > 0) return activity.executing > 0;
+  return reportShowsExecution(report);
+}
 
 // --- Extraction ------------------------------------------------------------
 
@@ -2785,11 +3329,22 @@ export function pipelineEventsFromEntry(
       // needed: the named types are three days old, and the briefs older than
       // them went to `general-purpose` and `Explore`.
       if (!REVIEWER_AGENT_TYPES.has(type) && !isReviewLaunchPrompt(text)) continue;
-      const m = LAUNCH_PR_RE.exec(text);
-      push("review-launch", seq, quote(text || type), {
-        toolUseId: id,
-        prNumber: m ? Number(m[1]) : null,
-      });
+      // One event PER candidate ref (fix round 1), the k-th at `seq + k *
+      // LAUNCH_REF_SEQ_STRIDE` so the event key stays unique; the ledger folds
+      // them back into one launch by `tool_use_id`. A launch naming none is
+      // one event with no PR, as before.
+      const refs = launchPrRefs(text);
+      const launchQuote = quote(text || type);
+      if (!refs.length) push("review-launch", seq, launchQuote, { toolUseId: id });
+      refs.forEach((ref, k) =>
+        push("review-launch", seq + k * LAUNCH_REF_SEQ_STRIDE, launchQuote, {
+          toolUseId: id,
+          prNumber: ref.pr,
+          // A joined ref is stored with a `+` in front (`+muninn`, `+` alone
+          // for no word): the column is the only place the list survives.
+          repo: ref.joined ? `+${ref.repo ?? ""}` : ref.repo,
+        }),
+      );
       // A reviewer brief that says the repo's CI is paused is the session
       // stating it, and 7 of 152 real briefs carry the line. This branch used to
       // `continue` before the scan, so none of them were ever recorded. Quoted
@@ -3004,6 +3559,7 @@ export function reviewRunFromEntry(
   ctx: ParseContext,
   sourceFile: string,
   launchedAsReviewer = false,
+  activity?: ReviewerActivity | (() => ReviewerActivity),
 ): ReviewRun | null {
   const obj = entry as any;
   const type = obj?.attributionAgent;
@@ -3035,17 +3591,20 @@ export function reviewRunFromEntry(
   // what keeps a megabyte out of a regex. `allowSidechain` is not optional —
   // every line of every real subagent transcript sets the flag, so the search
   // corpus's rule would reject all of it.
-  const sources = [
-    handbackMessage(obj),
-    assistantTextFromEntry(obj, { allowSidechain: true }) ?? null,
-  ].filter((t): t is string => !!t);
+  const sources: [ReviewRunSource, string | null][] = [
+    ["handback", handbackMessage(obj)],
+    ["text", assistantTextFromEntry(obj, { allowSidechain: true }) ?? null],
+  ];
   let prose = "";
+  let source: ReviewRunSource = "text";
   let verdict: ReturnType<typeof parseVerdict> = null;
-  for (const source of sources) {
-    const capped = source.slice(0, MAX_MARKER_TEXT_LEN);
+  for (const [kind, text] of sources) {
+    if (!text) continue;
+    const capped = text.slice(0, MAX_MARKER_TEXT_LEN);
     const parsed = parseVerdict(capped);
     if (parsed) {
       prose = capped;
+      source = kind;
       verdict = parsed;
       break;
     }
@@ -3058,11 +3617,70 @@ export function reviewRunFromEntry(
     sessionId: typeof obj.sessionId === "string" ? obj.sessionId : null,
     timestamp,
     findingsCount: verdict.findingsCount,
-    empirical: EMPIRICAL_RE.test(prose),
+    empirical: reviewRanCode(prose, typeof activity === "function" ? activity() : activity),
     verdictQuote: quote(verdict.quote),
+    source,
     markersVersion: PIPELINE_MARKERS_VERSION,
   };
 }
+
+/**
+ * A section heading: a markdown heading, or a line that is only a bold label
+ * (`**What I ran:**`). Its title decides how the lines under it count.
+ */
+const SECTION_HEADING_RE =
+  /^[ \t]{0,3}(?:#{1,6}[ \t]+[*_]{0,3}([^\n]{1,120}?)[*_:]{0,4}[ \t]*$|[*_]{2}([^*\n]{1,60}?):?[*_]{2}:?[ \t]*$)/;
+type SectionKind = "none" | "verdict" | "findings" | "method" | "other";
+/** The review's bottom line: counts stated under it are verdict counts. */
+const VERDICT_SECTION_RE = /^[^\w]*(?:verdict|result|conclusion|bottom[ \t]+line|tally|summary)\b/i;
+/** A findings list's heading — not "Checked, no defect" or "Findings removed". */
+const FINDINGS_SECTION_RE = /\b(?:findings?|issues?|defects?|problems?|concerns?|bugs?)\b/i;
+const NOT_FINDINGS_SECTION_RE =
+  /\b(?:no|zero)[ \t-]+(?:\w+[ \t-]+)?(?:findings?|defects?|issues?|problems?|bugs?)\b|\b(?:clean|verified|checked|passed|removed|resolved|fixed|prior|previous|earlier)\b/i;
+/**
+ * The review's METHOD — "Checks run", "What I executed", "Evidence",
+ * "Mutation survey" (fix round 1): a numbered list under it is steps, not
+ * findings. aca5428b counted 14 findings for 9 off its "Checks run" list.
+ */
+const METHOD_SECTION_RE =
+  /\b(?:checks?[ \t]+(?:run|ran|performed|done)|what[ \t]+i[ \t]+(?:ran|run|executed|did|checked|measured)|(?:commands?|tests?|probes?|mutations?)[ \t]+(?:i[ \t]+)?(?:ran|run|executed)|executed|execution|evidence|method(?:ology)?|mutation[ \t]+survey|how[ \t]+i[ \t]+(?:tested|checked|verified))\b/i;
+function sectionKind(title: string): SectionKind {
+  if (VERDICT_SECTION_RE.test(title)) return "verdict";
+  if (FINDINGS_SECTION_RE.test(title) && !NOT_FINDINGS_SECTION_RE.test(title)) return "findings";
+  if (METHOD_SECTION_RE.test(title)) return "method";
+  return "other";
+}
+/**
+ * A finding stated as a bold SEVERITY paragraph inside a findings section —
+ * `**LOW — src/a.ts:636: …**`, `**INFO — …**` (fix round 1).
+ */
+const BOLD_SEVERITY_RE =
+  /^[ \t]{0,3}(?:[-*+][ \t]+)?\*\*(?:critical|blocker|high|major|medium|med|low|minor|info|nit)\b/i;
+/**
+ * A top-level BOLD bullet — `- **setup.sh:38**: the password …` — the last
+ * item shape a findings section is read in. Not a bare label (`- **Not
+ * tested:**` with nothing after it), which heads a sub-list.
+ */
+const BOLD_BULLET_RE = /^[ \t]?[-*+][ \t]+\*\*([^*\n]+?)\*\*(.*)$/;
+const isBoldBulletItem = (line: string): boolean => {
+  const m = BOLD_BULLET_RE.exec(line);
+  return !!m && !(/:$/.test(m[1]!.trim()) && !m[2]!.trim()) && !emptyLabelItem(line);
+};
+/**
+ * A bold label whose body says there is nothing — `- **HIGH:** none.`,
+ * `- **aria: CLEAN.**`, `**Critical trap … — VERIFIED CORRECT.**` (fix round
+ * 2): a severity or an angle reported empty, not a finding. The body is what
+ * follows the label's first `:`, `—` or ` - `.
+ */
+const EMPTY_LABEL_BODY_RE =
+  /^(?:none(?![ \t]+of)|clean|n\/a|no[ \t-]+(?:\w+[ \t-]+)?(?:findings?|issues?|defects?|problems?)|verified[ \t]+correct)\b/i;
+const emptyLabelItem = (line: string): boolean => {
+  const plain = line.replace(/^[ \t]*(?:[-*+][ \t]+|#{1,6}[ \t]+)?/, "").replace(/[*_`]/g, "");
+  const sep = /:|[—–]|[ \t]-[ \t]/.exec(plain);
+  return !!sep && EMPTY_LABEL_BODY_RE.test(plain.slice(sep.index + sep[0].length).trim());
+};
+/** A list item at the top level of its list (not a nested evidence step). */
+const TOP_LEVEL_ITEM_RE = /^[ \t]?(?:[-*+][ \t]+)?[*_]{0,3}\d{1,3}[.)][ \t]+\S/;
 
 /**
  * The findings count and the line that states it, or null when this prose is not
@@ -3079,7 +3697,9 @@ export function reviewRunFromEntry(
  *    18 findings.
  * 3. An explicit count anywhere, LAST one wins.
  * 4. The counting fallback: heading-numbered findings if the report has any (the
- *    report's own structure), else numbered items, else severity headers.
+ *    report's own structure), else bold `**F1 …**` paragraphs when they are at
+ *    least as many as the item counts (v16), else numbered items, else
+ *    severity headers.
  * 5. A BARE clean statement — after the fallback, never before it, because
  *    "## Nothing found on aria" is also how a report with six findings titles
  *    its one clean section.
@@ -3088,30 +3708,100 @@ export function parseVerdict(
   prose: string,
 ): { findingsCount: number | null; quote: string } | null {
   const lines = prose.split("\n");
+  // Counted over the whole report, as before…
   let headings = 0;
   let numbered = 0;
   let severity = 0;
+  const boldFindings = new Set<string>();
+  let firstBoldLine = "";
   let firstHeadingLine = "";
   let firstFindingLine = "";
+  // …and inside a `## Findings` section only (fix round 1).
+  const inFindings = {
+    headings: 0,
+    numbered: 0,
+    severity: 0,
+    boldSeverity: 0,
+    boldBullets: 0,
+    bold: new Set<string>(),
+    first: "",
+    firstBullet: "",
+  };
+  let methodLine = "";
+  const bold0 = (line: string) => BOLD_FINDING_RE.test(line);
   let lastCount: { n: number; line: string } | null = null;
   let lastVerdictCount: { n: number; line: string } | null = null;
+  let section: SectionKind = "none";
 
   for (const line of lines) {
+    const headingNumbered = HEADING_FINDING_RE.test(line);
+    const severityLike = !headingNumbered && SEVERITY_HEADER_RE.test(line);
+    const severityHeader = severityLike && !emptyLabelItem(line);
+    // A section heading that is not itself a finding item re-scopes the lines
+    // under it. `## 1.` and `### F1` are items, and leave the scope alone.
+    // A bold LABEL line (`**What I ran:**`) re-scopes only when it names a
+    // kind; `**Repro:**` inside a finding does not end the findings section.
+    // A severity heading reported empty (`### LOW — none`) opens a clean
+    // section, never a findings one (fix round 2).
+    if (severityLike && !severityHeader) section = "other";
+    else if (!headingNumbered && !severityHeader && !BOLD_FINDING_RE.test(line)) {
+      const m = SECTION_HEADING_RE.exec(line);
+      if (m?.[1] !== undefined) section = sectionKind(m[1]);
+      else if (m?.[2] !== undefined) {
+        const kind = sectionKind(m[2]);
+        if (kind !== "other") section = kind;
+      }
+    }
     const explicit = FINDINGS_COUNT_RE.exec(line);
     if (explicit) {
-      const hit = { n: Number(explicit[1]), line };
+      const hit = { n: countValue(explicit[1]!), line };
       lastCount = hit;
-      if (VERDICT_OPENER_RE.test(line)) lastVerdictCount = hit;
+      if (VERDICT_OPENER_RE.test(line) || section === "verdict") lastVerdictCount = hit;
     }
-    if (HEADING_FINDING_RE.test(line)) {
+    // Numbered lists under a heading that names checks, commands or evidence
+    // are the review's method, not its findings.
+    const listed = section !== "method";
+    if (headingNumbered) {
       headings++;
       if (!firstHeadingLine) firstHeadingLine = line;
+      if (section === "findings") {
+        inFindings.headings++;
+        if (!inFindings.first) inFindings.first = line;
+      }
     } else if (NUMBERED_FINDING_RE.test(line)) {
-      numbered++;
-      if (!firstFindingLine) firstFindingLine = line;
-    } else if (SEVERITY_HEADER_RE.test(line)) {
+      if (listed) {
+        numbered++;
+        if (!firstFindingLine) firstFindingLine = line;
+      }
+      if (section === "findings" && TOP_LEVEL_ITEM_RE.test(line)) {
+        inFindings.numbered++;
+        if (!inFindings.first) inFindings.first = line;
+      }
+    } else if (severityHeader) {
       severity++;
       if (!firstFindingLine) firstFindingLine = line;
+      if (section === "findings") {
+        inFindings.severity++;
+        if (!inFindings.first) inFindings.first = line;
+      }
+    }
+    if (section === "findings" && !bold0(line) && BOLD_SEVERITY_RE.test(line) && !emptyLabelItem(line)) {
+      inFindings.boldSeverity++;
+      if (!inFindings.first) inFindings.first = line;
+    }
+    if (section === "findings" && isBoldBulletItem(line)) {
+      inFindings.boldBullets++;
+      if (!inFindings.firstBullet) inFindings.firstBullet = line;
+    }
+    if (section === "method" && NUMBERED_FINDING_RE.test(line) && !methodLine) methodLine = line;
+    const bold = BOLD_FINDING_RE.exec(line);
+    if (bold) {
+      boldFindings.add(bold[1]!);
+      if (!firstBoldLine) firstBoldLine = line;
+      if (section === "findings") {
+        inFindings.bold.add(bold[1]!);
+        if (!inFindings.first) inFindings.first = line;
+      }
     }
   }
 
@@ -3121,10 +3811,28 @@ export function parseVerdict(
   const labelled = CLEAN_VERDICT_RE.exec(prose);
   if (labelled) return { findingsCount: 0, quote: labelled[0] };
   if (lastCount) return { findingsCount: lastCount.n, quote: lastCount.line };
+  // The report's own `## Findings` section, when it lists anything: its items
+  // are the findings, whatever the rest of the report numbers.
+  const f = inFindings;
+  const sectionCount =
+    f.headings || f.severity || Math.max(f.numbered, f.bold.size, f.boldSeverity);
+  if (sectionCount > 0) return { findingsCount: sectionCount, quote: f.first };
+  if (f.boldBullets > 0) return { findingsCount: f.boldBullets, quote: f.firstBullet };
+  const qualified = QUALIFIED_CLEAN_VERDICT_RE.exec(prose);
+  if (qualified) return { findingsCount: 0, quote: qualified[0] };
   if (headings > 0) return { findingsCount: headings, quote: firstHeadingLine };
   const counted = Math.max(numbered, severity);
+  // Bold `**F1 …**` paragraphs outrank the item counts when there are at least
+  // as many: a report in that shape numbers its evidence steps, not its findings.
+  if (boldFindings.size > 0 && boldFindings.size >= counted) {
+    return { findingsCount: boldFindings.size, quote: firstBoldLine };
+  }
   if (counted > 0) return { findingsCount: counted, quote: firstFindingLine };
   const bare = BARE_CLEAN_RE.exec(prose);
   if (bare) return { findingsCount: 0, quote: bare[0] };
+  // A report whose only lists are its METHOD ("## What I executed\n1. …") is
+  // a report, not a crash — a verdict row with no count, never a count of
+  // its steps (fix round 1).
+  if (methodLine) return { findingsCount: null, quote: methodLine };
   return null;
 }
