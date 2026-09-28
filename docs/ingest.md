@@ -827,7 +827,8 @@ reviewer, and what the reviewer concluded. The phrases and command shapes live i
 one place, `src/pipeline-markers.ts`, as named constants with a version stamp
 (`PIPELINE_MARKERS_VERSION`, stored on every event row) and a source pin
 (`PIPELINE_MARKERS_SOURCE`) — they are one end of a contract whose other end is
-claude-skills' `global/CLAUDE.md`, and changing a phrase's shape there means
+claude-skills' `global/CLAUDE.md` plus the `review-floor/SKILL.md` it points to
+(`MANDATE_FILES` in the checker), and changing a phrase's shape there means
 changing it here in the same sitting.
 
 **What tells you it drifted is `make check-markers`, not the pin.** The mandated
@@ -841,8 +842,16 @@ checkout (the mandate side).
 The mandate-side reading is **an anchor and a count**, not a substring search.
 Each shape carries the mandate's *defining sentence* for its phrase — whole, from
 the bullet label through the period that closes the rule — and the script
-requires it **verbatim, case-sensitively**, plus the phrase's total occurrence
-count across the file. Neither reading alone works. A bare "is the phrase still
+requires it **verbatim, case-sensitively**, in the file the anchor names, plus
+the phrase's total occurrence count across both mandate files. A rule stated in
+both files carries one anchor per file. An anchor missing from its file is
+looked up in the other mandate file and then in every other `.md` of the
+checkout git does not ignore, tracked or untracked, and a sentence found there
+fails as MOVED, naming the file (every failure of a shape is reported, so a move
+does not hide a count that drifted beside it): skills
+`398d1f9` moved nine defining sentences into `review-floor/SKILL.md`, and the
+checker, reading only `global/CLAUDE.md`, reported them as rewordings for a
+week. Neither reading alone works. A bare "is the phrase still
 in there" check is blind to a rewording of **7 of the 11** phrases, because every
 one of them occurs more than once (read 2026-09-06 by `make check-markers`, which
 prints each count: `closing gate` six times, `split check:` five, `review floor`
@@ -880,7 +889,7 @@ against a template-quote anchor and 1 against one that starts at
 `- **Campaign form:**`; so does the mandate's real 2026-09-03 rewrite of the
 PR-per-session rule (`e4be53b`→`067626e`), which a template-quote anchor passes
 verbatim. Both campaign-form entries therefore start at their bullet label.
-Anchors run **109-639** characters where the labels and fragments they replaced
+Anchors run **98-951** characters (at skills `b5d0d24`) where the labels and fragments they replaced
 ran 18-112.
 
 The price is that **any** rewording of a defining sentence trips the check, a
@@ -1093,6 +1102,19 @@ Two things follow, and the first one is a bug fix rather than a widening:
   mechanism rejected. A `# gate:` comment on a command that merges nothing mints
   nothing, because the comment only ever claims a gate for the merge it rides
   on.
+- **Markers v17: every merge-carried line mints in this channel, with `;` or
+  ` — ` joins.** Since skills `b5d0d24` the comment is THE statement for the
+  lines a merge carries, with no prose duplicate required. Three mandated shapes
+  did not mint there: a `CI paused — review is the only gate` clause (the
+  comment is blanked out of the text the command-wide ci-paused scan reads, so
+  it is now scanned on its own), a split check joined to a review floor or a
+  triviality line with ` — `, and the enumerating closing gate on a campaign's
+  last merge (`campaign gate PR M/M: …; split check: …; closing gate: PR 1/M —
+  …`) joined with ` — `. The last two minted in neither channel; both are now
+  mid-line clauses of the line they ride on, read only where they OPEN a clause
+  (after a `;`, a dash or a sentence end): read anywhere, the replay minted a
+  split check off "…so no split check. Docs: …". `test/fixtures/gate-shapes.json`
+  names each entry's `channels`, and the suite mints every line in each.
 
 **Downstream the two channels are INDEPENDENT FACTS per (merge, gate kind), and
 the command channel never enters the association.** Command evidence is read

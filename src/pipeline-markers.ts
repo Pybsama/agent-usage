@@ -371,13 +371,39 @@ import { normalizeProject, stripWorktree } from "./project";
  * one event each with its list joins, so the ledger keys reviews by (repo, PR)
  * in any session and credits the brief's target list only. `review floor met …` states a gate. Needs the
  * same `--rebuild`.
+ *
+ * 17 — EVERY MERGE-CARRIED LINE MINTS IN BOTH CHANNELS, with either join; it
+ * follows #221's v16 (round-11 R11-4 follow-up, claude-usage #223 fix round
+ * 1). Skills `b5d0d24` made the merge command's first line, `# gate: <line>`, THE statement for
+ * every line a merge carries, with no prose duplicate required. Three mandated
+ * shapes did not mint there, and two of them minted in no channel at all:
+ *
+ * (a) `CI paused — review is the only gate` inside the `# gate:` line minted
+ * no `ci-paused`: the comment is blanked out of the text the command-wide
+ * `CI_PAUSED_RE` scan reads, and `gatesInLine` has no ci-paused marker. The
+ * comment is now scanned for it on its own.
+ *
+ * (b) `Review floor: … — split check: …` (and the hook's ad-hoc alternative
+ * `review skipped: … — split check: …`) minted no `gate-split-check` in
+ * either channel. Only the `;` join reached `LINE_OPEN`; the review floor's
+ * inline clauses lacked the split check, and the triviality line had none.
+ *
+ * (c) `campaign gate PR M/M: … — split check: … — closing gate: PR 1/M — …`,
+ * the enumerating closing gate on the campaign's last merge, minted no
+ * `gate-closing` in either channel, for the same reason: the campaign line's
+ * inline clauses lacked the closing gate.
+ *
+ * Extraction only. Which merge a gate row belongs to, and how an enumerating
+ * closing gate is split into its PRs, is the ledger's and is unchanged here.
+ * `test/fixtures/gate-shapes.json` now carries each entry's `channels`, and the
+ * suite mints every fixture line in every channel it names.
  */
-export const PIPELINE_MARKERS_VERSION = 16;
+export const PIPELINE_MARKERS_VERSION = 17;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
  *
- * It says WHICH revision of `global/CLAUDE.md` the phrases below were
+ * It says WHICH revision of the mandate files the phrases below were
  * transcribed from, and that is all it can say. As a STALENESS signal it never
  * worked: the sha differs from skills HEAD after every skills commit, gate
  * phrase or not, so reading it means diffing two revisions by hand to decide
@@ -450,8 +476,23 @@ export const PIPELINE_MARKERS_VERSION = 16;
  * pin moves to it because the pin names a COMMIT of the skills checkout, not the
  * last commit that edited the file. `make check-markers` exits 0 at a495918 —
  * every mandated shape found, every count as pinned.
+ *
+ * a495918 → b5d0d24 names TWO files. Skills `398d1f9` moved the defining
+ * sentences of the campaign gate (both joins), split check, closing gate (both
+ * forms), CI-paused clause, verify pass (both) and class check verbatim into
+ * `review-floor/SKILL.md`, which the checker did not read, so it was red from
+ * 2026-09-21. The review floor and triviality line stayed in `global/CLAUDE.md`
+ * verbatim (with a copy in the skill), the ceremony check stayed there alone,
+ * and the file got new, shorter statements of the split check, CI-paused
+ * clause and skipped verify pass. `b5d0d24`
+ * then reworded the channel rule so the merge command's `# gate:` line IS the
+ * statement for every line a merge carries, and grew the verify line's
+ * `(I injected)` slot (read since v15). v13 read that line for five kinds and
+ * only some joins, which is what v17 closes (see `PIPELINE_MARKERS_VERSION`).
+ * `make check-markers` exits 0 at b5d0d24 over both files.
  */
-export const PIPELINE_MARKERS_SOURCE = "claude-skills global/CLAUDE.md @ a495918";
+export const PIPELINE_MARKERS_SOURCE =
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md @ b5d0d24";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1275,6 +1316,19 @@ function clauseRe(phrase: string): RegExp {
 }
 
 /**
+ * A clause that OPENS a clause: the phrase straight after a `;`, a dash or a
+ * sentence end, past emphasis and spaces (v17). The v17 clauses use it rather
+ * than `clauseRe`, whose opener is any non-word character: the corpus replay
+ * of the first cut minted a split check off "Review skipped: plan page only.
+ * No merge this session, so no split check. Docs: …" — a line saying there was
+ * none. The mandated joins are `;` and ` — `; a sentence end keeps the corpus
+ * shape `…empirical.** split check: 1 PR / ~1h`.
+ */
+function joinedClauseRe(phrase: string): RegExp {
+  return new RegExp(String.raw`[;.!?—–][*_]{0,3}[ \t]*[*_]{0,3}(?:` + phrase + ")" + PHRASE_TAIL, "i");
+}
+
+/**
  * Is a `"` or `'` still OPEN at offset `at` of `line`? The other half of the
  * clause guard — the same question `PHRASE_TAIL` asks on the far side of the
  * phrase, asked over the whole prefix rather than one character of it.
@@ -1555,40 +1609,50 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
 ];
 
 /**
- * The mandated COMPRESSED campaign line states three gates on one line:
+ * The PR-per-session CLOSING gate's clauses, because that campaign form —
+ * "closing gate (campaign session): PR N/M — <repo> #X — reviewed by
+ * <mechanism> — verify pass (fix round 1): 0 findings — split check: …", the
+ * DOMINANT campaign shape since 2026-08 per the mandate — joins its clauses
+ * with em dashes as often as with semicolons. Measured before this list
+ * existed: the em-dash form of a fully compliant closing gate recorded NEITHER
+ * its split check NOR its verify, while the `;` form recorded both.
+ *
+ * These are the clauses re-scanned MID-LINE once a gate line has matched —
+ * never on an arbitrary line, which is the precision the line anchor buys.
+ * `LINE_OPEN`'s `[.;!?]` branch already reaches a clause after a `;` or a
+ * sentence end; every list here exists for the em-dash and comma joins.
+ */
+const CLOSING_INLINE_CLAUSES: ReadonlyArray<{
+  kind: PipelineEventKind;
+  re: RegExp;
+}> = [
+  { kind: "gate-split-check", re: clauseRe(SPLIT_CHECK_PHRASE) },
+  // The verify line rides a gate line too — "campaign gate PR 2/6: reviewed by
+  // … — verify pass (fix round 1): 0 findings — split check: …".
+  { kind: "gate-verify", re: clauseRe(VERIFY_PASS_PHRASE) },
+];
+
+/**
+ * The mandated COMPRESSED campaign line states its gates on one line:
  *
  *   campaign gate PR 3/6: reviewed by <mechanism, incl. empirical>; split
  *   check: 3 PRs / ~4h — continuing because …; CI paused — review is the only
  *   gate
  *
  * Only the first clause opens the line, so the line-opening anchor sees one
- * gate and a fully compliant campaign scored a 100% split-check violation. These
- * are the clauses re-scanned MID-LINE once a `gate-campaign` line has matched —
- * never on an arbitrary line, which is the precision the anchor buys.
+ * gate and a fully compliant campaign scored a 100% split-check violation.
+ *
+ * ...and on the campaign's LAST merge the same line carries the enumerating
+ * closing gate (v17; skills `b5d0d24`, where the merge command's `# gate:`
+ * line became the statement): "campaign gate PR M/M: …; split check: …;
+ * closing gate: PR 1/M — <repo> #X — reviewed by …; PR 2/M — …". Joined with
+ * `;` the closing gate reached `LINE_OPEN`; joined with ` — ` it minted
+ * nothing in either channel, so the closing gate is a clause here too.
  */
 const CAMPAIGN_INLINE_CLAUSES: ReadonlyArray<{
   kind: PipelineEventKind;
   re: RegExp;
-}> = [
-  { kind: "gate-split-check", re: clauseRe(SPLIT_CHECK_PHRASE) },
-  // The verify line rides the compressed campaign line too — "campaign gate
-  // PR 2/6: reviewed by … — verify pass (fix round 1): 0 findings — split
-  // check: …". `LINE_OPEN`'s `[.;!?]` branch reaches it only after a `;` or a
-  // sentence end; the em-dash and comma separators real campaign lines use
-  // need this fallback, exactly as the split check does.
-  { kind: "gate-verify", re: clauseRe(VERIFY_PASS_PHRASE) },
-];
-
-/**
- * ...and the CLOSING gate carries the same clauses, because the PR-per-session
- * campaign form — "closing gate (campaign session): PR N/M — <repo> #X —
- * reviewed by <mechanism> — verify pass (fix round 1): 0 findings — split
- * check: …", the DOMINANT campaign shape since 2026-08 per the mandate — joins
- * its clauses with em dashes as often as with semicolons. Measured before this
- * list existed: the em-dash form of a fully compliant closing gate recorded
- * NEITHER its split check NOR its verify, while the `;` form recorded both.
- */
-const CLOSING_INLINE_CLAUSES = CAMPAIGN_INLINE_CLAUSES;
+}> = [...CLOSING_INLINE_CLAUSES, { kind: "gate-closing", re: joinedClauseRe(String.raw`closing\s+gate`) }];
 
 /**
  * The same trick for the review floor, whose stated exemption is written inside
@@ -1596,15 +1660,28 @@ const CLOSING_INLINE_CLAUSES = CAMPAIGN_INLINE_CLAUSES;
  * of that line and both are wanted. The verify clause rides here too — the
  * ad-hoc form is allowed to state its floor and its fix-round verify in one
  * line ("Review floor: code-reviewer (empirical) — verify pass (fix round 1):
- * 0 findings."), and only the `;`-joined spelling reached `LINE_OPEN`.
+ * 0 findings."), and only the `;`-joined spelling reached `LINE_OPEN`. So does
+ * the split check (v17): the deny hook's ad-hoc shape is "Review floor:
+ * <mechanism>" + "split check: …", and joined with ` — ` its split check
+ * minted in neither channel.
  */
 const REVIEW_FLOOR_INLINE_CLAUSES: ReadonlyArray<{
   kind: PipelineEventKind;
   re: RegExp;
 }> = [
   { kind: "triviality", re: clauseRe(TRIVIALITY_PHRASE) },
+  { kind: "gate-split-check", re: joinedClauseRe(SPLIT_CHECK_PHRASE) },
   { kind: "gate-verify", re: clauseRe(VERIFY_PASS_PHRASE) },
 ];
+
+/**
+ * ...and the triviality line, which the hook's ad-hoc shape lets stand in for
+ * the review floor: "review skipped: <reason>" + "split check: …" (v17).
+ */
+const TRIVIALITY_INLINE_CLAUSES: ReadonlyArray<{
+  kind: PipelineEventKind;
+  re: RegExp;
+}> = [{ kind: "gate-split-check", re: joinedClauseRe(SPLIT_CHECK_PHRASE) }];
 
 /**
  * `ci-paused` is the ONE marker not anchored to the line opening, and the corpus
@@ -3125,7 +3202,9 @@ function gatesInLine(
           ? CLOSING_INLINE_CLAUSES
           : marker.kind === "gate-review-floor"
             ? REVIEW_FLOOR_INLINE_CLAUSES
-            : null;
+            : marker.kind === "triviality"
+              ? TRIVIALITY_INLINE_CLAUSES
+              : null;
     for (const clause of inline ?? []) {
       const c = clause.re.exec(line);
       if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
@@ -3434,6 +3513,12 @@ export function pipelineEventsFromEntry(
           if (!COMMAND_GATE_KINDS.has(g.kind)) continue;
           push(g.kind, seq, quote(gateComment), { toolUseId: id, prNumber: g.prNumber });
         }
+        // ...and the CI-paused clause the review-floor statement adds (v17). The
+        // comment is blanked out of `outside` before the command-wide scan below
+        // runs, so without this read a clause stated only here minted nothing,
+        // while since skills `b5d0d24` this line is the statement.
+        const ciGate = CI_PAUSED_RE.exec(gateComment);
+        if (ciGate) push("ci-paused", seq, quoteAround(gateComment, ciGate.index), { toolUseId: id });
       }
     }
 

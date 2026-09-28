@@ -1449,8 +1449,8 @@ describe("the phrase shapes themselves", () => {
  * the other; a widening here is only safe if EVERY shape the mandate spells is
  * still minted by it. That checklist is `test/fixtures/gate-shapes.json` — the
  * ONE checked-in transcription of `global/CLAUDE.md`'s "Ad-hoc session
- * checkpoints and review floor" section (plus the change-size tier's ceremony
- * check), read from here rather than re-typed, so this suite and
+ * checkpoints and review floor" section and the `review-floor/SKILL.md` it
+ * points to (plus the change-size tier's ceremony check), read from here rather than re-typed, so this suite and
  * `scripts/check-markers-source.ts` cannot disagree about what the mandate says.
  * It is what makes "parser-only, no phrase moved" a checked claim.
  *
@@ -1506,6 +1506,103 @@ describe("the mandated statements still mint (markers v12)", () => {
   });
 
   /**
+   * EVERY CHANNEL THE MANDATE NAMES FOR THE LINE (v17). Since skills `b5d0d24`
+   * the merge command's first line, `# gate: <line>`, is the statement for
+   * every line a merge carries, with no prose duplicate. `channels` says which
+   * lines those are: `prose` for all of them, `command` for the merge-carried
+   * ones. The command case is the same line on a real merge command, and it
+   * must mint exactly the fixture's kinds beside the `merge-cmd`.
+   */
+  const V = "gh pr " + "merge";
+  const kindsMintedOnCommand = (line: string): string[] =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "shape-probe",
+        timestamp: "2026-09-05T00:00:00.000Z",
+        sessionId: "shape-probe",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "tu_shape", name: "Bash", input: { command: `# gate: ${line}\n${V} 7 --squash` } },
+          ],
+        },
+      },
+      { sourceFile: "shapes", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    )
+      .filter((e) => e.kind !== "merge-cmd")
+      .map((e) => String(e.kind))
+      .sort();
+  const CHANNELED = gateShapes.shapes.flatMap((s) =>
+    s.channels.map((c) => [s.name, c, s.line, [...s.kinds].sort()] as [string, string, string, string[]]),
+  );
+  test.each(CHANNELED)("mandated %s mints its kinds in the %s channel", (_name, channel, line, kinds) => {
+    const minted = channel === "command" ? kindsMintedOnCommand(line) : kindsMintedFor(line).map(String).sort();
+    expect(minted).toEqual(kinds);
+  });
+
+  test("every fixture entry names its channels, and only the two that exist", () => {
+    for (const s of gateShapes.shapes) {
+      expect(s.channels).toContain("prose");
+      for (const c of s.channels) expect(["prose", "command"]).toContain(c);
+    }
+  });
+
+  /**
+   * The verify line's `(I injected)` slot is a VALUE the ledger reads, not
+   * only text beside the kind: the fixture's line states 2 defects and 1
+   * injected, and the ledger's parser must read both numbers off it.
+   */
+  test("the mandated verify line's (I injected) value is read, not only its kind", () => {
+    const line = gateShapes.shapes.find((s) => s.name === "verify pass (stated)")!.line;
+    const [st] = parseVerifyStatements(line);
+    expect(st).toMatchObject({ defects: 2, injected: 1 });
+  });
+
+  /**
+   * THE v17 CLAUSES OPEN A CLAUSE. The first cut read the split check anywhere
+   * in a triviality or review-floor line, and the corpus replay minted one off
+   * a line saying there was none: "Review skipped: plan page only, no code
+   * change. No merge this session, so no split check. Docs: …". A clause starts
+   * after a `;`, a dash or a sentence end, never mid-sentence.
+   */
+  test.each([
+    ["triviality", "Review skipped: plan page only. No merge this session, so no split check. Docs: none."],
+    ["review floor", "Review floor: code-reviewer (empirical). There was no split check: one PR only."],
+    ["campaign", "campaign gate PR 2/6: reviewed by finders (empirical) — the closing gate: comes at PR 6."],
+  ])("a %s line that only MENTIONS a v17 clause mints no clause", (_name, line) => {
+    const minted = kindsMintedFor(line).map(String);
+    expect(minted).not.toContain("gate-split-check");
+    expect(minted).not.toContain("gate-closing");
+  });
+
+  test("...while a clause after a sentence end still mints", () => {
+    expect(kindsMintedFor("**Review floor: code-reviewer, empirical.** split check: 1 PR / ~1h — continuing")).toContain(
+      "gate-split-check",
+    );
+  });
+
+  /**
+   * #221's `review floor met …` (v16) OPENS a line these v17 joins then extend:
+   * the `met` verdict word must still mint the review floor, and the joined
+   * split-check and CI-paused clauses must mint beside it, in both channels.
+   * Each line puts its first dash past the 40-character budget, so only `met`
+   * can mint the review floor.
+   */
+  test.each<[string, string[]]>([
+    ["Review floor met by the code-reviewer agent with a mandatory empirical pass — split check: 1 PR / ~1h — continuing", ["gate-review-floor", "gate-split-check"]],
+    ["review floor met on netgate #8 by 4 opus-finders incl. empirical ; CI paused — review is the only gate", ["ci-paused", "gate-review-floor"]],
+    [
+      "Review floor met by the code-reviewer agent with a mandatory empirical pass — split check: 1 PR / ~1h — continuing; CI paused — review is the only gate",
+      ["ci-paused", "gate-review-floor", "gate-split-check"],
+    ],
+  ])("v16 `met` with v17 joins: %p mints %p in both channels", (line, kinds) => {
+    expect(kindsMintedFor(line).map(String).sort()).toEqual(kinds);
+    expect(kindsMintedOnCommand(line)).toEqual(kinds);
+  });
+
+  /**
    * ...AND THE FIXTURE'S TWO HALVES ARE TIED TOGETHER, because nothing else ties
    * them. `line` is read only here and `phrase` only by
    * `scripts/check-markers-source.ts`, so editing `phrase` alone greens both
@@ -1538,15 +1635,16 @@ describe("the mandated statements still mint (markers v12)", () => {
   /**
    * The MANDATE side of the same entry, tied to the phrase for the same reason
    * and with one extra job: `scripts/check-markers-source.ts` asks
-   * `raw.includes(anchor)`, and an empty or unrelated anchor passes that
+   * `includes(anchor.text)`, and an empty or unrelated anchor passes that
    * vacuously on every mandate there will ever be. `make check-markers` is
    * deliberately outside `make test` (it reads a file this repo does not own),
    * so nothing else in CI would ever look at these strings.
    */
-  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.anchor] as const))(
-    "fixture %s: its anchor is the mandate sentence that defines its phrase",
-    (_name, phrase, anchor) => {
-      expect(anchor.toLowerCase()).toContain(phrase.toLowerCase());
+  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.anchors] as const))(
+    "fixture %s: each anchor is a mandate sentence that defines its phrase",
+    (_name, phrase, anchors) => {
+      expect(anchors.length).toBeGreaterThan(0);
+      for (const a of anchors) expect(a.text.toLowerCase()).toContain(phrase.toLowerCase());
     },
   );
 

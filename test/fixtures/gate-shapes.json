@@ -3,16 +3,21 @@
     "THE ONE CHECKED-IN COPY OF THE MANDATED GATE SHAPES.",
     "",
     "`src/pipeline-markers.ts` is one end of a versioned contract; the other end is",
-    "the shipping-pipeline mandate in claude-skills' `global/CLAUDE.md`. This file is",
+    "the shipping-pipeline mandate in claude-skills' `global/CLAUDE.md` and the",
+    "`review-floor/SKILL.md` it points to (the checker's `MANDATE_FILES`). This file is",
     "the transcription of that mandate: one entry per statement the mandate spells.",
     "",
-    "Four fields, and each is read by exactly one of the two consumers:",
-    "  * `line` + `kinds` are the PARSER side. `test/pipeline-markers.test.ts` runs",
-    "    every `line` through the REAL extractor and asserts `kinds`, so a widening",
-    "    that stops minting a mandated shape is red.",
-    "  * `anchor` + `expectCount` are the MANDATE side. `scripts/check-markers-source.ts`",
-    "    (`make check-markers`) requires the `anchor` VERBATIM (case-sensitive) in the",
-    "    skills checkout and requires the `phrase` to occur there `expectCount` times",
+    "Five fields, and each is read by exactly one of the two consumers:",
+    "  * `line` + `kinds` + `channels` are the PARSER side. `test/pipeline-markers.test.ts`",
+    "    runs every `line` through the REAL extractor, in every channel `channels`",
+    "    names, and asserts `kinds`, so a widening that stops minting a mandated shape",
+    "    is red. `prose` is an assistant text line; `command` is the same line as the",
+    "    merge command's first line, `# gate: <line>`, which since skills `b5d0d24` is",
+    "    the statement for every line a merge carries (markers v17).",
+    "  * `anchors` + `expectCount` are the MANDATE side. `scripts/check-markers-source.ts`",
+    "    (`make check-markers`) requires each anchor's `text` VERBATIM (case-sensitive) in",
+    "    the mandate file its `file` names — one anchor per file that states the rule —",
+    "    and requires the `phrase` to occur `expectCount` times across both mandate files",
     "    (case-insensitively). A phrase reworded THERE and not here is what silently",
     "    turns compliant sessions into ledger violations.",
     "",
@@ -21,7 +26,7 @@
     "`anchor` must contain it (with `N`/`M` read as the number placeholders the",
     "mandate writes them as). It is NOT the fragment the parser matches on — those",
     "are regexes (`review\\s+floor`, `TRIVIALITY_PHRASE`, `VERIFY_PASS_PHRASE`). Of",
-    "the 11 entries a `PROSE_GATE_MARKERS` rule reads, 7 are spelled differently",
+    "the 11 entries a `PROSE_GATE_MARKERS` rule read when this file held 12, 7 are spelled differently",
     "from that rule — 5 if a trailing colon is not counted as a difference, since",
     "no parser phrase carries one (a stated line reaches its colon through",
     "`PHRASE_TAIL`). The twelfth, `class check:`, is matched by nothing at all. Read",
@@ -47,7 +52,7 @@
     "one compressed line` to `is OPTIONAL and may be omitted entirely; when stated",
     "it is one compressed line` left the check exiting 0, and the real 2026-09-03",
     "rewrite of the PR-per-session rule (`e4be53b`→`067626e`) said nothing. Both",
-    "campaign-form entries now start at their label; four entries still do not, and",
+    "campaign-form entries now start at their label; two entries still do not, and",
     "the blind-spot paragraph below names them. A label ALONE is not enough either",
     "— it is 1.7-14.2% of its own line, and",
     "`- **Review floor:** RETIRED 2026-09-06 — no PR merged outside a campaign needs",
@@ -55,8 +60,8 @@
     "docs-only\").` leaves a label-sized anchor and every occurrence count standing.",
     "(The clause is kept deliberately: drop it and the `review skipped:` count goes",
     "to 0, which the count leg catches on its own — so the demonstration would no",
-    "longer be about the label.) These anchors are 109-639 characters, 8.9-79.0% of",
-    "their line, where the label-and-fragment anchors they replaced were 18-112",
+    "longer be about the label.) These anchors are 98-951 characters, 7.0-79.0% of",
+    "their line (re-measured at skills b5d0d24, both files), where the label-and-fragment anchors they replaced were 18-112",
     "characters and 1.7-14.2%.",
     "",
     "THE PRICE, AND IT IS DELIBERATE: any rewording of a defining sentence trips",
@@ -80,8 +85,8 @@
     "the whole FILE and not a position, so a mandate that retires a rule while",
     "quoting its old defining sentence verbatim elsewhere still passes — as does",
     "prose reworded away from every anchor while the counts land back where they",
-    "were. Four anchors also still START at their template quote rather than at",
-    "their label — `ceremony check`, both `verify pass` entries and `class check`",
+    "were. Two anchors also still START at their template quote rather than at",
+    "their label — `ceremony check` and `class check`",
     "— so for those the clause AROUND the quote can still be reworded green, the",
     "same hole the two campaign-form anchors were extended to close. Known, and",
     "left for the round that measures it rather than closed by analogy.",
@@ -90,108 +95,348 @@
     "NOT read it. Removing that entry would lose the record that the omission is a",
     "decision.",
     "",
-    "Two entries may share a `phrase` (the campaign gate has two joinings) or an",
+    "Entries may share a `phrase` (the campaign gate has two joinings) or an",
     "`anchor` (the mandate defines the review floor and its triviality line in one",
     "sentence, so that sentence is both entries' anchor). They are checked against",
     "the mandate independently rather than deduplicated, so the mandate — not the",
     "sibling entry — is what settles a disagreement between them."
   ],
-  "source": "claude-skills global/CLAUDE.md",
+  "source": "claude-skills global/CLAUDE.md + review-floor/SKILL.md",
   "shapes": [
     {
       "name": "campaign gate (compressed campaign line, semicolon-joined)",
       "phrase": "campaign gate",
-      "anchor": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred.",
-      "expectCount": 2,
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred."
+        }
+      ],
+      "expectCount": 5,
       "kinds": ["gate-campaign", "gate-split-check"],
+      "channels": ["prose", "command"],
       "line": "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory); split check: 3 PRs / ~4h — continuing because the slate is nearly done."
     },
     {
       "name": "campaign gate (compressed campaign line, em-dash-joined)",
       "phrase": "campaign gate",
-      "anchor": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred.",
-      "expectCount": 2,
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred."
+        }
+      ],
+      "expectCount": 5,
       "kinds": ["gate-campaign", "gate-split-check"],
+      "channels": ["prose", "command"],
       "line": "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory) — split check: 3 PRs / ~4h — continuing because the slate is nearly done."
     },
     {
       "name": "split check",
       "phrase": "split check:",
-      "anchor": "- **Split check:** when a session lands its 2nd PR (the countable trigger), or you can tell it has run long (~5h — timestamps in command output, a compaction, \"this morning\" now being hours ago), state a one-line check out loud — \"split check: N PRs / running long — continuing because …\" or run /checkpoint-handoff.",
-      "expectCount": 5,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Split check:** when a session lands its 2nd PR (the countable trigger), or you can tell it has run long (~5h), state a one-line check out loud — \"split check: N PRs / running long — continuing because …\" — or run /checkpoint-handoff."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Split check:** when a session lands its 2nd PR (the countable trigger), or you can tell it has run long (~5h — timestamps in command output, a compaction, \"this morning\" now being hours ago), state a one-line check out loud — \"split check: N PRs / running long — continuing because …\" or run /checkpoint-handoff."
+        }
+      ],
+      "expectCount": 7,
       "kinds": ["gate-split-check"],
+      "channels": ["prose"],
       "line": "split check: 2 PRs / running long — continuing because the last leg is small."
     },
     {
       "name": "closing gate",
       "phrase": "closing gate",
-      "anchor": "The campaign additionally ends with a closing gate enumerating every landed PR + review mechanism; if the split trigger fires mid-campaign, that closing gate goes into the /checkpoint-handoff.",
-      "expectCount": 6,
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "The campaign additionally ends with a closing gate enumerating every landed PR + review mechanism; if the split trigger fires mid-campaign, that closing gate goes into the /checkpoint-handoff."
+        }
+      ],
+      "expectCount": 9,
       "kinds": ["gate-closing"],
+      "channels": ["prose", "command"],
       "line": "closing gate: PR 1 #191, PR 2 #192 — both code-reviewer, empirical pass run."
+    },
+    {
+      "name": "closing gate on the campaign's last merge (enumerating form, semicolon-joined)",
+      "phrase": "closing gate",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
+        }
+      ],
+      "expectCount": 9,
+      "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
+      "channels": ["prose", "command"],
+      "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory); split check: 6 PRs / ~5h — continuing because this is the last merge; closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
+    },
+    {
+      "name": "closing gate on the campaign's last merge (enumerating form, em-dash-joined)",
+      "phrase": "closing gate",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
+        }
+      ],
+      "expectCount": 9,
+      "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
+      "channels": ["prose", "command"],
+      "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory) — split check: 6 PRs / ~5h — continuing because this is the last merge — closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
     },
     {
       "name": "closing gate (PR-per-session campaign form)",
       "phrase": "closing gate (campaign session):",
-      "anchor": "**PR-per-session campaigns** (a session that lands exactly ONE PR of a slate, chained by /checkpoint-handoff — a shape the SPLIT TRIGGER produces, never a planning default: a plan does not prescribe \"one PR per session\", the ≥4-PRs-or-~5h check at each merge decides where a session ends, and a planning agent that writes that line into a plan is mis-reading this accounting rule as a recommendation): the per-merge and closing gate collapse into ONE combined line at the merge — \"closing gate (campaign session): PR N/M — <repo> #X — reviewed by <mechanism, incl. empirical>; split check: …\" — with N/M carried in from the handoff prompt.",
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "**PR-per-session campaigns** (a session that lands exactly ONE PR of a slate, chained by /checkpoint-handoff — a shape the SPLIT TRIGGER produces, never a planning default: a plan does not prescribe \"one PR per session\", the ≥4-PRs-or-~5h check at each merge decides where a session ends, and a planning agent that writes that line into a plan is mis-reading this accounting rule as a recommendation): the per-merge and closing gate collapse into ONE combined line at the merge — \"closing gate (campaign session): PR N/M — <repo> #X — reviewed by <mechanism, incl. empirical>; split check: …\" — with N/M carried in from the handoff prompt."
+        }
+      ],
       "expectCount": 1,
       "kinds": ["gate-closing", "gate-split-check"],
+      "channels": ["prose", "command"],
       "line": "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three opus-finders (empirical); split check: 1 PR / ~2h — session ends here."
     },
     {
       "name": "review floor",
       "phrase": "review floor",
-      "anchor": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\").",
-      "expectCount": 4,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 8,
       "kinds": ["gate-review-floor"],
+      "channels": ["prose", "command"],
       "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed."
+    },
+    {
+      "name": "review floor with a split check (semicolon-joined)",
+      "phrase": "review floor",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 8,
+      "kinds": ["gate-review-floor", "gate-split-check"],
+      "channels": ["prose", "command"],
+      "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed; split check: 2 PRs / ~3h — continuing because the last leg is small."
+    },
+    {
+      "name": "review floor with a split check (em-dash-joined)",
+      "phrase": "review floor",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 8,
+      "kinds": ["gate-review-floor", "gate-split-check"],
+      "channels": ["prose", "command"],
+      "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed — split check: 2 PRs / ~3h — continuing because the last leg is small."
     },
     {
       "name": "triviality line",
       "phrase": "review skipped:",
-      "anchor": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\").",
-      "expectCount": 1,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 2,
       "kinds": ["triviality"],
+      "channels": ["prose", "command"],
       "line": "review skipped: docs-only"
+    },
+    {
+      "name": "triviality line with a split check (semicolon-joined)",
+      "phrase": "review skipped:",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 2,
+      "kinds": ["gate-split-check", "triviality"],
+      "channels": ["prose", "command"],
+      "line": "review skipped: docs-only; split check: 2 PRs / ~3h — continuing because the last leg is small."
+    },
+    {
+      "name": "triviality line with a split check (em-dash-joined)",
+      "phrase": "review skipped:",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
+        }
+      ],
+      "expectCount": 2,
+      "kinds": ["gate-split-check", "triviality"],
+      "channels": ["prose", "command"],
+      "line": "review skipped: docs-only — split check: 2 PRs / ~3h — continuing because the last leg is small."
     },
     {
       "name": "CI-paused clause",
       "phrase": "CI paused — review is the only gate",
-      "anchor": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so.",
-      "expectCount": 2,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+        }
+      ],
+      "expectCount": 3,
       "kinds": ["gate-review-floor", "ci-paused"],
+      "channels": ["prose", "command"],
       "line": "Review floor: reviewed by a 3-finder fan-out; CI paused — review is the only gate."
+    },
+    {
+      "name": "CI-paused clause (em-dash-joined)",
+      "phrase": "CI paused — review is the only gate",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+        }
+      ],
+      "expectCount": 3,
+      "kinds": ["ci-paused", "gate-review-floor"],
+      "channels": ["prose", "command"],
+      "line": "Review floor: reviewed by a 3-finder fan-out — CI paused — review is the only gate."
+    },
+    {
+      "name": "CI-paused clause on the PR-per-session closing gate",
+      "phrase": "CI paused — review is the only gate",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+        }
+      ],
+      "expectCount": 3,
+      "kinds": ["ci-paused", "gate-closing", "gate-split-check"],
+      "channels": ["prose", "command"],
+      "line": "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three opus-finders (empirical); split check: 1 PR this session / ~2h; CI paused — review is the only gate"
     },
     {
       "name": "ceremony check",
       "phrase": "ceremony check:",
-      "anchor": "*\"ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc and the README sync, keeping review + acceptance.\"*",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "*\"ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc and the README sync, keeping review + acceptance.\"*"
+        }
+      ],
       "expectCount": 1,
       "kinds": ["ceremony-check"],
+      "channels": ["prose"],
       "line": "ceremony check: 11 lines of behavior, ~90 of prose — dropping the plan doc."
     },
     {
       "name": "verify pass (stated)",
       "phrase": "verify pass (fix round N):",
-      "anchor": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (fix round N): X findings, D defects — red→green Y/Y — <disposition>\"* (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing).",
-      "expectCount": 1,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "Its result is stated in assistant prose as *\"verify pass (fix round N): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"* (D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I; append \"(Z existence)\" to the tally when any red was existence-only)."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (fix round N): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"* (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
+        }
+      ],
+      "expectCount": 2,
       "kinds": ["gate-verify"],
-      "line": "verify pass (fix round 2): 4 findings, 1 defect (0 injected) — red→green 3/3 — merged."
+      "channels": ["prose"],
+      "line": "verify pass (fix round 2): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
     },
     {
       "name": "verify pass (skipped)",
       "phrase": "verify pass skipped:",
-      "anchor": "(\"verify pass skipped: <why>\", e.g. a pure-revert or docs-only fix) — silence is the violation, not the skip.",
-      "expectCount": 2,
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "Skipping it is stated too (\"verify pass skipped: <why>\") — silence is the violation, not the skip."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "Skipping it is stated too (\"verify pass skipped: <why>\", e.g. a pure-revert or docs-only fix) — silence is the violation, not the skip."
+        }
+      ],
+      "expectCount": 3,
       "kinds": ["gate-verify"],
+      "channels": ["prose"],
       "line": "verify pass skipped: comments only"
     },
     {
       "name": "class check — mandated, deliberately NOT parsed (round-8 candidate)",
       "phrase": "class check:",
-      "anchor": "*\"class check: round 3 on <surface> — enumerating the state space\"* or *\"class check: round 3 on <surface> — deferring to follow-up, merging\"* — then do that, not a fourth per-finding patch.",
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "*\"class check: round 3 on <surface> — enumerating the state space\"* or *\"class check: round 3 on <surface> — deferring to follow-up, merging\"* — then do that, not a fourth per-finding patch."
+        }
+      ],
       "expectCount": 2,
       "kinds": [],
+      "channels": ["prose"],
       "line": "class check: round 3 on the ledger's gate association — enumerating the state space."
     }
   ]

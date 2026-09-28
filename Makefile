@@ -268,14 +268,14 @@ test: typecheck ## Type-check, then run the test suite
 	$(BUN) test
 
 # The OTHER end of the marker contract — deliberately NOT part of `make lint` or
-# `make test`. It reads a file outside this repo (claude-skills' global/CLAUDE.md,
-# which exists on two machines and nowhere else), and CI's lint job has no bun at
+# `make test`. It reads files outside this repo (claude-skills' global/CLAUDE.md +
+# review-floor/SKILL.md, which exist on two machines and nowhere else), and CI's lint job has no bun at
 # all by design, so wiring it in would add a toolchain to a job that dropped one.
 # It exits 0 with a skip line where the checkout is absent, so running it is
 # always safe; it is a thing you run when a gate phrase moves.
 #
-# What it reads per shape: the mandate's DEFINING fragment, verbatim, plus the
-# phrase's occurrence count over the whole file. It catches a defining line
+# What it reads per shape: the mandate's DEFINING sentence, verbatim, in the file
+# the anchor names, plus the phrase's occurrence count over both files. It catches a defining line
 # respelled and a mention added or dropped. It does NOT catch prose reworded
 # elsewhere while the anchor survives and the count is unchanged.
 .PHONY: check-markers

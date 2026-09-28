@@ -1,10 +1,25 @@
 // Is the marker contract still transcribed from the mandate it claims?
 //
 // `src/pipeline-markers.ts` parses gate phrases that are WRITTEN DOWN somewhere
-// else — claude-skills' `global/CLAUDE.md`, the file `~/.claude/CLAUDE.md`
-// symlinks to. A phrase reworded there and not here does not fail anything: it
-// silently stops minting, and compliant sessions start reading as ledger
-// violations. That is the failure mode this checks for.
+// else — claude-skills' `global/CLAUDE.md` (the file `~/.claude/CLAUDE.md`
+// symlinks to) and, since skills `398d1f9`, `review-floor/SKILL.md`, which took
+// over, verbatim, the defining sentences of every gate form but the review
+// floor, the triviality line and the ceremony check, which stayed (the first
+// two with a copy in the skill). `global/CLAUDE.md` got new, shorter statements
+// of the split check, CI-paused clause and skipped verify pass in their place,
+// and each is anchored in both files. A phrase reworded there and not here does
+// not fail anything: it silently stops minting, and compliant sessions start
+// reading as ledger violations. That is the failure mode this checks for.
+//
+// THE MANDATE IS `MANDATE_FILES`, and every anchor names the file it lives in.
+// Reading only `global/CLAUDE.md` left this check red from 2026-09-21 to
+// 2026-09-28 with nine anchors reported as "reworded" when they had moved,
+// verbatim, to a file it did not read. So an anchor that is missing from its
+// named file is looked up in the other mandate file and then in every other
+// `.md` of the checkout that git does not ignore, tracked or not, and the
+// failure says where it went: a sentence that moved OUT of `MANDATE_FILES` is a
+// named failure, not a rewording. Every failure of a shape is reported, so a
+// move never hides a count that drifted beside it.
 //
 // It replaces `PIPELINE_MARKERS_SOURCE` as the STALENESS SIGNAL. A commit sha
 // can only ever say "that file moved", which it does on every skills commit —
@@ -16,8 +31,9 @@
 //
 // SKIPS RATHER THAN FAILS WITHOUT THE CHECKOUT. The skills repo is a private
 // clone on two machines and is absent everywhere else, CI included; a missing
-// mandate is "cannot check", never "contract broken". `SKILLS_CLAUDE_MD`
-// overrides the path (and is how the skip line itself is tested).
+// mandate is "cannot check", never "contract broken". `SKILLS_DIR` overrides
+// the checkout root (and is how the CLI is tested). A checkout that exists but
+// lacks one of `MANDATE_FILES` FAILS: that is the mandate moving, not absent.
 //
 // TWO READINGS PER SHAPE, BECAUSE ONE IS NOT ENOUGH. The first cut asked only
 // whether the phrase occurred ANYWHERE in the lowercased mandate, and that check
@@ -48,10 +64,10 @@
 //     campaign form's `the per-merge statement is one compressed line` to `is
 //     OPTIONAL and may be omitted entirely; when stated it is one compressed
 //     line` exits 0 against the round-2 anchors and 1 against these.
-//     Anchors run 109-639 characters where those labels and fragments ran
+//     Anchors run 98-951 characters (at skills b5d0d24) where those labels and fragments ran
 //     18-112.
-//   * `expectCount` — how many times the phrase occurs in the whole mandate,
-//     counted case-insensitively (the mandate writes `review floor` inline in a
+//   * `expectCount` — how many times the phrase occurs across ALL of
+//     `MANDATE_FILES`, counted case-insensitively (the mandate writes `review floor` inline in a
 //     sentence and `**Review floor:**` in a bullet, and neither spelling is a
 //     contract change). A mention added or dropped anywhere moves this.
 //
@@ -79,6 +95,10 @@
 // file, never where — so a mandate that retires a rule while quoting its old
 // defining sentence verbatim somewhere else passes, as does prose reworded away
 // from every anchor while the occurrence counts land back on their old numbers.
+// And the count reads ONE spelling per phrase: a second spelling of a gate that
+// does not contain the phrase (`split-check`, `the PR-split review`) adds no
+// occurrence, so a mandate that grows one leaves every count where it was —
+// and the parser cannot read that spelling either.
 // It is a tripwire on the defining sentences plus a checksum on the rest, not a
 // diff of the mandate.
 
@@ -88,11 +108,20 @@ import { join } from "node:path";
 import gateShapes from "../test/fixtures/gate-shapes.json";
 import { PIPELINE_MARKERS_SOURCE, PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 
+/** The files, relative to the skills checkout, that together are the mandate. */
+export const MANDATE_FILES = ["global/CLAUDE.md", "review-floor/SKILL.md"] as const;
+
+/** One file's copy of a defining sentence. A rule stated in both files has two. */
+export type Anchor = { file: string; text: string };
+
 /** The mandate-side half of a `gate-shapes.json` entry — the only half read here. */
-export type GateShape = { name: string; phrase: string; anchor: string; expectCount: number };
+export type GateShape = { name: string; phrase: string; anchors: Anchor[]; expectCount: number };
 
 /** One shape's verdict. `why === null` is the pass. */
 export type ShapeCheck = { name: string; phrase: string; count: number; why: string | null };
+
+/** Path → content. `mandate` holds `MANDATE_FILES`; `elsewhere` every other `.md`. */
+export type Files = Readonly<Record<string, string>>;
 
 /**
  * OCCURRENCES, not matching lines — the campaign-form bullet alone says `closing
@@ -104,44 +133,131 @@ export const occurrences = (haystack: string, needle: string): number =>
   needle === "" ? 0 : haystack.split(needle).length - 1;
 
 /**
+ * Why one anchor fails, or null. Checked in order: unread file, empty, present,
+ * moved out, moved within, missing.
+ *
+ * `twins` are the files this SHAPE anchors with the same text. A rule stated
+ * in both files (the review floor, the triviality line) has two identical
+ * anchors, and the other file's copy is that anchor being present, not the
+ * missing sentence's new home. Read as a destination, a DELETED global
+ * sentence reported as "MOVED from global/CLAUDE.md to review-floor/SKILL.md",
+ * and its remedy, re-pinning `file`, unpinned the always-loaded copy.
+ */
+const anchorProblem = (
+  a: Anchor,
+  twins: ReadonlySet<string>,
+  mandate: Files,
+  elsewhere: Files,
+): string | null => {
+  if (!(a.file in mandate))
+    return `anchor names ${a.file}, which is not one of MANDATE_FILES — the checker does not read it`;
+  // `"anything".includes("")` is true, so an empty anchor would pass vacuously
+  // on every mandate there will ever be.
+  if (a.text === "") return `fixture has an EMPTY anchor for ${a.file}, which would pass vacuously`;
+  if (mandate[a.file]!.includes(a.text)) return null;
+  const missing = `anchor not found verbatim in ${a.file} (reworded or deleted): ${JSON.stringify(a.text)}`;
+  // A twin still stands: the sentence was deleted from this file, whatever
+  // other files happen to quote it.
+  if ([...twins].some((f) => mandate[f]?.includes(a.text))) return missing;
+  // Outside first: a sentence that left its file for an unread one is the
+  // failure to name even when another mandate file also quotes it.
+  const outside = Object.keys(elsewhere).filter((f) => elsewhere[f]!.includes(a.text));
+  if (outside.length > 0)
+    return (
+      `anchor MOVED out of the mandate, to ${outside.join(", ")}, which the checker does not read — ` +
+      `add that file to MANDATE_FILES`
+    );
+  const within = Object.keys(mandate).filter((f) => mandate[f]!.includes(a.text));
+  if (within.length > 0)
+    return `anchor MOVED from ${a.file} to ${within.join(", ")} — re-pin its \`file\``;
+  return missing;
+};
+
+/**
  * THE CHECK ITSELF, exported so `test/check-markers-source.test.ts` can run it
  * against a mandate written in the test. Nothing else in `make test` reaches
  * this file — the CLI below needs a skills checkout, which CI does not have —
  * so without that test each leg here could be deleted green.
+ *
+ * EVERY failure of a shape is reported, joined with `; `. A MOVED anchor used
+ * to outrank everything, which hid the count drifting beside it and the
+ * shape's other anchors failing. It still replaces GONE: a phrase whose every
+ * mention left with its moved sentence counts 0, and "gone" is the wrong
+ * remedy for "moved", so the count is then reported as a number.
  */
-export const checkShapes = (raw: string, shapes: readonly GateShape[]): ShapeCheck[] => {
-  const lowered = raw.toLowerCase();
+export const checkShapes = (
+  mandate: Files,
+  shapes: readonly GateShape[],
+  elsewhere: Files = {},
+): ShapeCheck[] => {
+  const lowered = Object.values(mandate).join("\n").toLowerCase();
   return shapes.map((s) => {
     const count = occurrences(lowered, s.phrase.toLowerCase());
-    const why =
-      count === 0
-        ? "GONE from the mandate"
-        : s.anchor === ""
-          ? // `"anything".includes("")` is true, so an empty anchor would pass on
-            // every mandate there will ever be. Refused here rather than trusted
-            // to the fixture test, which is the other consumer's guard.
-            "fixture has an EMPTY anchor, which would pass vacuously"
-          : !raw.includes(s.anchor)
-            ? `defining sentence reworded — anchor not found verbatim: ${JSON.stringify(s.anchor)}`
-            : count !== s.expectCount
-              ? `occurs ${count}x, fixture pins ${s.expectCount}x`
-              : null;
-    return { name: s.name, phrase: s.phrase, count, why };
+    const problems: string[] = [];
+    if (s.anchors.length === 0) problems.push("fixture has NO anchors, which would pass vacuously");
+    for (const a of s.anchors) {
+      const twins = new Set(s.anchors.filter((b) => b !== a && b.text === a.text).map((b) => b.file));
+      const why = anchorProblem(a, twins, mandate, elsewhere);
+      if (why !== null) problems.push(why);
+    }
+    const moved = problems.some((p) => p.startsWith("anchor MOVED"));
+    if (count === 0 && !moved) problems.unshift("GONE from the mandate");
+    else if (count !== s.expectCount) problems.push(`occurs ${count}x, fixture pins ${s.expectCount}x`);
+    return { name: s.name, phrase: s.phrase, count, why: problems.length === 0 ? null : problems.join("; ") };
   });
 };
 
-if (import.meta.main) {
-  const path =
-    process.env.SKILLS_CLAUDE_MD ?? join(homedir(), ".claude", "skills", "global", "CLAUDE.md");
+/**
+ * Every `.md` in the checkout outside `MANDATE_FILES`, read only to say where a
+ * missing anchor went. Where the checkout is a git repo: tracked files AND
+ * untracked ones git does not ignore, because a sentence moved into a new file
+ * sits in an untracked file until the move is committed, and reading tracked
+ * files alone reported that move as GONE. Ignored files stay out. A glob
+ * otherwise (a temp checkout that is not a repo).
+ */
+export const readElsewhere = (root: string): Record<string, string> => {
+  const ls = (...args: string[]) => Bun.spawnSync(["git", "-C", root, "ls-files", "-z", ...args, "--", "*.md"]);
+  const tracked = ls();
+  const untracked = ls("--others", "--exclude-standard");
+  const paths =
+    tracked.exitCode === 0 && untracked.exitCode === 0
+      ? [tracked, untracked].flatMap((p) => p.stdout.toString().split("\0").filter(Boolean))
+      : [...new Bun.Glob("**/*.md").scanSync({ cwd: root })];
+  const out: Record<string, string> = {};
+  for (const p of paths) {
+    if ((MANDATE_FILES as readonly string[]).includes(p)) continue;
+    try {
+      out[p] = readFileSync(join(root, p), "utf8");
+    } catch {
+      // A tracked file deleted in the working tree has nothing to say.
+    }
+  }
+  return out;
+};
 
-  if (!existsSync(path)) {
-    console.log(`skipped: no skills checkout at ${path} (set SKILLS_CLAUDE_MD to point at one)`);
+if (import.meta.main) {
+  const root = process.env.SKILLS_DIR ?? join(homedir(), ".claude", "skills");
+
+  if (!existsSync(root)) {
+    console.log(`skipped: no skills checkout at ${root} (set SKILLS_DIR to point at one)`);
     process.exit(0);
+  }
+  const missing = MANDATE_FILES.filter((f) => !existsSync(join(root, f)));
+  if (missing.length > 0) {
+    console.error(
+      `mandate file(s) missing from ${root}: ${missing.join(", ")}\n` +
+        `The checkout exists, so this is the mandate moving, not an absent checkout: find where\n` +
+        `the defining sentences went and update MANDATE_FILES.`,
+    );
+    process.exit(1);
   }
 
   console.log(`markers v${PIPELINE_MARKERS_VERSION}, pinned at ${PIPELINE_MARKERS_SOURCE}`);
-  console.log(`mandate: ${path}`);
-  const results = checkShapes(readFileSync(path, "utf8"), gateShapes.shapes);
+  console.log(`mandate: ${MANDATE_FILES.map((f) => join(root, f)).join(" + ")}`);
+  const mandate = Object.fromEntries(MANDATE_FILES.map((f) => [f, readFileSync(join(root, f), "utf8")]));
+  let results = checkShapes(mandate, gateShapes.shapes);
+  if (results.some((r) => r.why !== null))
+    results = checkShapes(mandate, gateShapes.shapes, readElsewhere(root));
   for (const r of results) {
     console.log(
       `  ${r.why === null ? "ok  " : "FAIL"}  ${JSON.stringify(r.phrase)} ${r.count}x  — ${r.name}` +
@@ -154,11 +270,10 @@ if (import.meta.main) {
   if (problems.length === 0) {
     console.log(
       `\n${gateShapes.shapes.length} mandated shapes over ${phrases.size} distinct phrases: every` +
-        ` anchor present, every count as pinned. Contract is current.`,
+        ` anchor present in its file, every count as pinned. Contract is current.`,
     );
     process.exit(0);
   }
-
   console.error(
     `\n${problems.length} mandated shape(s) no longer match the mandate:\n` +
       problems.map((r) => `  - ${r.name}: ${r.why}\n`).join("") +
@@ -169,6 +284,8 @@ if (import.meta.main) {
       `A count that drifted can also be the mandate growing a second spelling of a gate this\n` +
       `parser only knows one of, which is why re-pinning without reading the diff is not the\n` +
       `remedy.\n` +
+      `A MOVED anchor is text that is still verbatim, in another file: re-pin its \`file\`, or,\n` +
+      `when the file is outside the mandate, add it to MANDATE_FILES and re-pin the counts.\n` +
       `A missing ANCHOR is the rarer one: the wording moved there, and either the rule is\n` +
       `the same (re-pin the anchor on the same terms) or src/pipeline-markers.ts must follow\n` +
       `it and PIPELINE_MARKERS_VERSION must be bumped. Do not "fix" either by editing the\n` +
