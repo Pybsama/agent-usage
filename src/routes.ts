@@ -98,6 +98,7 @@ import {
 } from "./parse";
 import { bestSnapshotFor, bestSnapshots, readSnapshotsFrom } from "./ratelimits";
 import { renderMetrics, type OpsMetricsInput } from "./metrics";
+import type { BuildInfo } from "./buildinfo";
 import {
   ATTENTION_MAX_BYTES,
   ATTENTION_MIN_INTERVAL_MS,
@@ -731,6 +732,10 @@ export interface ServerContext {
   readonly searchIndex: SearchIndex | null;
   /** The single self-contained page, served at `/` and `/index.html`. */
   readonly indexHtml: string;
+  /** The commit read at boot, or null when none was passed (tests). */
+  readonly build: BuildInfo | null;
+  /** When `serve` began booting (else when `startServer` ran), for `/api/version` and the start-time gauge. */
+  readonly startedAtMs: number;
 }
 
 /**
@@ -891,6 +896,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     tickStats,
     remoteRoots,
     searchIndex,
+    build,
+    startedAtMs,
   } = ctx;
 
   // Shed hook events per event kind, for `claudeusage_events_shed_total`.
@@ -4828,6 +4835,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         ],
         tickStageShed: [{ stage: "plans", count: tickStats.shed.plansTotal }],
         eventsShed: [...eventsShed].map(([event, count]) => ({ event, count })),
+        ...(build ? { build } : {}),
+        processStartSec: Math.floor(startedAtMs / 1000),
       };
       return new Response(renderMetrics(rowsCache.rows, gauges, ops), {
         headers: {
@@ -4836,6 +4845,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         },
       });
     },
+  });
+  // Which commit this process serves — a sha that differs from the checkout's
+  // HEAD means pulled but never restarted.
+  table.set("/api/version", {
+    GET: () =>
+      json({
+        sha: build?.sha ?? null,
+        dirty: build?.dirty ?? null,
+        startedAt: new Date(startedAtMs).toISOString(),
+        pid: process.pid,
+      }),
   });
   table.set("/api/recent", {
     GET: async (req, q) => {

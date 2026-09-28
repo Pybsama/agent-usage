@@ -59,6 +59,7 @@ import {
   type IngestSources,
 } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
+import { readBuildInfo, serveCommitLine } from "./buildinfo";
 import {
   CONFIG_PATH_ENV,
   codexRootDir,
@@ -1134,9 +1135,13 @@ export interface VerbDeps {
 export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> {
   const boot = deps.startServer ?? startServer;
   const exit = deps.exit ?? (process.exit as (code: number) => never);
+  // FIRST, before openStore's migrations: the code is loaded now, so a pull
+  // during a long migration must not become the reported sha or start time.
+  const startedAtMs = Date.now();
+  const build = readBuildInfo(dirname(import.meta.dir));
   const { db, dbExplicit, config, noConfig, port, host, interval, roots: rootArgs } =
     parseServeArgs(argv);
-  // Loaded FIRST: the store needs the config's baseDir before it migrates, and
+  // Loaded before the store: it needs the config's baseDir before it migrates, and
   // the server needs it before it resolves a single stored source_file.
   //
   // `requireConfig`, like every other command — NOT `loadConfig`. A `--config`
@@ -1237,6 +1242,11 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // constructing a server should inherit. A push-only host runs
     // `scripts/reap-sessions.sh` under launchd instead.
     sessionRegistryDir: DEFAULT_SESSION_REGISTRY_DIR,
+    // Read at the top of this verb, once: a later pull without a restart then
+    // shows as a sha that differs from HEAD. Not defaulted inside `startServer`
+    // so no test server shells out to git.
+    build,
+    startedAtMs,
     onIngest: serveIngestLogger(store),
   });
 
@@ -1244,6 +1254,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
   // and the banner naming a file the process never opened is how you spend an
   // afternoon looking at the wrong DB.
   console.log(`Claude Usage dashboard on ${running.url}  (db: ${dbPath})`);
+  console.log(serveCommitLine(build));
   // "BETWEEN TICKS", because that is what the number now means: the loop arms
   // the next tick `interval` minutes after the previous one returns, so on a
   // slow box the ticks are further apart than the interval and a reader

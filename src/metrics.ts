@@ -176,6 +176,10 @@ export interface OpsMetricsInput {
    * cardinality here.
    */
   eventsShed: Array<{ event: string; count: number }>;
+  /** The commit this process runs; `build_info` is omitted when absent or sha-less. */
+  build?: { sha: string | null; dirty: boolean | null };
+  /** Unixtime `serve` began booting (before migrations); omitted in tests that do not set it. */
+  processStartSec?: number;
 }
 
 /**
@@ -366,6 +370,24 @@ export function renderMetrics(
       out.push(
         `claudeusage_remote_transport_timestamp_seconds${labelSet([["host", h.host]])} ${h.sec}`,
       );
+    }
+    // Headers always, sample only when known — the neighbours' convention.
+    out.push(
+      "# HELP claudeusage_build_info The commit this serve process loaded at boot; always 1.",
+      "# TYPE claudeusage_build_info gauge",
+    );
+    if (ops.build?.sha) {
+      const dirty = ops.build.dirty === null ? "unknown" : String(ops.build.dirty);
+      out.push(
+        `claudeusage_build_info${labelSet([["sha", ops.build.sha], ["dirty", dirty]])} 1`,
+      );
+    }
+    out.push(
+      "# HELP claudeusage_process_start_time_seconds Unixtime this serve process began booting, taken before database migrations.",
+      "# TYPE claudeusage_process_start_time_seconds gauge",
+    );
+    if (ops.processStartSec !== undefined) {
+      out.push(`claudeusage_process_start_time_seconds ${ops.processStartSec}`);
     }
   }
 

@@ -362,3 +362,42 @@ describe("renderMetrics shed-event counter", () => {
     expect(EVENT_SHED_EXEMPT.has(REAPER_EVENT)).toBe(true);
   });
 });
+
+describe("renderMetrics build series", () => {
+  const SHA = "0123456789abcdef0123456789abcdef01234567";
+  const base = (over: Partial<OpsMetricsInput> = {}): OpsMetricsInput => ({
+    ingest: { lastSuccessSec: null, lastDurationSec: null, errorsTotal: 0 },
+    lastMessageByHost: [],
+    remoteTransportByHost: [],
+    tickDurations: [],
+    tickStages: [],
+    tickStageShed: [],
+    eventsShed: [],
+    ...over,
+  });
+
+  test("build_info carries sha and dirty as labels, value 1", () => {
+    const clean = renderMetrics([mrow()], undefined, base({ build: { sha: SHA, dirty: false } }));
+    expect(samples(clean, "claudeusage_build_info")).toEqual([
+      [`{sha="${SHA}",dirty="false"}`, 1],
+    ]);
+    expect(clean).toContain("# TYPE claudeusage_build_info gauge");
+    const unknown = renderMetrics([mrow()], undefined, base({ build: { sha: SHA, dirty: null } }));
+    expect(samples(unknown, "claudeusage_build_info")).toEqual([
+      [`{sha="${SHA}",dirty="unknown"}`, 1],
+    ]);
+  });
+
+  test("no sample when the sha is unknown or no build was passed", () => {
+    const nullSha = renderMetrics([mrow()], undefined, base({ build: { sha: null, dirty: null } }));
+    expect(samples(nullSha, "claudeusage_build_info")).toHaveLength(0);
+    const none = renderMetrics([mrow()], undefined, base());
+    expect(samples(none, "claudeusage_build_info")).toHaveLength(0);
+  });
+
+  test("process start time is a gauge carrying the value passed", () => {
+    const text = renderMetrics([mrow()], undefined, base({ processStartSec: 1_800_000_123 }));
+    expect(samples(text, "claudeusage_process_start_time_seconds")).toEqual([["", 1_800_000_123]]);
+    expect(text).toContain("# TYPE claudeusage_process_start_time_seconds gauge");
+  });
+});

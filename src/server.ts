@@ -41,6 +41,7 @@ import {
   warmWindowHourly,
 } from "./limits";
 import { handleRequest, makeRoutes, type ServerContext } from "./routes";
+import type { BuildInfo } from "./buildinfo";
 import {
   DEFAULT_HEARTBEAT_PATH,
   HeartbeatStore,
@@ -246,6 +247,13 @@ export interface StartServerOptions {
    * `weeklyGaugePath`: no test server should write the production record.
    */
   weeklyResetPath?: string;
+  /**
+   * The commit this process runs (`buildinfo.ts`), for `/api/version` and
+   * `/metrics`. Passed by `main.ts` so no test server shells out to git.
+   */
+  build?: BuildInfo;
+  /** When the process started; `serve` takes it before the store migrates. Defaults to now. */
+  startedAtMs?: number;
   /**
    * Raw `hostname -s` → dashboard host label, for the live heartbeat layer (see
    * `SyncConfig.hostAliases`). Omitted/empty makes every sender fall back to the
@@ -610,6 +618,7 @@ export function parseHostList(host: string): string[] {
 }
 
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
+  const startedAtMs = opts.startedAtMs ?? Date.now();
   const { store } = opts;
   const roots = opts.roots ?? [];
   // See `StartServerOptions.sourceBase`: handed to every transcript reader below
@@ -1199,6 +1208,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     remoteRoots,
     searchIndex,
     indexHtml: INDEX_HTML,
+    build: opts.build ?? null,
+    startedAtMs,
   };
   // Built ONCE per server, not per request: the table owns the `/metrics` row
   // cache and the lazily-bundled `/app.js`, so rebuilding it per hit would
