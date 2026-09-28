@@ -34,6 +34,7 @@ import {
   seedPlanStore,
   writeAncientPlanFile,
   writePlanDir,
+  WINDOW_SINCE,
 } from "./plan-fixture";
 
 describe("seriesBucketMinutes: the shared bucket ladder", () => {
@@ -287,7 +288,7 @@ describe("GET /api/plans: the rollup route", () => {
     // now − 14 days, so calling it unconditionally would give this route the
     // pipeline page's fortnight silently: no error, no caveat, just every plan
     // older than two weeks missing from a page about plans. The ancient plan's
-    // only leg ran 200 days ago and it is here.
+    // only leg ran on 2025-11-22 (`ANCIENT_AT`) and it is here.
     const p = await plans();
     expect(p.since).toBeNull();
     expect(p.plans.map((r) => r.slug)).toContain(ANCIENT_SLUG);
@@ -305,7 +306,9 @@ describe("GET /api/plans: the rollup route", () => {
     // windowed response must equal what a from-scratch build of the same store
     // filtered to the same instant produces. Built here through the tick's own
     // path (`LivePlanIndex.refresh` → `corpus()` → `PlanRollupIndex.refresh`).
-    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    // FIXED, not now-relative: the fixture's legs carry fixed dates, and a
+    // window that holds none of them compares an empty list to an empty list.
+    const since = WINDOW_SINCE;
     const warm = await plans(`?since=${encodeURIComponent(since)}`);
     const index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
     const cold = new PlanRollupIndex({
@@ -319,6 +322,7 @@ describe("GET /api/plans: the rollup route", () => {
     expect(warm.totals).toEqual(expected.totals);
     expect(warm.since).toBe(since);
     expect(warm.plans.map((r) => r.slug)).not.toContain(ANCIENT_SLUG);
+    expect(warm.plans.map((r) => r.slug)).toContain(SLATED_SLUG);
     // ...and two warm requests are the same answer, which is what makes the
     // filter a filter rather than a rebuild.
     expect((await plans(`?since=${encodeURIComponent(since)}`)).plans).toEqual(warm.plans);

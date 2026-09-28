@@ -171,7 +171,9 @@ describe("SqliteStore.close", () => {
     const t0 = Date.now();
     store.close();
     const elapsed = Date.now() - t0;
-    expect(elapsed).toBeLessThan(1000);
+    // Below the 3,000 ms a regression must wait, with room for a loaded box:
+    // under the full suite a correct close has measured ~1,000 ms.
+    expect(elapsed).toBeLessThan(2500);
     // ...AND IT DOES WAIT, which is the half that arrived with PR #183's named
     // follow-up. The close used to set `busy_timeout = 0` and come back in
     // ~2-3 ms, which forfeits the TRANSIENT race — a reader on its way out wins
@@ -186,10 +188,11 @@ describe("SqliteStore.close", () => {
     // 50 ms is well under the elapsed cost and well over zero's. A TRUNCATE
     // checkpoint waits on more than one lock, so a close that loses the race
     // spends MORE than the timeout, not exactly it — how much more is
-    // fixture-specific (this one has measured both a little over 150 and a
-    // little over 200), so the floor is set well below either rather than
-    // against a number that would have to be re-measured whenever the fixture
-    // changed. Zero's own cost, for the same fixture, is 2-3 ms.
+    // fixture- and load-specific (this one has measured ~190 ms on an idle box
+    // and up to ~1,000 ms on a loaded one), so the floor is set well below all
+    // of it rather than against a number that would have to be re-measured
+    // whenever the fixture changed. Zero's own cost, for the same fixture, is
+    // 2-3 ms.
     expect(elapsed).toBeGreaterThanOrEqual(50);
     // ...and the constant itself is bracketed, so a value that would make the
     // range above meaningless in either direction is a failure here rather than

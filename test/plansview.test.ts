@@ -115,6 +115,7 @@ import {
   writePlanDir,
   writePreStandardPlanFile,
   writeReviewedPlanFiles,
+  WINDOW_SINCE,
 } from "./plan-fixture";
 import { campaignCard } from "./campaign-fixture";
 
@@ -478,8 +479,10 @@ describe("the rendered row", () => {
     expect(mount.querySelector(".pl-caveat")).not.toBeNull();
     // ...and the route's own windowing still works on the payload — it is served
     // and documented (`docs/api.md`), just not steered from this page.
-    const windowed = filterPlansSince(payload, new Date(Date.now() - 30 * 86_400_000).toISOString());
+    // A FIXED window: the fixture's legs carry fixed dates (see `WINDOW_SINCE`).
+    const windowed = filterPlansSince(payload, WINDOW_SINCE);
     const mount2 = await renderPage(windowed);
+    expect(windowed.plans.length).toBeGreaterThan(0);
     expect(mount2.querySelectorAll(".pl-plan").length).toBe(windowed.plans.length);
     expect(windowed.plans.length).toBeLessThan(payload.plans.length);
   });

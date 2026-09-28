@@ -1,4 +1,4 @@
-import { expect, test, describe, beforeAll, afterAll } from "bun:test";
+import { expect, test, describe, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
@@ -8961,6 +8961,18 @@ describe("GET /api/pipeline", () => {
   const PIPE_SESSION = "s_pipeline_route";
   const at = (sec: number) =>
     new Date(Date.parse("2026-08-06T12:00:00.000Z") + sec * 1000).toISOString();
+
+  // THE CLOCK IS PINNED a day after the fixture. The route clamps every window
+  // to now − 90 days, so against the real clock this fixture fell below the
+  // floor on 2026-11-04, and after 2026-10-27 no window the route can serve
+  // opens before the rules were standardized. The server runs in-process, so
+  // the route reads this `Date.now()`.
+  const PIPE_NOW = Date.parse("2026-08-07T12:00:00.000Z");
+  let pinned: { mockRestore(): void } | undefined;
+  beforeEach(() => {
+    pinned = spyOn(Date, "now").mockReturnValue(PIPE_NOW);
+  });
+  afterEach(() => pinned?.mockRestore());
 
   beforeAll(() => {
     const base = {

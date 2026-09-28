@@ -507,10 +507,12 @@ describe("opencode reader", () => {
       if (r.model.startsWith("claude-")) expect(priceForModel(r.model)).not.toBeNull();
     }
 
-    // Applied uniformly: a non-Claude id is normalized too and still prices at
-    // $0, which is correct rather than a special case.
+    // Applied uniformly: a non-Claude id is normalized too, and the price
+    // table has since grown a `gpt-5-2-codex` entry (b1e5856) that only the
+    // normalized spelling reaches.
     expect(m.get(ID.sentinel)!.model).toBe("gpt-5-2-codex");
-    expect(priceForModel("gpt-5-2-codex")).toBeNull();
+    expect(priceForModel("gpt-5-2-codex")).not.toBeNull();
+    expect(priceForModel("gpt-5.2-codex")).toBeNull();
     expect(normalizeOpencodeModel("qwen3.6:35b-a3b-mlx-bf16")).toBe("qwen3-6:35b-a3b-mlx-bf16");
 
     // EVERY dot, not the first: `replace` would leave `a-b.c`, which still misses
@@ -545,15 +547,18 @@ describe("opencode reader", () => {
 
     expect(compared).toBe(6);
     expect(theirs).toBeCloseTo(0.2527625, 9);
-    expect(ours).toBeCloseTo(0.3077625, 9);
+    expect(ours).toBeCloseTo(0.3087420625, 9);
     // The excess is exactly the priced messages opencode reported as free —
-    // the zero-cost provider row. Not a rounding residue.
-    expect(excess).toBeCloseTo(0.055, 9);
+    // the zero-cost provider row and the two token-bearing `gpt-5-2-codex` rows
+    // (the fixture has seven on that model; the other five carry no tokens),
+    // which opencode reports at $0 and the price table now lists. Not a
+    // rounding residue.
+    expect(excess).toBeCloseTo(0.0559795625, 9);
     expect(ours - theirs).toBeCloseTo(excess, 9);
-    expect(costForTokens(byId(rows).get(ID.zeroCost)!.model, byId(rows).get(ID.zeroCost)!)).toBeCloseTo(
-      0.055,
-      9,
-    );
+    const m = byId(rows);
+    expect(costForTokens(m.get(ID.zeroCost)!.model, m.get(ID.zeroCost)!)).toBeCloseTo(0.055, 9);
+    expect(costForTokens(m.get(ID.sentinel)!.model, m.get(ID.sentinel)!)).toBeCloseTo(0.000875, 9);
+    expect(costForTokens(m.get(ID.badTokens)!.model, m.get(ID.badTokens)!)).toBeCloseTo(0.0001045625, 9);
   });
 
   test("attributes a subagent message to its ROOT session, with the child id as agent_id", () => {

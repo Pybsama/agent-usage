@@ -51,6 +51,7 @@ import {
   writeAncientPlanFile,
   writeCampaignPlanFile,
   writePlanDir,
+  WINDOW_SINCE,
 } from "./plan-fixture";
 
 describe("planPrUrl: the link, and the guess that must never happen", () => {
@@ -427,10 +428,12 @@ describe("the rollup, built the way the ingest tick builds it", () => {
   });
 
   test("`?since` filters PLANS and leaves every per-plan number whole", () => {
-    const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    // A fixed window, not one relative to now: the fixture's legs carry fixed
+    // dates (see `WINDOW_SINCE`).
+    const since = WINDOW_SINCE;
     const windowed = filterPlansSince(payload, since);
-    // The ancient plan's only leg ran 200 days ago: it drops out of a 30-day
-    // window, and so does every backlog plan (no activity is not activity).
+    // The ancient plan's only leg ran before the window opens: it drops out, and
+    // so does every backlog plan (no activity is not activity).
     expect(windowed.plans.map((p) => p.slug)).not.toContain(ANCIENT_SLUG);
     expect(payload.plans.map((p) => p.slug)).toContain(ANCIENT_SLUG);
     expect(windowed.since).toBe(since);

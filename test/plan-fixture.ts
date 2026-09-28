@@ -596,11 +596,29 @@ export function seedCensusFoldLegs(store: SqliteStore): void {
   });
 }
 
-/** A plan whose only leg ran 200 days ago — the window default's own test. */
+/**
+ * A plan whose only leg ran long before every other fixture leg — the window
+ * default's own test.
+ */
 export const ANCIENT_SLUG = "demo-ancient-campaign-plan";
 export const ANCIENT = "ancient-session-001";
-/** When that leg ran. Relative to NOW, so the test does not age into a pass. */
-export const ANCIENT_AT = new Date(Date.now() - 200 * 86_400_000);
+/**
+ * When that leg ran: a FIXED date, 200 days before the fixture's earliest other
+ * leg (2026-06-10). It only has to be older than every window a test opens
+ * (the 14-day default, `WINDOW_SINCE`), and a fixed date only grows older. Its
+ * horizon is the rollup's own `PLANS_MAX_DAYS` floor, which drops it from the
+ * corpus around 2035-11.
+ */
+export const ANCIENT_AT = new Date("2025-11-22T00:00:00.000Z");
+
+/**
+ * A FIXED `?since` for the window tests. The fixture's legs carry fixed dates,
+ * so a window relative to now held none of them after ~2026-09-13 and its
+ * assertions compared an empty list to an empty list. This one opens after the
+ * ancient leg and the pre-standardization leg (2026-06-10), and before every
+ * August leg.
+ */
+export const WINDOW_SINCE = "2026-08-01T00:00:00.000Z";
 
 export function writeAncientPlanFile(dir: string): void {
   writeFileSync(join(dir, `${ANCIENT_SLUG}.mdx`), slatedPlan("The ancient campaign plan", 2));
