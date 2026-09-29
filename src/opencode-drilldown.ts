@@ -46,6 +46,7 @@ import {
   STEP_SAY_MAX,
   STEP_TEXT_BUDGET,
 } from "./transcripts";
+import { SKILL_FOOTER_RE } from "./session-files";
 
 /**
  * Bytes of `part.data` one drill-down request will read for one session.
@@ -265,22 +266,6 @@ export function readOpencodeSessionParts(
 function partText(p: OpencodePart): string {
   return p.type === "text" && typeof p.data?.text === "string" ? p.data.text : "";
 }
-
-/**
- * opencode's skill-expansion envelope: the whole body of a skill file, closed by
- * this footer, with whatever the user typed following it.
- *
- * The full sentence is matched, not a prefix, because it IS the structural
- * marker — the thing that separates an expansion from a long pasted brief. The
- * live corpus holds 24 parts carrying it (6 with a typed tail) and 20+ pasted
- * reviewer/executor briefs of comparable length carrying nothing like it.
- *
- * GLOBAL, because the match that matters is the LAST one — see
- * `opencodeTypedTurn`. Read only through `matchAll`, which iterates a clone and
- * so cannot leave `lastIndex` set on this shared object for the next caller.
- */
-const SKILL_FOOTER_RE =
-  /\nBase directory for this skill: (\S+)\nRelative paths in this skill \(e\.g\., scripts\/, references\/\) are relative to this base directory\.\n?/g;
 
 /**
  * One user `text` part as a TYPED turn, or null when nothing was typed in it.

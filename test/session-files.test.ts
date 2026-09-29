@@ -23,6 +23,7 @@ import {
   OPENCODE_TOUCHES_SQL,
   readOpencodeTouches,
 } from "../src/opencode-ingest";
+import { opencodeTypedTurn } from "../src/opencode-drilldown";
 import { ingestOpencode } from "../src/opencode-scan";
 import type { ParseContext } from "../src/parse";
 import { makeScanner, UsageScanner } from "../src/scan";
@@ -151,6 +152,150 @@ describe("sessionFilesFromEntry: the ops, and the sidechain the search corpus dr
         c,
       ),
     ).toEqual([]);
+  });
+});
+
+describe("jiraKeysFromEntry: a skill body is the skill's text, not the session's work", () => {
+  const SKILL_TAIL =
+    "Base directory for this skill: /Users/x/.claude/skills/create-pr\n" +
+    "Relative paths in this skill (e.g., scripts/, references/) are relative to this base directory.";
+
+  test("an isMeta skill body is dropped, in the array and the string form", () => {
+    // The live shape: the marker opens the FIRST text block of an array content.
+    const arrayForm = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: `Base directory for this skill: /x\n\nTitle: MEADOW-99999 fix` }],
+      },
+    };
+    expect(jiraKeysFromEntry(arrayForm)).toEqual([]);
+    const stringForm = { ...arrayForm, message: { role: "user", content: `Base directory for this skill: /x\nMEADOW-99999` } };
+    expect(jiraKeysFromEntry(stringForm)).toEqual([]);
+  });
+
+  test("an isMeta inter-session message keeps its key", () => {
+    const channel = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: `<channel source="claude-hivemind">working on MEADOW-99999</channel>` }],
+      },
+    };
+    expect(jiraKeysFromEntry(channel)).toEqual([{ sessionId: "s-main", key: "MEADOW-99999" }]);
+  });
+
+  test("the marker quoted mid-text, or a non-meta STRING, is not a skill body", () => {
+    const handBack = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: { role: "user", content: [{ type: "text", text: `done: MEADOW-99999\n${SKILL_TAIL}` }] },
+    };
+    expect(jiraKeysFromEntry(handBack)).toEqual([{ sessionId: "s-main", key: "MEADOW-99999" }]);
+    const typed = {
+      type: "user",
+      sessionId: "s-main",
+      message: { role: "user", content: `Base directory for this skill: is it MEADOW-99999?` },
+    };
+    expect(jiraKeysFromEntry(typed)).toEqual([{ sessionId: "s-main", key: "MEADOW-99999" }]);
+  });
+
+  const keysOf = (e: unknown) => jiraKeysFromEntry(e).map((t) => t.key).sort();
+  const BODY = `Base directory for this skill: /x\n\nTitle: MEADOW-99990 fix`;
+
+  test("an isMeta skill body behind an image block is still dropped", () => {
+    // Live shape (3 entries): `[image, text-marker]` — the body is not block 0.
+    const e = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: { role: "user", content: [{ type: "image", source: {} }, { type: "text", text: BODY }] },
+    };
+    expect(keysOf(e)).toEqual([]);
+  });
+
+  test("a channel block keeps its key when a skill body rides in the same entry", () => {
+    const e = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: `<channel source="claude-hivemind">on MEADOW-99991</channel>` },
+          { type: "text", text: BODY },
+        ],
+      },
+    };
+    expect(keysOf(e)).toEqual(["MEADOW-99991"]);
+  });
+
+  test("the pre-isMeta CLI shape drops the body block and keeps the rest", () => {
+    // Some CLI versions (seen 2.1.2–2.1.47) wrote the body as a NON-meta user entry, second block.
+    const cmd = {
+      type: "user",
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "<command-message>create-pr</command-message>\n<command-args>MEADOW-99992</command-args>" },
+          { type: "text", text: BODY },
+        ],
+      },
+    };
+    expect(keysOf(cmd)).toEqual(["MEADOW-99992"]);
+    const launched = {
+      type: "user",
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [
+          { type: "tool_result", content: "Launching skill: commit" },
+          { type: "text", text: BODY },
+        ],
+      },
+    };
+    expect(keysOf(launched)).toEqual([]);
+  });
+
+  test("a non-meta sidechain STRING that opens with the marker is scanned (forked-skill residual)", () => {
+    const e = {
+      type: "user",
+      isSidechain: true,
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: `Base directory for this skill: /x/docker-build-push\n\nARGUMENTS: med tag MEADOW-99993-v1`,
+      },
+    };
+    expect(keysOf(e)).toEqual(["MEADOW-99993"]);
+  });
+
+  test("the body's ARGUMENTS tail is dropped; the command-args entry carries the arg key", () => {
+    const body = {
+      type: "user",
+      isMeta: true,
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: [{ type: "text", text: `${BODY}\n\nARGUMENTS: MEADOW-99994` }],
+      },
+    };
+    const args = {
+      type: "user",
+      sessionId: "s-main",
+      message: {
+        role: "user",
+        content: "<command-message>create-pr</command-message>\n<command-name>/create-pr</command-name>\n<command-args>MEADOW-99994</command-args>",
+      },
+    };
+    expect(keysOf(body)).toEqual([]);
+    expect([...keysOf(body), ...keysOf(args)]).toEqual(["MEADOW-99994"]);
   });
 });
 
@@ -1205,7 +1350,7 @@ describe("fix round 1 — the Jira key shape", () => {
 
 describe("fix round 1 — the opencode part reader", () => {
   /** An opencode database with the live one's INDEXES, so a plan test is honest. */
-  function writeFixDb(path: string, parts: Array<[string, unknown]>): void {
+  function writeFixDb(path: string, parts: Array<[string, unknown, ("user" | "assistant")?]>): void {
     const db = new Database(path, { create: true });
     db.exec(`
       CREATE TABLE session (
@@ -1227,16 +1372,98 @@ describe("fix round 1 — the opencode part reader", () => {
     db.query(
       "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
     ).run("msg_a", "ses_root", 1788163201000, 1788163201000, JSON.stringify({ role: "assistant" }));
+    db.query(
+      "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?)",
+    ).run("msg_u", "ses_root", 1788163201000, 1788163201000, JSON.stringify({ role: "user" }));
     const part = db.query(
       "INSERT INTO part (id, message_id, session_id, time_created, time_updated, data) VALUES (?,?,?,?,?,?)",
     );
     let i = 0;
-    for (const [_name, data] of parts) {
-      part.run(`p${i++}`, "msg_a", "ses_root", 1788163201000, 1788163201000, JSON.stringify(data));
+    for (const [_name, data, role] of parts) {
+      const msg = role === "user" ? "msg_u" : "msg_a";
+      part.run(`p${i++}`, msg, "ses_root", 1788163201000, 1788163201000, JSON.stringify(data));
     }
     db.close();
   }
   const tool = (name: string, state: unknown) => ({ type: "tool", tool: name, state });
+
+  test("a `/skill args` text part keeps the ARG key and drops the template's", () => {
+    // The live shape: template, marker line, `Relative paths …` sentence, args.
+    const oc = join(dir, "skill.db");
+    writeFixDb(oc, [
+      [
+        "text",
+        {
+          type: "text",
+          text:
+            "# Create PR\nExample title: MEADOW-99998 Fiks noe\n\n" +
+            "Base directory for this skill: /Users/x/.claude/skills/create-pr\n" +
+            "Relative paths in this skill (e.g., scripts/, references/) are relative to this base directory.\n\n" +
+            "MEADOW-99999 draft",
+        },
+        "user",
+      ],
+      // A part without the preamble is scanned whole, as before.
+      ["text", { type: "text", text: "Base directory for this skill: MEADOW-99997 mid-thought" }, "user"],
+      // The marker quoted mid-line is not a preamble, even with the next line.
+      [
+        "text",
+        {
+          type: "text",
+          text:
+            "MEADOW-99996 quoted: Base directory for this skill: /x\n" +
+            "Relative paths in this skill (e.g., scripts/, references/) are relative to this base directory.",
+        },
+        "user",
+      ],
+      // A footer whose sentence differs from the exact one is not a footer.
+      [
+        "text",
+        {
+          type: "text",
+          text:
+            "MEADOW-99995 template\nBase directory for this skill: /x\n" +
+            "Relative paths in this skill are relative to this base directory.\n\nargs",
+        },
+        "user",
+      ],
+    ]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).jira.map((j) => j.key).sort()).toEqual([
+      "MEADOW-99995",
+      "MEADOW-99996",
+      "MEADOW-99997",
+      "MEADOW-99999",
+    ]);
+  });
+
+  const footer = (base: string) =>
+    `\nBase directory for this skill: ${base}\n` +
+    "Relative paths in this skill (e.g., scripts/, references/) are relative to this base directory.\n";
+
+  test("the Jira cut follows the LAST footer, the one the drill-down's typed tail follows", () => {
+    // A prompt quoting a skill file carries the quoted footer before opencode's
+    // own. Everything before the LAST footer is template, as `opencodeTypedTurn`
+    // reads it.
+    const text =
+      "Review this:\n# Quoted\nMEADOW-99995 example" + footer("/h/.claude/skills/quoted") +
+      "# Review\nMEADOW-99994 example" + footer("/h/.claude/skills/review") + "MEADOW-99993 tail";
+    const oc = join(dir, "last.db");
+    writeFixDb(oc, [["text", { type: "text", text }, "user"]]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).jira.map((j) => j.key)).toEqual(["MEADOW-99993"]);
+    expect(opencodeTypedTurn(text)).toEqual({ kind: "command", text: "/review MEADOW-99993 tail" });
+  });
+
+  test("an ASSISTANT text part carrying the footer is scanned whole", () => {
+    // opencode writes the expansion under `role: user`; the model quoting a
+    // skill back is its own prose.
+    const text = "# Skill\nMEADOW-99992 example" + footer("/h/.claude/skills/x") + "MEADOW-99991 tail";
+    const oc = join(dir, "asst.db");
+    writeFixDb(oc, [["text", { type: "text", text }, "assistant"]]);
+    expect(readOpencodeTouches(oc, { host: "macpro" }).jira.map((j) => j.key).sort()).toEqual([
+      "MEADOW-99991",
+      "MEADOW-99992",
+    ]);
+  });
 
   test("`patch` is not an opencode tool, so it records nothing", () => {
     // The registered set is apply_patch/edit/glob/grep/lsp/plan_exit/question/

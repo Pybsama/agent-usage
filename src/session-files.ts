@@ -106,6 +106,43 @@ const JIRA_SCAN_MAX = 64 * 1024;
 /** How deep `jiraKeysFromEntry` walks a tool input. See `scanDeep` there. */
 const JIRA_INPUT_MAX_DEPTH = 8;
 
+/**
+ * The line the harness writes at the top of a loaded skill's body.
+ *
+ * A skill body names the tickets its EXAMPLES use (create-pr's `MEADOW-1234`
+ * placeholder, a real `MEADOW-7553`), so counting it billed every session that
+ * loaded the skill to those keys: 662 (session, key) pairs came from nothing
+ * else on the 2026-09-29 replay.
+ */
+const SKILL_BODY_MARKER = "Base directory for this skill:";
+
+/**
+ * opencode's skill-expansion footer: the skill file's body, then this, then
+ * whatever the user typed. The full sentence is matched because it IS the
+ * structural marker. Shared with `opencodeTypedTurn`, so the Jira scan and the
+ * drill-down's typed tail cut at the same place.
+ *
+ * GLOBAL, because the match that matters is the LAST one: a prompt quoting a
+ * skill file carries the quoted footer too. Read only through `matchAll`,
+ * which iterates a clone and leaves no `lastIndex` on this shared object.
+ */
+export const SKILL_FOOTER_RE =
+  /\nBase directory for this skill: (\S+)\nRelative paths in this skill \(e\.g\., scripts\/, references\/\) are relative to this base directory\.\n?/g;
+
+/**
+ * The text of an opencode USER text part that the user typed: everything after
+ * the LAST skill footer, or the whole text when there is none.
+ *
+ * A `/skill args` call arrives as one part (template, footer, arguments). The
+ * arguments can name a real ticket (`/create-pr MEADOW-8045`), so the part is
+ * cut, not skipped.
+ */
+export function textAfterSkillFooter(text: string): string {
+  let end = -1;
+  for (const m of text.matchAll(SKILL_FOOTER_RE)) end = m.index + m[0].length;
+  return end < 0 ? text : text.slice(end);
+}
+
 /** Every Jira key in `text`, deduped, in first-seen order. */
 export function jiraKeysInText(text: string): string[] {
   if (!text) return [];
@@ -1584,6 +1621,15 @@ export function sessionFilesFromEntry(
  *
  * Sidechains are KEPT here too, and for the same reason as above: a subagent
  * dispatched with the ticket in its brief is working on that ticket.
+ *
+ * A SKILL BODY is dropped (see `SKILL_BODY_MARKER`): a user text block that
+ * opens with the marker, or an `isMeta` string that does. Its keys are the
+ * skill's examples, and its `ARGUMENTS:` tail goes with it because the
+ * `<command-args>` entry or the Skill `tool_use` input carries the same
+ * arguments (all 78 arg-tail pairs survive on the 2026-09-29 replay). Other
+ * blocks of the same entry keep their keys: a hivemind channel line, the
+ * command block. Only the block's START counts, so a block quoting the marker
+ * mid-text is scanned whole.
  */
 export function jiraKeysFromEntry(entry: unknown): SessionJiraTouch[] {
   const obj = entry as any;
@@ -1620,11 +1666,21 @@ export function jiraKeysFromEntry(entry: unknown): SessionJiraTouch[] {
   };
 
   const content = message.content;
-  if (typeof content === "string") scan(content);
-  else if (Array.isArray(content)) {
+  const skillBody = (text: unknown): boolean =>
+    role === "user" && typeof text === "string" && text.startsWith(SKILL_BODY_MARKER);
+  if (typeof content === "string") {
+    // A string only as `isMeta`. The 91 non-meta sidechain strings opening with
+    // the marker are forked-skill bodies (docker-build-push, recall) that carry
+    // no example keys today; they are scanned, a known residual.
+    if (!(obj.isMeta && skillBody(content))) scan(content);
+  } else if (Array.isArray(content)) {
     for (const block of content) {
-      if (block?.type === "text") scan(block.text);
-      else if (block?.type === "tool_use" && block.input && typeof block.input === "object") {
+      // Per BLOCK, meta or not: some CLI versions (seen 2.1.2–2.1.47) wrote the
+      // body as the second block of a non-meta entry, after the command or
+      // `Launching skill` block.
+      if (block?.type === "text") {
+        if (!skillBody(block.text)) scan(block.text);
+      } else if (block?.type === "tool_use" && block.input && typeof block.input === "object") {
         scanDeep(block.input, 0);
       }
     }

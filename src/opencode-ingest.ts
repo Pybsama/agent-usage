@@ -53,6 +53,7 @@ import { normalizeProject, type IsProjectRoot } from "./project";
 import {
   bashWriteTargets,
   jiraKeysInText,
+  textAfterSkillFooter,
   type SessionFileOp,
   type SessionFileTouch,
   type SessionJiraTouch,
@@ -708,7 +709,9 @@ export const OPENCODE_TOOL_OPS: Record<string, SessionFileOp> = {
  * flattened too). `test/session-files.test.ts` pins the PLAN, because the cost
  * is invisible in every result.
  */
-export const OPENCODE_TOUCHES_SQL = `SELECT p.session_id, p.data, m.time_created
+export const OPENCODE_TOUCHES_SQL = `SELECT p.session_id, p.data, m.time_created,
+              json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                           '$.role') AS role
          FROM message m CROSS JOIN part p ON p.message_id = m.id
         WHERE m.time_updated > ?
           AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
@@ -755,6 +758,7 @@ export function readOpencodeTouches(
         session_id: string;
         data: string;
         time_created: number;
+        role: string | null;
       }>) {
         let data: any;
         try {
@@ -773,7 +777,11 @@ export function readOpencodeTouches(
         // ticket, not two references.
         const partKeys = new Set<string>();
         if (data?.type === "text") {
-          for (const key of jiraKeysInText(typeof data.text === "string" ? data.text : "")) {
+          // A `/skill args` USER part carries the skill's template before its
+          // arguments; only the arguments are the user's.
+          const raw = typeof data.text === "string" ? data.text : "";
+          const text = r.role === "user" ? textAfterSkillFooter(raw) : raw;
+          for (const key of jiraKeysInText(text)) {
             partKeys.add(key);
           }
           for (const key of partKeys) jira.push({ sessionId: root, key });

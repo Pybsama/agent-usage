@@ -763,6 +763,18 @@ STORED uppercase, so the kode-wiki's own `meadow-8045` spelling counts while
 a key inside a dispatched subagent brief counts too. **Not extracted**: a key
 that appears only in a `tool_result` body or a `thinking` block — measured at 10
 of 29 sessions mentioning a key only in tool output, and out of scope here.
+**Not extracted either: a skill body.** Its keys are the skill's examples
+(create-pr's `MEADOW-1234` placeholder billed 468 sessions). On the Claude
+side that is a user text block opening with `Base directory for this skill:`,
+in any entry (some CLI versions, seen 2.1.2–2.1.47, wrote it as a non-`isMeta`
+second block), or an
+`isMeta` string content opening with it. Other blocks of the entry keep their
+keys, and so does a non-meta string: the 91 on disk are forked-skill bodies
+(docker-build-push, recall) with no example keys, a known residual. The body's
+`ARGUMENTS:` tail goes too: the `<command-args>` entry or the Skill `tool_use`
+input carries the same key. On the opencode side, a USER text part is scanned
+only after its LAST skill footer (`SKILL_FOOTER_RE`, the cut the drill-down's
+typed tail makes), so `/create-pr MEADOW-8045` keeps its argument.
 
 **`n` and `refs` are not sums.** The offer is an aggregate over ONE READ
 (`SessionFileAggregate`) and the conflict rule takes the LARGER of the stored and
