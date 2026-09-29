@@ -59,7 +59,7 @@ beforeEach(async () => {
   s.upsertSessionJira({ sessionId: "only-1", key: "TESTLOOP-1", refs: 2 });
   s.upsertSessionJira({ sessionId: "shared", key: "TESTLOOP-2", refs: 1 });
   s.upsertSessionJira({ sessionId: "only-2", key: "TESTLOOP-2", refs: 3 });
-  // Reaped: a `session_jira` row with no usage rows left behind it.
+  // Missing: a `session_jira` row with no usage rows behind it.
   s.upsertSessionJira({ sessionId: "reaped", key: "TESTLOOP-2", refs: 9 });
 
   // SMOKE-9 sits AT the session cap. The costed sessions carry the lowest refs,
@@ -105,13 +105,16 @@ describe("GET /api/jira/keys", () => {
       const one = (await get(`/api/jira?key=${row.key}`)).body;
       expect(row.sessionCount).toBe(one.sessions.length);
       expect(row.totalCost).toBe(one.totalCost);
+      expect(row.splitCost).toBe(one.splitCost);
+      expect(typeof row.splitCost).toBe("number");
       expect(row.costedSessions).toBe(one.costedSessions);
       expect(row.truncated).toBe(one.truncated);
       const lasts = one.sessions.filter((x: any) => !x.missing).map((x: any) => x.last).sort();
       expect(row.lastSeen).toBe(lasts.at(-1) ?? null);
     }
     expect(body.sessionsLimit).toBe(JIRA_SESSIONS_LIMIT);
-    // No outer total: a shared session would count twice.
+    // No outer total: `totalCost` counts a shared session under each key; a
+    // caller wanting one sums `splitCost`.
     expect(Object.keys(body).sort()).toEqual(["keys", "limit", "sessionsLimit", "truncated"]);
   });
 
@@ -130,6 +133,38 @@ describe("GET /api/jira/keys", () => {
     expect(k2.lastSeen).toBe("2026-09-12T08:00:00.000Z");
   });
 
+  test("splitCost spreads each session over every key it names, the same on both routes", async () => {
+    // `triple` names three keys; the first call asks only about TESTLOOP-1, so
+    // its divisor must count the keys nobody queried.
+    usage("triple", "2026-09-15T00:00:00.000Z", "claude-opus-4-8", 9_000, 900);
+    for (const key of ["TESTLOOP-1", "TESTLOOP-2", "TESTLOOP-3"]) {
+      s.upsertSessionJira({ sessionId: "triple", key, refs: 1 });
+    }
+    const cost = (id: string) => s.sessionFacts([id]).get(id)!.costUSD;
+    const [shared, only1, only2, triple] = ["shared", "only-1", "only-2", "triple"].map(cost);
+
+    const one = (await get("/api/jira?key=TESTLOOP-1")).body;
+    const named = Object.fromEntries(one.sessions.map((x: any) => [x.sessionId, x.keysNamed]));
+    expect(named).toEqual({ shared: 2, "only-1": 1, triple: 3 });
+    expect(one.splitCost).toBeCloseTo(shared / 2 + only1 + triple / 3, 12);
+    expect(one.splitCost).toBeLessThan(one.totalCost);
+    // A missing session still names its keys, and adds nothing to splitCost.
+    const two = (await get("/api/jira?key=TESTLOOP-2")).body;
+    expect(two.sessions.find((x: any) => x.sessionId === "reaped")).toMatchObject({ missing: true, keysNamed: 1 });
+    expect(two.splitCost).toBeCloseTo(shared / 2 + only2 + triple / 3, 12);
+
+    const batch = (await get("/api/jira/keys?keys=TESTLOOP-1")).body.keys[0];
+    expect(batch.splitCost).toBe(one.splitCost);
+    const all = (await get("/api/jira/keys?keys=TESTLOOP-3,TESTLOOP-2,TESTLOOP-1")).body.keys;
+    for (const row of all) {
+      expect(row.splitCost).toBe((await get(`/api/jira?key=${row.key}`)).body.splitCost);
+    }
+    // Summed over every key, each session counts once: that is what totalCost cannot do.
+    const sum = all.reduce((a: number, r: any) => a + r.splitCost, 0);
+    expect(sum).toBeCloseTo(shared + only1 + only2 + triple, 12);
+    expect(all.reduce((a: number, r: any) => a + r.totalCost, 0)).toBeGreaterThan(sum + shared / 2);
+  });
+
   test("the session cap is reported per key, at /api/jira's limit", async () => {
     const { body } = await get("/api/jira/keys?keys=SMOKE-9");
     expect(body.keys[0]).toMatchObject({
@@ -142,7 +177,7 @@ describe("GET /api/jira/keys", () => {
 
   test("an unknown key is a zero row; an untracked prefix says tracked: false", async () => {
     const { body } = await get("/api/jira/keys?keys=SMOKE-404,ZZTEST-1");
-    const zero = { sessionCount: 0, totalCost: 0, costedSessions: 0, lastSeen: null, truncated: false };
+    const zero = { sessionCount: 0, totalCost: 0, splitCost: 0, costedSessions: 0, lastSeen: null, truncated: false };
     expect(body.keys).toEqual([
       { key: "SMOKE-404", tracked: true, ...zero },
       { key: "ZZTEST-1", tracked: false, ...zero },

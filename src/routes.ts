@@ -437,7 +437,7 @@ export const SESSION_IDS_MAX = 200;
  */
 export const JIRA_KEYS_MAX = 200;
 /**
- * Session ids per `sessionFacts` call inside `/api/jira/keys`.
+ * Session ids per `sessionFacts` and `jiraKeysNamed` call inside `/api/jira/keys`.
  *
  * The bound is SQLite's host-parameter limit: measured on bun 1.3.10 (SQLite
  * 3.51.0), an `IN` of 65,535 parameters runs and 65,536 fails. The batch's
@@ -1338,7 +1338,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   // answers with NO per-session block: one row of `/api/jira`'s totals per key.
   // Its cost is one windowed `IN (...)` on `idx_session_jira_key` (at most
   // `JIRA_SESSIONS_LIMIT` rows per key), then `sessionFacts` — two queries —
-  // once per `JIRA_FACTS_CHUNK` of the union of session ids.
+  // and `jiraKeysNamed` once per `JIRA_FACTS_CHUNK` of the union of session ids.
   //
   // NONE OF THEM IS CACHED, and that is a decision rather than an omission.
   // The six folds behind `FOLD_CACHE_MS` are whole-corpus GROUP BYs with no
@@ -1441,6 +1441,26 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   const jiraKey = (raw: string | null): string | null => {
     const key = (raw ?? "").trim().toUpperCase();
     return /^[A-Z][A-Z0-9]*-[0-9]+$/.test(key) ? key : null;
+  };
+
+  /**
+   * A key's `splitCost`: Σ cost / keysNamed over its sessions, in row order,
+   * a missing session adding nothing. ONE helper for `/api/jira` and
+   * `/api/jira/keys`, so the two agree exactly, as `totalCost` does. Unlike
+   * `totalCost` it sums across keys: each session's cost is spread over its
+   * `session_jira` keys, so Σ splitCost over every key is each session counted once.
+   */
+  const jiraSplitCost = (
+    ids: readonly string[],
+    facts: Map<string, SessionFacts>,
+    keysNamed: Map<string, number>,
+  ): number => {
+    let sum = 0;
+    for (const id of ids) {
+      const f = facts.get(id);
+      if (f) sum += f.costUSD / (keysNamed.get(id) ?? 1);
+    }
+    return sum;
   };
 
   /** A `?root=` value as a directory prefix — always one trailing slash. */
@@ -1588,9 +1608,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         const key = JSON.stringify([r.path, r.sessionId]);
         let g = groups.get(key);
         if (!g) {
-          // The fallback is for a session_files row whose `messages` rows are
-          // gone (a reaped transcript): the touch is still evidence the page was
-          // written, and dropping it would answer "nobody wrote this page".
+          // The fallback is for a session_files row whose session has no
+          // `messages` rows. Measured 2026-09-29: 19 of 19 such sessions are a
+          // continuation or fork, transcript on disk, whose usage rows (and the
+          // same touches) sit under the session they continue, not a reaped
+          // transcript. Dropping the row would still answer "nobody wrote it".
           groups.set(
             key,
             (g = {
@@ -1663,7 +1685,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         return json({ error: "key must be an issue key, e.g. MEADOW-8045" }, 400);
       }
       const rows = store.sessionsForJira(key, JIRA_SESSIONS_LIMIT);
-      const facts = store.sessionFacts(rows.map((r) => r.sessionId));
+      const ids = rows.map((r) => r.sessionId);
+      const facts = store.sessionFacts(ids);
+      const keysNamed = store.jiraKeysNamed(ids);
       const sessions = rows.map((r) => ({
         ...(factsBlock(r.sessionId, facts) ?? {
           sessionId: r.sessionId,
@@ -1678,16 +1702,22 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           missing: true,
         }),
         refs: r.refs,
+        // Every key the session names, this one included: a session naming
+        // hundreds of keys is a sweep, not work on this issue.
+        keysNamed: keysNamed.get(r.sessionId) ?? 1,
       }));
       const costed = sessions.filter((x) => !("missing" in x && x.missing));
       return json({
         key,
         sessions,
         // The whole point of the table: an issue's cost with no page in the loop.
-        // A REAPED session contributes nothing to it and is not counted as a $0
-        // one either — `costedSessions` is the denominator that says how much of
-        // the list the total is actually over.
+        // A `missing` session (no usage rows: a continuation or fork, or one
+        // that never ran a model) contributes nothing to it and is not counted
+        // as a $0 one either — `costedSessions` is the denominator that says
+        // how much of the list the total is actually over.
         totalCost: costed.reduce((a, b) => a + (b.cost ?? 0), 0),
+        // Over the same capped rows as `totalCost`.
+        splitCost: jiraSplitCost(ids, facts, keysNamed),
         costedSessions: costed.length,
         // AND THE CAP IS REPORTED. Past it the total is the cost of the first
         // 2,000 sessions and nothing said so — on an accounting surface that is
@@ -1724,19 +1754,23 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // Keys share sessions, so the facts are read once over the union.
       const ids = [...new Set([...byKey.values()].flat())];
       const facts = new Map<string, SessionFacts>();
+      const keysNamed = new Map<string, number>();
       for (let i = 0; i < ids.length; i += JIRA_FACTS_CHUNK) {
-        for (const [k, f] of store.sessionFacts(ids.slice(i, i + JIRA_FACTS_CHUNK))) facts.set(k, f);
+        const chunk = ids.slice(i, i + JIRA_FACTS_CHUNK);
+        for (const [k, f] of store.sessionFacts(chunk)) facts.set(k, f);
+        for (const [k, n] of store.jiraKeysNamed(chunk)) keysNamed.set(k, n);
       }
       const prefixes: readonly string[] = JIRA_KEY_PREFIXES;
       return json({
-        // One row per key, in request order. NO TOTAL ACROSS KEYS: a session
-        // counts in full under every key it names, so a sum double-counts.
+        // One row per key, in request order. No total across keys: `totalCost`
+        // counts a session in full under every key it names, so its sum
+        // double-counts; `splitCost` is the one that sums (untruncated keys).
         keys: keys.map((key) => {
           const sessionIds = byKey.get(key) ?? [];
           let totalCost = 0;
           let costedSessions = 0;
           let lastSeen: string | null = null;
-          // `/api/jira`'s arithmetic, in its row order: a reaped session adds
+          // `/api/jira`'s arithmetic, in its row order: a `missing` session adds
           // nothing and is left out of `costedSessions`.
           for (const id of sessionIds) {
             const f = facts.get(id);
@@ -1752,6 +1786,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             tracked: prefixes.includes(key.slice(0, key.indexOf("-"))),
             sessionCount: sessionIds.length,
             totalCost,
+            splitCost: jiraSplitCost(sessionIds, facts, keysNamed),
             costedSessions,
             lastSeen,
             truncated: sessionIds.length >= JIRA_SESSIONS_LIMIT,
@@ -1770,8 +1805,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!ids.length) return json({ error: "ids is required" }, 400);
       const facts = store.sessionFacts(ids);
       // AN UNKNOWN ID IS A ROW, NOT AN ERROR. The caller is a page holding a
-      // list of session ids it read somewhere else; one of them having been
-      // reaped must not cost it the answer for the other nineteen.
+      // list of session ids it read somewhere else; one with no usage rows
+      // must not cost it the answer for the other nineteen.
       return json({
         sessions: ids.map((id) => factsBlock(id, facts) ?? { sessionId: id, missing: true }),
         limit: SESSION_IDS_MAX,

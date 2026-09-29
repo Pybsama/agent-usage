@@ -4272,6 +4272,24 @@ export class SqliteStore
   }
 
   /**
+   * Session id -> how many distinct Jira keys it names, over ALL its keys (not
+   * only the ones a caller asked about). A seek on `session_jira`'s PK. The
+   * divisor of `/api/jira`'s `splitCost`; an id with no rows is absent.
+   */
+  jiraKeysNamed(ids: readonly string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (!ids.length) return out;
+    const rows = this.db
+      .query(
+        `SELECT session_id AS k, COUNT(*) AS n FROM session_jira
+          WHERE session_id IN (${ids.map(() => "?").join(", ")}) GROUP BY session_id`,
+      )
+      .all(...(ids as never[])) as Array<{ k: string; n: number }>;
+    for (const r of rows) out.set(r.k, r.n);
+    return out;
+  }
+
+  /**
    * Title / provider / host / span / cost for a set of session ids, in ONE
    * query per fact.
    *
@@ -4296,8 +4314,9 @@ export class SqliteStore
    * / 1.3 ms to 258 rows / 1.6 ms, and the three sessions of a real wiki page
    * 4 rows / 0.5 ms to 21 rows / 0.6 ms. The worst case is the 200 HEAVIEST
    * sessions of the corpus asked for at once — 346 rows / 111 ms to 4,923 rows
-   * / 141 ms — a shape no provenance caller has, since a page names the sessions
-   * that wrote it rather than the busiest sessions there are.
+   * / 141 ms. `/api/jira/keys` reaches past it: its 200 heaviest keys union
+   * 3,767 sessions (2 chunks), and that whole request measured 134-153 ms warm
+   * over HTTP (2026-09-29), synchronous on the request thread.
    *
    * Every derived number is a SUM over those rows, and `costForTokens` is linear
    * in the token counts, so splitting a group cannot move the total: the
