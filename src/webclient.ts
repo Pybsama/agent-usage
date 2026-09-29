@@ -1936,11 +1936,23 @@ export function renderLimits(
     if (c.stale) {
       details.push(`snapshot ${formatRelative(c.capturedAt)} · waiting for Codex activity`);
     }
+    // Read `resetsAt` against the clock, not `resetsInSeconds`: that one is
+    // floored at 0 and as old as the payload, so it says "resets now" for a
+    // window that reset days ago.
+    const resetMs = c.resetsAt * 1000;
+    const lapsed = resetMs <= Date.now();
+    if (lapsed) {
+      const when = formatRelative(new Date(resetMs).toISOString());
+      details.unshift(
+        `window reset ${when} · last reading ${Math.round(c.usedPercentage)}% before it`,
+      );
+    }
     cards.append(
       limitCard({
         label,
-        corner: `resets ${formatCountdown(c.resetsInSeconds)}`,
+        corner: lapsed ? "window reset" : `resets ${formatCountdown(c.resetsInSeconds)}`,
         usedPct: c.usedPercentage,
+        lapsed,
         notes: details,
         title: "Codex subscription usage reported by the local CLI rollout",
       }),

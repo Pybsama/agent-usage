@@ -1700,7 +1700,9 @@ export const stylesheet = `
        "99.9% used" is the widest the weekly card's one-decimal reading can
        reach BECAUSE interpolateGaugePct returns null at a reported 100 rather
        than clamping there; if that ever becomes a clamp, the string is
-       "100.0% used" at 93.2px and this column is 5px short. */
+       "100.0% used" at 93.2px and this column is 5px short.
+       A Codex card past its reset reads "100% last" at 68.2px (measured at
+       360px); its first wording, "100% before reset", was 109.6px. */
     .limits-panel .limit-card { display: grid;
       grid-template-columns: 88px 1fr 14px; column-gap: 10px;
       row-gap: 2px; align-items: center; cursor: pointer; }

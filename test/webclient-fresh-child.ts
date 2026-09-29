@@ -30,7 +30,8 @@ const LIMITS = {
     ageSeconds: 4 * 86_400,
     stale: true,
     usedPercentage: 54,
-    resetsAt: Math.round((NOW + 2 * DAY) / 1000),
+    // Real clock, not NOW: a past resetsAt renders the reset card.
+    resetsAt: Math.round((Date.now() + 2 * DAY) / 1000),
     resetsInSeconds: 2 * 86_400,
     windowMinutes: 7 * 24 * 60,
     planType: "plus",

@@ -34,7 +34,7 @@
 // is spelled twice — and this file is the only place the two spellings can be
 // pinned against each other. A test process has no such restriction.
 
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { weekSegments } from "../src/series";
 
@@ -7720,13 +7720,18 @@ describe("the Codex · weekly card can be switched off", () => {
     } as unknown as Limits;
   }
 
-  /** The shape the live payload actually has: stale, and days from its reset. */
+  /**
+   * The shape the live payload actually has: stale, and days from its reset.
+   * `resetsAt` is REAL-CLOCK relative, not NOW-relative: the card reads it
+   * against `Date.now()`, and a fixed NOW that has slipped into the past made
+   * every case here render the reset card while asserting on "54%".
+   */
   const CODEX = {
     capturedAt: new Date(NOW - 4 * DAY).toISOString(),
     ageSeconds: 4 * 86_400,
     stale: true,
     usedPercentage: 54,
-    resetsAt: Math.round((NOW + 2 * DAY) / 1000),
+    resetsAt: Math.floor(Date.now() / 1000) + 2 * 86_400,
     resetsInSeconds: 2 * 86_400,
     windowMinutes: 7 * 24 * 60,
     planType: "plus",
@@ -7827,7 +7832,10 @@ describe("the Codex · weekly card can be switched off", () => {
     const panel = client.renderLimits(limits, null) as HTMLElement;
     expect(labels(panel).slice(-2)).toEqual(["Codex · 5-hour session", "Codex · weekly"]);
     expect(panel.classList.contains("has-codex-both")).toBe(true);
-    expect(cardNamed(panel, "Codex · 5-hour session").textContent).toContain("31%");
+    expect(cardNamed(panel, "Codex · 5-hour session").querySelector(".limit-pct")!.textContent)
+      .toBe("31% used");
+    expect(cardNamed(panel, "Codex · weekly").querySelector(".limit-pct")!.textContent)
+      .toBe("54% used");
     limits.codex = null;
     const fiveOnly = client.renderLimits(limits, null) as HTMLElement;
     expect(labels(fiveOnly)).toContain("Codex · 5-hour session");
@@ -7837,6 +7845,77 @@ describe("the Codex · weekly card can be switched off", () => {
     expect(labels(hidden)).not.toContain("Codex · 5-hour session");
     expect(hidden.classList.contains("has-codex")).toBe(false);
     expect(switchIn(hidden)).not.toBeNull();
+  });
+
+  // Real-clock relative: the card reads `resetsAt` against `Date.now()`, and
+  // `resetsInSeconds` is left at the stale positive value a payload captured
+  // before the reset carries, so only the clock read can see the reset.
+  test("a window past its reset reads 'window reset', not a current percentage", () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const limits = limitsWith({
+      ...CODEX,
+      usedPercentage: 8,
+      resetsAt: nowSec - 3 * 3600,
+      resetsInSeconds: 120,
+    });
+    limits.codexFiveHour = {
+      ...CODEX,
+      usedPercentage: 48,
+      windowMinutes: 300,
+      resetsAt: nowSec - 5 * 60,
+      resetsInSeconds: 0,
+    };
+    const panel = client.renderLimits(limits, null) as HTMLElement;
+    for (const [label, pct, ago] of [
+      ["Codex · 5-hour session", 48, "5m ago"],
+      ["Codex · weekly", 8, "3h ago"],
+    ] as const) {
+      const card = cardNamed(panel, label);
+      expect(card.querySelector(".limit-reset")!.textContent).toBe("window reset");
+      expect(card.textContent).not.toContain("resets now");
+      const big = card.querySelector(".limit-pct")!;
+      expect(big.classList.contains("muted")).toBe(true);
+      expect(big.textContent).toBe(`${pct}% last`);
+      // An EMPTY track, not no track: the number column keeps its bar row.
+      expect(card.querySelector(".limit-track")).not.toBeNull();
+      expect(card.querySelector(".limit-fill")).toBeNull();
+      expect(card.querySelector(".limit-note")!.textContent).toBe(
+        `window reset ${ago} · last reading ${pct}% before it`,
+      );
+    }
+  });
+
+  test("exactly at resetsAt the window reads as reset; a millisecond before, as live", () => {
+    const resetSec = 1_800_000_000;
+    const limits = limitsWith({ ...CODEX, resetsAt: resetSec, resetsInSeconds: 0 });
+    const now = spyOn(Date, "now");
+    try {
+      now.mockReturnValue(resetSec * 1000);
+      const at = cardNamed(client.renderLimits(limits, null) as HTMLElement, "Codex · weekly");
+      expect(at.querySelector(".limit-reset")!.textContent).toBe("window reset");
+      expect(at.querySelector(".limit-pct")!.textContent).toBe("54% last");
+      now.mockReturnValue(resetSec * 1000 - 1);
+      const before = cardNamed(client.renderLimits(limits, null) as HTMLElement, "Codex · weekly");
+      expect(before.querySelector(".limit-reset")!.textContent).toBe("resets now");
+      expect(before.querySelector(".limit-pct")!.textContent).toBe("54% used");
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test("a window not yet reset keeps the countdown and the live percentage", () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const panel = client.renderLimits(
+      limitsWith({ ...CODEX, resetsAt: nowSec + 2 * 86_400, resetsInSeconds: 2 * 86_400 }),
+      null,
+    ) as HTMLElement;
+    const card = cardNamed(panel, "Codex · weekly");
+    expect(card.querySelector(".limit-reset")!.textContent).toBe("resets 2d 0h");
+    const big = card.querySelector(".limit-pct")!;
+    expect(big.classList.contains("muted")).toBe(false);
+    expect(big.textContent).toBe("54% used");
+    expect(card.querySelector(".limit-fill")).not.toBeNull();
+    expect(card.textContent).not.toContain("window reset");
   });
 
   test("no Codex on the machine: no card and no switch to offer", () => {

@@ -92,6 +92,13 @@ export function limitCard(opts: {
    * Passing both would say the same thing twice.
    */
   chart?: Node | null;
+  /**
+   * The window this `usedPct` was read in has already reset: the number is
+   * drawn grey as "N% last" over an empty track, so it cannot pass for the
+   * current reading. "last", not "before reset": the phone strip's 88px
+   * number column does not fit "100% before reset" (109.6px).
+   */
+  lapsed?: boolean;
   notes?: (string | Node)[];
   title?: string; // hover detail for the whole card
 }): HTMLElement {
@@ -103,6 +110,16 @@ export function limitCard(opts: {
 
   if (opts.value !== undefined) {
     card.append(el("div", { class: "limit-pct small" }, opts.value));
+  } else if (opts.lapsed && opts.usedPct !== null && opts.usedPct !== undefined) {
+    card.append(
+      el(
+        "div",
+        { class: "limit-pct muted" },
+        String(Math.round(opts.usedPct)),
+        el("span", { class: "unit" }, "% last"),
+      ),
+      el("div", { class: "limit-track" }),
+    );
   } else if (opts.usedPct === null || opts.usedPct === undefined) {
     card.append(
       el("div", { class: "limit-pct muted" }, "n/a"),

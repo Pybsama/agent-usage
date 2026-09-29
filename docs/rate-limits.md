@@ -938,26 +938,51 @@ point to pair against is accepted as usual, since the least-squares path uses it
 as a second anchor rather than as a divisor (it keeps its own `MIN_PCT_SPREAD`
 gate instead).
 
-## The Codex weekly card, and its switch
+## The Codex cards, and their switch
 
-A fourth column, `Codex · weekly`, appears when a **Codex CLI** rollout under
-`codexRoot` (default `~/.codex/sessions`) carries a seven-day
-`rate_limits` snapshot — *and* the panel has a Claude status-line snapshot to
-draw at all, since without one the whole panel is the "no snapshot yet"
-sentence. It is the one card here not fed by that status line:
-`readCodexWeeklyUsage` (`src/codex-usage.ts`) walks the rollout tree on every
-`/api/limits` hit — and on `POST /api/limits/calibrate`, which rebuilds the same
-payload — newest mtime first, and tail-reads until it finds one. Nothing
-refreshes it but Codex itself, so days away from Codex leave a stale reading
-with a live countdown under it.
+Up to two Codex columns follow the Claude cards: `Codex · 5-hour session`
+(payload key `codexFiveHour`, the 300-minute window) and `Codex · weekly`
+(payload key `codex`, the 10 080-minute window). Each appears when a **Codex
+CLI** rollout under `codexRoot` (default `~/.codex/sessions`) carries that
+window in its `rate_limits` snapshot — *and* the panel has a Claude status-line
+snapshot to draw at all, since without one the whole panel is the "no snapshot
+yet" sentence. They are the cards here not fed by that status line:
+`readCodexUsage` (`src/codex-usage.ts`) walks the rollout tree on every
+`/api/limits` hit — and on `POST /api/limits/calibrate` and
+`POST /api/limits/reset`, which rebuild the same payload — newest mtime first, at most 100 files, tail-reading each.
+
+**The both-windows stop rule.** Each window takes its reading from the newest
+rollout that carries it, and the walk stops as soon as both windows have one. So
+the two cards can come from different rollouts, captured at different times,
+and a window that no rollout in the newest 100 carries has no card.
+
+Nothing refreshes either reading but Codex itself, so days away from Codex leave
+a stale one. **A window past its reset** says so: when `resetsAt × 1000` is at
+or before the browser's clock, the corner reads `window reset`, the big number
+turns grey as `N% last` over an empty track, and the first note reads
+`window reset <when> · last reading N% before it`. The unit is `last`, not
+`before reset`, because the phone strip's 88px number column does not fit
+`100% before reset`. The stale note, `snapshot <age> · waiting for Codex
+activity`, stays under it whenever the reading was already past its reset
+when the server read it (`src/codex-usage.ts` marks those stale); a window
+that resets between the fetch and a re-render shows the reset reading alone.
+The check is the clock against `resetsAt`, not `resetsInSeconds === 0`. That
+field is floored at 0 and as old as the last `/api/limits` fetch: returning
+from a session page and flipping the Codex switch both re-render from the
+cached payload, and the 60 s refresh is off while a `#/…` route is open or the
+tab is hidden. So a reset it has not yet counted to would still draw as
+current. The server does **not** drop the window, unlike a Claude window past
+its reset (`src/limits.ts`): dropping it would hide the card and, with both
+windows gone, the switch below with it.
 
 **The switch** sits in the panel's `as of …` line and reads `codex on` /
-`codex off`. It is a **client preference** (`localStorage`, key `codexCard` —
-`CODEX_CARD_PREF` in `src/webclient.ts`) and it decides only whether the card is
-*drawn*: the server still reads the rollouts and still ships `codex` in the
-payload, which is why the switch stays visible while the card is hidden — it is
-the only way back. With no Codex snapshot at all, neither the card nor the
-switch is drawn.
+`codex off`. It is one **client preference** for both Codex cards
+(`localStorage`, key `codexCard` — `CODEX_CARD_PREF`, read by `codexCardShown()`
+in `src/webclient.ts`) and it decides only whether the cards are *drawn*: the
+server still reads the rollouts and still ships `codex` and `codexFiveHour` in
+the payload, which is why the switch stays visible while the cards are hidden —
+it is the only way back. With neither Codex window in the payload, neither the
+cards nor the switch is drawn.
 
 The flag is read **once per page load**, like every other preference here (see
 `liveNarration` in `docs/live-sessions.md`): a second tab that was already open

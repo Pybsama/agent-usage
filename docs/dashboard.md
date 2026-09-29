@@ -159,10 +159,10 @@ row (the **By model over time** half of that row is the same chart the project
 page's *Stats* tab draws, described with it below — including the cumulative
 weekly-budget line, which draws *here* and not there): one panel, three columns — the 5-hour gauge, a Fable-5 weekly card, and
 the weekly (7-day) card, which gets the widest column because it draws a full
-week of buckets. A fourth column, `Codex · weekly`, joins them when a local
-Codex snapshot exists, and the `codex on` / `codex off` switch in the panel's
-head hides it again
-([the Codex weekly card](./rate-limits.md#the-codex-weekly-card-and-its-switch)). Each keeps its own key (the "where it is heading" mark is
+week of buckets. Up to two Codex columns, `Codex · 5-hour session` and
+`Codex · weekly`, join them when a local Codex snapshot carries that window,
+and the `codex on` / `codex off` switch in the panel's head hides both again
+([the Codex cards](./rate-limits.md#the-codex-cards-and-their-switch)). Each keeps its own key (the "where it is heading" mark is
 coloured by that window's own usage, so one shared key could only be right
 about one of them). Under 560px the columns become rows: the weekly one stays open and
 the rest collapse to a number, a 34px spark and a verdict, opening on tap
@@ -173,8 +173,9 @@ as a
 [burn-up chart](./rate-limits.md#when-during-the-week-did-i-spend-it) — the
 weekly one on a day grid with a per-bucket underlay, the 5-hour one on an hour
 grid, and Fable on the weekly grid narrowed to its own models — and each falls
-back to the flat bar when its series or its window is missing. The Codex card
-has no series behind it and is always the flat bar. An **Agents** tab
+back to the flat bar when its series or its window is missing. The Codex cards
+have no series behind them and always draw the flat bar, or an empty track once
+their window has reset. An **Agents** tab
 ranks usage by subagent type (general-purpose, Explore, custom agents, …) with
 real dollars — like the built-in `/usage` insights' subagent list, but priced,
 all-time, and cross-machine; `(main session)` is the non-subagent remainder.
@@ -1230,7 +1231,7 @@ two spellings of every one of them. An unknown stored value falls back to
   cap; the two real quota windows stay, and reporting them as absent is a fact
   worth drawing. The panel set does not change either way — the opencode panel
   is three cards with or without a budget, as the Claude panel is three (four
-  with Codex).
+  or five with Codex, one per Codex window).
   The same rule reaches the **by model over time** chart, which is fed by that
   payload too: under opencode it draws neither the cumulative "share of the
   weekly budget" overlay with its dotted even-burn companion (≤7-day spans) nor
