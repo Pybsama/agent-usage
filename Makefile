@@ -705,6 +705,6 @@ backfill-pipeline: ## Populate pipeline_event + review_run from the transcript t
 # ORDER: deploy the code that creates the two tables, then
 # `make backup && make backfill-session-files`.
 .PHONY: backfill-session-files
-backfill-session-files: ## Populate session_files + session_jira from the transcript trees and the opencode DB (`make backup` first; ARGS="--limit 200" to bound a first run)
+backfill-session-files: ## Populate session_files + session_jira from the transcript trees and the opencode DB (`make backup` first; ARGS="--limit 200" to bound a first run; ARGS="--replace --dry-run" to plan a replace)
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-session-files.ts --config $(REPO)/claude-usage.json $(ARGS)

@@ -44,7 +44,21 @@ import {
   JIRA_SESSIONS_LIMIT,
   SESSION_IDS_MAX,
 } from "../src/routes";
-import { backfill, countTargets, parseLimit } from "../scripts/backfill-session-files";
+import {
+  backfill,
+  countTargets,
+  parseLimit,
+  runReplace,
+  touchesFromFile,
+} from "../scripts/backfill-session-files";
+import {
+  applyReplace,
+  openDryRun,
+  planReplace,
+  replayTrees,
+  type ReplacePlan,
+} from "../scripts/replace-session-files";
+import { appendFileSync, chmodSync, renameSync, symlinkSync, utimesSync } from "node:fs";
 
 let dir: string;
 beforeEach(() => {
@@ -1087,6 +1101,8 @@ describe("the one-shot backfill", () => {
     expect(parseLimit(["--config", "x", "--limit", "200"])).toEqual({
       limit: 200,
       opencode: false,
+      replace: false,
+      dryRun: false,
       rest: ["--config", "x"],
     });
     expect(parseLimit(["--limit=5"]).limit).toBe(5);
@@ -2156,6 +2172,8 @@ describe("fix round 1 — the sinks, the migration and the backfill's bounds", (
     expect(parseLimit(["--config", "x", "--limit", "200", "--opencode"])).toEqual({
       limit: 200,
       opencode: true,
+      replace: false,
+      dryRun: false,
       rest: ["--config", "x"],
     });
   });
@@ -3658,5 +3676,714 @@ describe("fix round 2 (#215) — the python reader", () => {
     for (const flag of ["--help-env", "--help-xoptions", "--help-all"]) {
       expect(targets(`cd /w && python3 ${flag} <<'EOF'\nopen("x.md","w")\nEOF`)).toEqual([]);
     }
+  });
+});
+
+// ------------------------------------------------------- the --replace restructure
+
+describe("backfill --replace: a session's rows become exactly its replay", () => {
+  const SID = "s-rep";
+  const OLD = new Date("2026-09-15T12:00:00.000Z");
+  const P = `${CWD}/docs/page.md`;
+  const line = (o: unknown) => `${JSON.stringify(o)}\n`;
+  const tool = (uuid: string, ts: string, blocks: Array<{ name: string; input: unknown }>) =>
+    line({
+      type: "assistant",
+      uuid,
+      sessionId: SID,
+      timestamp: ts,
+      cwd: CWD,
+      message: {
+        role: "assistant",
+        content: blocks.map((b, i) => ({ type: "tool_use", id: `${uuid}-${i}`, name: b.name, input: b.input })),
+      },
+    });
+  const prompt = (uuid: string, text: string) =>
+    line({
+      type: "user",
+      uuid,
+      sessionId: SID,
+      timestamp: "2026-09-15T09:59:00.000Z",
+      cwd: CWD,
+      message: { role: "user", content: text },
+    });
+
+  /** A main transcript and one subagent, both reading `P`; mtimes pushed into the past. */
+  function tree(body: { main?: string; sub?: string } = {}): {
+    root: string; main: string; sub: string; subDir: string; proj: string;
+  } {
+    const root = join(dir, "projects");
+    const proj = join(root, "-repo-example");
+    const subDir = join(proj, SID, "subagents");
+    mkdirSync(subDir, { recursive: true });
+    const main = join(proj, `${SID}.jsonl`);
+    const sub = join(subDir, "agent-a0123456789abcdef.jsonl");
+    writeFileSync(
+      main,
+      body.main ??
+      prompt("u0", "work on MEADOW-8045") +
+        tool("u1", "2026-09-15T10:00:00.000Z", [{ name: "Read", input: { file_path: P } }]) +
+        tool("u2", "2026-09-15T10:05:00.000Z", [{ name: "Read", input: { file_path: P } }]),
+    );
+    writeFileSync(
+      sub,
+      body.sub ??
+      tool("u3", "2026-09-15T10:02:00.000Z", [
+        { name: "Read", input: { file_path: P } },
+        { name: "Write", input: { file_path: `${CWD}/docs/sub.md` } },
+      ]),
+    );
+    utimesSync(main, OLD, OLD);
+    utimesSync(sub, OLD, OLD);
+    return { root, main, sub, subDir, proj };
+  }
+
+  const roots = (root: string) => [{ dir: root, host: "macpro" }];
+  const fileRows = (s: SqliteStore) =>
+    s.db
+      .query("SELECT session_id, path, op, n, first_ts, last_ts FROM session_files ORDER BY path, op")
+      .all() as { session_id: string; path: string; op: string; n: number; first_ts: string; last_ts: string }[];
+  const jiraRows = (s: SqliteStore) =>
+    s.db.query("SELECT session_id, key, refs FROM session_jira ORDER BY session_id, key").all();
+  const stale = (s: SqliteStore, path = `${CWD}/stale.md`, op = "bash") =>
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'claude', 'macpro', NULL, ?, ?, '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID, path, op],
+    );
+  const message = (s: SqliteStore, ts: string) =>
+    s.db.run(
+      `INSERT INTO messages (message_id, request_id, timestamp, local_date, model, provider, host, project,
+         session_id, source_file, input, output, cache_read, cache_write_5m, cache_write_1h)
+       VALUES (?, '', ?, '2026-09-15', 'claude-opus-4-8', 'claude', 'macpro', ?, ?, 'x.jsonl', 1, 1, 0, 0, 0)`,
+      [`msg_${ts}`, ts, CWD, SID],
+    );
+  // The store's two upserts ride along since fix round 1.
+  const apply = (s: SqliteStore, plan: ReplacePlan, hooks: Parameters<typeof applyReplace>[2] = {}) =>
+    applyReplace(s, plan, hooks);
+  function seeded(body: Parameters<typeof tree>[0] = {}): { s: SqliteStore; t: ReturnType<typeof tree> } {
+    const t = tree(body);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    return { s, t };
+  }
+
+  test("a stale row is removed and an inflated refs is corrected; a second replay is a no-op", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run("UPDATE session_jira SET refs = 9 WHERE session_id = ?", [SID]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.stats.files.removed).toEqual({ bash: 1 });
+    expect(plan.stats.jira).toMatchObject({ changed: 1, refsDown: 1 });
+    const res = apply(s, plan);
+    expect(res).toMatchObject({ applied: 1, moved: 0, appliedRows: 2, skippedRows: 0 });
+    expect(fileRows(s).map((r) => r.path)).not.toContain(`${CWD}/stale.md`);
+    expect(jiraRows(s)).toEqual([{ session_id: SID, key: "MEADOW-8045", refs: 1 }]);
+    expect(planReplace(s.db, replayTrees(roots(t.root))).stats.rows).toBe(0);
+    s.close();
+  });
+
+  test("a row only the subagent file yields survives: a session is the union of its files", () => {
+    const { s, t } = seeded();
+    stale(s);
+    apply(s, planReplace(s.db, replayTrees(roots(t.root))));
+    expect(fileRows(s).find((r) => r.path === `${CWD}/docs/sub.md`)?.op).toBe("write");
+    s.close();
+  });
+
+  test("a path in both a main and a subagent file combines by MAX, not by sum", () => {
+    const { s, t } = seeded();
+    // The live tick's lower bound: one increment's worth.
+    s.db.run("UPDATE session_files SET n = 1, first_ts = '2026-09-15T10:05:00.000Z' WHERE path = ?", [P]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.stats.files).toMatchObject({ changed: 1, nUp: 1, nDown: 0 });
+    apply(s, plan);
+    // Main reads it twice, the subagent once: MAX is 2, a sum would be 3.
+    const row = fileRows(s).find((r) => r.path === P)!;
+    expect(row.n).toBe(2);
+    expect([row.first_ts, row.last_ts]).toEqual(["2026-09-15T10:00:00.000Z", "2026-09-15T10:05:00.000Z"]);
+    s.close();
+  });
+
+  test("a session whose files yield NO rows is still eligible, so its stale rows go", () => {
+    const root = join(dir, "projects");
+    mkdirSync(join(root, "-repo-example"), { recursive: true });
+    const f = join(root, "-repo-example", `${SID}.jsonl`);
+    writeFileSync(f, prompt("u0", "nothing here"));
+    utimesSync(f, OLD, OLD);
+    const s = store("replace.db");
+    stale(s);
+    const res = apply(s, planReplace(s.db, replayTrees(roots(root))));
+    expect(res.appliedRows).toBe(1);
+    expect(fileRows(s)).toEqual([]);
+    s.close();
+  });
+
+  test("a file that GREW between replay and commit skips the session; the new rows survive", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    appendFileSync(
+      t.main,
+      tool("u9", "2026-09-15T11:00:00.000Z", [{ name: "Read", input: { file_path: `${CWD}/new.md` } }]),
+    );
+    utimesSync(t.main, OLD, OLD); // same mtime: only the SIZE moved
+    stale(s, `${CWD}/new.md`, "read"); // what the tick would have written
+    const res = apply(s, plan);
+    expect(res).toMatchObject({ applied: 0, moved: 1, appliedRows: 0, skippedRows: 1 });
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/new.md`);
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/stale.md`);
+    s.close();
+  });
+
+  test("a NESTED workflow agent file that appeared skips the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    const wf = join(t.subDir, "workflows", "wf_1");
+    mkdirSync(wf, { recursive: true });
+    writeFileSync(join(wf, "agent-b0123456789abcdef.jsonl"), tool("u8", "2026-09-15T11:00:00.000Z", []));
+    expect(apply(s, plan)).toMatchObject({ applied: 0, moved: 1 });
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/stale.md`);
+    s.close();
+  });
+
+  test("a messages row newer than the plan (a fork the walk never saw) skips the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    message(s, "2026-09-15T10:00:00.000Z");
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    message(s, "2026-09-15T13:00:00.000Z");
+    expect(apply(s, plan)).toMatchObject({ applied: 0, moved: 1 });
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/stale.md`);
+    s.close();
+  });
+
+  test("an unreadable contributing file skips the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    chmodSync(t.sub, 0o000);
+    try {
+      const plan = planReplace(s.db, replayTrees(roots(t.root)));
+      expect(plan.skipped.unreadable).toBe(1);
+      expect(plan.sessions).toEqual([]);
+    } finally {
+      chmodSync(t.sub, 0o644);
+    }
+    s.close();
+  });
+
+  test("an active session is skipped: a recent messages row, or a recent file mtime", () => {
+    const { s, t } = seeded();
+    stale(s);
+    // Newer than both file mtimes (2026-09-15T12:00), so only the message decides.
+    message(s, "2026-09-16T20:00:00.000Z");
+    const soon = Date.parse("2026-09-17T00:00:00.000Z");
+    expect(planReplace(s.db, replayTrees(roots(t.root)), { now: soon }).skipped.active).toBe(1);
+    const later = Date.parse("2026-09-18T00:00:00.000Z");
+    expect(planReplace(s.db, replayTrees(roots(t.root)), { now: later }).skipped.active).toBe(0);
+    const recent = new Date(later - 60_000);
+    utimesSync(t.sub, recent, recent);
+    expect(planReplace(s.db, replayTrees(roots(t.root)), { now: later }).skipped.active).toBe(1);
+    s.close();
+  });
+
+  test("the sentinel: a production read/write row the replay lacks REFUSES the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    stale(s, `${CWD}/deleted-subagent-read.md`, "read");
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.skipped.sentinel).toBe(1);
+    expect(plan.sentinel).toEqual([{ sessionId: SID, rows: [`read ${CWD}/deleted-subagent-read.md`] }]);
+    apply(s, plan);
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/stale.md`);
+    s.close();
+  });
+
+  test("the sentinel is re-checked under the lock", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    stale(s, `${CWD}/late-read.md`, "read");
+    expect(apply(s, plan)).toMatchObject({ applied: 0, sentinel: 1, appliedRows: 0 });
+    expect(fileRows(s).map((r) => r.path)).toContain(`${CWD}/stale.md`);
+    s.close();
+  });
+
+  test("opencode rows are untouched", () => {
+    const { s, t } = seeded();
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    backfill(s, [], { opencode: { path: oc, host: "macpro" } });
+    s.db.run("INSERT INTO session_jira (session_id, key, refs) VALUES ('ses_root', 'STALE-1', 1)");
+    // ...even one filed under a session id the Claude replay knows.
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'opencode', 'macpro', NULL, '/oc/x.md', 'bash', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID],
+    );
+    const ocRows = () => [
+      s.db.query("SELECT * FROM session_files WHERE provider = 'opencode' ORDER BY path, op").all(),
+      s.db.query("SELECT * FROM session_jira WHERE session_id LIKE 'ses_%' ORDER BY key").all(),
+    ];
+    const before = ocRows();
+    expect(before[0]!.length).toBeGreaterThan(0);
+    apply(s, planReplace(s.db, replayTrees(roots(t.root))));
+    expect(ocRows()).toEqual(before);
+    s.close();
+  });
+
+  test("--replace refuses --limit and --opencode; --dry-run needs --replace", () => {
+    expect(parseLimit(["--replace", "--dry-run"])).toMatchObject({ replace: true, dryRun: true, rest: [] });
+    expect(() => parseLimit(["--replace", "--limit", "5"])).toThrow(/refuses --limit/);
+    expect(() => parseLimit(["--replace", "--opencode"])).toThrow(/refuses --opencode/);
+    expect(() => parseLimit(["--dry-run"])).toThrow(/--replace only/);
+  });
+
+  test("the plan reads through a READ-ONLY handle", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.close();
+    const ro = new Database(join(dir, "replace.db"), { readonly: true });
+    expect(planReplace(ro, replayTrees(roots(t.root))).stats.rows).toBe(1);
+    ro.close();
+  });
+
+  // ------------------------------------------------------------ fix round 1
+
+  const SID2 = "s-two";
+  /** A second idle session in the same project, reading one file. */
+  function second(t: ReturnType<typeof tree>): string {
+    const f = join(t.proj, `${SID2}.jsonl`);
+    writeFileSync(
+      f,
+      line({
+        type: "assistant",
+        uuid: "v1",
+        sessionId: SID2,
+        timestamp: "2026-09-15T10:00:00.000Z",
+        cwd: CWD,
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "v1-0", name: "Read", input: { file_path: `${CWD}/two.md` } }],
+        },
+      }),
+    );
+    utimesSync(f, OLD, OLD);
+    return f;
+  }
+  const has = (s: SqliteStore, sid: string, path: string, op = "bash") =>
+    !!s.db.query("SELECT 1 FROM session_files WHERE session_id = ? AND path = ? AND op = ?").get(sid, path, op);
+
+  test("a plan-time sentinel refusal stops the real run before it writes anything", () => {
+    const t = tree();
+    second(t);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s); // SID: eligible, one row to delete
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'claude', 'macpro', NULL, ?, 'read', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID2, `${CWD}/lost.md`],
+    ); // SID2: refused by the sentinel
+    const proc = Bun.spawnSync({
+      cmd: [
+        process.execPath, "run", join(import.meta.dir, "..", "scripts", "backfill-session-files.ts"),
+        "--db", join(dir, "replace.db"), "--root", t.root, "--host", "macpro", "--replace",
+      ],
+      env: { ...process.env, FORCE_COLOR: "0" },
+    });
+    const out = proc.stdout.toString() + proc.stderr.toString();
+    expect(proc.exitCode).toBe(1);
+    expect(out).toContain("REFUSED by the sentinel");
+    expect(has(s, SID, `${CWD}/stale.md`)).toBe(true);
+    s.close();
+  });
+
+  test("the sentinel also refuses a read/write row whose n would go DOWN", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run("UPDATE session_files SET n = 5 WHERE session_id = ? AND path = ? AND op = 'read'", [SID, P]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.sentinel).toEqual([{ sessionId: SID, rows: [`read ${P} (n 5 -> 2)`] }]);
+    expect(plan.sessions).toEqual([]);
+    s.close();
+  });
+
+  test("the sentinel also refuses a read/write row whose span would NARROW", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run(
+      "UPDATE session_files SET first_ts = '2026-09-15T09:00:00.000Z' WHERE session_id = ? AND path = ? AND op = 'read'",
+      [SID, P],
+    );
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.sentinel).toEqual([{ sessionId: SID, rows: [`read ${P} (span narrows)`] }]);
+    s.close();
+  });
+
+  test("an opencode Jira row that appears under a planned session id after planning survives", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'opencode', 'macpro', NULL, '/oc/y.md', 'read', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID],
+    );
+    s.db.run("INSERT INTO session_jira (session_id, key, refs) VALUES (?, 'OC-1', 1)", [SID]);
+    const res = apply(s, plan);
+    expect(s.db.query("SELECT refs FROM session_jira WHERE session_id = ? AND key = 'OC-1'").get(SID)).toEqual({ refs: 1 });
+    expect(res).toMatchObject({ applied: 0, opencode: 1 });
+    s.close();
+  });
+
+  const ocRow = (s: SqliteStore, path: string, op: string) =>
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'opencode', 'macpro', NULL, ?, ?, '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID, path, op],
+    );
+
+  test("a key another provider holds is skipped at plan time, never inserted over", () => {
+    const { s, t } = seeded();
+    s.db.run("DELETE FROM session_files WHERE session_id = ? AND op = 'write'", [SID]);
+    ocRow(s, `${CWD}/docs/sub.md`, "write");
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(() => apply(s, plan)).not.toThrow();
+    expect(s.db.query("SELECT provider FROM session_files WHERE op = 'write'").all()).toEqual([{ provider: "opencode" }]);
+    expect(plan.skipped.opencode).toBe(1);
+    s.close();
+  });
+
+  test("a key another provider takes after planning skips the session and the run goes on", () => {
+    const t = tree();
+    second(t);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s);
+    s.db.run("DELETE FROM session_files WHERE session_id = ? AND op = 'write'", [SID]);
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'claude', 'macpro', NULL, ?, 'bash', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID2, `${CWD}/stale-two.md`],
+    );
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.sessions.map((p) => p.sessionId).sort()).toEqual([SID, SID2].sort());
+    ocRow(s, `${CWD}/docs/sub.md`, "write");
+    let res!: ReturnType<typeof apply>;
+    expect(() => (res = apply(s, plan))).not.toThrow();
+    expect(res).toMatchObject({ applied: 1, opencode: 1 });
+    expect(has(s, SID2, `${CWD}/stale-two.md`)).toBe(false);
+    s.close();
+  });
+
+  test("an inserted row gets the store's host when the replay row has none", () => {
+    const t = tree();
+    const s = store("replace.db");
+    const plan = planReplace(s.db, replayTrees([{ dir: t.root }]));
+    expect(plan.stats.files.inserted).toEqual({ read: 1, write: 1 });
+    apply(s, plan);
+    expect(s.db.query("SELECT DISTINCT host FROM session_files").all()).toEqual([{ host: "macpro" }]);
+    s.close();
+  });
+
+  test("a subagent file that was EMPTY at walk time and fills later skips the session", () => {
+    const t = tree();
+    const empty = join(t.subDir, "agent-e0123456789abcdef.jsonl");
+    writeFileSync(empty, "");
+    utimesSync(empty, OLD, OLD);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    appendFileSync(empty, tool("u7", "2026-09-15T11:00:00.000Z", [{ name: "Bash", input: { command: "ls" } }]));
+    utimesSync(empty, OLD, OLD);
+    stale(s, `${CWD}/late.md`, "bash"); // what the tick would have written
+    expect(apply(s, plan)).toMatchObject({ applied: 0, moved: 1 });
+    expect(has(s, SID, `${CWD}/late.md`)).toBe(true);
+    s.close();
+  });
+
+  test("an unreadable top-level agent-*.jsonl marks the sessions beside it unreadable", () => {
+    const t = tree();
+    const agent = join(t.proj, "agent-a0000000.jsonl");
+    // No read/write row, so only the attribution (not the sentinel) can refuse it.
+    writeFileSync(agent, prompt("u6", "an agent's prompt"));
+    utimesSync(agent, OLD, OLD);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s);
+    chmodSync(agent, 0o000);
+    try {
+      const plan = planReplace(s.db, replayTrees(roots(t.root)));
+      expect(plan.sessions).toEqual([]);
+      expect(plan.skipped.unreadable).toBe(1);
+    } finally {
+      chmodSync(agent, 0o644);
+    }
+    s.close();
+  });
+
+  test("a subagents/ symlink the per-session list refuses is reported as a relist skip", () => {
+    const t = tree();
+    const real = join(t.proj, "elsewhere.jsonl");
+    writeFileSync(real, tool("u5", "2026-09-15T10:04:00.000Z", [{ name: "Read", input: { file_path: P } }]));
+    utimesSync(real, OLD, OLD);
+    symlinkSync(real, join(t.subDir, "agent-l0123456789abcdef.jsonl"));
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.skipped.relist).toBe(1);
+    expect(plan.relist).toEqual([SID]);
+    s.close();
+  });
+
+  test("--replace refuses --force", () => {
+    expect(() => parseLimit(["--replace", "--force"])).toThrow(/refuses --force/);
+  });
+
+  // Guards 97f807c already had, pinned here (mutation-killed, not red).
+
+  test("the apply callback holds the write lock before it writes", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    const errors: string[] = [];
+    apply(s, plan, {
+      onLocked: () => {
+        const other = new Database(join(dir, "replace.db"));
+        try {
+          other.run("PRAGMA busy_timeout = 0");
+          other.run("BEGIN IMMEDIATE");
+          other.run("ROLLBACK");
+          errors.push("acquired");
+        } catch (e) {
+          errors.push((e as Error).message);
+        } finally {
+          other.close();
+        }
+      },
+    });
+    expect(errors).toEqual(["database is locked"]);
+    s.close();
+  });
+
+  test("opencode-only sessions never enter the plan: files by provider, Jira by the opencode set", () => {
+    const { s, t } = seeded();
+    const oc = join(dir, "opencode.db");
+    writeOpencodeDb(oc);
+    backfill(s, [], { opencode: { path: oc, host: "macpro" } });
+    s.db.run("INSERT INTO session_jira (session_id, key, refs) VALUES ('ses_root', 'STALE-1', 1)");
+    const ocFiles = s.db.query("SELECT COUNT(*) AS n FROM session_files WHERE session_id = 'ses_root'").get() as { n: number };
+    expect(ocFiles.n).toBeGreaterThan(0);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.skipped.absent).toBe(0);
+    s.close();
+  });
+
+  test("an mtime-only change skips the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    const later = new Date(OLD.getTime() + 1000);
+    utimesSync(t.main, later, later);
+    expect(apply(s, plan)).toMatchObject({ applied: 0, moved: 1 });
+    s.close();
+  });
+
+  test("a subagent file swapped for another name between walk and plan is a relist skip", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const replay = replayTrees(roots(t.root));
+    renameSync(t.sub, join(t.subDir, "agent-z0123456789abcdef.jsonl"));
+    const plan = planReplace(s.db, replay);
+    expect(plan.skipped.relist).toBe(1);
+    s.close();
+  });
+
+  test("each file is stat'ed BEFORE it is read: bytes after the read skip the session", () => {
+    const { s, t } = seeded();
+    stale(s);
+    const replay = replayTrees(roots(t.root), {
+      touches: (f) => {
+        const got = touchesFromFile(f);
+        if (f.file === t.main) {
+          appendFileSync(t.main, tool("u9", "2026-09-15T11:00:00.000Z", [{ name: "Bash", input: { command: "ls" } }]));
+          utimesSync(t.main, OLD, OLD);
+        }
+        return got;
+      },
+    });
+    expect(apply(s, planReplace(s.db, replay))).toMatchObject({ applied: 0, moved: 1 });
+    s.close();
+  });
+
+  test("files combine by MIN first_ts / MAX last_ts when the extremes are in the subagent file", () => {
+    const t = tree({
+      sub: tool("u3", "2026-09-15T09:50:00.000Z", [{ name: "Read", input: { file_path: P } }]) +
+        tool("u4", "2026-09-15T10:30:00.000Z", [{ name: "Read", input: { file_path: P } }]),
+    });
+    const row = replayTrees(roots(t.root)).sessions.get(SID)!.files.get(`${P}\u0000read`)!;
+    expect([row.firstTs, row.lastTs, row.n]).toEqual(["2026-09-15T09:50:00.000Z", "2026-09-15T10:30:00.000Z", 2]);
+  });
+
+  test("Jira refs combine across files by MAX", () => {
+    const t = tree({
+      main: prompt("u0", "MEADOW-8045") + prompt("u1", "MEADOW-8045 again"),
+      sub: prompt("u2", "MEADOW-8045 in the subagent"),
+    });
+    expect(replayTrees(roots(t.root)).sessions.get(SID)!.jira.get("MEADOW-8045")).toBe(2);
+  });
+
+  test("a first_ts-only difference is corrected", () => {
+    const { s, t } = seeded();
+    s.db.run("UPDATE session_files SET first_ts = '2026-09-15T10:01:00.000Z' WHERE path = ?", [P]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.stats.files.changed).toBe(1);
+    apply(s, plan);
+    expect(fileRows(s).find((r) => r.path === P)!.first_ts).toBe("2026-09-15T10:00:00.000Z");
+    s.close();
+  });
+
+  test("a last_ts-only difference is corrected", () => {
+    const { s, t } = seeded();
+    s.db.run("UPDATE session_files SET last_ts = '2026-09-15T10:04:00.000Z' WHERE path = ?", [P]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.stats.files.changed).toBe(1);
+    apply(s, plan);
+    expect(fileRows(s).find((r) => r.path === P)!.last_ts).toBe("2026-09-15T10:05:00.000Z");
+    s.close();
+  });
+
+  test("a file row, a Jira row and a stale Jira key: insert, insert, delete", () => {
+    const { s, t } = seeded();
+    s.db.run("DELETE FROM session_files WHERE session_id = ? AND op = 'write'", [SID]);
+    s.db.run("DELETE FROM session_jira WHERE session_id = ?", [SID]);
+    s.db.run("INSERT INTO session_jira (session_id, key, refs) VALUES (?, 'STALE-2', 1)", [SID]);
+    const res = apply(s, planReplace(s.db, replayTrees(roots(t.root))));
+    expect(res.appliedRows).toBe(3);
+    expect(has(s, SID, `${CWD}/docs/sub.md`, "write")).toBe(true);
+    expect(jiraRows(s)).toEqual([{ session_id: SID, key: "MEADOW-8045", refs: 1 }]);
+    s.close();
+  });
+
+  test("the dry run's handle is read-only", () => {
+    const s = store("replace.db");
+    s.close();
+    const ro = openDryRun(join(dir, "replace.db"));
+    try {
+      expect(() => ro.run("CREATE TABLE t (x)")).toThrow(/readonly/);
+    } finally {
+      ro.close();
+    }
+  });
+
+  // ------------------------------------------------------------ fix round 2
+
+  const script = join(import.meta.dir, "..", "scripts", "backfill-session-files.ts");
+  const runScript = (args: string[], env: Record<string, string> = {}) => {
+    const proc = Bun.spawnSync({
+      cmd: [process.execPath, "run", script, ...args],
+      env: { ...process.env, FORCE_COLOR: "0", ...env },
+    });
+    return { code: proc.exitCode, out: proc.stdout.toString() + proc.stderr.toString() };
+  };
+
+  test("the sentinel refuses a read/write row whose LAST timestamp would move earlier", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run(
+      "UPDATE session_files SET last_ts = '2026-09-15T11:00:00.000Z' WHERE session_id = ? AND path = ? AND op = 'read'",
+      [SID, P],
+    );
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.sentinel).toEqual([{ sessionId: SID, rows: [`read ${P} (span narrows)`] }]);
+    s.close();
+  });
+
+  test("an opencode MESSAGES row alone makes the session opencode", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run(
+      `INSERT INTO messages (message_id, request_id, timestamp, local_date, model, provider, host, project,
+         session_id, source_file, input, output, cache_read, cache_write_5m, cache_write_1h)
+       VALUES ('msg_oc', '', '2026-09-15T10:00:00.000Z', '2026-09-15', 'gpt-5', 'opencode', 'macpro', ?, ?,
+         'x.db', 1, 1, 0, 0, 0)`,
+      [CWD, SID],
+    );
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.skipped.opencode).toBe(1);
+    expect(plan.sessions).toEqual([]);
+    s.close();
+  });
+
+  test("an n-only difference is corrected", () => {
+    const { s, t } = seeded();
+    s.db.run("UPDATE session_files SET n = 1 WHERE session_id = ? AND path = ? AND op = 'read'", [SID, P]);
+    const plan = planReplace(s.db, replayTrees(roots(t.root)));
+    expect(plan.stats.files).toMatchObject({ changed: 1, nUp: 1, spanNarrowed: 0, spanWidened: 0 });
+    apply(s, plan);
+    expect(fileRows(s).find((r) => r.path === P && r.op === "read")!.n).toBe(2);
+    s.close();
+  });
+
+  test("a dry run with a sentinel refusal exits 1 and writes nothing", () => {
+    const { s, t } = seeded();
+    stale(s);
+    s.db.run("UPDATE session_files SET n = 5 WHERE session_id = ? AND path = ? AND op = 'read'", [SID, P]);
+    s.close();
+    const before = readFileSync(join(dir, "replace.db"));
+    const r = runScript(["--db", join(dir, "replace.db"), "--root", t.root, "--host", "macpro", "--replace", "--dry-run"]);
+    expect(r.code).toBe(1);
+    expect(r.out).toContain("REFUSED by the sentinel");
+    expect(r.out).toContain("a real run writes nothing");
+    expect(readFileSync(join(dir, "replace.db")).equals(before)).toBe(true);
+  });
+
+  test("a refusal found under the lock applies the rest, then fails the run", () => {
+    const t = tree();
+    second(t);
+    const s = store("replace.db");
+    backfill(s, roots(t.root));
+    stale(s);
+    s.db.run(
+      `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+       VALUES (?, 'claude', 'macpro', NULL, ?, 'bash', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+      [SID2, `${CWD}/stale2.md`],
+    );
+    s.close();
+    const args = ["--db", join(dir, "replace.db"), "--root", t.root, "--host", "macpro"];
+    expect(() =>
+      runReplace(args, false, {
+        beforeApply: (st) =>
+          st.db.run(
+            `INSERT INTO session_files (session_id, provider, host, agent_id, path, op, first_ts, last_ts, n)
+             VALUES (?, 'claude', 'macpro', NULL, ?, 'read', '2026-09-15T10:00:00.000Z', '2026-09-15T10:00:00.000Z', 1)`,
+            [SID2, `${CWD}/lost.md`],
+          ),
+      }),
+    ).toThrow(/1 session\(s\) REFUSED by the sentinel.*left untouched and the rest applied/);
+    const after = store("replace.db");
+    expect(has(after, SID, `${CWD}/stale.md`)).toBe(false);
+    expect(has(after, SID2, `${CWD}/stale2.md`)).toBe(true);
+    after.close();
+  });
+
+  test("--replace with neither --config nor --root is refused: its rows would get this machine's name", () => {
+    const home = join(dir, "home");
+    const proj = join(home, ".claude", "projects", "-repo-example");
+    mkdirSync(proj, { recursive: true });
+    const f = join(proj, `${SID}.jsonl`);
+    writeFileSync(f, tool("u1", "2026-09-15T10:00:00.000Z", [{ name: "Read", input: { file_path: P } }]));
+    utimesSync(f, OLD, OLD);
+    store("replace.db").close();
+    const r = runScript(["--db", join(dir, "replace.db"), "--replace"], { HOME: home });
+    expect(r.out).toContain("--replace needs --config");
+    expect(r.code).toBe(1);
+    const s = store("replace.db");
+    expect(fileRows(s)).toEqual([]);
+    s.close();
   });
 });

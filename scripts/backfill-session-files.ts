@@ -6,10 +6,12 @@
 //   bun run scripts/backfill-session-files.ts --config claude-usage.json --limit 200
 //
 // `make backup` FIRST, and it is the Makefile target's stated precondition for
-// the same reason `backfill-pipeline`'s is: this only INSERTs into two tables
-// nothing else reads yet, so it cannot lose usage history — but it is a long
-// write against the database the dashboard is serving, and a snapshot from
-// before it is the difference between "undo" and "restore from a week ago".
+// the same reason `backfill-pipeline`'s is: the plain run only upserts into two
+// provenance tables and cannot lose usage history, but it is a long write
+// against the database the dashboard is serving, and a snapshot from before it
+// is the difference between "undo" and "restore from a week ago". `--replace`
+// (scripts/replace-session-files.ts) also DELETEs and UPDATEs rows in those two
+// tables, which only the backup can undo.
 //
 // WHY A STANDALONE SCRIPT AND NOT `ingest --backfill`, restated because it is the
 // same trap both earlier backfills document: cursors are PER FILE and shared by
@@ -42,9 +44,11 @@
 //
 // EXTRACTION IS THE LIVE SCANNER'S OWN — `sessionFilesFromEntry` and
 // `jiraKeysFromEntry`, folded through the same `SessionFileAggregate` — and the
-// writes go through the same `SqliteStore` methods the scanner's sinks call, so
-// a backfilled row and a live one cannot differ by construction rather than by
-// two implementations agreeing.
+// plain run's writes go through the same `SqliteStore` methods the scanner's
+// sinks call, so a backfilled row and a live one cannot differ by construction
+// rather than by two implementations agreeing. `--replace` extracts through the
+// same `touchesFromFile` and inserts through those upserts too, but its deletes
+// and in-place UPDATEs are its own statements: no sink ever narrows a row.
 
 import { openStore, opencodeSource } from "../src/main";
 import { type RootConfig } from "../src/scan";
@@ -63,6 +67,14 @@ import {
   type PendingFile,
 } from "./backfill-search";
 import { humanBytes } from "./backup-db";
+import {
+  applyReplace,
+  openDryRun,
+  planLines,
+  planReplace,
+  replayTrees,
+  statsLines,
+} from "./replace-session-files";
 
 /**
  * Rows buffered before a commit.
@@ -129,19 +141,27 @@ export interface SessionFilesBackfillResult {
   seconds: number;
 }
 
-/** Everything one transcript file contributes, already folded. */
+/**
+ * Everything one transcript file contributes, already folded, plus every entry
+ * `sessionId` it carries whether or not that entry yields a row (`--replace`
+ * decides which sessions a file belongs to from these).
+ */
 export function touchesFromFile(f: PendingFile): {
   agg: SessionFileAggregate;
   unreadable: boolean;
+  sessionIds: Set<string>;
 } {
   const agg = new SessionFileAggregate();
+  const sessionIds = new Set<string>();
   const read = readEntries(f);
-  if (!read) return { agg, unreadable: true };
+  if (!read) return { agg, unreadable: true, sessionIds };
   for (const entry of read.entries) {
+    const sid = (entry as { sessionId?: unknown })?.sessionId;
+    if (typeof sid === "string" && sid) sessionIds.add(sid);
     for (const t of sessionFilesFromEntry(entry, read.ctx)) agg.addFile(t);
     for (const j of jiraKeysFromEntry(entry)) agg.addJira(j);
   }
-  return { agg, unreadable: false };
+  return { agg, unreadable: false, sessionIds };
 }
 
 /** Walk `roots` and write every file touch and Jira reference into `store`. */
@@ -252,19 +272,34 @@ export function backfill(
   return result;
 }
 
-/** `--limit N` — this script's own flag, filtered out before the shared parser. */
+/**
+ * This script's own flags — `--limit N`, `--opencode`, `--replace`, `--dry-run`
+ * — filtered out before the shared parser, which rejects unknown arguments.
+ */
 export function parseLimit(argv: string[]): {
   limit: number | undefined;
   opencode: boolean;
+  replace: boolean;
+  dryRun: boolean;
   rest: string[];
 } {
   const rest: string[] = [];
   let limit: number | undefined;
   let opencode = false;
+  let replace = false;
+  let dryRun = false;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
     if (a === "--opencode") {
       opencode = true;
+      continue;
+    }
+    if (a === "--replace") {
+      replace = true;
+      continue;
+    }
+    if (a === "--dry-run") {
+      dryRun = true;
       continue;
     }
     if (a === "--limit") {
@@ -286,15 +321,128 @@ export function parseLimit(argv: string[]): {
     }
     rest.push(a);
   }
-  return { limit, opencode, rest };
+  // A bounded walk sees only part of a session, and opencode rows have no
+  // per-session file to re-stat — see scripts/replace-session-files.ts.
+  if (replace && limit) {
+    throw new Error("--replace refuses --limit: a bounded walk sees only part of a session");
+  }
+  if (replace && opencode) {
+    throw new Error("--replace refuses --opencode: opencode rows are out of its scope");
+  }
+  // The shared parser accepts `--force`; under --replace it would mean nothing.
+  if (replace && rest.includes("--force")) {
+    throw new Error("--replace refuses --force: nothing in it is gated by that flag");
+  }
+  if (dryRun && !replace) throw new Error("--dry-run applies to --replace only");
+  return { limit, opencode, replace, dryRun, rest };
+}
+
+/**
+ * `--replace [--dry-run]`: correct each eligible Claude session's rows to the
+ * replay's. The dry run plans through `openDryRun` (read-only, no read-write
+ * fallback); the shared `prepareBackfill` before it reads the cursors read-only
+ * as well, and on Bun 1.3.14 its read-write fallback never fires, so a WAL
+ * database without its `-shm`/`-wal` sidecars fails both runs at that read.
+ * `beforeApply` runs between the plan and the apply, for the lock-time test.
+ */
+export function runReplace(
+  rest: string[],
+  dryRun: boolean,
+  hooks: { beforeApply?: (store: SqliteStore) => void } = {},
+): void {
+  const { args, cfg, dbPath, roots, cursorsBefore } = prepareBackfill(rest);
+  // With neither, the default root is unlabelled and the store has no config
+  // host, so an inserted row would get this machine's hostname as its `host`.
+  if (!args.config && !args.roots.length) {
+    throw new Error(
+      "--replace needs --config (or --root with --host): an unlabelled root's rows " +
+        "get this machine's hostname",
+    );
+  }
+  console.log(`${dryRun ? "Dry run: " : ""}replacing Claude session provenance in ${dbPath} from:`);
+  for (const r of roots) {
+    console.log(`  ${r.dir} [${r.host ?? "local"}]${r.remote ? " (remote tree)" : ""}`);
+  }
+  console.log("  (opencode rows are out of scope for --replace and stay as they are)");
+  const started = Date.now();
+  const replay = replayTrees(roots);
+  const replayed = (Date.now() - started) / 1000;
+  const elapsed = () => `replay ${replayed.toFixed(1)}s, total ${((Date.now() - started) / 1000).toFixed(1)}s`;
+
+  if (dryRun) {
+    const db = openDryRun(dbPath);
+    try {
+      const plan = planReplace(db, replay);
+      for (const line of planLines(plan)) console.log(line);
+      console.log(`Dry run: nothing written (${elapsed()})`);
+      if (plan.sentinel.length) throw sentinelError(plan.sentinel.length, "a real run writes nothing");
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  const store = openStore(dbPath, cfg, null);
+  try {
+    let cursorsSaid = false;
+    try {
+      const plan = planReplace(store.db, replay);
+      for (const line of planLines(plan)) console.log(line);
+      // ANY refusal stops the run before it writes: a partial replay means a
+      // lost file, and the operator looks before anything is corrected.
+      if (plan.sentinel.length) {
+        console.log(`Nothing written (${elapsed()})`);
+        throw sentinelError(plan.sentinel.length, "nothing was written");
+      }
+      hooks.beforeApply?.(store);
+      const res = applyReplace(store, plan);
+      console.log(
+        `Applied ${res.applied} of ${plan.sessions.length} sessions; skipped under the lock: ` +
+          `${res.moved} moved (a file or message changed), ${res.opencode} opencode, ` +
+          `${res.sentinel} sentinel`,
+      );
+      console.log(
+        `Rows: planned ${plan.stats.rows}, of sessions skipped under the lock ${res.skippedRows}, ` +
+          `applied ${res.appliedRows} (planned - skipped = ${plan.stats.rows - res.skippedRows}; the ` +
+          "two differ when the ingest changed a planned session's rows in between, because " +
+          "each diff is recomputed under the lock)",
+      );
+      for (const line of statsLines(res.stats)) console.log(line);
+      console.log(`Done (${elapsed()})`);
+      const cursors = checkCursors(cursorsBefore, store.db);
+      cursorsSaid = true;
+      if (!cursors.ok) throw new Error(cursors.line);
+      console.log(cursors.line);
+      if (res.sentinel) {
+        throw sentinelError(res.sentinel, "they were left untouched and the rest applied");
+      }
+    } catch (e) {
+      // The cursor claim matters most when the run died, as in the plain backfill.
+      if (!cursorsSaid) console.error(checkCursors(cursorsBefore, store.db).line);
+      throw e;
+    }
+  } finally {
+    store.close();
+  }
+}
+
+function sentinelError(n: number, outcome: string): Error {
+  return new Error(
+    `${n} session(s) REFUSED by the sentinel: production has read/write rows their ` +
+      `replay lacks or shrinks, so the replay is partial; ${outcome}. Stop and look ` +
+      "before re-running.",
+  );
 }
 
 function run(): void {
-  // `--limit` is this script's own flag and is filtered out before the SHARED
-  // parser sees it: `parseArgs` lives in the search backfill and rejects unknown
-  // arguments, and accepting one there that only this script honours is how a
-  // flag comes to be silently ignored by the other two.
-  const { limit, opencode: opencodeUnderLimit, rest } = parseLimit(process.argv.slice(2));
+  // This script's flags are filtered out before the SHARED parser sees them:
+  // `parseArgs` lives in the search backfill and rejects unknown arguments, and
+  // accepting one there that only this script honours is how a flag comes to be
+  // silently ignored by the other two.
+  const { limit, opencode: opencodeUnderLimit, replace, dryRun, rest } = parseLimit(
+    process.argv.slice(2),
+  );
+  if (replace) return runReplace(rest, dryRun);
   const { args, cfg, dbPath, roots, cursorsBefore } = prepareBackfill(rest);
 
   // NULL ROOTS: the containment half of the path guard stays off for the

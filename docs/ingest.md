@@ -802,6 +802,97 @@ to guard with `--force`. `ARGS="--limit 200"` bounds a first run.
 whole-database by construction, so `--limit` **skips** it (81% of a `--limit 300`
 run's rows came from there) and `--opencode` asks for it anyway.
 
+**`--replace` is how a narrowed extractor reaches old rows.** The plain backfill
+only widens: nothing else deletes from either table, so a row an extractor no
+longer produces stays forever. `--replace` (`scripts/replace-session-files.ts`)
+replays every Claude transcript file (both trees, subagents included) through
+the plain backfill's own `touchesFromFile`, and combines a session's files the
+way the upsert's ON CONFLICT combines two reads (MAX `n`/`refs`, MIN `first_ts`,
+MAX `last_ts`, never a sum). For each eligible session it then deletes rows only
+production has, inserts rows only the replay has (through the store's upserts,
+so an unlabelled row gets the store's host), and sets `n`, `refs`, `first_ts` and
+`last_ts` of the rows both have to the replay's values. It leaves `agent_id`,
+`host` and `provider` of a kept row alone. It works by session, not by file,
+because a session's rows come from its main transcript and its `subagents/`
+files together. A session is touched only when all of these hold:
+
+- **It appears in the replay:** some walked file carries an entry with its
+  `sessionId`, whether or not that entry yields a row. A session with no such
+  file (a deleted transcript) is counted as `absent` and left alone.
+- **Every file attributed to it read cleanly** (`unreadable` otherwise). An
+  unreadable top-level `agent-*.jsonl` (the pre-`subagents/` layout) names no
+  session, so it marks every session with a file in its directory unreadable.
+- **It has no opencode presence** in `session_files` or `messages` (`opencode`
+  otherwise). The same definition is re-read under the lock, so no insert can
+  land on a `(session, path, op)` key another provider holds.
+- **It is idle:** no `messages` row and no contributing-file mtime in the last
+  24 h (`active` otherwise).
+- **Its `subagents/` tree re-lists as the walk saw it** (`relist` otherwise).
+  The lock-time check finds a new file by the same per-session list, so a tree
+  that list already sees differently is skipped and named. The usual cause is a
+  symlink that resolves outside `subagents/`: the root walk accepts it and the
+  per-session list refuses it. A symlink added after the plan is refused by that
+  list too, so the lock misses it.
+- **The sentinel passes:** production has no `read`/`write` row the replay
+  lacks, counts fewer times (`n` down), or spans more narrowly. Under the MAX
+  rule a replay is only smaller than production when a file it rests on was
+  lost. Any refusal stops the real run before it writes anything, and both runs
+  exit non-zero.
+
+Each session is applied in its own `BEGIN IMMEDIATE` transaction (Bun's
+`.immediate()`; a plain `db.transaction` takes no lock until its first write).
+Under that lock the run re-stats every contributing file and every file under
+the session's `subagents/` tree (an empty subagent file can fill after the walk),
+re-lists that tree (workflow agents included), and re-reads the opencode check and
+the newest `messages` timestamp. If anything moved, the session is skipped. The
+diff is then recomputed from the session's current rows.
+
+```bash
+make backup
+make backfill-session-files ARGS="--replace --dry-run"
+make backfill-session-files ARGS="--replace"
+```
+
+`--dry-run` plans through a read-only handle and prints, per table, rows removed
+(by op), rows whose values change (split into `n` up/down, span narrowed/widened,
+and `refs` up/down, so a sum bug stands out as a wave of `n up`), rows inserted,
+and sessions skipped by reason. Before that, the shared prologue reads the cursor
+table read-only too; its read-write fallback never fires on Bun 1.3.14, because
+the error comes at the first query rather than at open. So both runs exit 1 on a
+WAL database without its `-wal`/`-shm` sidecars: production after a clean
+shutdown of every connection, or a `cp` copy. A `VACUUM INTO` copy is in
+rollback-journal mode and works.
+
+The real run prints the same plan, then the rows it applied (by `changes()`)
+beside planned minus the rows of sessions skipped under the lock. The two are not
+an identity: each diff is recomputed under the lock, so an ingest that corrected
+a planned session's rows in between makes the applied count smaller. `--replace`
+refuses `--limit` (a bounded walk sees only part of a session), `--opencode` and
+`--force`. It also refuses to run with neither `--config` nor `--root`: the
+default root carries no host label, so an inserted row would get this machine's
+hostname (`example-mini`) instead of `mini`. The Makefile target passes
+`--config`.
+
+**opencode is out of scope for `--replace`.** Its rows come from one database file
+the push job replaces wholesale, so there is no per-session file to re-stat.
+opencode rows stay as they are; a follow-up can add them with the database file's
+mtime and size as the guard. Accepted residual: a subagent file deleted on its
+host (the macpro mirror is `rsync --delete`) leaves a partial replay. The sentinel
+catches it whenever one of that file's `read`/`write` rows is lost, counts less
+or spans less. What it cannot see is the file's `bash` rows and Jira refs: those
+are removed or lowered, because a narrowed extractor changes exactly those rows
+the same way. A file whose `read`/`write` keys another file of the session also
+yields with at least the same `n` and span is invisible to it too.
+
+Measured on a `VACUUM INTO` copy of production (2026-09-29, 37,684 files, ~85 s,
+3.5-3.9 GB max RSS): 8,096 eligible sessions, 321 differ; `session_files` 1,100
+`bash` rows removed, 302 changed (273 `n` up, 7 `n` down, 27 spans narrowed, 0
+widened), 0 inserted; `session_jira` 99 `refs` up, 0 down, 0 removed. Skipped: 0
+absent, 0 unreadable, 0 opencode, 34 active, 0 relist, 0 sentinel. The 7 `n`-down
+and 27 narrowed rows are all `bash`, so the wider sentinel refuses none. The real
+run applied 1,501 of 1,501 planned rows, and a second replay found 0 rows to
+change.
+
 **Measured on the full corpus (2026-09-15),** against a `.backup` copy of the
 production database: 31,902 files plus the opencode database → **90,473
 `session_files` rows** (87,219 Claude, 3,254 opencode) and **18,596
