@@ -371,7 +371,7 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 	$(require-host)
 	$(BUN) run $(REPO)/src/main.ts serve $(CONFIG_ARGS) $(DB_ARGS) --host "$(SERVE_HOST)" --port 8787
 
-# A THROWAWAY dashboard, for looking at a page without touching the installed
+# A THROWAWAY dashboard, for looking at a page without restarting the installed
 # service — the shape CLAUDE.local.md asks for on a producer host, and the one a
 # browser check on the SERVING host should use too, rather than restarting the
 # real job under someone.
@@ -393,6 +393,11 @@ run: ## Run the dashboard in the foreground (Ctrl-C to stop)
 # provider visible at all: `serve` with no `--config` runs configless, so
 # `opencodeDb` is never read, no provider switch renders, and a clicked opencode
 # session answers `no-transcript`.
+#
+# THROWAWAY PROCESS, NOT THROWAWAY DATA. It is a full read-write `serve` on the
+# checkout's database — production `data/usage.db` in the main checkout (a
+# worktree gets a fresh one) — and it runs this checkout's migrations on open,
+# as `run` does. On a branch that adds a migration, `make backup` first.
 PREVIEW_PORT ?= 8799
 
 .PHONY: preview

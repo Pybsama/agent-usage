@@ -9,10 +9,9 @@
 // against scratch copies during review. A tool whose default is production is a
 // tool that reads production the one time somebody forgets the flag.
 //
-// IT OPENS THE DATABASE READ-WRITE. `SqliteStore` has no read-only mode and
-// runs its migration check on open, so this reads like a report and writes like
-// an ingest would. Every invocation in this PR points at a scratch copy, and the
-// usage string says so rather than leaving it to be discovered.
+// IT OPENS THE DATABASE READ-ONLY, through `SqliteStore.openReadOnly`: no
+// migration runs and no writer is opened, so a checkout carrying a new
+// migration cannot migrate the file it reads.
 //
 // WHY THE SNAPSHOT ID. `verifyRounds` and its three siblings are counted over a
 // LIVE corpus: the serve job appends while a review runs, so two readings of the
@@ -34,10 +33,7 @@ const db = argOf("--db");
 if (!db) {
   console.error(
     "usage: bun run scripts/verify-counts.ts --db <path> [--since <ISO or YYYY-MM-DD>]\n" +
-      "--db is required: this tool has no production default on purpose.\n" +
-      "It OPENS THE DATABASE READ-WRITE — `SqliteStore` has no read-only mode and\n" +
-      "runs its migration check on open — so point it at a COPY, never at a live\n" +
-      "data/usage.db you are not prepared to have migrated.",
+      "--db is required: this tool has no production default on purpose.",
   );
   process.exit(2);
 }
@@ -52,9 +48,9 @@ const rows = (
   }
 ).n;
 
-// The store opens read-write (it has no read-only mode) and runs its migration
-// check — which is why every invocation in this PR points at a scratch COPY.
-const c = buildPipelineLedger(new SqliteStore(db).pipelineLedgerInput(since, {})).compliance;
+const store = SqliteStore.openReadOnly(db);
+const c = buildPipelineLedger(store.pipelineLedgerInput(since, {})).compliance;
+store.close();
 
 console.log(`db:            ${db}`);
 console.log(`snapshot:      message_text max id ${snapshot}, ${rows} gate-verify rows`);

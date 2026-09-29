@@ -1791,13 +1791,13 @@ describe("newestFileMtimeMs (transport freshness probe)", () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-future-"));
     const f = join(d, "skewed.jsonl");
     writeFileSync(f, "x");
-    const year2029 = new Date("2029-01-01T00:00:00Z");
-    utimesSync(f, year2029, year2029);
-    expect(statSync(f).mtimeMs).toBe(year2029.getTime()); // the fs really holds it
+    const year2096 = new Date("2096-01-01T00:00:00Z");
+    utimesSync(f, year2096, year2096);
+    expect(statSync(f).mtimeMs).toBe(year2096.getTime()); // the fs really holds it
 
     const got = newestFileMtimeMs(d)!;
     expect(got).toBeLessThanOrEqual(Date.now());
-    expect(got).toBeLessThan(year2029.getTime());
+    expect(got).toBeLessThan(year2096.getTime());
     rmSync(d, { recursive: true, force: true });
   });
 

@@ -4346,6 +4346,17 @@ describe("the plan join's six queries", () => {
     ro.close();
   });
 
+  test("openReadOnly refuses writes on a WAL database with its sidecars", () => {
+    const path = join(dir, "live.db");
+    const writer = new SqliteStore(path, { host: "mini" });
+    expect(existsSync(`${path}-wal`)).toBe(true);
+    const ro = SqliteStore.openReadOnly(path);
+    const db = (ro as unknown as { db: Database }).db;
+    expect(() => db.exec("PRAGMA user_version = 999")).toThrow(/attempt to write a readonly database/);
+    ro.close();
+    writer.close();
+  });
+
   test("openReadOnly initialises the fields `Object.create` skips", () => {
     // `openReadOnly` builds its object with `Object.create(SqliteStore.prototype)`,
     // which runs NO field initializer — so every declared-and-initialised field
