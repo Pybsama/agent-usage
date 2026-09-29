@@ -1708,6 +1708,34 @@ muninn#3 that the session never merged. The comparison collapses whitespace and
 folds case, and applies whenever the merge carries a subject (always for a
 composition; for a command when its `--subject` survived into the quote).
 
+**A merge keyed on a directory that is not a repository is confirmed by its
+subject, and keeps its key.** `cd …/aksje-trader-burnin && gh pr merge 92
+--subject "…"` ran in a since-removed worktree, so nothing is ever scraped under
+that key. When nothing confirms a row under its own key, `confirmFor` accepts a
+`merge_confirm` row filed under another repo only if all of these hold: the row
+carries a subject; its key is not a repository (an `owner/repo` coordinate, a key
+some confirmation is filed under, a configured `repoPaths` checkout, or a
+`project` any merge event was recorded in — the last covers macpro's checkouts
+and repos whose merges left the refresh window); its session recorded that PR
+number under one repo key, so a failed attempt beside a landed retry stays
+unconfirmed; and exactly one confirmation has that PR number and normalized
+subject. The row's `repo` never changes, so review association, gate
+enumeration and `repoKeyUnresolved` read the recorded key. `/api/merges`
+(`store.mergesForSessions`) takes the same fallback through the same function
+for a row with nothing under its own key; under its own key it keeps answering by
+PR number. Reach: the fallback reads every stored `merge_confirm` row, and rows
+are never pruned; new rows come only from repos `pipelineRepoKeys` names, for
+commits inside the refresh window (`PIPELINE_MAX_DAYS` for the serve process,
+the report's `--since` for the CLI) and among the newest
+`MERGE_CONFIRM_MAX_COMMITS` (2,000) commits `git log` returns per repo. The
+subject a row brings is its composition's quote, or its command's `--subject`
+as `mergeSubjectArg` reads it from the stored quote — a 512-byte window
+(`PIPELINE_QUOTE_MAX_BYTES`, taken over the heredoc-stripped command) that
+keeps at least 64 bytes before the merge verb and ends at most 448 bytes after
+it, so a `--subject` that runs past the window reads as no subject. A merge whose verb
+carries no number and takes its PR number from its `--subject` is numbered only
+when that subject matches `SQUASH_SUBJECT_RE`.
+
 Refreshing `merge_confirm` is a step of `usage report --pipeline` — the one
 `report` invocation that **writes**, which it says on stderr and which
 `--no-refresh` skips. It resolves each repo key through `config.repoPaths` (or

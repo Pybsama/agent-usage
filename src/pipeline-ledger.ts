@@ -564,6 +564,13 @@ export interface LedgerInput {
    * the same route-independence reason.
    */
   knownRepos?: string[];
+  /**
+   * Every `project` a merge event was recorded in — the keys `confirmFor`
+   * treats as repositories that never borrow another repo's confirmation (see
+   * `buildConfirmIndex`). Read whole, like `knownRepos`, and for the same
+   * reason; `store.mergesForSessions` reads the same set.
+   */
+  repoProjects?: string[];
 }
 
 /** One `gate-verify` row: the two columns the verify counts are derived from. */
@@ -1612,7 +1619,7 @@ export function canonRepoKey(
  *
  * ONE FUNCTION, THREE CALLERS (fix round 1). `buildPipelineLedger` built this
  * set inline, so `store.mergesForSessions` — whose own comment claims parity
- * with the ledger's `confirmByKey` — and `store.pipelineRepoKeys` folded
+ * with the ledger's `buildConfirmIndex` — and `store.pipelineRepoKeys` folded
  * neither shape: `/api/merges` showed one merge as two rows and the confirm
  * refresher scraped a worktree path instead of the checkout beside it.
  *
@@ -3475,8 +3482,23 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   ]);
   const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots);
   const anchored = (repo: string) => repoAnchored(repo, repoAliases);
-  const confirmByKey = new Map<string, LedgerConfirm>();
-  for (const c of confirms) confirmByKey.set(`${canon(c.project)}\x1f${c.prNumber}`, c);
+  const confirmIndex = buildConfirmIndex(
+    confirms,
+    canon,
+    [
+      ...(input.repoProjects ?? []),
+      ...mergeEvents.map((e) => e.project),
+      ...(input.reachMerges ?? []).map((e) => e.project),
+    ],
+    repoAliases,
+  );
+  const soleRepo = soleRepoPrs([...mergeEvents, ...(input.reachMerges ?? [])], canon);
+  const confirmOf = (row: MergeRow) =>
+    confirmFor(
+      confirmIndex,
+      row,
+      row.prNumber !== null && soleRepo.has(solePrKey(row.ev.sessionId, row.prNumber)),
+    );
 
   const sessions = new Map<
     string,
@@ -3560,7 +3582,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     if (token.includes("/") && slugged.has(leaf)) return undefined;
     return leaf;
   };
-  const landed = (row: MergeRow) => row.mergeOk || confirmOf(row, confirmByKey) !== null;
+  const landed = (row: MergeRow) => row.mergeOk || confirmOf(row) !== null;
   const reviewsBySession = associateReviews(
     reviews,
     rowsBySession,
@@ -4025,7 +4047,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     for (let i = 0; i < rows.length; i++) {
       const row = rows[i]!;
       const e = row.ev;
-      const confirm = confirmOf(row, confirmByKey);
+      const confirm = confirmOf(row);
       const state: MergeState =
         row.via === "merge-cmd"
           ? row.mergeOk || confirm
@@ -4285,31 +4307,153 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
 }
 
 /**
- * The git confirmation for one merge, or null.
+ * The git confirmation for one merge, or null — the ledger's lookup.
+ * `store.mergesForSessions` calls it only for a row with no confirmation under
+ * its own key, so `/api/merges` shares the SUBJECT FALLBACK below and keeps its
+ * own by-number answer under the row's own key (see that method).
  *
- * The PR NUMBER alone is not enough, and the corpus says so twice: a mimir wiki
- * commit titled "muninn: source-drafter attempt ledger … (#416)" confirmed
- * mimir#416, and a 2026-03 commit confirmed a muninn#3 that a 2026-07 session
- * had never merged. `(#N)` is minted per repo and reused forever, so the SUBJECT
- * is the identity and the number is only the index.
+ * THE OWN KEY FIRST. The PR NUMBER alone is not enough, and the corpus says so
+ * twice: a mimir wiki commit titled "muninn: source-drafter attempt ledger …
+ * (#416)" confirmed mimir#416, and a 2026-03 commit confirmed a muninn#3 that a
+ * 2026-07 session had never merged. `(#N)` is minted per repo and reused
+ * forever, so the SUBJECT is the identity and the number is only the index.
  *
  * The subject is compared when the merge has one — always for a composition
  * (whose quote IS the composed subject line, and which is the only row a
  * confirmation can promote to "merged"), and for a merge command whenever its
- * `--subject` survived into the quote. A command whose subject was a shell
- * substitution has nothing to compare, and falls back to the number: its own
+ * `--subject` survived into the quote. A command whose `--subject` is a shell
+ * substitution (`"$(head -1 msg)"`, `"$T"`) carries that literal text, which
+ * never equals a git subject, so its own-key confirmation is refused: its own
  * `merge-ok` is the evidence that it landed, and a confirmation can only move it
  * from `merge-unconfirmed`, which is already excluded from the alarm.
+ *
+ * THEN THE SUBJECT FALLBACK (review-4 PR 6), for a merge keyed on a directory
+ * that is not a repository: `cd …/aksje-trader-burnin && gh pr merge 92
+ * --subject "…"` ran in a since-removed worktree of aksje-trader, so nothing is
+ * ever scraped under its key. With NO confirmation under the row's own key, one
+ * filed under another repo confirms it when all four hold:
+ *
+ *   1. the row carries a subject — a bare number is an index, not an identity;
+ *   2. its key is not a repository (`buildConfirmIndex`): a row in a real repo
+ *      nobody scraped stays unconfirmed rather than borrowing another repo's
+ *      commit;
+ *   3. its session recorded this PR number under ONE repo key (`soleRepoPrs`):
+ *      a failed `gh pr merge` in a scratch directory beside a landed retry in
+ *      the checkout is two keys, and the failed attempt stays unconfirmed
+ *      instead of becoming a second landed merge;
+ *   4. exactly ONE confirmation has the PR number and normalized subject — two
+ *      repos with the same pair are two answers.
+ *
+ * IT CONFIRMS AND NEVER MOVES THE ROW. `repo` stays the recorded key, so review
+ * association, gate enumeration, `repoKeyUnresolved` and the row key read what
+ * they read before; PR #227 re-keyed the row instead, and each of them moved.
  */
-function confirmOf(row: MergeRow, confirmByKey: Map<string, LedgerConfirm>): LedgerConfirm | null {
+export function confirmFor(
+  index: ConfirmIndex,
+  row: { repo: string; prNumber: number | null; subject: string | null },
+  soleRepo: boolean,
+): LedgerConfirm | null {
   if (row.prNumber === null) return null;
-  const confirm = confirmByKey.get(`${row.repo}\x1f${row.prNumber}`);
-  if (!confirm) return null;
-  if (row.subject && normalizeSubject(confirm.subject) !== normalizeSubject(row.subject)) {
+  const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
+  if (own) {
+    if (row.subject && normalizeSubject(own.subject) !== normalizeSubject(row.subject)) {
+      return null;
+    }
+    return own;
+  }
+  if (!row.subject || !soleRepo || !row.repo.startsWith("/") || index.repos.has(row.repo)) {
     return null;
   }
-  return confirm;
+  return index.bySubject.get(`${row.prNumber}\x1f${normalizeSubject(row.subject)}`) ?? null;
 }
+
+/** What `confirmFor` reads — see `buildConfirmIndex`. */
+export interface ConfirmIndex {
+  /** `canon(project)\x1fPR` → the confirmation. */
+  byKey: Map<string, LedgerConfirm>;
+  /** `PR\x1fnormalized subject` → the one confirmation, or null when two repos hold it. */
+  bySubject: Map<string, LedgerConfirm | null>;
+  /** Canonical PATH keys that name a repository and never borrow a confirmation. */
+  repos: Set<string>;
+}
+
+/**
+ * `confirmFor`'s lookup, from the confirmations and the keys that are known
+ * repositories. A key is a repository — rule 2 — when it is:
+ *
+ *   - an `owner/repo` coordinate (`confirmFor` tests this itself: not a path);
+ *   - a key a confirmation is filed under: the refresher resolved it;
+ *   - a configured `repoPaths` checkout (`aliases`' path values);
+ *   - a `project` a merge event was recorded in (`projects`). Project
+ *     attribution resolved it at ingest — to the nearest `.git` ancestor on the
+ *     machine that ran the session, to a session's start directory for a remote
+ *     tree — so it covers macpro's checkouts the mini cannot scrape and repos
+ *     whose merges left the refresh window. A directory that is not a
+ *     repository and was wrongly held here would keep the pre-fallback answer,
+ *     unconfirmed. (A `/private/tmp` merge key is NOT held here — no merge
+ *     event has that project; rule 3 holds those rows.)
+ *
+ * The store reads `projects` WHOLE, so rule 2 does not depend on which sessions
+ * a route loaded.
+ */
+export function buildConfirmIndex(
+  confirms: Iterable<LedgerConfirm>,
+  canon: (repo: string) => string,
+  projects: Iterable<string>,
+  aliases?: ReadonlyMap<string, string>,
+): ConfirmIndex {
+  const byKey = new Map<string, LedgerConfirm>();
+  const repos = new Set<string>();
+  for (const c of confirms) {
+    const repo = canon(c.project);
+    byKey.set(`${repo}\x1f${c.prNumber}`, c);
+    repos.add(repo);
+  }
+  // From `byKey`, not `confirms`: one entry per (canonical repo, PR), so a repo
+  // scraped under two spellings is one candidate, not an ambiguity.
+  const bySubject = new Map<string, LedgerConfirm | null>();
+  for (const c of byKey.values()) {
+    const k = `${c.prNumber}\x1f${normalizeSubject(c.subject)}`;
+    bySubject.set(k, bySubject.has(k) ? null : c);
+  }
+  for (const p of aliases?.values() ?? []) if (p.startsWith("/")) repos.add(p);
+  for (const p of projects) repos.add(canon(p));
+  return { byKey, bySubject, repos };
+}
+
+/**
+ * The `(session, PR)` pairs whose merge events name ONE canonical repo —
+ * `confirmFor`'s rule 3, keyed by `solePrKey`. Counted over RAW events keyed
+ * `canon(repo)`, which is how `store.mergesForSessions` keys its rows: a count
+ * of the ledger's rows would see one row where `reconcileRepos` folded two keys,
+ * and pass a pair the store refuses.
+ */
+export function soleRepoPrs(
+  events: Iterable<{
+    sessionId: string | null;
+    kind: string;
+    prNumber: number | null;
+    repo: string | null;
+  }>,
+  canon: (repo: string) => string,
+): Set<string> {
+  const keys = new Map<string, Set<string>>();
+  for (const e of events) {
+    if (e.prNumber === null || !e.repo) continue;
+    if (e.kind !== "merge-cmd" && e.kind !== "squash-composed") continue;
+    const k = solePrKey(e.sessionId, e.prNumber);
+    const repos = keys.get(k);
+    if (repos) repos.add(canon(e.repo));
+    else keys.set(k, new Set([canon(e.repo)]));
+  }
+  const out = new Set<string>();
+  for (const [k, repos] of keys) if (repos.size === 1) out.add(k);
+  return out;
+}
+
+/** The key `soleRepoPrs` answers under. */
+export const solePrKey = (sessionId: string | null, prNumber: number): string =>
+  `${sessionId ?? ""}\x1f${prNumber}`;
 
 /** One card per campaign session, newest first. */
 function campaignCards(

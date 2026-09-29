@@ -5644,7 +5644,7 @@ describe("fix round 1 — the sibling worktree regex", () => {
 /**
  * FIX ROUND 1 — THE STORE SHARES THE LEDGER'S CANONICALIZATION (finding J).
  *
- * `mergesForSessions` claims parity with the ledger's `confirmByKey` and
+ * `mergesForSessions` claims parity with the ledger's confirmation lookup and
  * `pipelineRepoKeys` feeds the confirmation scrape. Neither folded a sibling
  * worktree, so one merge was two rows on `/api/merges` and the refresher
  * scraped a path that is not a checkout.
@@ -6975,5 +6975,411 @@ describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", (
       ],
     });
     expect([l.merges[0]!.review.verdicts, l.merges[0]!.review.findings]).toEqual([1, 2]);
+  });
+});
+
+/**
+ * REVIEW-4 PR 6 — a merge keyed on a directory that is not a repository is
+ * confirmed by its SUBJECT in the repo git holds it in, and never moved there.
+ * PR #227 re-keyed such rows instead; the regressions below are its reviewers'
+ * probes, each of which that re-key broke.
+ */
+describe("review-4 PR 6: the subject fallback confirms a non-repo key without moving it", () => {
+  const AKSJE = "/Users/rune/source/private/aksje-trader";
+  const BURNIN = "/Users/rune/source/private/aksje-trader-burnin";
+  const HUGINN = "/Users/rune/source/private/huginn";
+  const SUBJECT = "feat(burn-in): weekly execution canary + Stage-1 progress tracker (#92)";
+  const confirm = (project: string, prNumber: number, subject: string): LedgerConfirm => ({
+    project,
+    prNumber,
+    sha: `sha-${project.slice(project.lastIndexOf("/") + 1)}-${prNumber}`,
+    subject,
+    confirmedAt: at(0),
+  });
+  // The corpus row, session 2c962367: the session worked in aksje-trader and
+  // `cd`-ed into the burn-in worktree to merge; its `merge-ok` was lost.
+  const cmd = (pr: number, repo: string, subject: string | null, over: Partial<LedgerEvent> = {}) =>
+    ev("merge-cmd", 0, {
+      prNumber: pr,
+      repo,
+      project: AKSJE,
+      quote: `cd ${repo} && gh pr merge ${pr} --squash${subject ? ` --subject "${subject}"` : ""}`,
+      ...over,
+    });
+
+  test("a unique (PR, subject) confirmation in another repo confirms the row, which keeps its key", () => {
+    const l = ledger({
+      merges: [cmd(92, BURNIN, SUBJECT)],
+      // huginn #92 shares the number, not the subject: not a candidate.
+      confirms: [confirm(AKSJE, 92, SUBJECT), confirm(HUGINN, 92, "Order ledger phases (#92)")],
+    });
+    const m = l.merges[0]!;
+    expect(m.state).toBe("merged");
+    expect(m.repo).toBe(BURNIN);
+    expect(m.confirm?.project).toBe(AKSJE);
+    expect(m.confirm?.sha).toBe("sha-aksje-trader-92");
+  });
+
+  test("normalization: case and whitespace differences between --subject and git still match", () => {
+    const typed = "FEAT(burn-in):  weekly execution canary +\tStage-1 progress TRACKER (#92)";
+    const l = ledger({ merges: [cmd(92, BURNIN, typed)], confirms: [confirm(AKSJE, 92, SUBJECT)] });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.confirm?.project).toBe(AKSJE);
+  });
+
+  test("a row with no subject is never cross-joined: a bare number is an index", () => {
+    const l = ledger({ merges: [cmd(92, BURNIN, null)], confirms: [confirm(AKSJE, 92, SUBJECT)] });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.merges[0]!.confirm).toBeNull();
+  });
+
+  test("two repos with the same PR number and subject confirm nothing", () => {
+    const l = ledger({
+      merges: [cmd(92, BURNIN, SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT), confirm(HUGINN, 92, SUBJECT)],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.merges[0]!.confirm).toBeNull();
+  });
+
+  test("a row keyed on a known repository is never cross-joined", () => {
+    // Four ways a key is a repository with nothing scraped under it: a project
+    // a loaded merge event was recorded in, one the store read from the whole
+    // table, a configured checkout, and an `owner/repo` coordinate.
+    const MEADOW = "/Users/rune/source/acme/meadow-api";
+    const asProject = ledger({
+      merges: [
+        cmd(92, MEADOW, SUBJECT),
+        merged(600, 5, { repo: MEADOW, project: MEADOW, sessionId: "s2" }),
+      ],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    expect(asProject.merges.find((m) => m.prNumber === 92)!.state).toBe("merge-unconfirmed");
+    const asStoredProject = ledger({
+      merges: [cmd(92, MEADOW, SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+      repoProjects: [MEADOW],
+    });
+    expect(asStoredProject.merges[0]!.state).toBe("merge-unconfirmed");
+    const asConfigured = ledger({
+      merges: [cmd(92, MEADOW, SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+      repoAliases: repoAliasMap({ "example-org/meadow-api": MEADOW }),
+    });
+    expect(asConfigured.merges[0]!.state).toBe("merge-unconfirmed");
+    const asSlug = ledger({
+      merges: [cmd(92, "RuneLind/aksje-trader-burnin", SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    expect(asSlug.merges[0]!.state).toBe("merge-unconfirmed");
+    // ...and the control: the same row under a key that is none of those.
+    const control = ledger({
+      merges: [cmd(92, BURNIN, SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    expect(control.merges[0]!.state).toBe("merged");
+  });
+
+  test("a row keyed on a repo that confirms other PRs is never cross-joined", () => {
+    const l = ledger({
+      merges: [cmd(92, HUGINN, SUBJECT)],
+      confirms: [confirm(AKSJE, 92, SUBJECT), confirm(HUGINN, 7, "Other (#7)")],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+  });
+
+  test("a failed attempt from a non-repo dir beside a landed retry: one landed row, one unconfirmed", () => {
+    // #227's first probe: the re-key turned this pair into TWO landed rows.
+    const PARENT = "/Users/rune/source/private";
+    const l = ledger({
+      merges: [
+        cmd(92, PARENT, SUBJECT),
+        merged(60, 92, {
+          repo: AKSJE,
+          project: AKSJE,
+          quote: `gh pr merge 92 --squash --subject "${SUBJECT}"`,
+        }),
+      ],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    expect(l.merges).toHaveLength(2);
+    const failed = l.merges.find((m) => m.repo === PARENT)!;
+    const landed = l.merges.find((m) => m.repo === AKSJE)!;
+    expect(failed.state).toBe("merge-unconfirmed");
+    expect(failed.confirm).toBeNull();
+    expect(landed.state).toBe("merged");
+    expect(l.compliance.landed).toBe(1);
+    expect(l.compliance.mergeUnconfirmed).toBe(1);
+  });
+
+  test("a review naming the directory the merge ran in still attaches to the confirmed row", () => {
+    // #227's third probe: the row moved to aksje-trader, and a review naming
+    // `aksje-trader-burnin #92` no longer reached it.
+    const l = ledger({
+      merges: [cmd(92, BURNIN, SUBJECT)],
+      reviews: [
+        {
+          toolUseId: "tu_r92",
+          sessionId: "s-review",
+          timestamp: at(-600),
+          prNumber: 92,
+          repo: "aksje-trader-burnin",
+          project: AKSJE,
+          agentId: "ag92",
+          findingsCount: 1,
+          empirical: true,
+          verdictQuote: "Verdict: 1 finding",
+          hasVerdict: true,
+        },
+      ],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.repo).toBe(BURNIN);
+    expect(l.merges[0]!.reviewed).toBe(true);
+  });
+
+  test("an enumerating closing gate still gates a row it names", () => {
+    const campaign = { campaignSessions: new Set(["s1"]) };
+    const closing = (quote: string, project: string) =>
+      ev("gate-closing", 9000, { quote, project, repo: project });
+    // #227's second probe: the session WORKED in the burn-in directory, so a
+    // bare `#92` item falls back to it. A project never borrows a
+    // confirmation, and the item still reaches the row.
+    const own = ledger({
+      ...campaign,
+      merges: [
+        cmd(92, BURNIN, SUBJECT, { project: BURNIN }),
+        merged(120, 93, { repo: BURNIN, project: BURNIN }),
+      ],
+      gates: [
+        closing(
+          "Closing gate (burn-in slate): #92 reviewed by code-reviewer, empirical; " +
+            "#93 reviewed by a 3-angle opus-finder fan-out, empirical.",
+          BURNIN,
+        ),
+      ],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    const own92 = own.merges.find((m) => m.prNumber === 92)!;
+    expect(own92.repo).toBe(BURNIN);
+    expect(own92.gatedBy).toBe("closing-enumerated");
+    // ...and a row the fallback DID confirm is still gated by the item naming it.
+    const named = ledger({
+      ...campaign,
+      merges: [cmd(92, BURNIN, SUBJECT), merged(120, 93, { repo: AKSJE, project: AKSJE })],
+      gates: [
+        closing(
+          "Closing gate (burn-in slate): aksje-trader-burnin #92 reviewed by code-reviewer, " +
+            "empirical; #93 reviewed by a 3-angle opus-finder fan-out, empirical.",
+          AKSJE,
+        ),
+      ],
+      confirms: [confirm(AKSJE, 92, SUBJECT)],
+    });
+    const named92 = named.merges.find((m) => m.prNumber === 92)!;
+    expect(named92.state).toBe("merged");
+    expect(named92.repo).toBe(BURNIN);
+    expect(named92.gatedBy).toBe("closing-enumerated");
+  });
+
+  test("repoKeyUnresolved reads the recorded key, not the confirming repo", () => {
+    // #227's fourth probe: huginn-jarvis/data/wiki #7 moved to its parent and
+    // picked up a false `repoKeyUnresolved`.
+    const JARVIS = `${HUGINN}/huginn-jarvis`;
+    const WIKI = `${JARVIS}/data/wiki`;
+    const l = ledger({
+      merges: [cmd(7, WIKI, "Wiki: add the index (#7)", { project: HUGINN })],
+      confirms: [confirm(JARVIS, 7, "Wiki: add the index (#7)")],
+    });
+    expect(l.merges[0]!.state).toBe("merged");
+    expect(l.merges[0]!.repo).toBe(WIKI);
+    expect(l.merges[0]!.repoKeyUnresolved).toBe(false);
+  });
+});
+
+describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirmation", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-fallback-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const AKSJE = "/Users/rune/source/private/aksje-trader";
+  const BURNIN = "/Users/rune/source/private/aksje-trader-burnin";
+  const PARENT = "/Users/rune/source/private";
+  const MEADOW = "/Users/rune/source/acme/meadow-api";
+  const HUGINN = "/Users/rune/source/private/huginn";
+  const SUBJECT = "feat(burn-in): weekly execution canary + Stage-1 progress tracker (#92)";
+
+  const put = (
+    store: SqliteStore,
+    sessionId: string,
+    uuid: string,
+    repo: string,
+    quote: string,
+    sec: number,
+    project = AKSJE,
+    prNumber = 92,
+  ) =>
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId,
+      uuid,
+      toolUseId: `tu-${uuid}`,
+      seq: 0,
+      timestamp: at(sec),
+      project,
+      repo,
+      kind: "merge-cmd",
+      prNumber,
+      quote,
+      markersVersion: 13,
+    });
+
+  const seeded = () => {
+    const store = new SqliteStore(join(dir, "f.db"), { host: "mini" });
+    // The burn-in merge, and another session's failed attempt beside its retry.
+    put(store, "s_burn", "b1", BURNIN, `cd ${BURNIN} && gh pr merge 92 --squash --subject "${SUBJECT}"`, 0);
+    put(store, "s_pair", "p1", PARENT, `gh pr merge 92 --squash --subject "${SUBJECT}"`, 600);
+    put(store, "s_pair", "p2", AKSJE, `gh pr merge 92 --squash --subject "${SUBJECT}"`, 660);
+    // Two keys that are repositories though nothing confirms #92 under them:
+    // MEADOW is the project of a session NOT asked for, and HUGINN holds a
+    // confirmation of another PR only.
+    put(store, "s_nav", "n1", MEADOW, "gh pr merge 5 --squash", 1200, MEADOW, 5);
+    put(store, "s_x", "x1", MEADOW, `cd ${MEADOW} && gh pr merge 92 --squash --subject "${SUBJECT}"`, 1800);
+    put(store, "s_y", "y1", HUGINN, `cd ${HUGINN} && gh pr merge 92 --squash --subject "${SUBJECT}"`, 3600);
+    store.upsertMergeConfirm({
+      project: AKSJE,
+      prNumber: 92,
+      sha: "c0ffee",
+      subject: SUBJECT,
+      confirmedAt: at(0),
+    });
+    store.upsertMergeConfirm({
+      project: HUGINN,
+      prNumber: 7,
+      sha: "beef",
+      subject: "Other (#7)",
+      confirmedAt: at(0),
+    });
+    return store;
+  };
+
+  test("under its own key /api/merges answers by PR number, as on main; the ledger compares the subject", () => {
+    // The mimir#416 class: `(#N)` is reused, so the ledger refuses a different
+    // subject. `/api/merges` keeps main's by-number answer under the row's own
+    // key — muninn's wiki graph labels PR nodes from it — and so does a
+    // `--subject` that is an unexpanded shell substitution.
+    const store = seeded();
+    put(store, "s_reuse", "r1", AKSJE, `gh pr merge 7 --squash --subject "Unrelated work (#7)"`, 7200, AKSJE, 7);
+    put(store, "s_subst", "t1", AKSJE, `gh pr merge 8 --squash --subject "$(head -1 /tmp/msg)"`, 7300, AKSJE, 8);
+    for (const [pr, subject] of [
+      [7, "Old commit that reused the number (#7)"],
+      [8, "Land the real change (#8)"],
+    ] as const) {
+      store.upsertMergeConfirm({ project: AKSJE, prNumber: pr, sha: `s${pr}`, subject, confirmedAt: at(0) });
+    }
+    expect(store.mergesForSessions(["s_reuse"])[0]!.subject).toBe("Old commit that reused the number (#7)");
+    expect(store.mergesForSessions(["s_subst"])[0]!.subject).toBe("Land the real change (#8)");
+    expect(buildPipelineLedger(store.ledgerInputForSessions(["s_reuse"])).merges[0]!.confirm).toBeNull();
+    store.close();
+  });
+
+  test("the fallback reads a block's composition before its command's --subject, as dedupeMerges does", () => {
+    // One Bash block, both spellings: the composed line names a subject git
+    // holds nowhere, the command's `--subject` the one aksje-trader holds.
+    const store = seeded();
+    for (const [kind, seq, quote] of [
+      ["squash-composed", 0, "Some other title (#92)"],
+      ["merge-cmd", 1, `cd ${BURNIN} && gh pr merge 92 --squash --subject "${SUBJECT}"`],
+    ] as const) {
+      store.upsertPipelineEvent({
+        host: "mini",
+        sessionId: "s_order",
+        uuid: "o1",
+        toolUseId: "tu-o1",
+        seq,
+        timestamp: at(9000),
+        project: AKSJE,
+        repo: BURNIN,
+        kind,
+        prNumber: 92,
+        quote,
+        markersVersion: 13,
+      });
+    }
+    const [row] = store.mergesForSessions(["s_order"]);
+    expect([row!.repo, row!.subject]).toEqual([BURNIN, null]);
+    // ...and the ledger reads the same subject, so it refuses too.
+    expect(buildPipelineLedger(store.ledgerInputForSessions(["s_order"])).merges[0]!.confirm).toBeNull();
+    store.close();
+  });
+
+  test("the fallback takes the first block that HAS a subject, not the first block", () => {
+    // One bare merge block and one naming the subject aksje-trader holds, in
+    // both orders, so whichever block the store reads first, one session puts
+    // the bare block there.
+    const store = seeded();
+    for (const [sessionId, uuid, seq, quote] of [
+      ["s_blocks", "blk-a1", 0, `cd ${BURNIN} && gh pr merge 92 --squash`],
+      ["s_blocks", "blk-a2", 1, `cd ${BURNIN} && gh pr merge 92 --squash --subject "${SUBJECT}"`],
+      ["s_blocks2", "blk-b1", 0, `cd ${BURNIN} && gh pr merge 92 --squash --subject "${SUBJECT}"`],
+      ["s_blocks2", "blk-b2", 1, `cd ${BURNIN} && gh pr merge 92 --squash`],
+    ] as const) {
+      store.upsertPipelineEvent({
+        host: "mini",
+        sessionId,
+        uuid,
+        toolUseId: `tu-${uuid}`,
+        seq,
+        timestamp: at(9100 + seq),
+        project: AKSJE,
+        repo: BURNIN,
+        kind: "merge-cmd",
+        prNumber: 92,
+        quote,
+        markersVersion: 13,
+      });
+    }
+    for (const id of ["s_blocks", "s_blocks2"]) {
+      const [row] = store.mergesForSessions([id]);
+      expect([id, row!.repo, row!.subject]).toEqual([id, BURNIN, SUBJECT]);
+      const led = buildPipelineLedger(store.ledgerInputForSessions([id])).merges[0]!;
+      // ...and the ledger confirms the same row, so the two surfaces agree.
+      expect([id, led.confirm?.sha]).toEqual([id, "c0ffee"]);
+    }
+    store.close();
+  });
+
+  test("a key that is a repository only in the WHOLE table borrows nothing on either surface", () => {
+    const store = seeded();
+    // Two sessions, so each row is its session's only key for #92.
+    const rows = store.mergesForSessions(["s_x", "s_y"]);
+    const l = buildPipelineLedger(store.ledgerInputForSessions(["s_x", "s_y"]));
+    for (const repo of [MEADOW, HUGINN]) {
+      expect(rows.find((r) => r.repo === repo)!.subject).toBeNull();
+      expect(l.merges.find((m) => m.repo === repo)!.confirm).toBeNull();
+    }
+    store.close();
+  });
+
+  test("both surfaces confirm the burn-in row and refuse the failed attempt", () => {
+    const store = seeded();
+    const ids = ["s_burn", "s_pair"];
+    const rows = store.mergesForSessions(ids);
+    const l = buildPipelineLedger(store.ledgerInputForSessions(ids));
+    const api = (s: string, repo: string) =>
+      rows.find((r) => r.sessionId === s && r.repo === repo)!;
+    const led = (s: string, repo: string) =>
+      l.merges.find((m) => m.sessionId === s && m.repo === repo)!;
+    expect(api("s_burn", BURNIN).subject).toBe(SUBJECT);
+    expect(led("s_burn", BURNIN).confirm?.sha).toBe("c0ffee");
+    expect(api("s_pair", PARENT).subject).toBeNull();
+    expect(led("s_pair", PARENT).confirm).toBeNull();
+    expect(api("s_pair", AKSJE).subject).toBe(SUBJECT);
+    expect(led("s_pair", AKSJE).confirm?.sha).toBe("c0ffee");
+    store.close();
   });
 });

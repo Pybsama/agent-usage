@@ -45,9 +45,14 @@ import {
   type LedgerVerifyEvent,
   PIPELINE_ASSOC_WINDOW_SEC,
   PIPELINE_REVIEW_CROSS_SESSION_DAYS,
+  buildConfirmIndex,
   canonRepoKey,
+  confirmFor,
+  mergeSubjectArg,
   repoAliasMap,
   repoFoldRoots,
+  solePrKey,
+  soleRepoPrs,
 } from "./pipeline-ledger";
 import { PLAN_IMPLEMENTER_AGENT_TYPES, type PlanPathRow } from "./plans";
 import type {
@@ -4410,7 +4415,7 @@ export class SqliteStore
    * `repoAliasMap` the ledger builds from `config.repoPaths` — and, since fix
    * round 1, through the same `repoFoldRoots` too, so a `<checkout>-wt-<name>`
    * sibling folds here as it folds there. The comment below has claimed parity
-   * with `buildPipelineLedger`'s `confirmByKey` since the alias map arrived; the
+   * with `buildPipelineLedger`'s confirmation lookup since the alias map arrived; the
    * sibling fold shipped on one side only, and `/api/merges` showed one merge
    * of claude-usage #207 as two rows for it. The raw column is
    * not a repo identity: one real merge is recorded under a checkout PATH in the
@@ -4427,7 +4432,15 @@ export class SqliteStore
    *
    * `subject` comes from `merge_confirm` and is NULL for an unconfirmed merge —
    * a composition whose `gh pr merge` left no confirmation in git yet. Null
-   * means "not confirmed", never "no subject".
+   * means "not confirmed", never "no subject". UNDER THE ROW'S OWN KEY it is
+   * the confirmation of that PR NUMBER, subject unchecked — unlike the ledger,
+   * which compares the row's own subject too, so the two surfaces can still
+   * disagree on an own-key subject (an edited squash title, a `--subject` that
+   * was a shell substitution); the state the ledger reports is unaffected. A row
+   * with NOTHING under its own key takes the ledger's subject fallback, through
+   * the same `confirmFor` (review-4 PR 6): keyed on a directory that is not a
+   * repository, it may be confirmed by its subject in another repo. `repo` is
+   * never rewritten by that.
    */
   mergesForSessions(
     ids: readonly string[],
@@ -4440,7 +4453,8 @@ export class SqliteStore
         `SELECT e.session_id AS sessionId, e.repo AS repo, e.project AS project,
                 e.pr_number AS prNumber,
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
-                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk, e.kind AS kind
+                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk, e.kind AS kind,
+                e.quote AS quote
            FROM pipeline_merge_event e
           WHERE e.session_id IN (${holes})
           ORDER BY e.timestamp`,
@@ -4456,6 +4470,7 @@ export class SqliteStore
       toolUseId: string | null;
       mergeOk: number;
       kind: string;
+      quote: string;
     }>;
     if (!rows.length) return [];
     const foldRoots = repoFoldRoots(
@@ -4465,29 +4480,45 @@ export class SqliteStore
     const canon = (repo: string) =>
       canonRepoKey(repo, aliases as Map<string, string> | undefined, foldRoots);
 
-    // The confirmations, keyed on `canon(project)` — `buildPipelineLedger`'s
-    // `confirmByKey` exactly. A SQL join cannot do this: the canonicalization is
-    // a JavaScript function, and joining on the raw column is what made a
-    // confirm written under `org/repo` invisible to an event written under the
-    // checkout path.
+    // The confirmations, keyed on `canon(project)` by `buildConfirmIndex`. A SQL
+    // join cannot do this: the canonicalization is a JavaScript function, and
+    // joining on the raw column is what made a confirm written under `org/repo`
+    // invisible to an event written under the checkout path. Every confirmation
+    // of the PRs asked is read, whatever its repo — the subject fallback needs
+    // all of them to tell one candidate from two.
     const prs = [...new Set(rows.map((r) => r.prNumber).filter((n): n is number => n !== null))];
-    const subjectByKey = new Map<string, string | null>();
-    if (prs.length) {
-      const confirmHoles = prs.map(() => "?").join(", ");
-      for (const c of this.db
-        .query(
-          `SELECT project, pr_number AS prNumber, subject FROM merge_confirm
-            WHERE pr_number IN (${confirmHoles})`,
-        )
-        .all(...(prs as never[])) as Array<{
-        project: string;
-        prNumber: number;
-        subject: string | null;
-      }>) {
-        subjectByKey.set(`${canon(c.project)}\u0000${c.prNumber}`, c.subject);
+    const confirms = prs.length
+      ? (this.db
+          .query(
+            `SELECT project, pr_number AS prNumber, sha, subject,
+                    confirmed_at AS confirmedAt FROM merge_confirm
+              WHERE pr_number IN (${prs.map(() => "?").join(", ")})`,
+          )
+          .all(...(prs as never[])) as LedgerConfirm[])
+      : [];
+    const index = buildConfirmIndex(confirms, canon, [], aliases);
+    // The repository keys `confirmFor`'s rule 2 reads, WHOLE as the ledger's
+    // input reads them — and only when a row reaches the fallback, which most
+    // requests never do.
+    let wholeRepos = false;
+    const fallbackIndex = () => {
+      if (!wholeRepos) {
+        wholeRepos = true;
+        const confirmed = this.db
+          .query(`SELECT DISTINCT project AS p FROM merge_confirm`)
+          .all() as { p: string }[];
+        for (const p of [...this.mergeProjects(), ...confirmed.map((r) => r.p)]) {
+          index.repos.add(canon(p));
+        }
       }
-    }
+      return index;
+    };
+    const soleRepo = soleRepoPrs(rows, canon);
 
+    // Each group's own SUBJECT, as `dedupeMerges` derives a row's: per Bash
+    // block the composition's quote, else the command's `--subject`; across
+    // blocks, the first block that has one.
+    const blockSubjects = new Map<string, Map<string, { comp: string | null; arg: string | null }>>();
     const byKey = new Map<string, SessionMergeRow>();
     for (const r of rows) {
       const repo = canon(r.repo);
@@ -4498,6 +4529,12 @@ export class SqliteStore
         ? `id\u0000${r.toolUseId}`
         : `uuid\u0000${r.uuid}\u0000${r.seq}`;
       const key = `${r.sessionId}\u0000${repo}\u0000${r.prNumber ?? blockKey}`;
+      let blocks = blockSubjects.get(key);
+      if (!blocks) blockSubjects.set(key, (blocks = new Map()));
+      let block = blocks.get(blockKey);
+      if (!block) blocks.set(blockKey, (block = { comp: null, arg: null }));
+      if (r.kind === "squash-composed") block.comp ??= r.quote;
+      else if (r.kind === "merge-cmd" && block.arg === null) block.arg = mergeSubjectArg(r.quote);
       const prev = byKey.get(key);
       if (!prev) {
         byKey.set(key, {
@@ -4505,10 +4542,8 @@ export class SqliteStore
           repo,
           prNumber: r.prNumber,
           mergedAt: r.mergedAt,
-          subject:
-            r.prNumber === null
-              ? null
-              : (subjectByKey.get(`${repo}\u0000${r.prNumber}`) ?? null),
+          // Set below, once every block of the group is in.
+          subject: null,
           mergeOk: !!r.mergeOk,
           via: r.kind === "merge-cmd" ? "merge-cmd" : "squash-composed",
         });
@@ -4519,15 +4554,51 @@ export class SqliteStore
       // across blocks (`prev.mergeOk || row.mergeOk`), so its per-block
       // precedence stage cannot change the answer for this field. The EARLIEST
       // timestamp is kept (the rows arrive ordered), so a PR's `mergedAt` is
-      // when the session started merging it. `subject` is a property of
-      // (repo, pr) and is already set from the confirm map.
+      // when the session started merging it.
       prev.mergeOk = prev.mergeOk || !!r.mergeOk;
       // `via` takes `dedupeMerges`' precedence, for the same reason: the command
       // that RAN outranks the message that was composed, whichever arrived
       // first — see `SessionMergeRow.via`.
       if (r.kind === "merge-cmd") prev.via = "merge-cmd";
     }
+    for (const [key, row] of byKey) {
+      if (row.prNumber === null) continue;
+      // Main's own-key answer: by PR number, subject unchecked.
+      const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
+      if (own) {
+        row.subject = own.subject;
+        continue;
+      }
+      let subject: string | null = null;
+      for (const b of blockSubjects.get(key)!.values()) {
+        subject = b.comp ?? b.arg;
+        if (subject) break;
+      }
+      if (!subject) continue;
+      const sole = soleRepo.has(solePrKey(row.sessionId, row.prNumber));
+      if (!sole) continue;
+      row.subject =
+        confirmFor(fallbackIndex(), { repo: row.repo, prNumber: row.prNumber, subject }, sole)
+          ?.subject ?? null;
+    }
     return [...byKey.values()];
+  }
+
+  /**
+   * Every `project` a merge event was recorded in — `LedgerInput.repoProjects`,
+   * the keys `confirmFor` treats as repositories. One definition for the
+   * ledger's input and `mergesForSessions`, which must agree on it. The ledger
+   * input's `knownRepos` is this set plus the `repo` column, so it reads this
+   * once rather than scanning twice.
+   */
+  private mergeProjects(): string[] {
+    return (
+      this.db
+        .query(
+          `SELECT DISTINCT project AS p FROM pipeline_merge_event WHERE project IS NOT NULL`,
+        )
+        .all() as { p: string }[]
+    ).map((r) => r.p);
   }
 
   /**
@@ -5520,14 +5591,18 @@ export class SqliteStore
     }
     // ...and every repo the merge table has ever named, for resolving the repo
     // word a launch writes (`huginn #5`) the same way on every route.
-    const knownRepos = (
-      this.db
-        .query(
-          `SELECT DISTINCT repo AS r FROM pipeline_merge_event WHERE repo IS NOT NULL
-           UNION SELECT DISTINCT project FROM pipeline_merge_event WHERE project IS NOT NULL`,
-        )
-        .all() as { r: string }[]
-    ).map((r) => r.r);
+    // `repoProjects` is the project half, read once and reused.
+    const repoProjects = this.mergeProjects();
+    const knownRepos = [
+      ...new Set([
+        ...(
+          this.db
+            .query(`SELECT DISTINCT repo AS r FROM pipeline_merge_event WHERE repo IS NOT NULL`)
+            .all() as { r: string }[]
+        ).map((r) => r.r),
+        ...repoProjects,
+      ]),
+    ];
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because
     // losing one understates the alarm rather than overstating it.
@@ -5620,6 +5695,7 @@ export class SqliteStore
       ]),
       reachMerges,
       knownRepos,
+      repoProjects,
       repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
       // Read in REVERSE by the enumeration's name index — see
       // `LedgerInput.repoUrls`.
