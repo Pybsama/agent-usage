@@ -593,6 +593,33 @@ describe("migration 10", () => {
   });
 });
 
+describe("migration 14", () => {
+  test("clears the opencode watermark once, so the next pass re-reads and rewrites every row", () => {
+    expect(SqliteStore.migrationNames()[13]).toBe("opencode-reread-reasoning");
+    const s = store();
+    ingest(s);
+    // A row as the pre-fix reader stored it: reasoning (40) left out of output.
+    s.db.exec("UPDATE messages SET output = 200 WHERE message_id = 'msg_fixture02childsubagentxxxx'");
+    s.db.exec("PRAGMA user_version = 13");
+    s.close();
+
+    const s2 = store();
+    expect(s2.opencodeWatermark(ocPath)).toBeNull();
+    ingest(s2);
+    const row = s2.db
+      .query("SELECT output FROM messages WHERE message_id = 'msg_fixture02childsubagentxxxx'")
+      .get() as { output: number };
+    expect(row.output).toBe(240);
+    expect(s2.opencodeWatermark(ocPath)).toBe(FIXTURE_WATERMARK);
+    s2.close();
+
+    // Once: a later open leaves the new watermark alone.
+    const s3 = store();
+    expect(s3.opencodeWatermark(ocPath)).toBe(FIXTURE_WATERMARK);
+    s3.close();
+  });
+});
+
 describe("runIngest, the one pass all three verbs call", () => {
   test("runs the opencode source and reports it as its own count", () => {
     const s = store();

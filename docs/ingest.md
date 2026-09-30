@@ -23,7 +23,8 @@
   the model ids in the data, with prefix/alias matching, an explicit
   **unknown-model bucket** (unpriced tokens are surfaced, never silently $0),
   `<synthetic>` entries skipped, 5m cache writes at 1.25× and 1h at 2× base
-  input, cache reads at 0.1×.
+  input, cache reads at 0.1× unless the entry sets its own `cacheRead` rate
+  (opus 5.5: $0.20, 0.05×).
 - **Incremental** rescans: per-file offset + size + mtime. If a file shrank
   below its stored offset or its mtime regressed (rsync writes via temp+rename),
   it is re-read from 0 — dedup makes that idempotent.
@@ -231,10 +232,16 @@ still admits only the configured labels on any run that carries a config.
   (`os.homedir()`): class A's natural fallback reaches `$HOME` too, whenever
   `path.root` *is* the home directory. A **sub**directory of `$HOME` still keys as
   itself — that is production parity, not a hole.
+- **Token mapping.** `input`, `cache.read` and `cache.write` (as 5-minute
+  writes) map one to one. `output` is `tokens.output + tokens.reasoning` when
+  the blob carries `tokens.total` (that shape reports reasoning apart from
+  output, and the vendor bills it as output); a blob without `total` is the
+  older AI-SDK shape whose output already includes reasoning, so it maps as is.
 - **Cost parity.** `costForTokens` reproduces opencode's own per-message cost
-  wherever that cost is non-zero. Our total is HIGHER, by exactly the messages
-  opencode reports as free (a zero-cost provider): $824.13 vs $768.97 over 5713
-  messages on 2026-08-31.
+  for the Anthropic models (opus-5 and opus-5.5 match to the cent for
+  2026-09). It does not for every model: gpt-6-astra is $89.71 against
+  opencode's $99.33 for 2026-09. Messages opencode reports as free (a
+  zero-cost provider) still price at list rate here.
 - **Titles.** Root-session titles are written through
   `upsertOpencodeSessionMeta`, an `ON CONFLICT(session_id) DO UPDATE` variant —
   **latest wins**, where the Claude path's `upsertSessionMeta` is

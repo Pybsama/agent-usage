@@ -70,6 +70,30 @@ describe("costForTokens", () => {
     expect(c).toBeCloseTo(0.5, 10); // 5 * 0.1
   });
 
+  test("opus 5.5 uses its own $4 / $20 rate and a $0.20 cache read (0.05x, not 0.1x)", () => {
+    // opencode's model catalog; the dash spelling must not fall through to the
+    // `claude-opus-5` prefix ($5 / $25, 0.1x cache read).
+    expect(priceForModel("claude-opus-5-5")).toEqual({ input: 4, output: 20, cacheRead: 0.2 });
+    expect(priceForModel("claude-opus-5-5[1m]")).toEqual({ input: 4, output: 20, cacheRead: 0.2 });
+    const m = 1_000_000;
+    expect(costForTokens("claude-opus-5-5", { ...empty, input: m, output: m })).toBeCloseTo(24, 10);
+    expect(costForTokens("claude-opus-5-5", { ...empty, cacheRead: m })).toBeCloseTo(0.2, 10);
+    expect(costForTokens("claude-opus-5-5", { ...empty, cacheWrite5m: m })).toBeCloseTo(5, 10);
+    // The override is per model: opus 5 keeps the 0.1x multiplier.
+    expect(costForTokens("claude-opus-5", { ...empty, cacheRead: m })).toBeCloseTo(0.5, 10);
+  });
+
+  test("sonnet 5 and 5.5 are $2 / $10 with the default 0.1x cache read", () => {
+    const m = 1_000_000;
+    for (const model of ["claude-sonnet-5", "claude-sonnet-5-5", "claude-sonnet-5-5[1m]"]) {
+      expect(priceForModel(model)).toEqual({ input: 2, output: 10 });
+      expect(costForTokens(model, { ...empty, input: m, output: m })).toBeCloseTo(12, 10);
+      expect(costForTokens(model, { ...empty, cacheRead: m })).toBeCloseTo(0.2, 10);
+    }
+    // Older sonnets keep $3 / $15.
+    expect(priceForModel("claude-sonnet-4-6")).toEqual({ input: 3, output: 15 });
+  });
+
   test("unknown model costs $0 (bucketed elsewhere)", () => {
     expect(
       costForTokens("claude-zeta-9", { ...empty, input: 1_000_000 }),

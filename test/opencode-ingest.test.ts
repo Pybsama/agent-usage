@@ -454,6 +454,34 @@ describe("opencode reader", () => {
     }
   });
 
+  test("reasoning tokens are billed as output", () => {
+    // Fixture row 02 carries `total` with output 200 + reasoning 40; opencode
+    // splits them, the vendor bills both at the output rate.
+    expect(byId(read().rows).get(ID.child)!.output).toBe(240);
+  });
+
+  test("reasoning is added only when tokens.total is present", () => {
+    const blob = (tokens: Record<string, unknown>) => ({ ...assistantBlob(1788163000000), tokens });
+    // Current shape: `total` = input + output + reasoning + cache, so reasoning
+    // is disjoint from output.
+    insertMessage({
+      id: "msg_fixtureXXreasoningwithtotal",
+      timeCreated: 1788163000000,
+      timeUpdated: 1788163000000,
+      data: blob({ total: 150, input: 10, output: 100, reasoning: 40, cache: { read: 0, write: 0 } }),
+    });
+    // Older AI-SDK shape, no `total`: reasoning is already inside output.
+    insertMessage({
+      id: "msg_fixtureXXreasoningnototalxx",
+      timeCreated: 1788163000000,
+      timeUpdated: 1788163000000,
+      data: blob({ input: 10, output: 100, reasoning: 40, cache: { read: 0, write: 0 } }),
+    });
+    const m = byId(read().rows);
+    expect(m.get("msg_fixtureXXreasoningwithtotal")!.output).toBe(140);
+    expect(m.get("msg_fixtureXXreasoningnototalxx")!.output).toBe(100);
+  });
+
   test("stamps provider, host and an absolute source_file on every row", () => {
     const { rows } = read({ host: "macpro" });
     for (const r of rows) {
@@ -546,8 +574,8 @@ describe("opencode reader", () => {
     }
 
     expect(compared).toBe(6);
-    expect(theirs).toBeCloseTo(0.2527625, 9);
-    expect(ours).toBeCloseTo(0.3087420625, 9);
+    expect(theirs).toBeCloseTo(0.2537625, 9);
+    expect(ours).toBeCloseTo(0.3097420625, 9);
     // The excess is exactly the priced messages opencode reported as free —
     // the zero-cost provider row and the two token-bearing `gpt-5-2-codex` rows
     // (the fixture has seven on that model; the other five carry no tokens),

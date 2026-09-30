@@ -97,10 +97,10 @@ INSERT INTO `message` (`id`, `session_id`, `time_created`, `time_updated`, `data
   ('msg_fixture01dottedopus48xxxxx', 'ses_fixturerootmainxxxxxxxxxxx', 1788163090547, 1788163091547,
    '{"role":"assistant","modelID":"claude-opus-4.8","providerID":"anthropic","mode":"build","path":{"cwd":"/repo/example/src","root":"/repo/example"},"cost":0.2196725,"tokens":{"input":2,"output":135,"reasoning":0,"cache":{"read":0,"write":34606}},"time":{"created":1788163090547,"completed":1788163091000}}');
 
--- 02 — child session. cost = 10*5e-6 + 200*25e-6 + 1000*5e-7 + 500*6.25e-6 = 0.008675
+-- 02 — child session. cost = 10*5e-6 + (200 + 40 reasoning)*25e-6 + 1000*5e-7 + 500*6.25e-6 = 0.009675
 INSERT INTO `message` (`id`, `session_id`, `time_created`, `time_updated`, `data`) VALUES
   ('msg_fixture02childsubagentxxxx', 'ses_fixturechildagentxxxxxxxxx', 1788163091547, 1788163092547,
-   '{"role":"assistant","modelID":"claude-opus-5","providerID":"anthropic","mode":"explore","agent":"explore","path":{"cwd":"/repo/example","root":"/repo/example"},"cost":0.008675,"tokens":{"input":10,"output":200,"reasoning":40,"cache":{"read":1000,"write":500}},"time":{"created":1788163091547,"completed":1788163092000}}');
+   '{"role":"assistant","modelID":"claude-opus-5","providerID":"anthropic","mode":"explore","agent":"explore","path":{"cwd":"/repo/example","root":"/repo/example"},"cost":0.009675,"tokens":{"total":1750,"input":10,"output":200,"reasoning":40,"cache":{"read":1000,"write":500}},"time":{"created":1788163091547,"completed":1788163092000}}');
 
 -- 03 — role "user": no modelID, no path, no tokens. Emits nothing.
 INSERT INTO `message` (`id`, `session_id`, `time_created`, `time_updated`, `data`) VALUES

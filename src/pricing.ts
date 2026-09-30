@@ -7,19 +7,25 @@
 //
 // Cache tokens are derived from the base input rate via multipliers (below):
 // 5-minute cache writes cost 1.25x base input, 1-hour cache writes cost 2x base
-// input, and cache reads cost 0.1x base input.
+// input, and cache reads cost 0.1x base input — unless the entry sets its own
+// `cacheRead` rate.
 
 export interface ModelPrice {
   /** USD per 1M base input tokens. */
   input: number;
   /** USD per 1M output tokens. */
   output: number;
+  /** USD per 1M cache-read tokens, when not `input * CACHE_READ_MULTIPLIER`. */
+  cacheRead?: number;
 }
 
 // Keyed by the model id prefix as it appears in real transcripts. Date-suffixed
 // ids (e.g. `claude-haiku-4-5-20251001`) and context-variant ids (e.g.
 // `claude-opus-5[1m]`) resolve via prefix matching below.
 export const PRICING: Record<string, ModelPrice> = {
+  // Opus 5.5 — $4 / $20, cache read $0.20 (0.05x). opencode's model catalog;
+  // matches every priced opus-5.5 message in its own `cost` field.
+  "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2 },
   // Opus tier — $5 / $25 per 1M
   "claude-opus-5": { input: 5, output: 25 },
   "claude-opus-4-8": { input: 5, output: 25 },
@@ -29,8 +35,10 @@ export const PRICING: Record<string, ModelPrice> = {
   // Fable 5 — $10 / $50 per 1M (above Opus tier)
   "claude-fable-5": { input: 10, output: 50 },
   "claude-mythos-5": { input: 10, output: 50 },
-  // Sonnet tier — $3 / $15 per 1M
-  "claude-sonnet-5": { input: 3, output: 15 },
+  // Sonnet 5 / 5.5 — $2 / $10 per 1M
+  "claude-sonnet-5-5": { input: 2, output: 10 },
+  "claude-sonnet-5": { input: 2, output: 10 },
+  // Older Sonnet tier — $3 / $15 per 1M
   "claude-sonnet-4-6": { input: 3, output: 15 },
   "claude-sonnet-4-5": { input: 3, output: 15 },
   "claude-sonnet-4": { input: 3, output: 15 },
@@ -109,10 +117,12 @@ export function costForTokens(model: string, tokens: TokenCounts): number {
   if (!price) return 0;
   const inRate = price.input / 1_000_000;
   const outRate = price.output / 1_000_000;
+  const readRate =
+    price.cacheRead !== undefined ? price.cacheRead / 1_000_000 : inRate * CACHE_READ_MULTIPLIER;
   return (
     tokens.input * inRate +
     tokens.output * outRate +
-    tokens.cacheRead * inRate * CACHE_READ_MULTIPLIER +
+    tokens.cacheRead * readRate +
     tokens.cacheWrite5m * inRate * CACHE_WRITE_5M_MULTIPLIER +
     tokens.cacheWrite1h * inRate * CACHE_WRITE_1H_MULTIPLIER
   );

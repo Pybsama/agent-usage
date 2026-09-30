@@ -2534,6 +2534,12 @@ export class SqliteStore
       phase: "post-schema",
       run: (s) => s.migrateReviewRunSource(),
     },
+    {
+      version: 14,
+      name: "opencode-reread-reasoning",
+      phase: "post-schema",
+      run: (s) => s.migrateOpencodeReread(),
+    },
   ];
 
   /**
@@ -3021,6 +3027,20 @@ export class SqliteStore
         watermark INTEGER NOT NULL
       );
     `);
+    return true;
+  }
+
+  /**
+   * Fourteenth upgrade: drop every opencode watermark so the next pass re-reads
+   * from 0. The reader now counts `tokens.reasoning` into `output`, and the
+   * messages upsert rewrites a same-timestamp row, so the re-read corrects every
+   * stored opencode row. The same pass re-reads every opencode touch, so
+   * `session_files` / `session_jira` also gain the rows only
+   * `make backfill-session-files` wrote before. Run `make backup` before the
+   * first open.
+   */
+  private migrateOpencodeReread(): boolean {
+    this.db.exec("DELETE FROM opencode_ingest_state");
     return true;
   }
 
