@@ -19,12 +19,14 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  opencodeHandoff,
   opencodeMainFeed,
   opencodePrompts,
   opencodeToolCounts,
   opencodeToolSummary,
   opencodeTypedTurn,
   type OpencodeSessionRead,
+  readOpencodeHandoffParts,
   readOpencodeSessionParts,
 } from "../src/opencode-drilldown";
 import { PROMPT_LIST_MAX, PROMPT_TEXT_MAX, REPLY_TEXT_MAX } from "../src/transcripts";
@@ -40,6 +42,8 @@ const CLOCK = "ses_drilldownclockxxxxxxxxxxxx";
 const WINDOW = "ses_drilldownwindowxxxxxxxxxxx";
 /** The session whose user role carries machine text as well as typed text. */
 const INJECT = "ses_drilldowninjectxxxxxxxxxxx";
+/** The session whose assistant printed two checkpoints and quoted a third. */
+const HANDOFF = "ses_drilldownhandoffxxxxxxxxxx";
 
 let dir: string;
 let ocPath: string;
@@ -826,5 +830,54 @@ describe("opencodeMainFeed", () => {
     // Still available — a PREFIX of the session is a partial answer, not a
     // failed one, and the client keeps the steps it has.
     expect(feed.available).toBe(true);
+  });
+});
+
+describe("opencodeHandoff", () => {
+  const NEWEST = "Resume the opencode handoff reader at phase 2.\n\nRead /repo/example/plan.md first.";
+  const say = (id: string, messageId: string, text: string, ts = "2026-08-31T00:00:00.000Z") => ({
+    id,
+    messageId,
+    role: "assistant" as const,
+    type: "text",
+    ts,
+    data: { type: "text", text },
+  });
+
+  test("the newest assistant message with a fence wins", () => {
+    const got = opencodeHandoff(readOpencodeHandoffParts(ocPath, HANDOFF));
+    expect(got).toEqual({ text: NEWEST, timestamp: new Date(1788163632000).toISOString() });
+  });
+
+  test("the targeted read returns only the candidate messages' text parts", () => {
+    const targeted = readOpencodeHandoffParts(ocPath, HANDOFF);
+    expect(targeted.found).toBe(true);
+    expect(targeted.byBytes).toBe(false);
+    // Text parts of every message with a prefilter hit — h02, h04 (both), h05's
+    // quotation, h06's user paste (role is filtered in `opencodeHandoff`). The
+    // tool parts, h04's malformed part, h07/h08's compaction summaries and h09
+    // (malformed message data, so no role) are not returned.
+    expect(targeted.parts.map((p) => p.id)).toEqual([
+      "prt_hndp02oldfencexxxxxxxxxxxx",
+      "prt_hndp04saytextxxxxxxxxxxxxx",
+      "prt_hndp06fencexxxxxxxxxxxxxxx",
+      "prt_hndp07quotexxxxxxxxxxxxxxx",
+      "prt_hndp09userpastexxxxxxxxxxx",
+    ]);
+    expect(readOpencodeHandoffParts(ocPath, "ses_nosuchsessionxxxxxxxxxxxxx").found).toBe(false);
+  });
+
+  test("a fence split across two text parts of ONE message is still read", () => {
+    const got = opencodeHandoff(
+      synthetic([say("p1", "m1", "```handoff\nfirst half"), say("p2", "m1", "second half\n```")]),
+    );
+    expect(got.text).toBe("first half\nsecond half");
+  });
+
+  test("a session that printed no fence has no handoff", () => {
+    expect(opencodeHandoff(readOpencodeHandoffParts(ocPath, ROOT))).toEqual({
+      text: null,
+      timestamp: null,
+    });
   });
 });

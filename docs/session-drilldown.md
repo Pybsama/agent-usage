@@ -135,6 +135,18 @@ box: that is a route failure, not a session without a handoff. Like the prompts,
 this puts raw prose on screen — see the
 [privacy note](./api.md#privacy-note).
 
+**opencode sessions get the panel too**, in the same envelope. The route reads
+opencode's database instead of a transcript (`readOpencodeHandoffParts`,
+`opencodeHandoff` in `src/opencode-drilldown.ts`): only the assistant `text`
+parts of messages that contain the fence prefilter, joined per message and
+passed to `extractHandoffFence`, newest message first. Compaction summaries
+(`summary: true` / `mode: "compaction"`) are skipped, since one can restate the
+fence after the checkpoint. It skips the drill-down's
+16 MiB part budget, which cuts the newest parts first — where a checkpoint lives —
+so `truncation.byBytes` is always false here. `ranBy` lists Claude sessions only:
+`message_text` holds no opencode prompts, so a handoff pasted into opencode shows
+no run.
+
 Each subagent bar carries the task it was given, after its cost label (or before
 the bar, when a bar late in the session leaves no room after it) — see
 `/api/session-agent-previews`. The **main-loop bar carries none** — it was not
@@ -597,13 +609,11 @@ prompts win, as on the Claude side — because history shed off the FRONT is
 reported as `preFirstPrompt` where the client renders it, while history shed off
 the back would silently inflate the last prompt's cost bucket.
 
-**What deliberately still degrades.** Three panels keep the envelope they served
+**What deliberately still degrades.** Two panels keep the envelope they served
 before, and the reason is that the concept does not map rather than that the work
-was skipped:
+was skipped. (The Handoff panel used to be a third; `/checkpoint-handoff` runs in
+opencode too, so it is served now — see the Handoff panel above.)
 
-- **Handoff** (`/api/session-handoff`) — the `handoff` fence is a contract with
-  the `checkpoint-handoff` skill, which runs inside Claude Code. An opencode
-  session has no such prose to scan, so the answer stays `no-transcript`.
 - **Extras** (`/api/session-extras`) — `aiTitle` is Claude Code's own
   `type:"ai-title"` line and the effort mix is its per-turn `effort` field.
   Neither exists in opencode's schema. The drill-down therefore titles an

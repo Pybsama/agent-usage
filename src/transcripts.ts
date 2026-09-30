@@ -2385,7 +2385,7 @@ export const HANDOFF_FENCE_SOURCE =
  * string, so this must not, or the gate would reject a fence the state machine
  * would have taken.
  */
-const HANDOFF_FENCE_PREFILTER = "```" + HANDOFF_INFO_STRING;
+export const HANDOFF_FENCE_PREFILTER = "```" + HANDOFF_INFO_STRING;
 
 /**
  * The skill's own PLACEHOLDER inside the fence it documents. A message that

@@ -36,6 +36,8 @@ import {
   capPromptText,
   capStepText,
   commonDirPrefix,
+  extractHandoffFence,
+  HANDOFF_FENCE_PREFILTER,
   type MainLoopFeed,
   normalizeRawPath,
   PROMPT_LIST_MAX,
@@ -205,53 +207,8 @@ export function readOpencodeSessionParts(
         break;
       }
       spent += r.n;
-      if (r.role !== "user" && r.role !== "assistant") continue;
-      let data: any;
-      try {
-        data = JSON.parse(r.data);
-      } catch {
-        // One corrupt blob is one missing step, not a failed drill-down.
-        continue;
-      }
-      const type = typeof data?.type === "string" ? data.type : "";
-      if (!type) continue;
-      // The blob's own clock where it has one — a `text`/`reasoning` part's
-      // `time.start`, a tool's `state.time.start` — then the MESSAGE's column,
-      // and only then the part's. Every step goes through the ingest reader's
-      // range check, so an out-of-range value falls back instead of throwing out
-      // of `toISOString()`.
-      //
-      // THE MESSAGE COLUMN OUTRANKS THE PART COLUMN, and it is the fix for a
-      // measured defect rather than a preference. `part.time_created` is not a
-      // conversation clock: 731 rows on the live database (2026-09-01) share the
-      // single value 1772440973445 (2026-03-02T08:42:53Z) left by a bulk
-      // migration, and a user `text` part almost never carries a blob clock (431
-      // of 455), so that column was what stamped 46 of 310 served prompts. Three
-      // sessions showed every per-prompt cost as $0.00 with all of the spend in
-      // `preFirstPrompt`, because a prompt dated after its own session's usage
-      // rows opens no window (worst: 25 prompts and $1.14 misfiled).
-      // `m.time_created` is the key this read already ORDERS by and the one
-      // opencode itself renders, so preferring it costs nothing and is the same
-      // clock the ingest prices a row at (`opencode-ingest.ts`).
-      //
-      // The two BLOB clocks stay ahead of it because they are finer and correct
-      // where they exist: an assistant turn is one `message` whose parts really
-      // are seconds apart, and the fixture pins that a `time.start` still wins.
-      const ms =
-        timestampMs(data?.time?.start) ??
-        timestampMs(data?.state?.time?.start) ??
-        timestampMs(r.msg_time_created) ??
-        timestampMs(r.time_created);
-      parts.push({
-        id: r.id,
-        messageId: r.message_id,
-        role: r.role,
-        type,
-        // A part with no usable clock at all still renders; it inherits nothing
-        // and sorts where the query put it, which is the sequence that matters.
-        ts: ms === null ? "" : new Date(ms).toISOString(),
-        data,
-      });
+      const part = partFromRow(r);
+      if (part) parts.push(part);
     }
   } finally {
     // Before the close, and before any rethrow: an injected handle outlives this
@@ -260,6 +217,57 @@ export function readOpencodeSessionParts(
     if (!opts.db) db.close();
   }
   return { found: true, parts, byBytes };
+}
+
+/** One `part` row as an `OpencodePart`, or null for a row no reader serves. */
+function partFromRow(r: PartRow): OpencodePart | null {
+  if (r.role !== "user" && r.role !== "assistant") return null;
+  let data: any;
+  try {
+    data = JSON.parse(r.data);
+  } catch {
+    // One corrupt blob is one missing step, not a failed drill-down.
+    return null;
+  }
+  const type = typeof data?.type === "string" ? data.type : "";
+  if (!type) return null;
+  // The blob's own clock where it has one — a `text`/`reasoning` part's
+  // `time.start`, a tool's `state.time.start` — then the MESSAGE's column,
+  // and only then the part's. Every step goes through the ingest reader's
+  // range check, so an out-of-range value falls back instead of throwing out
+  // of `toISOString()`.
+  //
+  // THE MESSAGE COLUMN OUTRANKS THE PART COLUMN, and it is the fix for a
+  // measured defect rather than a preference. `part.time_created` is not a
+  // conversation clock: 731 rows on the live database (2026-09-01) share the
+  // single value 1772440973445 (2026-03-02T08:42:53Z) left by a bulk
+  // migration, and a user `text` part almost never carries a blob clock (431
+  // of 455), so that column was what stamped 46 of 310 served prompts. Three
+  // sessions showed every per-prompt cost as $0.00 with all of the spend in
+  // `preFirstPrompt`, because a prompt dated after its own session's usage
+  // rows opens no window (worst: 25 prompts and $1.14 misfiled).
+  // `m.time_created` is the key this read already ORDERS by and the one
+  // opencode itself renders, so preferring it costs nothing and is the same
+  // clock the ingest prices a row at (`opencode-ingest.ts`).
+  //
+  // The two BLOB clocks stay ahead of it because they are finer and correct
+  // where they exist: an assistant turn is one `message` whose parts really
+  // are seconds apart, and the fixture pins that a `time.start` still wins.
+  const ms =
+    timestampMs(data?.time?.start) ??
+    timestampMs(data?.state?.time?.start) ??
+    timestampMs(r.msg_time_created) ??
+    timestampMs(r.time_created);
+  return {
+    id: r.id,
+    messageId: r.message_id,
+    role: r.role,
+    type,
+    // A part with no usable clock at all still renders; it inherits nothing
+    // and sorts where the query put it, which is the sequence that matters.
+    ts: ms === null ? "" : new Date(ms).toISOString(),
+    data,
+  };
 }
 
 /** Text of a `text` part, or `""` for anything else. */
@@ -768,4 +776,99 @@ export function opencodeMainFeed(
     // happen here.
     filesRead: 1,
   };
+}
+
+/**
+ * The parts `/api/session-handoff` needs, and only those: every assistant-side
+ * `text` part of each message in which SOME part carries the fence prefilter
+ * (`HANDOFF_FENCE_PREFILTER`, the Claude arm's raw-line gate), in
+ * `readOpencodeSessionParts`' row order and shape.
+ *
+ * COMPACTION SUMMARIES ARE EXCLUDED (`summary: true` / `mode: "compaction"`):
+ * opencode's auto-compaction restates the session, and one written after a
+ * checkpoint would reproduce the fence and outrank the real one.
+ *
+ * WHY NOT THE FULL READ: its byte budget is spent oldest-first and cuts the
+ * NEWEST parts, which is where a checkpoint lives. The `instr` filter runs inside
+ * SQLite over one session's rows (`part_session_idx`), so what reaches JS is the
+ * few candidate messages, never the session. No budget, so `byBytes` is false.
+ */
+export function readOpencodeHandoffParts(
+  dbPath: string,
+  sessionId: string,
+  opts: { db?: Database } = {},
+): OpencodeSessionRead {
+  const db = opts.db ?? openOpencodeDb(dbPath);
+  try {
+    const found =
+      db.query("SELECT 1 AS ok FROM session WHERE id = ? LIMIT 1").get(sessionId) !== null;
+    if (!found) return { found: false, parts: [], byBytes: false };
+    const rows = db
+      .query(
+        // `json_valid` guards both blobs, as in the full read: `json_extract`
+        // raises on a malformed one. Always through CASE — SQLite does not
+        // short-circuit `json_valid(x) AND json_type(x, …)`.
+        `SELECT p.id, p.message_id, p.time_created, p.data, 0 AS n,
+                m.time_created AS msg_time_created,
+                json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                             '$.role') AS role
+           FROM part p JOIN message m ON m.id = p.message_id
+          WHERE p.session_id = $sid
+            AND NOT COALESCE(
+                  CASE WHEN json_valid(m.data)
+                       THEN (json_type(m.data, '$.summary') = 'true'
+                             OR json_extract(m.data, '$.mode') = 'compaction') END, 0)
+            AND p.message_id IN (SELECT message_id FROM part
+                                  WHERE session_id = $sid AND instr(data, $pre) > 0)
+            AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
+                             '$.type') = 'text'
+          ORDER BY m.time_created, m.id, p.id`,
+      )
+      .all({ $sid: sessionId, $pre: HANDOFF_FENCE_PREFILTER }) as PartRow[];
+    const parts: OpencodePart[] = [];
+    for (const r of rows) {
+      const part = partFromRow(r);
+      if (part) parts.push(part);
+    }
+    return { found: true, parts, byBytes: false };
+  } finally {
+    if (!opts.db) db.close();
+  }
+}
+
+/** The session's handoff: `CollectedHandoff` minus the shortfall fields, which
+ * an unbudgeted read never has. */
+export interface OpencodeHandoff {
+  text: string | null;
+  timestamp: string | null;
+}
+
+/**
+ * The newest `handoff` fence the session's assistant prose printed.
+ *
+ * Per MESSAGE, the unit `collectSessionHandoff` reads per transcript entry: a
+ * message's `text` parts are joined with `\n` in order (as
+ * `assistantTextFromEntry` joins an entry's text blocks) and handed to
+ * `extractHandoffFence`, so the quotation rules are the Claude arm's. Messages
+ * are tried newest first; the first hit wins. `timestamp` is the message's LAST
+ * text part — in practice the one with the fence (0 of 2,581 live assistant
+ * messages have more than one, 2026-09-30), but not by rule.
+ */
+export function opencodeHandoff(read: OpencodeSessionRead): OpencodeHandoff {
+  const byMessage = new Map<string, OpencodePart[]>();
+  for (const p of read.parts) {
+    if (p.role !== "assistant" || p.type !== "text") continue;
+    const list = byMessage.get(p.messageId);
+    if (list) list.push(p);
+    else byMessage.set(p.messageId, [p]);
+  }
+  const messages = [...byMessage.values()];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const parts = messages[i]!;
+    const text = extractHandoffFence(parts.map(partText).join("\n"));
+    if (text === null) continue;
+    const ts = parts[parts.length - 1]!.ts;
+    return { text, timestamp: ts || null };
+  }
+  return { text: null, timestamp: null };
 }

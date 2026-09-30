@@ -47,6 +47,12 @@ const OC_CHILD = "ses_drilldownchildxxxxxxxxxxxx";
  * two corpora. The one shape that tells the dispatch's two guards apart.
  */
 const MIXED = "ses_fixturerootworktreexxxxxxx";
+/** The opencode session whose assistant printed two checkpoints (`opencode-parts.sql`). */
+const OC_HANDOFF = "ses_drilldownhandoffxxxxxxxxxx";
+const OC_HANDOFF_TEXT =
+  "Resume the opencode handoff reader at phase 2.\n\nRead /repo/example/plan.md first.";
+/** A Claude session whose first typed prompt is that handoff, pasted. */
+const CLAUDE_RAN_HANDOFF = "claude-ran-oc-handoff";
 /** A Claude session with a real transcript, for the no-regression differential. */
 const CLAUDE_SESSION = "claude-drilldown-sess";
 const CLAUDE_ROOT = "/repo/example";
@@ -108,7 +114,23 @@ beforeAll(async () => {
   mkdirSync(proj, { recursive: true });
   writeFileSync(
     join(proj, `${CLAUDE_SESSION}.jsonl`),
-    [typed("what does this repo do?", 1), said("It parses transcripts.", 2)].join("\n") + "\n",
+    [
+      typed("what does this repo do?", 1),
+      said("It parses transcripts.", 2),
+      said("```handoff\nResume the Claude side.\n```", 3),
+    ].join("\n") + "\n",
+  );
+  // A later Claude session that pasted the opencode handoff as its first prompt.
+  writeFileSync(
+    join(proj, `${CLAUDE_RAN_HANDOFF}.jsonl`),
+    JSON.stringify({
+      type: "user",
+      sessionId: CLAUDE_RAN_HANDOFF,
+      uuid: "uu-ran",
+      timestamp: "2026-09-02T10:00:00.000Z",
+      cwd: CLAUDE_ROOT,
+      message: { role: "user", content: OC_HANDOFF_TEXT },
+    }) + "\n",
   );
 
   store = new SqliteStore(join(dir, "usage.db"), {
@@ -121,6 +143,7 @@ beforeAll(async () => {
     rows: store,
     links: store,
     tags: store,
+    text: store,
   }).scan([projects]);
   ingestOpencode(store, ocPath, {
     host: "macpro",
@@ -250,6 +273,50 @@ describe("GET /api/session-prompts for an opencode session", () => {
   });
 });
 
+describe("GET /api/session-handoff for an opencode session", () => {
+  test("serves the newest fence the assistant printed, in the Claude envelope", async () => {
+    const r = await getJson(ocBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(r.status).toBe(200);
+    expect(r.body.available).toBe(true);
+    expect(r.body.reason).toBeUndefined();
+    // h04's fence, not h02's older one, h05's quotation, a tool's output,
+    // h06's user paste or the h07/h08 compaction summaries. h04's malformed
+    // part must not throw the read into `no-transcript`.
+    expect(r.body.handoff).toBe(OC_HANDOFF_TEXT);
+    expect(r.body.timestamp).toBe(new Date(1788163632000).toISOString());
+    expect(r.body.truncation).toEqual({ byBytes: false });
+    expect(r.body.filesMissing).toBe(0);
+  });
+
+  test("a message with malformed `data` costs only itself, not the read", async () => {
+    // h09: SQLite does not short-circuit `json_valid(x) AND json_type(x, …)`,
+    // so an unguarded marker check raises and the route falls to no-transcript.
+    const r = await getJson(ocBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(r.body.reason).toBeUndefined();
+    expect(r.body.handoff).toBe(OC_HANDOFF_TEXT);
+  });
+
+  test("a compaction summary that restates the fence is not the handoff", async () => {
+    // Both markers, one message each; either alone must exclude its message.
+    const r = await getJson(ocBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(r.body.handoff).not.toContain("restating the checkpoint");
+    expect(r.body.handoff).toBe(OC_HANDOFF_TEXT);
+  });
+
+  test("`ranBy` finds the Claude session that pasted it", async () => {
+    const r = await getJson(ocBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(r.body.ranBy.map((x: any) => x.sessionId)).toEqual([CLAUDE_RAN_HANDOFF]);
+  });
+
+  test("a session that printed no fence is `no-handoff`, not `no-transcript`", async () => {
+    const r = await getJson(ocBase, "/api/session-handoff?id=" + OC_SESSION);
+    expect(r.status).toBe(200);
+    expect(r.body.available).toBe(false);
+    expect(r.body.reason).toBe("no-handoff");
+    expect(r.body.truncation).toEqual({ byBytes: false });
+  });
+});
+
 describe("GET /api/session-tools for an opencode session", () => {
   test("serves the main loop's real histogram", async () => {
     const r = await getJson(ocBase, "/api/session-tools?id=" + OC_SESSION);
@@ -374,6 +441,14 @@ describe("a squeezed read is withheld, not shown as if it were the total", () =>
     // arithmetic that a hole in the list would silently corrupt.
     expect(r.body.prompts.length).toBeGreaterThan(0);
   });
+
+  test("the handoff is NOT budget-cut: its read skips the oldest-first budget", async () => {
+    // The part budget drops the NEWEST parts, which is where a checkpoint lives.
+    const r = await getJson(tinyBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(r.body.available).toBe(true);
+    expect(r.body.handoff).toBe(OC_HANDOFF_TEXT);
+    expect(r.body.truncation).toEqual({ byBytes: false });
+  });
 });
 
 describe("what must NOT change", () => {
@@ -386,6 +461,7 @@ describe("what must NOT change", () => {
       "/api/session-tools?id=" + CLAUDE_SESSION,
       "/api/session-agent?agent=main&steps=1&id=" + CLAUDE_SESSION,
       "/api/session-agent-step?agent=main&step=0&id=" + CLAUDE_SESSION,
+      "/api/session-handoff?id=" + CLAUDE_SESSION,
     ]) {
       const a = await get(ocBase, path);
       const b = await get(plainBase, path);
@@ -399,6 +475,8 @@ describe("what must NOT change", () => {
     const claude = await getJson(ocBase, "/api/session-prompts?id=" + CLAUDE_SESSION);
     expect(claude.body.available).toBe(true);
     expect(claude.body.prompts[0].text).toBe("what does this repo do?");
+    const handoff = await getJson(ocBase, "/api/session-handoff?id=" + CLAUDE_SESSION);
+    expect(handoff.body.handoff).toBe("Resume the Claude side.");
   });
 
   test("a host with no opencode database serves the old envelope, unchanged", async () => {
@@ -416,6 +494,8 @@ describe("what must NOT change", () => {
     );
     expect(feed.body.available).toBe(false);
     expect(feed.body.reason).toBe("no-transcript");
+    const handoff = await getJson(plainBase, "/api/session-handoff?id=" + OC_HANDOFF);
+    expect(handoff.body.reason).toBe("no-transcript");
   });
 
   test("a session carrying rows of BOTH corpora keeps the Claude envelope", async () => {
@@ -587,6 +667,13 @@ describe("degradation", () => {
       // ...and the failure was REPORTED, not swallowed: a silently degrading
       // drill-down is how a broken configuration survives for weeks.
       expect(lines.some((l) => l.includes("[opencode] drill-down read failed"))).toBe(true);
+      // The handoff route's own reader goes through the same fail-soft.
+      const h = await getJson(
+        `http://127.0.0.1:${srv.port}`,
+        "/api/session-handoff?id=" + OC_HANDOFF,
+      );
+      expect(h.status).toBe(200);
+      expect(h.body.reason).toBe("no-transcript");
     } finally {
       console.warn = warn;
       srv.stop();
@@ -620,6 +707,12 @@ describe("degradation", () => {
       );
       expect(r.status).toBe(200);
       expect(r.body.reason).toBe("no-transcript");
+      const h = await getJson(
+        `http://127.0.0.1:${srv.port}`,
+        "/api/session-handoff?id=" + OC_QUIET,
+      );
+      expect(h.status).toBe(200);
+      expect(h.body.reason).toBe("no-transcript");
     } finally {
       console.warn = warn;
       srv.stop();

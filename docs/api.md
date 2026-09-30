@@ -162,9 +162,12 @@ and withholds the tool histogram and the per-prompt costs exactly as an
 incomplete Claude read does; `reason` uses the existing vocabulary only — an
 opencode session that typed nothing answers `no-prompts`, and one opencode has
 DELETED, or a database that cannot be opened, falls back to `no-transcript`
-rather than erroring. **`text` is the one field whose contract differs: an opencode prompt is NORMALIZED, not verbatim.** Two rewrites, both structural and both in `opencodeTypedTurn`: a user `text` part that opencode INJECTED rather than the user typing it — the bracket-prefixed blocks, `[BACKGROUND TASK COMPLETED]` and friends — is dropped from the list entirely, and a SKILL EXPANSION (the whole skill body, closed by opencode's `Base directory for this skill:` footer) is served as the command it expanded from, `/<skill>` plus whatever was typed after the LAST such footer, with `kind: "command"` — which is exactly how the Claude side already renders a slash-command turn. A Claude session's prompts are untouched by either. `/api/session-handoff`, `/api/session-extras`,
+rather than erroring. **`text` is the one field whose contract differs: an opencode prompt is NORMALIZED, not verbatim.** Two rewrites, both structural and both in `opencodeTypedTurn`: a user `text` part that opencode INJECTED rather than the user typing it — the bracket-prefixed blocks, `[BACKGROUND TASK COMPLETED]` and friends — is dropped from the list entirely, and a SKILL EXPANSION (the whole skill body, closed by opencode's `Base directory for this skill:` footer) is served as the command it expanded from, `/<skill>` plus whatever was typed after the LAST such footer, with `kind: "command"` — which is exactly how the Claude side already renders a slash-command turn. A Claude session's prompts are untouched by either. `/api/session-handoff` is served for opencode too, from the assistant `text`
+parts that carry the fence (`readOpencodeHandoffParts`, no part budget, so
+`truncation.byBytes` is always false; `ranBy` sees Claude prompts only).
+`/api/session-extras`,
 `/api/session-titles` and the per-agent (non-`main`) routes deliberately keep
-their old answers for opencode: the fence, the `ai-title` line, the `effort`
+their old answers for opencode: the `ai-title` line, the `effort`
 field and the per-agent transcript FILE are Claude Code artefacts with no
 opencode counterpart. See [session-drilldown](./session-drilldown.md#opencode-sessions)
 for the full part-to-envelope table.

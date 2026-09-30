@@ -67,10 +67,12 @@ import {
   PREVIEW_CONCURRENCY,
 } from "./transcripts";
 import {
+  opencodeHandoff,
   opencodeMainFeed,
   opencodePrompts,
   opencodeToolCounts,
   type OpencodeSessionRead,
+  readOpencodeHandoffParts,
   readOpencodeSessionParts,
 } from "./opencode-drilldown";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
@@ -2225,14 +2227,16 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   const opencodeParts = (
     sessionId: string,
     claudeFiles: string[],
+    // The handoff route swaps in its targeted read (`readOpencodeHandoffParts`);
+    // the dispatch and the fail-soft stay this function's.
+    reader: (dbPath: string, sessionId: string) => OpencodeSessionRead = (dbPath, sid) =>
+      readOpencodeSessionParts(dbPath, sid, { byteBudget: opencodePartByteBudget }),
   ): OpencodeSessionRead | null => {
     if (claudeFiles.length || !opencodeDbPath) return null;
     const providers = store.sessionProviders(sessionId);
     if (providers.length !== 1 || providers[0] !== OPENCODE_PROVIDER) return null;
     try {
-      const read = readOpencodeSessionParts(opencodeDbPath, sessionId, {
-        byteBudget: opencodePartByteBudget,
-      });
+      const read = reader(opencodeDbPath, sessionId);
       return read.found ? read : null;
     } catch (err) {
       // Once per session per process. A broken configuration is one fact, and a
@@ -2411,6 +2415,27 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (!exists) return json({ error: "session not found" }, 404);
 
       const base = { sessionId: id, generatedAt: new Date().toISOString() };
+      const oc = opencodeParts(id, files, readOpencodeHandoffParts);
+      if (oc) {
+        // opencode's arm, in the Claude arm's envelope, so the client's panel
+        // renders it unchanged. `ranBy` joins on `message_text`, which holds
+        // Claude prompts only: it finds a Claude session that pasted this
+        // handoff, never an opencode one.
+        const got = opencodeHandoff(oc);
+        // Constant: `readOpencodeHandoffParts` has no byte budget to run out of.
+        const scan = { truncation: { byBytes: false }, filesMissing: 0 };
+        if (got.text !== null) {
+          return json({
+            ...base,
+            available: true,
+            handoff: got.text,
+            ...(got.timestamp ? { timestamp: got.timestamp } : {}),
+            ranBy: store.handoffRuns(id, got.text, got.timestamp),
+            ...scan,
+          });
+        }
+        return json({ ...base, available: false, reason: "no-handoff", ...scan });
+      }
       let toRead = files;
       if (!toRead.length) {
         // No main-loop rows — the transcript is usually still on disk anyway,

@@ -229,3 +229,72 @@ INSERT INTO `part` (`id`, `message_id`, `session_id`, `time_created`, `time_upda
    '{"type":"text","text":"Opened the PR."}'),
   ('prt_injp07userskillbarexxxxxxx', 'msg_inj07userskillbarexxxxxxxx', 'ses_drilldowninjectxxxxxxxxxxx', 1788163560000, 1788163560000,
    '{"type":"text","text":"# Commit\n\nStage, then write the message.\n\nBase directory for this skill: /synthetic-home/.claude/skills/commit\nRelative paths in this skill (e.g., scripts/, references/) are relative to this base directory."}');
+
+-- ---------------------------------------------------------------------------
+-- THE HANDOFF SESSION. The handoff route serves the newest `handoff` fence
+-- the ASSISTANT printed, per message, with the Claude arm's quotation rules.
+--
+--   h01/h02  a prompt, and an OLDER checkpoint's fence — outranked by h04.
+--   h03/h04  a second checkpoint: prose, a tool call, then the fence in a
+--            separate text part of the same message. This is the answer.
+--   h05      later prose that only QUOTES the fence inside ````markdown, plus a
+--            tool part whose OUTPUT holds a bare fence: neither states one.
+--   h06      a USER message carrying a fence — pasted, not printed.
+--   h07/h08  compaction summaries restating the fence, one per marker
+--            (`summary: true`, `mode: "compaction"`): a summary, not a checkpoint.
+--   h09      a message whose own `data` is MALFORMED, with a fenced text part:
+--            it must cost only itself, never the whole read.
+-- h04 also carries a MALFORMED part holding the prefilter, so the targeted
+-- read's `json_valid` guard on `part.data` is exercised.
+INSERT INTO `session`
+  (`id`, `project_id`, `parent_id`, `slug`, `directory`, `title`, `version`, `time_created`, `time_updated`)
+VALUES
+  ('ses_drilldownhandoffxxxxxxxxxx', 'prj_example', NULL, 'drilldown-handoff', '/repo/example', 'Drill-down handoff session', '0.0.0-fixture', 1788163600000, 1788163680000);
+
+INSERT INTO `message` (`id`, `session_id`, `time_created`, `time_updated`, `data`) VALUES
+  ('msg_hnd01userpromptxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163600000, 1788163600000,
+   '{"role":"user","time":{"created":1788163600000}}'),
+  ('msg_hnd02assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163610000, 1788163610000,
+   '{"role":"assistant","providerID":"anthropic","mode":"build","path":{"cwd":"/repo/example","root":"/repo/example"},"cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1788163610000},"modelID":"claude-opus-4.8"}'),
+  ('msg_hnd03userpromptxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163620000, 1788163620000,
+   '{"role":"user","time":{"created":1788163620000}}'),
+  ('msg_hnd04assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163630000, 1788163633000,
+   '{"role":"assistant","providerID":"anthropic","mode":"build","path":{"cwd":"/repo/example","root":"/repo/example"},"cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1788163630000},"modelID":"claude-opus-4.8"}'),
+  ('msg_hnd05assistantquotexxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163640000, 1788163640000,
+   '{"role":"assistant","providerID":"anthropic","mode":"build","path":{"cwd":"/repo/example","root":"/repo/example"},"cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}},"time":{"created":1788163640000}}'),
+  ('msg_hnd06userpastexxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163650000, 1788163650000,
+   '{"role":"user","time":{"created":1788163650000}}'),
+  ('msg_hnd07summaryxxxxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163660000, 1788163660000,
+   '{"role":"assistant","summary":true,"mode":"build","time":{"created":1788163660000}}'),
+  ('msg_hnd08compactionxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163670000, 1788163670000,
+   '{"role":"assistant","mode":"compaction","time":{"created":1788163670000}}'),
+  ('msg_hnd09malformedmsgxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163680000, 1788163680000,
+   '{"role":"assistant","summary":tru');
+
+INSERT INTO `part` (`id`, `message_id`, `session_id`, `time_created`, `time_updated`, `data`) VALUES
+  ('prt_hndp01usertextxxxxxxxxxxxx', 'msg_hnd01userpromptxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163600000, 1788163600000,
+   '{"type":"text","text":"Checkpoint this phase"}'),
+  ('prt_hndp02oldfencexxxxxxxxxxxx', 'msg_hnd02assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163610000, 1788163610000,
+   '{"type":"text","text":"```handoff\nResume phase 1.\n```"}'),
+  ('prt_hndp03usertextxxxxxxxxxxxx', 'msg_hnd03userpromptxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163620000, 1788163620000,
+   '{"type":"text","text":"Checkpoint again"}'),
+  ('prt_hndp04saytextxxxxxxxxxxxxx', 'msg_hnd04assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163631000, 1788163631000,
+   '{"type":"text","text":"Plan updated. Resume prompt:","time":{"start":1788163631000,"end":1788163631100}}'),
+  ('prt_hndp05toolbashxxxxxxxxxxxx', 'msg_hnd04assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163631500, 1788163631500,
+   '{"type":"tool","callID":"call_fixture_hnd","tool":"bash","state":{"status":"completed","input":{"command":"git status","description":"Show status"},"output":"clean\n","time":{"start":1788163631500,"end":1788163631510}}}'),
+  ('prt_hndp06fencexxxxxxxxxxxxxxx', 'msg_hnd04assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163632000, 1788163632000,
+   '{"type":"text","text":"```handoff\nResume the opencode handoff reader at phase 2.\n\nRead /repo/example/plan.md first.\n```","time":{"start":1788163632000,"end":1788163632900}}'),
+  ('prt_hndp07quotexxxxxxxxxxxxxxx', 'msg_hnd05assistantquotexxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163640000, 1788163640000,
+   '{"type":"text","text":"The skill prints:\n\n````markdown\n```handoff\n<resume prompt>\n```\n````"}'),
+  ('prt_hndp08tooloutxxxxxxxxxxxxx', 'msg_hnd05assistantquotexxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163640500, 1788163640500,
+   '{"type":"tool","callID":"call_fixture_hnd2","tool":"read","state":{"status":"completed","input":{"filePath":"/repo/example/notes.md"},"output":"```handoff\nA fence inside a file.\n```","time":{"start":1788163640500,"end":1788163640510}}}'),
+  ('prt_hndp09userpastexxxxxxxxxxx', 'msg_hnd06userpastexxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163650000, 1788163650000,
+   '{"type":"text","text":"```handoff\nA pasted prompt.\n```"}'),
+  ('prt_hndp10malformedxxxxxxxxxxx', 'msg_hnd04assistantturnxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163632500, 1788163632500,
+   '{"type":"text","text":"```handoff truncated'),
+  ('prt_hndp11summaryxxxxxxxxxxxxx', 'msg_hnd07summaryxxxxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163660000, 1788163660000,
+   '{"type":"text","text":"```handoff\nSummary restating the checkpoint.\n```"}'),
+  ('prt_hndp12compactionxxxxxxxxxx', 'msg_hnd08compactionxxxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163670000, 1788163670000,
+   '{"type":"text","text":"```handoff\nCompaction restating the checkpoint.\n```"}'),
+  ('prt_hndp13malformedmsgxxxxxxxx', 'msg_hnd09malformedmsgxxxxxxxxx', 'ses_drilldownhandoffxxxxxxxxxx', 1788163680000, 1788163680000,
+   '{"type":"text","text":"```handoff\nFrom a malformed message.\n```"}');
