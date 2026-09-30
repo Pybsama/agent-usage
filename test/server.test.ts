@@ -105,6 +105,29 @@ const get = async (path: string) => {
   return { status: r.status, body: await r.json() };
 };
 
+describe("desktop clients", () => {
+  test("small read-only contract preserves missing quotas and cache headers", async () => {
+    const response = await fetch(base + "/api/desktop");
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const payload = await response.json();
+    expect(payload.version).toBe(1);
+    expect(payload.providers.map((p: { id: string }) => p.id)).toEqual(["claude", "codex"]);
+    expect(payload.providers[0].weekly).toBeNull();
+    expect(payload.providers[0].fiveHour).toBeNull();
+    expect((await fetch(base + "/api/desktop", { method: "POST" })).status).toBe(405);
+  });
+  test("popover page has a dashboard link and local-only resources", async () => {
+    const response = await fetch(base + "/desktop");
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('href="/"');
+    expect(html).toContain("Åpne dashbordet");
+    expect(html).toContain("/api/desktop");
+    expect(html).not.toMatch(/(?:src|href)="https?:/);
+  });
+});
+
 describe("the route table's dispatch", () => {
   // The two answers the old if-chain could not tell apart. Every route used to
   // be `if (path === "…")`, so a KNOWN path asked with the wrong verb fell all

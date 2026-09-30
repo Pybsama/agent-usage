@@ -1,0 +1,5 @@
+<schemalist>
+  <schema id="org.gnome.shell.extensions.claude-usage" path="/org/gnome/shell/extensions/claude-usage/">
+    <key name="port" type="i"><default>8787</default><range min="1024" max="65535"/><summary>Local dashboard port</summary></key>
+  </schema>
+</schemalist>

@@ -1,0 +1,17 @@
+.usage-panel-label { font-size: 12px; font-weight: 600; }
+.usage-static { padding: 7px 12px; }
+.usage-status { font-size: 11px; }
+.usage-heading { font-size: 19px; font-weight: 700; }
+.usage-card { width: 310px; padding: 14px; border-radius: 14px; background-color: rgba(128,128,128,0.09); border: 1px solid rgba(128,128,128,0.17); }
+.usage-name { font-size: 15px; font-weight: 700; margin-bottom: 8px; }
+.usage-claude .usage-name { color: #da926e; }
+.usage-codex .usage-name { color: #57bca8; }
+.usage-row { margin-top: 8px; }
+.usage-muted { font-size: 12px; }
+.usage-percent { font-size: 19px; font-weight: 600; }
+.usage-track { height: 5px; margin-top: 7px; margin-bottom: 7px; background-color: rgba(128,128,128,0.25); border-radius: 3px; }
+.usage-fill { height: 5px; border-radius: 3px; }
+.usage-claude .usage-fill { background-color: #da926e; }
+.usage-codex .usage-fill { background-color: #57bca8; }
+.usage-meta { font-size: 10px; color: #999f9d; }
+.usage-insight { font-size: 11px; margin-top: 14px; margin-bottom: 5px; }

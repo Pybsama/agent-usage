@@ -25,6 +25,8 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join, posix } from "node:path";
 import { readCodexUsage } from "./codex-usage";
+import { desktopUsage } from "./desktop";
+import { DESKTOP_HTML } from "./desktop-page";
 import {
   AgentProseReader,
   agentProseKey,
@@ -3457,6 +3459,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
   });
   table.set("/api/limits", {
     GET: async (req, q) => json(limitsPayload(new Date())),
+  });
+  // Desktop polling shares one short cache per server, irrespective of how
+  // many menu-bar clients are open. Expiry is still checked by each client.
+  let desktopCache: { at: number; data: ReturnType<typeof desktopUsage> } | null = null;
+  table.set("/api/desktop", {
+    GET: async () => {
+      const now = new Date();
+      if (!desktopCache || now.getTime() - desktopCache.at >= 30_000) {
+        desktopCache = { at: now.getTime(), data: desktopUsage(limitsPayload(now), now) };
+      }
+      return new Response(JSON.stringify(desktopCache.data), {
+        headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+      });
+    },
+  });
+  table.set("/desktop", {
+    GET: async () => new Response(DESKTOP_HTML, {
+      headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+    }),
   });
   table.set("/api/limits/reset", {
     POST: async (req, q) => {

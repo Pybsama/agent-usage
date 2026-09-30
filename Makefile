@@ -212,7 +212,7 @@ SMOKE_URL := http://127.0.0.1:8787/api/summary
 # cwd-relative wildcard there expands to nothing — which does not fail, it runs
 # shellcheck with zero file arguments (a usage dump and exit 3) and never
 # reaches the plutil step below.
-SHELL_SRC := $(filter-out $(REPO)/scripts/live-attach.sh,$(wildcard $(REPO)/scripts/*.sh $(REPO)/deploy/*.sh))
+SHELL_SRC := $(filter-out $(REPO)/scripts/live-attach.sh,$(wildcard $(REPO)/scripts/*.sh $(REPO)/deploy/*.sh $(REPO)/desktop/*.sh $(REPO)/desktop/macos/*.sh $(REPO)/desktop/gnome/*.sh))
 
 .DEFAULT_GOAL := help
 

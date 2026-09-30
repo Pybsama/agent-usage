@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Claude & Codex Usage
+Comment=Your AI quotas in the top panel
+Exec=/usr/bin/python3 "__APP_DIR__/usage_panel.py" __ARGS__
+Icon=utilities-system-monitor
+Terminal=false
+Categories=System;Monitor;
+X-GNOME-Autostart-enabled=true

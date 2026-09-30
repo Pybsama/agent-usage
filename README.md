@@ -1,5 +1,8 @@
 # claude-usage
 
+**Desktop panel:** Show Claude Code and Codex quotas in Ubuntu's top panel or
+the macOS menu bar. [Install the desktop clients](desktop/README.md).
+
 Track Claude Code and Codex CLI token usage by parsing the local transcripts
 under `~/.claude/projects/**/*.jsonl` and rollouts under
 `~/.codex/sessions/**/*.jsonl`. A dependency-free Bun +

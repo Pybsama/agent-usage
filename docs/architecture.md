@@ -5,6 +5,8 @@
 
 | File | Purpose |
 |---|---|
+| `src/desktop.ts` | Small versioned desktop quota contract, preserving source freshness and dropping expired or invalid windows. Server-only; see [desktop clients](../desktop/README.md) |
+| `src/desktop-page.ts` | Self-contained `/desktop` popover page, also used by the macOS WebKit client. All assets and requests stay local |
 | `src/pricing.ts` | Model pricing table + cost math (**edit prices here**) |
 | `src/project.ts` | `cwd` → canonical project-root normalization. Pure string arithmetic on paths, and it must stay that way — `parse.ts` and `pipeline-ledger.ts` put it **in the `/app.js` bundle** |
 | `src/projectroot.ts` | The one `IsProjectRoot` predicate that reads the filesystem (`.git` present?). Split out of `project.ts` so that module can stay browser-safe |

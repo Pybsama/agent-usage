@@ -1,0 +1,9 @@
+{
+  "uuid": "usage-panel@claude-usage.local",
+  "name": "Claude & Codex Usage",
+  "description": "Your Claude Code and Codex quotas, at a glance. Connects only to your local claude-usage dashboard.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "settings-schema": "org.gnome.shell.extensions.claude-usage",
+  "url": "https://github.com/RuneLind/claude-usage",
+  "version": 1
+}

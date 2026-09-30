@@ -68,6 +68,10 @@ jobs:
       # `bun test` TRANSPILES rather than type-checks, so this is not redundant
       # with the step below it — it is the only step that reads types at all.
       - run: ./node_modules/.bin/tsc --noEmit
+      - name: Build and test native macOS menu bar app
+        run: bash desktop/macos/build.sh
+      - name: Test desktop quota and HTTP recovery helpers
+        run: python3 -B -m unittest discover -s desktop/linux -p 'test_*.py' -v
       - run: bun test
 
   lint:

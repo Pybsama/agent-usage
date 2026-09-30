@@ -22,3 +22,6 @@ CLAUDE.local.md
 /proto-*.html
 /*.zip
 /.idea/
+/desktop/macos/build/
+/desktop/*.zip
+__pycache__/
