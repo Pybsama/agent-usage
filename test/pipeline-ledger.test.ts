@@ -786,6 +786,90 @@ describe("review association", () => {
     expect(far.merges[0]!.silentUnreviewed).toBe(true);
   });
 
+  test("a model-started /code-review counts as reviewed for the merge it precedes", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      reviewSkill: [ev("review-skill", -600, { quote: "Launching skill: code-review" })],
+    });
+    expect(l.merges[0]!.reviewed).toBe(true);
+    expect(l.merges[0]!.review.modelRun).toBe(true);
+    expect(l.merges[0]!.review.modelRunDeltaSec).toBe(-600);
+    // ...and it is not the TYPED form: `typed` keeps meaning the user typed it.
+    expect(l.merges[0]!.review.typed).toBe(false);
+    expect(l.merges[0]!.silentUnreviewed).toBe(false);
+  });
+
+  test("a model-run reviews one merge, before it, inside the typed window", () => {
+    // Consumed like a typed review: the second merge stays the silence.
+    const two = ledger({
+      merges: [merged(0, 10), merged(20_000, 11)],
+      reviewSkill: [ev("review-skill", -900)],
+    });
+    const byPr = new Map(two.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(10)!.review.modelRun).toBe(true);
+    expect(byPr.get(11)!.review.modelRun).toBe(false);
+    expect(byPr.get(11)!.silentUnreviewed).toBe(true);
+    // ...and when both merges are inside its window, it still reviews only one.
+    const close = ledger({
+      merges: [merged(0, 10), merged(600, 11)],
+      reviewSkill: [ev("review-skill", -100)],
+    });
+    expect(close.merges.filter((m) => m.review.modelRun).map((m) => m.prNumber)).toEqual([10]);
+    // AFTER the merge did not review it.
+    const after = ledger({ merges: [merged(0, 10)], reviewSkill: [ev("review-skill", 60)] });
+    expect(after.merges[0]!.review.modelRun).toBe(false);
+    expect(after.merges[0]!.reviewed).toBe(false);
+    // The typed window's reach, and its end.
+    const near = ledger({ merges: [merged(0, 10)], reviewSkill: [ev("review-skill", -2291)] });
+    expect(near.merges[0]!.review.modelRun).toBe(true);
+    const far = ledger({ merges: [merged(0, 10)], reviewSkill: [ev("review-skill", -5483)] });
+    expect(far.merges[0]!.review.modelRun).toBe(false);
+    expect(far.merges[0]!.silentUnreviewed).toBe(true);
+  });
+
+  test("a typed and a model-run before one merge are both credited to it, independently", () => {
+    // Two pools, each consumed on its own: neither form steals the other's
+    // merge. (Within ONE pool a second run can still spill onto the next
+    // merge — the inherited residual stated on `modelRunFor`.)
+    const l = ledger({
+      merges: [merged(0, 10), merged(20_000, 11)],
+      reviewTyped: [ev("review-typed", -300)],
+      reviewSkill: [ev("review-skill", -120)],
+    });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(10)!.review).toMatchObject({
+      typed: true,
+      typedDeltaSec: -300,
+      modelRun: true,
+      modelRunDeltaSec: -120,
+    });
+    expect(byPr.get(11)!.review.typed).toBe(false);
+    expect(byPr.get(11)!.review.modelRun).toBe(false);
+  });
+
+  test("the report labels a model-run merge", () => {
+    const l = ledger({ merges: [merged(0, 10)], reviewSkill: [ev("review-skill", -45)] });
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    expect(md).toContain("| /code-review model-run (-45s) |");
+    expect(md).toContain("Reviewed (a verdict landed, or /code-review typed or model-run)");
+    const both = ledger({
+      merges: [merged(0, 10)],
+      reviewTyped: [ev("review-typed", -300)],
+      reviewSkill: [ev("review-skill", -45)],
+    });
+    expect(renderPipelineMarkdown(both, { generatedAt: at(0), sinceIso: at(-3600) })).toContain(
+      "| /code-review typed (-300s), /code-review model-run (-45s) |",
+    );
+    const withVerdict = ledger({
+      merges: [merged(0, 10)],
+      reviewSkill: [ev("review-skill", -45)],
+      reviews: [review({ prNumber: 10, timestamp: at(-100) })],
+    });
+    expect(renderPipelineMarkdown(withVerdict, { generatedAt: at(0), sinceIso: at(-3600) })).toContain(
+      ", /code-review model-run |",
+    );
+  });
+
   test("a stated triviality exempts the merge; a stated floor makes it loud, not silent", () => {
     const exempt = ledger({
       merges: [merged(0, 10)],
@@ -1677,6 +1761,29 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     });
     const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
     expect(l.merges[0]!.review.typed).toBe(true);
+    expect(l.merges[0]!.reviewed).toBe(true);
+    store.close();
+  });
+
+  test("a review-skill event reaches the ledger through the session read", () => {
+    const store = seed();
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_merge",
+      uuid: "rs",
+      toolUseId: "tu-skill",
+      seq: 0,
+      timestamp: at(-900),
+      project: "/repo",
+      kind: "review-skill",
+      prNumber: null,
+      repo: "/repo",
+      quote: "Launching skill: code-review",
+      markersVersion: 18,
+    });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.review.modelRun).toBe(true);
+    expect(l.merges[0]!.review.typed).toBe(false);
     expect(l.merges[0]!.reviewed).toBe(true);
     store.close();
   });

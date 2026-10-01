@@ -393,14 +393,17 @@ function gateCell(m: PipelineMerge, kind: AssociableGateKind): HTMLElement {
 /** The reviews cell — the same sentence the markdown report writes. */
 function reviewsLabel(m: PipelineMerge): string {
   const r = m.review;
-  if (!r.verdicts && !r.launchedNoVerdict && r.typed) {
-    return `/code-review typed (${r.typedDeltaSec}s)`;
-  }
+  const builtin = [
+    r.typed ? `/code-review typed (${r.typedDeltaSec}s)` : "",
+    r.modelRun ? `/code-review model-run (${r.modelRunDeltaSec}s)` : "",
+  ].filter(Boolean);
+  if (!r.verdicts && !r.launchedNoVerdict && builtin.length) return builtin.join(", ");
   return (
     `${r.verdicts} verdict${r.verdicts === 1 ? "" : "s"}` +
     (r.launchedNoVerdict ? `, ${r.launchedNoVerdict} no verdict` : "") +
     (r.verdicts && r.empirical ? ", empirical" : "") +
-    (r.typed ? ", /code-review typed" : "")
+    (r.typed ? ", /code-review typed" : "") +
+    (r.modelRun ? ", /code-review model-run" : "")
   );
 }
 

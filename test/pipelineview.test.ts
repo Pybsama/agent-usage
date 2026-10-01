@@ -110,6 +110,8 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
       empirical: true,
       typed: false,
       typedDeltaSec: null,
+      modelRun: false,
+      modelRunDeltaSec: null,
     },
     reviewed: true,
     unreviewed: false,
@@ -195,6 +197,8 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
           empirical: false,
           typed: false,
           typedDeltaSec: null,
+          modelRun: false,
+          modelRunDeltaSec: null,
         },
       }),
     ],
@@ -789,6 +793,33 @@ describe("the page", () => {
     expect(cell.getAttribute("title")).not.toContain("docs-only");
   });
 
+  test("a merge reviewed only by a model-started /code-review says model-run", async () => {
+    const reviewOf = (over: Record<string, unknown>) => ({
+      verdicts: 0,
+      launchedNoVerdict: 0,
+      findings: 0,
+      empirical: false,
+      typed: false,
+      typedDeltaSec: null,
+      modelRun: false,
+      modelRunDeltaSec: null,
+      ...over,
+    });
+    const label = async (review: Record<string, unknown>) => {
+      const { mount } = await mountPage(
+        payload({ merges: [merge({ review: reviewOf(review) as any })], campaigns: [] }),
+      );
+      return mount.querySelector(".pipe-reviews")!.textContent;
+    };
+    expect(await label({ modelRun: true, modelRunDeltaSec: -40 })).toBe("/code-review model-run (-40s)");
+    expect(
+      await label({ typed: true, typedDeltaSec: -95, modelRun: true, modelRunDeltaSec: -40 }),
+    ).toBe("/code-review typed (-95s), /code-review model-run (-40s)");
+    expect(await label({ verdicts: 1, empirical: true, modelRun: true, modelRunDeltaSec: -40 })).toBe(
+      "1 verdict, empirical, /code-review model-run",
+    );
+  });
+
   test("a merge reviewed only by a typed /code-review says that, and nothing else", async () => {
     const { mount } = await mountPage(
       payload({
@@ -801,6 +832,8 @@ describe("the page", () => {
               empirical: false,
               typed: true,
               typedDeltaSec: -95,
+              modelRun: false,
+              modelRunDeltaSec: null,
             },
           }),
         ],

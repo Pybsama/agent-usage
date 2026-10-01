@@ -503,6 +503,12 @@ export interface LedgerInput {
   gates: LedgerEvent[];
   /** `review-typed` events — the typed `/code-review`, associated like a gate. */
   reviewTyped: LedgerEvent[];
+  /**
+   * `review-skill` events — the MODEL-started `/code-review` (markers v18),
+   * associated exactly like `reviewTyped` and in its own pool. Optional, so a
+   * caller that predates the kind reads as "none".
+   */
+  reviewSkill?: LedgerEvent[];
   reviews: LedgerReview[];
   confirms: LedgerConfirm[];
   /** Sessions with a fable-orchestrate skill span — the campaign fallback. */
@@ -661,6 +667,20 @@ export interface ReviewState {
   typed: boolean;
   /** The typed review's distance from the merge, in seconds (always ≤ 0). */
   typedDeltaSec: number | null;
+  /**
+   * The MODEL started `/code-review` (a `Skill` tool call, markers v18) and that
+   * run was associated with this merge — counts as reviewed. Same built-in,
+   * same window, same before-only, consuming association as `typed`, but its
+   * own pool and its own field, so `typed` keeps meaning the user typed it. A
+   * merge can carry both: each pool is consumed separately, so neither form
+   * steals the other's merge. WITHIN one pool the typed rule's known spill is
+   * inherited: two model-runs before one PR leave one of them free to land on
+   * the session's next merge — measured, the earlier one, on a cost tie (see
+   * `modelRunFor`).
+   */
+  modelRun: boolean;
+  /** The model-run's distance from the merge, in seconds (always ≤ 0). */
+  modelRunDeltaSec: number | null;
 }
 
 /** One row of the ledger: a merge, and everything the pipeline said around it. */
@@ -3453,6 +3473,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     merges: mergeEvents,
     gates,
     reviewTyped,
+    reviewSkill = [],
     reviews,
     confirms,
     campaignSessions,
@@ -3502,17 +3523,18 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
 
   const sessions = new Map<
     string,
-    { merges: LedgerEvent[]; gates: LedgerEvent[]; typed: LedgerEvent[] }
+    { merges: LedgerEvent[]; gates: LedgerEvent[]; typed: LedgerEvent[]; modelRun: LedgerEvent[] }
   >();
   const bucket = (sid: string | null) => {
     const key = sid ?? "";
     let b = sessions.get(key);
-    if (!b) sessions.set(key, (b = { merges: [], gates: [], typed: [] }));
+    if (!b) sessions.set(key, (b = { merges: [], gates: [], typed: [], modelRun: [] }));
     return b;
   };
   for (const e of mergeEvents) bucket(e.sessionId).merges.push(e);
   for (const e of gates) bucket(e.sessionId).gates.push(e);
   for (const e of reviewTyped) bucket(e.sessionId).typed.push(e);
+  for (const e of reviewSkill) bucket(e.sessionId).modelRun.push(e);
 
   // Every session's merge rows, built once: the review join (v16) reaches
   // across sessions, so it needs them all before any session is scored.
@@ -3968,6 +3990,20 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       b.typed.length,
       candidatesFor(rows, b.typed, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
     );
+    // ...and the model-started run (markers v18): the same rule over its own
+    // pool, so a typed review and a model-run near one merge both land on it.
+    // KNOWN SPILL, inherited from the typed association and not fixed here:
+    // the rule keys on time, not on the PR, so a second run for the SAME PR
+    // lands on the next merge inside the window (runs at -1200 s and -60 s,
+    // PR 10 merged at 0 and PR 11 at +900 s: PR 11 gets a model-run at
+    // -2100 s). The fix is to key by PR. The `Skill` tool_use's `args` alone
+    // cannot supply it: 12 of 107 measured code-review calls name a PR or
+    // branch there, and 43 pass no args at all.
+    const modelRunFor = assignExact(
+      rows.length,
+      b.modelRun.length,
+      candidatesFor(rows, b.modelRun, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
+    );
 
     // Session-level facts: see the note on `buildPipelineLedger` for ci-paused.
     const ciPaused = b.gates.some((g) => g.kind === "ci-paused");
@@ -4160,6 +4196,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       const campaignGate = gatesFor["gate-campaign"];
       const rs = reviewByRow.get(i) ?? [];
       const typedPick = typedFor.get(i);
+      const modelRunPick = modelRunFor.get(i);
       const review: ReviewState = {
         verdicts: rs.filter((r) => r.hasVerdict).length,
         launchedNoVerdict: rs.filter((r) => !r.hasVerdict).length,
@@ -4167,8 +4204,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         empirical: rs.some((r) => r.hasVerdict && r.empirical),
         typed: !!typedPick,
         typedDeltaSec: typedPick ? Math.round(typedPick.deltaSec) : null,
+        modelRun: !!modelRunPick,
+        modelRunDeltaSec: modelRunPick ? Math.round(modelRunPick.deltaSec) : null,
       };
-      const reviewed = review.verdicts > 0 || review.typed;
+      const reviewed = review.verdicts > 0 || review.typed || review.modelRun;
       // A merge that never landed cannot be an unreviewed MERGE. The composed-
       // unconfirmed rows are still reported — as their own state — but they do
       // not inflate the alarm with PRs that may have been abandoned on purpose.
@@ -4905,7 +4944,7 @@ export function renderPipelineMarkdown(
     " with an I slot",
     coverageCount(c.verifyInjectedRounds, c.verifyWithInjectedSlot),
   );
-  row("Reviewed (a verdict landed, or /code-review typed)", c.reviewed, c.landed, " landed");
+  row("Reviewed (a verdict landed, or /code-review typed or model-run)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one
   // on the page: one silently unreviewed merge is a finding and "3%" is not. The
@@ -4965,13 +5004,19 @@ export function renderPipelineMarkdown(
     ]
       .filter(Boolean)
       .join(" + ");
+    // The same sentence `pipelineview.ts`'s `reviewsLabel` writes.
+    const builtin = [
+      m.review.typed ? `/code-review typed (${m.review.typedDeltaSec}s)` : "",
+      m.review.modelRun ? `/code-review model-run (${m.review.modelRunDeltaSec}s)` : "",
+    ].filter(Boolean);
     const reviews =
-      m.review.verdicts || m.review.launchedNoVerdict || !m.review.typed
+      m.review.verdicts || m.review.launchedNoVerdict || !builtin.length
         ? `${m.review.verdicts} verdict${m.review.verdicts === 1 ? "" : "s"}` +
           (m.review.launchedNoVerdict ? `, ${m.review.launchedNoVerdict} no verdict` : "") +
           (m.review.verdicts && m.review.empirical ? ", empirical" : "") +
-          (m.review.typed ? ", /code-review typed" : "")
-        : `/code-review typed (${m.review.typedDeltaSec}s)`;
+          (m.review.typed ? ", /code-review typed" : "") +
+          (m.review.modelRun ? ", /code-review model-run" : "")
+        : builtin.join(", ");
     out.push(
       `| ${m.timestamp.slice(0, 16).replace("T", " ")} | ${short(m.repo)} | ` +
         `${m.prNumber === null ? "—" : `#${m.prNumber}`} | ${m.state}` +

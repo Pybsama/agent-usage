@@ -397,8 +397,19 @@ import { normalizeProject, stripWorktree } from "./project";
  * closing gate is split into its PRs, is the ledger's and is unchanged here.
  * `test/fixtures/gate-shapes.json` now carries each entry's `channels`, and the
  * suite mints every fixture line in every channel it names.
+ *
+ * 18 — THE MODEL-STARTED `/code-review` MINTS `review-skill`. The review
+ * floor's first mechanism is the built-in `/code-review`, and the ledger only
+ * knew its TYPED form (`review-typed`). Claude Code also lets the model start it
+ * through the `Skill` tool (GA since 2.1.246; inline 2026-05-23 → 07-18), and
+ * such a run left no trace, so its merge scored unreviewed. The kind is minted
+ * from the `Skill` tool_RESULT in a user entry whose `toolUseResult.commandName`
+ * is `code-review` (`REVIEW_SKILL_RESULT_RE`: 95 corpus results, 0 from the 8
+ * failed calls, 0 from Bash output), and the ledger associates it with
+ * a merge exactly like a typed review (`ReviewState.modelRun`). Needs the same
+ * `--rebuild` to reach history.
  */
-export const PIPELINE_MARKERS_VERSION = 17;
+export const PIPELINE_MARKERS_VERSION = 18;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -741,7 +752,18 @@ export type PipelineEventKind =
    * `REVIEW_TYPED_TAG_RE` for the two envelope shapes and why it is the one
    * marker read out of a USER entry.
    */
-  | "review-typed";
+  | "review-typed"
+  /**
+   * The MODEL started `/code-review` — a `Skill` tool_use `{skill:
+   * "code-review"}`, GA since Claude Code 2.1.246 (it also ran inline
+   * 2026-05-23 → 07-18, v2.1.150–2.1.214, then was refused 07-22 → 07-28). Same
+   * built-in as `review-typed`, and like it no reviewer transcript and no
+   * `review_run` row, so without this kind its merge scores unreviewed. Minted
+   * from the tool_RESULT, not the tool_use: see `REVIEW_SKILL_RESULT_RE` for the
+   * two measured shapes, why a failure cannot match, and which skill names
+   * count.
+   */
+  | "review-skill";
 
 /**
  * What a reviewer subagent said about its own review, keyed on the agent id.
@@ -1747,6 +1769,60 @@ export const REVIEW_TYPED_TAG_RE = /<command-name>\/?code-review<\/command-name>
 
 /** ...and the bare shape. See `REVIEW_TYPED_TAG_RE`. */
 export const REVIEW_TYPED_BARE_RE = /^\/code-review\b/;
+
+/**
+ * THE MODEL-STARTED `/code-review` (`review-skill`), read off the `Skill`
+ * tool_RESULT the CLI writes into a user entry. It joins the user-entry markers
+ * (`merge-ok`, `review-typed`, the typed `campaign-skill`) under the same
+ * non-meta, non-sidechain guard as the typed ones.
+ *
+ * FROM THE RESULT, because the result alone says the run STARTED and needs no
+ * pairing: the tool_use only says it was asked for, and pairing the two would
+ * need pending state that an incremental read boundary between them breaks
+ * (the `merge-ok` problem `PipelineScanState` exists for).
+ *
+ * THE TEXT IS NOT ENOUGH ON ITS OWN: a Bash call whose output is exactly the
+ * inline line, or opens with the forked one, has the same text. So the entry
+ * must also carry the CLI's `toolUseResult.commandName === "code-review"`,
+ * which every non-sidechain Skill result carries and no Bash result does (19
+ * sidechain Skill results carry no `toolUseResult`, and the sidechain guard
+ * drops them anyway; 95 of 95 mints carry it; inline
+ * `{ success, commandName }`, forked `{ success, commandName, status,
+ * background, agentId, result }`). `toolUseResult` is per ENTRY, not per
+ * block, so an entry with more than one tool_result block mints nothing: it
+ * cannot say which block the field describes. Measured, that costs nothing —
+ * 0 of 241,561 user tool_result entries in the corpus hold more than one.
+ *
+ * TWO SHAPES, measured over the whole local corpus (95 successful results):
+ *
+ *   1. `Launching skill: code-review` — the whole content, 90 of 95, the
+ *      inline era (2026-05 → 07).
+ *   2. `Skill "code-review" launched (forked execution, running in the
+ *      background).` then a blank line and `Running in the background as @…`
+ *      — 5 of 95, all 2026-10-01 (the forked GA).
+ *
+ * A FAILURE CANNOT MATCH: every failed call (8 in the corpus) is `is_error:
+ * true` with content opening `<tool_use_error>` — "cannot be used with Skill
+ * tool due to disable-model-invocation" (07-25) or "Cancelled: parallel tool
+ * call …". The caller skips an `is_error` block, and the opening anchor
+ * refuses a `<tool_use_error>` text whatever its flag says.
+ *
+ * WHICH NAMES COUNT: `code-review` only, anchored on both sides of the name.
+ * `code-review:code-review` (1 result, 2026-09-17) is the plugin skill, not the
+ * built-in the floor names — and the typed path does not count its typed form
+ * either. `review` (10 results, 2026-06/07) is excluded: it became an alias of
+ * `/code-review` only in 2.1.223, and every corpus result predates that, when
+ * it was a different read-only PR review. That also drops any FUTURE
+ * model-started `review` alias call — unobserved so far, and it fails closed
+ * (the merge scores unreviewed rather than reviewed by a guess). `simplify` is
+ * quality-only, not a review. The inline shape is anchored at both ends and
+ * the forked shape at the start, past a trim of surrounding whitespace.
+ */
+/** The `toolUseResult.commandName` a `review-skill` entry must carry. */
+export const REVIEW_SKILL_NAME = "code-review";
+
+export const REVIEW_SKILL_RESULT_RE =
+  /^(?:Launching skill: code-review$|Skill "code-review" launched \(forked execution\b)/;
 
 /** A literal for a regex — the skill NAME comes from a constant, not a literal. */
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -3333,6 +3409,23 @@ export function pipelineEventsFromEntry(
     }
     if (typed && CAMPAIGN_SKILL_TYPED_RE.test(typed)) {
       push("campaign-skill", 0, quote(typed));
+    }
+    // The model-started `/code-review`, off its tool_result — see
+    // `REVIEW_SKILL_RESULT_RE`. Keyed on the result block's `tool_use_id`.
+    const results = Array.isArray(content)
+      ? content.filter((b: any) => b?.type === "tool_result").length
+      : 0;
+    if (results === 1 && obj.toolUseResult?.commandName === REVIEW_SKILL_NAME) {
+      let seq = -1;
+      for (const block of content) {
+        seq++;
+        if (block?.type !== "tool_result" || block.is_error === true) continue;
+        const text = (messageContentText(block.content, false) ?? "").trim();
+        if (!REVIEW_SKILL_RESULT_RE.test(text)) continue;
+        push("review-skill", seq, quote(text), {
+          toolUseId: typeof block.tool_use_id === "string" ? block.tool_use_id : "",
+        });
+      }
     }
   }
 

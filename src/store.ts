@@ -5560,6 +5560,11 @@ export class SqliteStore
       `SELECT ${evCols} FROM pipeline_event
         WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
     );
+    // ...and the model-started one (markers v18), read the same way.
+    const reviewSkill = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_event
+        WHERE kind = 'review-skill' AND session_id IN (${holes}) ORDER BY timestamp`,
+    );
 
     // Reviewer launches, LEFT-joined to their verdicts: a launch with no
     // `review_run` is the "launched, no verdict" state and must survive the join
@@ -5727,6 +5732,7 @@ export class SqliteStore
       merges,
       gates,
       reviewTyped,
+      reviewSkill,
       reviews,
       confirms,
       campaignSessions: new Set([

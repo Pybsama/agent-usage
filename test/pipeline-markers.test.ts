@@ -4116,3 +4116,142 @@ describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", (
     expect(kinds("Review floor met.")).toEqual(["gate-review-floor"]);
   });
 });
+
+describe("v18: the model-started /code-review (`review-skill`)", () => {
+  const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  /** A tool_result user entry, the shape the CLI writes for a `Skill` result. */
+  const result = (content: unknown, over: Record<string, unknown> = {}, block: Record<string, unknown> = {}) => ({
+    type: "user",
+    uuid: "u-r",
+    sessionId: "s",
+    timestamp: "2026-10-01T10:00:00.000Z",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-skill", content, ...block }] },
+    // What the CLI writes beside a `Skill` result (95 of 95 corpus mints).
+    toolUseResult: { success: true, commandName: "code-review" },
+    ...over,
+  });
+  const skillEvents = (entry: unknown) =>
+    pipelineEventsFromEntry(entry, ctx, newPipelineScanState()).filter((e) => e.kind === "review-skill");
+  const FORKED =
+    'Skill "code-review" launched (forked execution, running in the background).\n\nRunning in the background as @code-review';
+
+  test("the inline-era result mints, keyed on the block's tool_use_id", () => {
+    const evs = skillEvents(result("Launching skill: code-review"));
+    expect(evs.map((e) => [e.toolUseId, e.quote, e.seq])).toEqual([
+      ["tu-skill", "Launching skill: code-review", 0],
+    ]);
+    expect(evs[0]!.markersVersion).toBe(18);
+  });
+
+  test("the forked result mints, with the whole result text as its quote", () => {
+    const evs = skillEvents(result(FORKED));
+    expect(evs.map((e) => [e.toolUseId, e.quote])).toEqual([["tu-skill", FORKED]]);
+  });
+
+  test("a result in text-block form mints too", () => {
+    expect(skillEvents(result([{ type: "text", text: "Launching skill: code-review" }]))).toHaveLength(1);
+  });
+
+  test.each<[string, unknown, Record<string, unknown>, Record<string, unknown>]>([
+    ["an is_error result", "Launching skill: code-review", {}, { is_error: true }],
+    [
+      "a <tool_use_error> refusal",
+      "<tool_use_error>Skill code-review cannot be used with Skill tool due to disable-model-invocation</tool_use_error>",
+      {},
+      {},
+    ],
+    ["a cancelled parallel call", "<tool_use_error>Cancelled: parallel tool call Bash(cd /x) errored</tool_use_error>", {}, {}],
+    ["/simplify, which is quality-only", "Launching skill: simplify", {}, {}],
+    ["the old `review` alias", "Launching skill: review", {}, {}],
+    ["the plugin skill", "Launching skill: code-review:code-review", {}, {}],
+    ["a sidechain entry", "Launching skill: code-review", { isSidechain: true }, {}],
+    ["a meta entry", "Launching skill: code-review", { isMeta: true }, {}],
+    ["a Bash result that merely contains the text", "  99 Launching skill: code-review", {}, {}],
+  ])("%s mints nothing", (_label, content, over, block) => {
+    expect(skillEvents(result(content, over, block))).toEqual([]);
+  });
+
+  test.each<[string, unknown, Record<string, unknown>]>([
+    // F1: a Bash call whose output is exactly the line is not a Skill result.
+    [
+      "a Bash result whose whole output is the inline line",
+      "Launching skill: code-review\n",
+      { toolUseResult: { stdout: "Launching skill: code-review", stderr: "", interrupted: false } },
+    ],
+    [
+      "a Bash result opening with the forked line",
+      FORKED,
+      { toolUseResult: { stdout: FORKED, stderr: "", interrupted: false } },
+    ],
+    ["a result with no toolUseResult at all", "Launching skill: code-review", { toolUseResult: undefined }],
+    [
+      "a Skill result for another skill",
+      "Launching skill: code-review",
+      { toolUseResult: { success: true, commandName: "simplify" } },
+    ],
+    [
+      "a Skill result whose commandName only contains code-review",
+      "Launching skill: code-review",
+      { toolUseResult: { success: true, commandName: "code-review:code-review" } },
+    ],
+  ])("%s mints nothing (the entry must be the code-review Skill call's)", (_label, content, over) => {
+    expect(skillEvents(result(content, over))).toEqual([]);
+  });
+
+  test("an entry holding two tool_results cannot attribute its toolUseResult, so mints nothing", () => {
+    const entry = result("Launching skill: code-review");
+    (entry.message.content as unknown[]).push({
+      type: "tool_result",
+      tool_use_id: "tu-bash",
+      content: "Launching skill: code-review",
+    });
+    expect(skillEvents(entry)).toEqual([]);
+  });
+
+  test("a text block beside the one tool_result does not hide it", () => {
+    // CLI 2.1.2–2.1.47 wrote `[Launching skill…, text body]` (see session-files.ts).
+    const entry = result("Launching skill: code-review");
+    (entry.message.content as unknown[]).push({ type: "text", text: "the skill's body" });
+    expect(skillEvents(entry)).toHaveLength(1);
+  });
+
+  test("the forked shape needs its `(forked execution` clause", () => {
+    expect(skillEvents(result('Skill "code-review" launched successfully.'))).toEqual([]);
+  });
+
+  test("surrounding whitespace on the result does not hide it", () => {
+    expect(skillEvents(result("\nLaunching skill: code-review\n")).map((e) => e.quote)).toEqual([
+      "Launching skill: code-review",
+    ]);
+  });
+
+  test("an assistant turn quoting the forked shape is not a run", () => {
+    const evs = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-a",
+        sessionId: "s",
+        timestamp: "2026-10-01T10:00:00.000Z",
+        message: { role: "assistant", content: [{ type: "text", text: FORKED }] },
+      },
+      ctx,
+      newPipelineScanState(),
+    );
+    expect(evs.filter((e) => e.kind === "review-skill")).toEqual([]);
+  });
+
+  test("a typed /code-review is still review-typed, never review-skill", () => {
+    const evs = pipelineEventsFromEntry(
+      {
+        type: "user",
+        uuid: "u-t",
+        sessionId: "s",
+        timestamp: "2026-10-01T10:00:00.000Z",
+        message: { role: "user", content: "/code-review medium" },
+      },
+      ctx,
+      newPipelineScanState(),
+    );
+    expect(evs.map((e) => e.kind)).toEqual(["review-typed"]);
+  });
+});
