@@ -21,6 +21,7 @@ import { HANDOFF_RUN_PREFIX_CHARS } from "../src/store";
 import {
   collectSessionHandoff,
   extractHandoffFence,
+  HANDOFF_FENCE_PREFILTER,
   HANDOFF_INFO_STRING,
 } from "../src/transcripts";
 
@@ -150,6 +151,22 @@ describe("extractHandoffFence", () => {
 
   test("CRLF line endings do not break the fence lines", () => {
     expect(extractHandoffFence("```handoff\r\nthe prompt\r\n```\r\n")).toBe("the prompt\r");
+  });
+
+  // THE PREFILTER IS A SUPERSET. Both arms skip any line or message without
+  // `HANDOFF_FENCE_PREFILTER` before this function sees it, so an opener this
+  // function takes and the prefilter rejects would extract in a unit test and
+  // never in production.
+  test("it accepts only openers that pass the prefilter", () => {
+    const msg = (opener: string) => opener + "\nthe prompt\n" + (opener.includes("~") ? "~~~~" : "````");
+    // Trailing whitespace after the info string is trimmed, Unicode included,
+    // as it always was; the line still contains the prefilter.
+    const accepted = ["```handoff", "````handoff", "   ```handoff", "```handoff  ", "```handoff\u000b", "```handoff\u3000"];
+    const rejected = ["``` handoff", "```\thandoff", "~~~handoff", "~~~ handoff"];
+    expect(accepted.map((o) => msg(o).includes(HANDOFF_FENCE_PREFILTER))).toEqual(accepted.map(() => true));
+    expect(accepted.map((o) => extractHandoffFence(msg(o)))).toEqual(accepted.map(() => "the prompt"));
+    expect(rejected.map((o) => msg(o).includes(HANDOFF_FENCE_PREFILTER))).toEqual(rejected.map(() => false));
+    expect(rejected.map((o) => extractHandoffFence(msg(o)))).toEqual(rejected.map(() => null));
   });
 });
 

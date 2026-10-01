@@ -2378,12 +2378,14 @@ export const HANDOFF_FENCE_SOURCE =
   "claude-skills skills/checkpoint-handoff/SKILL.md @ a82fec8";
 
 /**
- * The cheap raw-line gate `collectSessionHandoff` runs before parsing anything:
- * the opener's delimiter run plus its info string, spelled from the contract
- * above so the two cannot drift. A PROVEN SUPERSET of what `extractHandoffFence`
- * accepts — that function tolerates whitespace between the run and the info
- * string, so this must not, or the gate would reject a fence the state machine
- * would have taken.
+ * The cheap raw-line gate `collectSessionHandoff` runs before parsing anything,
+ * and the `instr` filter `readOpencodeHandoffParts` runs in SQLite: the opener's
+ * delimiter run plus its info string, spelled from the contract above so the two
+ * cannot drift. A SUPERSET of what `extractHandoffFence` accepts, because that
+ * function takes a handoff opener only when it is a backtick run followed
+ * directly by the info string — no whitespace between them, no tildes. Any
+ * line it accepts therefore contains this string; test/handoff.test.ts pins
+ * both directions.
  */
 export const HANDOFF_FENCE_PREFILTER = "```" + HANDOFF_INFO_STRING;
 
@@ -2483,7 +2485,12 @@ export function extractHandoffFence(text: string): string | null {
         char: run[0]!,
         len: run.length,
         indent: m[1]!.length,
-        handoff: info.trim() === HANDOFF_INFO_STRING,
+        // Only the prefilter's shape: a backtick run with the info string
+        // directly after it. Any other opener is still tracked as a fence.
+        handoff:
+          run[0] === "`" &&
+          info.trim() === HANDOFF_INFO_STRING &&
+          lines[i]!.startsWith(HANDOFF_INFO_STRING, m[1]!.length + run.length),
         start: i,
       };
       continue;
