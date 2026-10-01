@@ -585,7 +585,12 @@ describe("the registry on disk", () => {
     // Deleting the file we planned against would un-register a live session
     // until its next hook event.
     const d = dir();
+    const p = join(d, "dead-one");
     write(d, "dead-one", `pid=1\nboot=${BOOT}\n`);
+    // A whole second, so the rewrite below can land in the SAME mtime tick
+    // exactly — the case an mtime-only re-check deletes.
+    const tick = Math.floor(Date.now() / 1000) - 5;
+    utimesSync(p, tick, tick);
     const report = await runReaperPass({
       dir: d,
       nowMs: Date.now(),
@@ -593,6 +598,7 @@ describe("the registry on disk", () => {
       reap: () => {
         // The resume, landing while the reap is in flight.
         write(d, "dead-one", `pid=777\nboot=${BOOT}\n`);
+        utimesSync(p, tick, tick);
         return true;
       },
     });
@@ -601,6 +607,49 @@ describe("the registry on disk", () => {
     // session's next event revives it), but the live registration survives.
     expect(readdirSync(d)).toEqual(["dead-one"]);
     expect(readFileSync(join(d, "dead-one"), "utf8")).toContain("pid=777");
+  });
+
+  test("a same-body touch during the reap is kept", async () => {
+    // A hook's cached path touches the entry without rewriting it: the mtime is
+    // the only evidence the session moved.
+    const d = dir();
+    const p = join(d, "dead-one");
+    write(d, "dead-one", `pid=1\nboot=${BOOT}\n`);
+    const tick = Math.floor(Date.now() / 1000) - 5;
+    utimesSync(p, tick, tick);
+    await runReaperPass({
+      dir: d,
+      nowMs: Date.now(),
+      ctx: ctx({}, { claudePresence: () => "none" }),
+      reap: () => {
+        utimesSync(p, tick + 2, tick + 2);
+        return true;
+      },
+    });
+    expect(readdirSync(d)).toEqual(["dead-one"]);
+  });
+
+  test("a same-tick rewrite that keeps the pid but changes start or boot is kept", async () => {
+    // pid reuse, and the same pid across a reboot: the pid alone is not the
+    // process the pass judged.
+    for (const body of [`pid=1\nstart=Sat Jul 5 09:00:00 2026\nboot=${BOOT}\n`, `pid=1\nboot=${BOOT + 60}\n`]) {
+      const d = dir();
+      const p = join(d, "dead-one");
+      write(d, "dead-one", `pid=1\nboot=${BOOT}\n`);
+      const tick = Math.floor(Date.now() / 1000) - 5;
+      utimesSync(p, tick, tick);
+      await runReaperPass({
+        dir: d,
+        nowMs: Date.now(),
+        ctx: ctx({}, { claudePresence: () => "none" }),
+        reap: () => {
+          write(d, "dead-one", body);
+          utimesSync(p, tick, tick);
+          return true;
+        },
+      });
+      expect(readFileSync(p, "utf8")).toBe(body);
+    }
   });
 });
 

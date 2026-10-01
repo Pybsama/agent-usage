@@ -964,15 +964,26 @@ export async function runReaperPass(opts: ReaperPassOptions): Promise<ReaperRepo
     if (!(await opts.reap(entry.sessionId))) continue;
     reaped++;
     try {
-      // THE MTIME RE-CHECK. Everything between reading the registry and getting
+      // THE RE-CHECK: mtime and parsed identity. Everything between reading the registry and getting
       // here is asynchronous — one `ps`, one `pgrep`, and a `Reaped` the server
       // may have taken a moment over — and a `claude --resume` in that window
       // rewrites this exact file with a LIVE pid. Deleting the file we planned
       // against would then delete a live session's registration and leave it
       // unreapable until its next hook event. Only the file this pass actually
-      // judged is ours to remove.
-      if (statSync(join(opts.dir, entry.sessionId)).mtimeMs !== entry.writtenAtMs) continue;
-      unlinkSync(join(opts.dir, entry.sessionId));
+      // judged is ours to remove. The mtime alone cannot say so: a rewrite in
+      // the same mtime tick leaves it unchanged, so the parsed identity has to
+      // match too.
+      const path = join(opts.dir, entry.sessionId);
+      if (statSync(path).mtimeMs !== entry.writtenAtMs) continue;
+      const now = parseRegistryEntry(entry.sessionId, readFileSync(path, "utf8"), entry.writtenAtMs);
+      if (
+        now?.pid !== entry.pid ||
+        now.startedAt !== entry.startedAt ||
+        now.bootSec !== entry.bootSec
+      ) {
+        continue;
+      }
+      unlinkSync(path);
     } catch {
       /* already gone, or not ours to delete — the age sweep is the backstop */
     }

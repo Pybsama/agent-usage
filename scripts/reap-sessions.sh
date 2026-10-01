@@ -159,6 +159,23 @@ exemption=""
 # ---------------------------------------------------------------------------
 sids=(); pids=(); starts=(); boots=()
 
+# Sets `pid`, `start` and `boot` from one registry file. Pass 1 judges what this
+# reads, and the delete re-reads with it, so both see one parse.
+read_entry() {
+  pid=""; start=""; boot=""
+  # `|| [ -n "$line" ]` so a final line with no trailing newline is still read.
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      pid=*) pid="${line#pid=}" ;;
+      # Values may contain spaces (`start` does), so everything after the
+      # first `=` is the value.
+      start=*) start="${line#start=}" ;;
+      boot=*) boot="${line#boot=}" ;;
+    esac
+  done <"$1"
+  case "$boot" in *[!0-9]*) boot="" ;; esac
+}
+
 # A MISSING REGISTRY DIR IS A CLEAN PASS, NOT A SILENT ONE. The script used to
 # `exit 0` here, before the report at the bottom — so a host where the hooks were
 # never pasted, or where `~/.local/state` was wiped, looked EXACTLY like a host
@@ -183,17 +200,7 @@ if [ -d "$REG_DIR" ]; then
       *[!A-Za-z0-9._-]*) continue ;;
     esac
     [ "${#sid}" -le 128 ] || continue
-    pid=""; start=""; boot=""
-    # `|| [ -n "$line" ]` so a final line with no trailing newline is still read.
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in
-        pid=*) pid="${line#pid=}" ;;
-        # Values may contain spaces (`start` does), so everything after the
-        # first `=` is the value.
-        start=*) start="${line#start=}" ;;
-        boot=*) boot="${line#boot=}" ;;
-      esac
-    done <"$path"
+    read_entry "$path"
     case "$pid" in ''|*[!0-9]*) continue ;; esac
     # macOS's pid range, and this is not cosmetic: every pid goes into ONE
     # batched `ps -p` list, and a number above the host's maximum makes `ps`
@@ -209,7 +216,6 @@ if [ -d "$REG_DIR" ]; then
     # and the fail-open comes straight back, now reporting every session on the
     # host dead in one pass.
     [ "${#pid}" -le 5 ] || continue
-    case "$boot" in *[!0-9]*) boot="" ;; esac
     if [ "$examined" -ge "$MAX_ENTRIES" ]; then
       skipped=$((skipped + 1))
       continue
@@ -378,6 +384,14 @@ for sid in $stale_ids $dead_ids; do
   body="$(printf '{"host":"%s","sessionId":"%s","event":"Reaped","capturedAt":%s}' \
     "$HOST" "$sid" "$now_ms")"
   path="${REG_DIR}/${sid}"
+  # The identity this pass judged, from pass 1's arrays (bash 3 has no maps).
+  judged=""
+  for ((j = 0; j < examined; j++)); do
+    if [ "${sids[$j]}" = "$sid" ]; then
+      judged="${pids[$j]}|${starts[$j]}|${boots[$j]}"
+      break
+    fi
+  done
   mtime_before="$(stat -f %m "$path" 2>/dev/null || true)"
   resp="$(curl -s -w '\n%{http_code}' --max-time 3 \
     -X POST -H 'content-type: application/json' \
@@ -405,10 +419,16 @@ for sid in $stale_ids $dead_ids; do
   esac
   # Delete only the file this pass actually judged: a `claude --resume` during
   # the POST rewrites the entry with a LIVE pid, and removing that would
-  # un-register a live session until its next hook event. Same re-check as
-  # src/reaper.ts.
+  # un-register a live session until its next hook event. The mtime catches a
+  # rewrite during the POST, but `%m` is whole seconds, and a rewrite between
+  # pass 1 and the POST predates `mtime_before`; so the entry must also still
+  # parse to the identity pass 1 judged. Same re-check as src/reaper.ts.
   mtime_now="$(stat -f %m "$path" 2>/dev/null || true)"
   [ "$mtime_now" = "$mtime_before" ] || continue
+  if [ -f "$path" ]; then
+    read_entry "$path"
+    [ "${pid}|${start}|${boot}" = "$judged" ] || continue
+  fi
   rm -f "$path" 2>/dev/null || true
   reaped=$((reaped + 1))
 done

@@ -13,7 +13,15 @@
 // server, so nothing here touches the machine's own state.
 
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -31,6 +39,8 @@ interface Stubs {
   psStatus?: number;
   /** Exit status of the fake `pgrep`: 0 = claude running, 1 = none, else broken. */
   pgrepStatus?: number;
+  /** A bash line the fake `ps` runs first: something landing mid-judgement. */
+  psSideEffect?: string;
 }
 
 /**
@@ -48,6 +58,7 @@ function fakeBin(stubs: Stubs): string {
     join(bin, "ps"),
     `#!/bin/bash
 echo "$*" >>"${bin}/ps.calls"
+${stubs.psSideEffect ?? ""}
 ${psStatus !== 0 ? `exit ${psStatus}` : ""}
 for p in ${alive.length ? alive.join(" ") : '""'}; do
   [ -n "$p" ] || continue
@@ -95,6 +106,8 @@ async function pass(
     transition: "applied",
   },
   extraEnv: Record<string, string> = {},
+  /** Runs while the dashboard holds a `Reaped`, before it answers. */
+  onReap: (sessionId: string) => void = () => {},
 ): Promise<Recorded> {
   const bin = fakeBin(stubs);
   const got: Recorded = { reaped: [], reports: [], bin };
@@ -105,6 +118,7 @@ async function pass(
       const body = (await req.json()) as Record<string, unknown>;
       if (new URL(req.url).pathname === "/api/event") {
         got.reaped.push(String(body.sessionId));
+        onReap(String(body.sessionId));
         return Response.json(eventResponse);
       }
       got.reports.push(body);
@@ -173,6 +187,62 @@ describe("reap-sessions.sh judges the registry", () => {
     expect(calls.length).toBe(1);
     expect(calls[0]).toContain("1,2,3,4");
     expect(got.reaped).toEqual([]);
+  });
+
+  test("a reap does NOT delete an entry a --resume rewrote in the same mtime second", async () => {
+    // `stat -f %m` is whole seconds, so an mtime-only re-check reads a rewrite
+    // inside the same second as "unchanged" and deletes a live registration.
+    // Same case as src/reaper.ts's test of the same shape.
+    const d = registry({ "dead-one": entry(1) });
+    const p = join(d, "dead-one");
+    const tick = Math.floor(Date.now() / 1000) - 5;
+    utimesSync(p, tick, tick);
+    const got = await pass(d, { alive: [777] }, undefined, {}, () => {
+      writeFileSync(p, entry(777));
+      utimesSync(p, tick, tick);
+    });
+    expect(got.reaped).toEqual(["dead-one"]);
+    expect(readdirSync(d)).toEqual(["dead-one"]);
+    expect(readFileSync(p, "utf8")).toContain("pid=777");
+  });
+
+  test("a reap does NOT delete an entry a --resume rewrote before the POST", async () => {
+    // The rewrite lands while the pass is still judging (here, inside `ps`), so
+    // it predates any stat taken around the POST. Only a comparison with what
+    // pass 1 read can tell.
+    const d = registry({ "dead-one": entry(1) });
+    const p = join(d, "dead-one");
+    const staged = join(mkdtempSync(join(tmpdir(), "cu-staged-")), "entry");
+    writeFileSync(staged, entry(777));
+    const got = await pass(d, { alive: [777], psSideEffect: `cp "${staged}" "${p}"` });
+    expect(got.reaped).toEqual(["dead-one"]);
+    expect(readdirSync(d)).toEqual(["dead-one"]);
+    expect(readFileSync(p, "utf8")).toContain("pid=777");
+  });
+
+  test("a rewrite before the POST that keeps the pid but changes start or boot is kept", async () => {
+    // pid reuse, and the same pid across a reboot: the pid alone is not the
+    // process the pass judged.
+    for (const body of [entry(1, { start: "Sat Jul 5 09:00:00 2026" }), entry(1, { boot: BOOT_SEC + 60 })]) {
+      const d = registry({ "dead-one": entry(1) });
+      const p = join(d, "dead-one");
+      const staged = join(mkdtempSync(join(tmpdir(), "cu-staged-")), "entry");
+      writeFileSync(staged, body);
+      await pass(d, { psSideEffect: `cp "${staged}" "${p}"` });
+      expect(readFileSync(p, "utf8")).toBe(body);
+    }
+  });
+
+  test("a reap does NOT delete an entry touched during the POST", async () => {
+    // A same-body touch (the hook's cached path) means a hook fired: the mtime
+    // is the only thing that changed, and it is enough to keep the entry.
+    const d = registry({ "dead-one": entry(1) });
+    const p = join(d, "dead-one");
+    const tick = Math.floor(Date.now() / 1000) - 5;
+    utimesSync(p, tick, tick);
+    const got = await pass(d, {}, undefined, {}, () => utimesSync(p, tick + 2, tick + 2));
+    expect(got.reaped).toEqual(["dead-one"]);
+    expect(readdirSync(d)).toEqual(["dead-one"]);
   });
 });
 
