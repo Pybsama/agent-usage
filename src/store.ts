@@ -3032,10 +3032,11 @@ export class SqliteStore
 
   /**
    * Fourteenth upgrade: drop every opencode watermark so the next pass re-reads
-   * from 0. The reader now counts `tokens.reasoning` into `output`, and the
-   * messages upsert rewrites a same-timestamp row, so the re-read corrects every
-   * stored opencode row. The same pass re-reads every opencode touch, so
-   * `session_files` / `session_jira` also gain the rows only
+   * from 0. The reader now counts `tokens.reasoning` into `output` when the blob
+   * carries a numeric `tokens.total` (older blobs fold reasoning into output
+   * already), and the messages upsert rewrites a same-timestamp row, so the
+   * re-read corrects every stored opencode row. The same pass re-reads every
+   * opencode touch, so `session_files` / `session_jira` also gain the rows only
    * `make backfill-session-files` wrote before. Run `make backup` before the
    * first open.
    */

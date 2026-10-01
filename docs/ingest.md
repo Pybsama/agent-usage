@@ -234,13 +234,18 @@ still admits only the configured labels on any run that carries a config.
   itself — that is production parity, not a hole.
 - **Token mapping.** `input`, `cache.read` and `cache.write` (as 5-minute
   writes) map one to one. `output` is `tokens.output + tokens.reasoning` when
-  the blob carries `tokens.total` (that shape reports reasoning apart from
-  output, and the vendor bills it as output); a blob without `total` is the
-  older AI-SDK shape whose output already includes reasoning, so it maps as is.
+  the blob carries a numeric `tokens.total` (that shape reports reasoning
+  apart from output, and the vendor bills it as output); a blob without `total`
+  is the older AI-SDK shape whose output already includes reasoning, so it maps
+  as is.
 - **Cost parity.** `costForTokens` reproduces opencode's own per-message cost
-  for the Anthropic models (opus-5 and opus-5.5 match to the cent for
-  2026-09). It does not for every model: gpt-6-astra is $89.71 against
-  opencode's $99.33 for 2026-09. Messages opencode reports as free (a
+  for every model it has a price for: for 2026-09, opus-5 and opus-5.5 match to
+  the cent, and gpt-6-astra reads $99.34 against opencode's $99.33. opencode
+  takes `cost` from Copilot's metered `totalNanoAiu` when Copilot reports it and
+  from its model catalog otherwise, and the stored message does not say which.
+  The Anthropic models match the catalog exactly. gpt-6-astra does not: it
+  matches Copilot's published $12.50 cache-write rate on uncached input, which
+  `src/pricing.ts` folds into `input`. Messages opencode reports as free (a
   zero-cost provider) still price at list rate here.
 - **Titles.** Root-session titles are written through
   `upsertOpencodeSessionMeta`, an `ON CONFLICT(session_id) DO UPDATE` variant —

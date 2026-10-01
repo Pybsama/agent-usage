@@ -49,8 +49,15 @@ export const PRICING: Record<string, ModelPrice> = {
   // from https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing
   // (checked 2026-09-08); estimated rates are noted per entry and should be
   // replaced once GitHub lists the model directly.
-  // Confirmed — GPT-6 Astra, ≤272K input tier.
-  "gpt-6-astra": { input: 10, output: 50 },
+  // Confirmed — GPT-6 Astra, ≤272K input tier: $10 input, $1 cached, $12.50
+  // cache write, $50 output. Copilot writes every uncached prompt token to the
+  // cache, and opencode reports that write as `input` with `cache.write` 0, so
+  // `input` carries the $12.50 write rate. Measured 2026-10-01 against
+  // opencode's per-message `cost`: 404/404 within $0.0000075. No message has
+  // reached the >272K tier ($20 / $75); the largest prompt is 228,595 tokens.
+  // If opencode starts reporting `cache.write` for this model, this entry
+  // over-charges it (input * 1.25 = $15.63) and `input` must go back to $10.
+  "gpt-6-astra": { input: 12.5, output: 50, cacheRead: 1 },
   // Estimated — gpt-5-1-codex and gpt-5-2-codex predate the current listing;
   // priced as GPT-5.3-Codex (same Codex lineage, closest confirmed rate).
   "gpt-5-1-codex": { input: 1.75, output: 14 },

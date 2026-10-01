@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import { priceForModel, costForTokens } from "../src/pricing";
+import { PRICING, priceForModel, costForTokens } from "../src/pricing";
 
 describe("priceForModel", () => {
   test("exact match", () => {
@@ -92,6 +92,19 @@ describe("costForTokens", () => {
     }
     // Older sonnets keep $3 / $15.
     expect(priceForModel("claude-sonnet-4-6")).toEqual({ input: 3, output: 15 });
+    // The prefix fallback to `claude-sonnet-5` prices 5.5 identically, so only a
+    // direct lookup proves the 5.5 entry exists.
+    expect(PRICING["claude-sonnet-5-5"]).toEqual({ input: 2, output: 10 });
+  });
+
+  test("gpt-6-astra bills uncached input at the $12.50 cache-write rate", () => {
+    // A real opencode message (2026-09-08): opencode's `cost` is 0.3810925,
+    // $0.0000075 under ours, the same gap on every gpt-6-astra message.
+    const c = costForTokens("gpt-6-astra", { ...empty, input: 30172, output: 79 });
+    expect(c).toBeCloseTo(0.3811, 10); // 30172 * 12.5 + 79 * 50, per 1M
+    expect(Math.abs(c - 0.3810925)).toBeLessThan(0.00001);
+    // Cached input stays at $1, not 0.1x of the $12.50 input rate.
+    expect(costForTokens("gpt-6-astra", { ...empty, cacheRead: 1_000_000 })).toBeCloseTo(1, 10);
   });
 
   test("unknown model costs $0 (bucketed elsewhere)", () => {

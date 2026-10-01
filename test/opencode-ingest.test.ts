@@ -460,7 +460,7 @@ describe("opencode reader", () => {
     expect(byId(read().rows).get(ID.child)!.output).toBe(240);
   });
 
-  test("reasoning is added only when tokens.total is present", () => {
+  test("reasoning is added only when tokens.total is a number", () => {
     const blob = (tokens: Record<string, unknown>) => ({ ...assistantBlob(1788163000000), tokens });
     // Current shape: `total` = input + output + reasoning + cache, so reasoning
     // is disjoint from output.
@@ -477,9 +477,25 @@ describe("opencode reader", () => {
       timeUpdated: 1788163000000,
       data: blob({ input: 10, output: 100, reasoning: 40, cache: { read: 0, write: 0 } }),
     });
+    // A non-numeric `total` is not the current shape either, and a numeric
+    // zero still is: the test is the type, not presence or truthiness.
+    const shapes: [string, unknown, number][] = [
+      ["msg_fixtureXXreasoningnulltotal", null, 100],
+      ["msg_fixtureXXreasoningstrtotalx", "150", 100],
+      ["msg_fixtureXXreasoningzerototal", 0, 140],
+    ];
+    for (const [id, total] of shapes) {
+      insertMessage({
+        id,
+        timeCreated: 1788163000000,
+        timeUpdated: 1788163000000,
+        data: blob({ total, input: 10, output: 100, reasoning: 40, cache: { read: 0, write: 0 } }),
+      });
+    }
     const m = byId(read().rows);
     expect(m.get("msg_fixtureXXreasoningwithtotal")!.output).toBe(140);
     expect(m.get("msg_fixtureXXreasoningnototalxx")!.output).toBe(100);
+    for (const [id, , output] of shapes) expect(m.get(id)!.output).toBe(output);
   });
 
   test("stamps provider, host and an absolute source_file on every row", () => {

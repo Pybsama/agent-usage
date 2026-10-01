@@ -625,7 +625,7 @@ export function readOpencodeUsage(
       // output + reasoning + cache); the vendor bills it as output. Older blobs
       // without `total` already count reasoning inside output.
       output:
-        num(tokens?.output) + (tokens?.total !== undefined ? num(tokens?.reasoning) : 0),
+        num(tokens?.output) + (typeof tokens?.total === "number" ? num(tokens?.reasoning) : 0),
       cacheRead: num(cache?.read),
       // opencode reports ONE cache-write number with no TTL attached, and
       // everything it talks to writes 5-minute caches; 1h stays 0 rather than
