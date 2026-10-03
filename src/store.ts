@@ -847,7 +847,8 @@ CREATE TABLE IF NOT EXISTS review_run (
 --
 -- source: where the confirmation came from -- NULL or 'git' (the checkout's
 -- history) or 'gh' (GitHub's record of the PR, for a repo with no checkout on
--- this host; migration 15, round-12 R12-2).
+-- this host; migration 15, round-12 R12-2) or 'remote-gh' (the same record,
+-- read from another machine's pushed export -- src/confirm-export.ts).
 CREATE TABLE IF NOT EXISTS merge_confirm (
   project      TEXT    NOT NULL,
   pr_number    INTEGER NOT NULL,

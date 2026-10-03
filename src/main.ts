@@ -44,6 +44,17 @@ import {
 } from "./store";
 import { formatConfirmLine, MergeConfirmRefresher } from "./merge-confirm";
 import {
+  CONFIRM_EXPORT_DEFAULT_OWNERS,
+  defaultExportSince,
+  exportIsStale,
+  exportSlugs,
+  formatExportLog,
+  readRemoteConfirmExports,
+  runConfirmExport,
+  staleExportLine,
+  type RemoteConfirmIndex,
+} from "./confirm-export";
+import {
   buildPipelineLedger,
   parsePipelineSince,
   renderPipelineMarkdown,
@@ -840,6 +851,7 @@ async function pipelineReport(
         `(read-only elsewhere; pass --no-refresh to skip the write).`,
     );
     const refresher = new MergeConfirmRefresher();
+    const exports = remoteExports(cfg);
     const report = await refresher.refresh(
       {
         sink: store,
@@ -852,10 +864,17 @@ async function pipelineReport(
         repoUrls: cfg?.repoUrls,
         unconfirmed: store.pipelineUnconfirmedPrs(sinceIso, repoAliasMap(cfg?.repoPaths)),
         sinceIso,
+        // The confirm exports pushed into the remote trees, and the
+        // owners `gh` may ask — the serve tick's inputs, read the same way.
+        remoteExports: exports,
+        ...(cfg?.ghConfirmOwners ? { ghOwners: cfg.ghConfirmOwners } : {}),
       },
       true,
     );
     const lines = report.repos.map(formatConfirmLine);
+    for (const err of exports.errors) lines.push(`remote export unreadable: ${err}`);
+    const nowMs = Date.parse(report.ranAt);
+    for (const e of exports.exports) if (exportIsStale(e, nowMs)) lines.push(staleExportLine(e, nowMs));
     refresh = { ranAt: report.ranAt, caveat: report.caveat, lines };
   }
   const ledger = buildPipelineLedger(
@@ -873,6 +892,56 @@ async function pipelineReport(
       refresh,
     }),
   );
+}
+
+/** The confirm exports pushed into this config's remote trees. */
+function remoteExports(cfg: SyncConfig | null): RemoteConfirmIndex {
+  return readRemoteConfirmExports(
+    (cfg?.remotes ?? []).map((r) => ({ host: r.host, dir: remoteRootDir(r) })),
+  );
+}
+
+/**
+ * `confirm-export --out <file> [--since <iso>] [--config <path>]`: on the
+ * machine whose `gh` can read an owner's repos, list their merged PRs into a
+ * file the transcript push carries to the dashboard host. See
+ * `confirm-export.ts`. Opens no database. Exits 1 only when nothing could be
+ * written — a single repo's failure is a line, not an exit.
+ */
+async function confirmExport(argv: string[]): Promise<void> {
+  let out: string | undefined;
+  let since: string | undefined;
+  let config: string | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    const next = argv[i + 1];
+    if ((a === "--out" || a === "--since" || a === "--config") && (!next || next.startsWith("--"))) {
+      throw new Error(`${a} needs a value`);
+    }
+    if (a === "--out") out = argv[++i];
+    else if (a === "--since") since = argv[++i];
+    else if (a === "--config") config = argv[++i];
+    else throw new Error(`confirm-export: unknown argument ${a}`);
+  }
+  if (!out) throw new Error("confirm-export: --out <file> is required");
+  const nowMs = Date.now();
+  const sinceIso = since === undefined ? defaultExportSince(nowMs) : new Date(since).toISOString();
+  const cfg = configForReads(config, false);
+  const owners = cfg?.confirmExportOwners ?? [...CONFIRM_EXPORT_DEFAULT_OWNERS];
+  const slugs = exportSlugs(owners, cfg?.repoPaths, cfg?.repoUrls, cfg?.confirmExportRepos);
+  const host = cfg?.localHost ?? shortHostname();
+  if (!slugs.length) {
+    console.error(
+      `confirm-export: no repoPaths/repoUrls repo has an owner in ${JSON.stringify(owners)} and ` +
+        `confirmExportRepos is empty; nothing written.`,
+    );
+    process.exit(1);
+  }
+  const result = await runConfirmExport({ out, slugs, owners, host, sinceIso });
+  // One summary line per run (and one per failing repo): a launchd job every
+  // 10 minutes into a log nothing rotates.
+  for (const line of formatExportLog(result, out, sinceIso, new Date().toISOString())) console.log(line);
+  if (!result.written) process.exit(1);
 }
 
 async function report(argv: string[]): Promise<void> {
@@ -1220,6 +1289,8 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // from (see `SyncConfig.repoUrls`). Absent, every PR number is unlinked —
     // which is the common case, and never a guessed coordinate.
     repoUrls: cfg?.repoUrls,
+    // The owners the merge-confirm `gh` path may ask (`SyncConfig.ghConfirmOwners`).
+    ...(cfg?.ghConfirmOwners ? { ghConfirmOwners: cfg.ghConfirmOwners } : {}),
     // The mimir plan directory the live strip joins against, and muninn's base
     // URL for its reader link (see `SyncConfig.planDir`/`muninnUrl`). Both
     // absent on a host with no mimir checkout, which turns the strip off rather
@@ -1386,9 +1457,15 @@ function main(): void {
       return;
     case "sync":
       return sync(argv);
+    case "confirm-export":
+      confirmExport(argv).catch((e: unknown) => {
+        console.error(`confirm-export failed: ${(e as Error).message}`);
+        process.exit(1);
+      });
+      return;
     default:
       console.error(
-        "Usage: bun run src/main.ts <ingest|report|serve> [--db <path>] [options] [roots...]",
+        "Usage: bun run src/main.ts <ingest|report|serve|sync|confirm-export> [--db <path>] [options] [roots...]",
       );
       process.exit(1);
   }

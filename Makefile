@@ -496,6 +496,27 @@ install-serve: assert-service-mgr ## Render this platform's service unit and loa
 		|| echo "NOTE: lingering is off — this job stops when your last session ends and does not start at boot. Enable with: sudo loginctl enable-linger $$lingering_user"
 endif
 
+# THE LAPTOP'S merge-confirm export (src/confirm-export.ts): the machine
+# whose gh can read the EMPLOYER repos lists their merged PRs into a file the
+# existing push job carries to the dashboard host. Run on the LAPTOP only, and
+# only with a claude-usage.json that names those repos in repoPaths. macOS only;
+# the job never touches the push job or the dashboard's own.
+CONFIRM_EXPORT_LABEL := com.rune.claude-usage-confirm-export
+
+.PHONY: install-confirm-export
+install-confirm-export: ## Laptop only: render + load the 10-minute EMPLOYER merge-confirm export job
+	$(require-bun)
+	@test "$(SERVICE_MGR)" = launchd || { echo "make: install-confirm-export is a launchd job (macOS only)." >&2; exit 1; }
+	@test -f "$(CONFIG)" || { echo "make: $(CONFIG) is missing — the export reads its repoPaths." >&2; exit 1; }
+	@mkdir -p $(AGENTS) $(LOGDIR)
+	@sed -e 's#__BUN__#$(BUN)#g' -e 's#__REPO__#$(REPO)#g' -e 's#__LOGDIR__#$(LOGDIR)#g' \
+		-e 's#__CONFIG_PATH__#$(CONFIG)#g' -e 's#__HOME__#$(HOME)#g' \
+		$(REPO)/deploy/$(CONFIRM_EXPORT_LABEL).plist > $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist
+	@echo "Wrote $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist (BUN=$(BUN) REPO=$(REPO) CONFIG=$(CONFIG))"
+	@launchctl bootout $(DOMAIN)/$(CONFIRM_EXPORT_LABEL) 2>/dev/null || true
+	@launchctl bootstrap $(DOMAIN) $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist
+	@echo "Loaded $(CONFIRM_EXPORT_LABEL); output in $(LOGDIR)/claude-usage-confirm-export.{out,err}.log"
+
 # Kept as the old spelling: the README and deploy/ROLLOUT-metrics.md both say
 # `make install`, and the muscle memory on both hosts is older than either.
 .PHONY: install

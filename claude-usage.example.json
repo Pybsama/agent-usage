@@ -23,6 +23,7 @@
     "/Users/rune/source/private/muninn": "RuneLind/muninn"
   },
   "planDir": "/Users/rune/source/private/mimir/plans",
+  "ghConfirmOwners": ["RuneLind"],
   "muninnUrl": "https://example-mini.tailnet0000.ts.net",
   "remotes": [
     {

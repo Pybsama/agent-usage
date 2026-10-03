@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  launchd job: EXPORT merge confirmations for the repos the dashboard host
+  cannot ask GitHub about (src/confirm-export.ts).
+
+  INSTALL THIS ON THE LAPTOP (the source machine with the EMPLOYER checkouts and an
+  SSO-authorized gh), NOT the mini: `make install-confirm-export`, which renders
+  __BUN__, __REPO__, __LOGDIR__, __CONFIG_PATH__ and __HOME__.
+
+  Every 10 minutes it runs two `gh pr list` calls (a probe, then the search) per exported repo (the config's
+  repoPaths/repoUrls slugs whose owner is in `confirmExportOwners`, default
+  example-org, plus `confirmExportRepos`), limited to your own PRs (author:@me),
+  and writes the merged PRs to
+  ~/.claude/projects/.claude-usage-confirm-export.json, atomically. That file is
+  INSIDE the tree com.rune.claude-usage-push already rsyncs to the mini's
+  data/remote/<host>/, so the push job needs no change and no dependency: the
+  next push tick sees the newer mtime and carries it. It is not a .jsonl, so no
+  transcript walker on either machine reads it, and the mini's transport gauge
+  skips it by name; the mini's merge-confirm refresh reads it. Each run logs
+  one summary line (plus one per failing repo).
+
+  A failed run leaves the previous file in place (it exits 1 only when every
+  repo failed), so an expired SSO session costs freshness, never data.
+
+  Needs a checkout and bun on the laptop (unlike the push job), and the config
+  must name the EMPLOYER repos in repoPaths (or repoUrls). Running the verb by hand
+  with an out path under /tmp prints the per-repo counts to check
+  (docs/cross-machine.md has the command).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.rune.claude-usage-confirm-export</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>__BUN__</string>
+    <string>run</string>
+    <string>__REPO__/src/main.ts</string>
+    <string>confirm-export</string>
+    <string>--config</string>
+    <string>__CONFIG_PATH__</string>
+    <string>--out</string>
+    <string>__HOME__/.claude/projects/.claude-usage-confirm-export.json</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>__REPO__</string>
+
+  <!-- launchd's default PATH has no Homebrew, where gh lives; the export also
+       probes /opt/homebrew/bin/gh and /usr/local/bin/gh itself. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>__LOGDIR__/claude-usage-confirm-export.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__LOGDIR__/claude-usage-confirm-export.err.log</string>
+</dict>
+</plist>

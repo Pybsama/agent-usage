@@ -31,11 +31,27 @@
 // fetch into a checkout, bounded per refresh (`MERGE_CONFIRM_GH_MAX_CALLS`) and
 // per PR (`MERGE_CONFIRM_GH_RETRY_MS`). A repo WITH a checkout keeps the git
 // path and its no-fetch rule unchanged.
+//
+// THE REMOTE EXPORT (round-12 follow-up). The mini's `gh` is not and will
+// not be authorized for example-org SAML SSO (ruled 2026-10-03), so for EMPLOYER repos
+// the `gh` path only ever failed. The laptop exports their merged PRs instead
+// (`confirm-export.ts`) and the push carries the file here: a repo whose slug
+// an export covers is confirmed from it (`source: "remote-gh"`), and an owner
+// a FRESH export speaks for (`CONFIRM_EXPORT_COVERAGE_MAX_MS`) is never asked
+// of `gh`. `ghOwners` narrows the `gh` path further, by config.
 
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
 import { PIPELINE_MAX_DAYS, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
+import {
+  exportCoversOwner,
+  exportIsStale,
+  staleExportCheck,
+  formatExportAge,
+  type RemoteConfirmIndex,
+  type RemoteExport,
+} from "./confirm-export";
 
 /** One unconfirmed merge the store holds — what the `gh` path may ask about. */
 export interface UnconfirmedPr {
@@ -91,7 +107,8 @@ export const MERGE_CONFIRM_STALE_CAVEAT =
   "Confirmations are read from the LOCAL checkout without fetching; a PR merged " +
   "in the GitHub UI stays unconfirmed here until someone runs `git fetch` (or " +
   "pulls) in that repo. A repo with no checkout on this host is asked of GitHub " +
-  "instead (`gh pr view`), a bounded number of PRs per refresh.";
+  "instead (`gh pr view`), a bounded number of PRs per refresh — or, for an owner a " +
+  "remote export speaks for, read from that export as of its push.";
 
 /** Why one repo produced no confirmations. Absent means the scrape ran. */
 export type MergeConfirmSkip =
@@ -118,7 +135,14 @@ export type MergeConfirmSkip =
    * round 1). Its own state, because it says nothing about any PR: nothing is
    * held back for an hour, and the next refresh asks again.
    */
-  | "gh-not-found";
+  | "gh-not-found"
+  /**
+   * No checkout, a slug, and PRs to ask about, but the slug's owner is one the
+   * `gh` path may not ask: not in `ghConfirmOwners`, or spoken for by a fresh
+   * remote export that does not list this repo ("not in any export"). Nothing
+   * is asked and nothing is held back; the reason is carried in `error`.
+   */
+  | "gh-not-allowed";
 
 export interface RepoConfirmResult {
   /** The ledger's repo key: an owner/repo coordinate or a checkout path. */
@@ -137,9 +161,18 @@ export interface RepoConfirmResult {
    * of GitHub instead (v19); then `scanned` counts the PRs asked and `path` is
    * null. Absent for the git path.
    */
-  via?: "gh";
-  /** The `owner/repo` the `gh` path asked under. */
+  via?: "gh" | "remote";
+  /** The `owner/repo` the `gh` path asked under, or the remote export covered. */
   slug?: string;
+  /**
+   * `via: "remote"`: the remote that pushed the export, when the file was
+   * generated, and when this repo's list in it was last fetched (older than
+   * `generatedAt` when the laptop's call for it keeps failing). `scanned`
+   * counts the unconfirmed PRs looked up in it.
+   */
+  remoteHost?: string;
+  generatedAt?: string;
+  listedAt?: string;
   /**
    * PRs the `gh` path did not ask this refresh because the call budget
    * (`MERGE_CONFIRM_GH_MAX_CALLS`) ran out first — newest PRs across all repos
@@ -159,6 +192,16 @@ export function formatConfirmLine(r: RepoConfirmResult): string {
     return (
       `\`${r.repo}\` — ${r.skipped}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}` +
       (deferred ? `; ${deferred}` : "")
+    );
+  }
+  if (r.via === "remote") {
+    return (
+      `\`${r.repo}\` — ${plural(r.confirmed, "confirmation")} from ${r.remoteHost}'s export ` +
+      `(${r.slug} listed ${r.listedAt}` +
+      (r.listedAt !== r.generatedAt ? `, OLDER than the file's ${r.generatedAt}: its gh list keeps failing there` : "") +
+      `) for ${plural(r.scanned, "unconfirmed PR")} on ${r.slug} ` +
+      `(no checkout here; confirmed by remote export, gh not asked; only ${r.remoteHost}'s own PRs are ` +
+      `exported, so a PR someone else authored stays unconfirmed here)`
     );
   }
   if (r.via === "gh") {
@@ -502,6 +545,44 @@ export interface RefreshOptions {
   runGh?: GhRunner;
   /** Whether a path is a git checkout — `existsSync(<path>/.git)` unless a test says otherwise. */
   isCheckout?: (path: string) => boolean;
+  /**
+   * The pushed exports (`readRemoteConfirmExports`). A no-checkout repo
+   * whose slug one covers is confirmed from it; an owner one speaks for is
+   * never asked of `gh`.
+   */
+  remoteExports?: RemoteConfirmIndex;
+  /**
+   * `config.ghConfirmOwners`: the slug owners the `gh` path may ask,
+   * case-insensitively. Absent, any owner no remote export speaks for.
+   */
+  ghOwners?: readonly string[];
+}
+
+/**
+ * Why the `gh` path may not ask about `slug`, or null when it may. A fresh
+ * export's owner first: that is the ruling, and it holds whatever the allowlist
+ * says. A STALE export (`CONFIRM_EXPORT_COVERAGE_MAX_MS`) no longer covers its
+ * owners — the laptop may have stopped exporting for good — so only the
+ * allowlist can deny `gh` then.
+ */
+export function ghNotAllowedReason(
+  slug: string,
+  remote: RemoteConfirmIndex | undefined,
+  ghOwners: readonly string[] | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  const owner = slug.split("/")[0]!.toLowerCase();
+  const covering = exportCoversOwner(remote, owner, nowMs);
+  if (covering) {
+    return (
+      `${slug} is not in any export: owner ${owner} is confirmed by ${covering.host}'s remote export, ` +
+      `which does not list it (add it to that machine's repoPaths or confirmExportRepos)`
+    );
+  }
+  if (ghOwners && !ghOwners.some((o) => o.toLowerCase() === owner)) {
+    return `owner ${owner} is not in ghConfirmOwners`;
+  }
+  return null;
 }
 
 /**
@@ -518,6 +599,32 @@ export class MergeConfirmRefresher {
   private inFlight: Promise<MergeConfirmReport> | null = null;
   /** `slug#N` → when `gh` last said it is not merged — see `MERGE_CONFIRM_GH_RETRY_MS`. */
   private readonly ghAskedMs = new Map<string, number>();
+  /** Export host → whether it was past the coverage limit when last seen. */
+  private readonly exportStale = new Map<string, boolean>();
+
+  /**
+   * The log lines a serve tick owes for the exports' ages: one when an export
+   * crosses `CONFIRM_EXPORT_COVERAGE_MAX_MS` (or is first seen past it), one
+   * when it is fresh again — never one per tick.
+   */
+  noteExportAges(index: RemoteConfirmIndex | undefined, nowMs: number): string[] {
+    const lines: string[] = [];
+    for (const e of index?.exports ?? []) {
+      const stale = exportIsStale(e, nowMs);
+      const was = this.exportStale.get(e.host);
+      this.exportStale.set(e.host, stale);
+      if (stale && was !== true) {
+        lines.push(
+          `[merge-confirm] WARN ${e.host}'s confirm export is ${formatExportAge(e, nowMs)} old ` +
+            `(generated ${e.generatedAt}): owners ${e.owners.join(", ")} no longer count as covered; ` +
+            staleExportCheck(e.host),
+        );
+      } else if (!stale && was === true) {
+        lines.push(`[merge-confirm] ${e.host}'s confirm export is fresh again (generated ${e.generatedAt})`);
+      }
+    }
+    return lines;
+  }
 
   constructor(private readonly minIntervalMs = MERGE_CONFIRM_MIN_INTERVAL_MS) {}
 
@@ -579,9 +686,19 @@ export class MergeConfirmRefresher {
     const ghRepos = new Map<string, RepoConfirmResult>();
     const viaGh = (repo: string, path: string | null, skipped: MergeConfirmSkip) => {
       const slug = ghSlugFor(repo, opts.repoPaths, opts.repoUrls);
+      const remote = slug ? opts.remoteExports?.bySlug.get(slug.toLowerCase()) : undefined;
+      if (slug && remote) {
+        repos.push(fromRemote(opts, repo, slug, remote));
+        return;
+      }
       const hasPrs = (opts.unconfirmed ?? []).some((u) => u.repo === repo);
       if (!slug || !hasPrs) {
         repos.push({ repo, path, skipped, scanned: 0, confirmed: 0, changed: 0 });
+        return;
+      }
+      const notAllowed = ghNotAllowedReason(slug, opts.remoteExports, opts.ghOwners, nowMs);
+      if (notAllowed) {
+        repos.push({ repo, path, skipped: "gh-not-allowed", scanned: 0, confirmed: 0, changed: 0, slug, error: notAllowed });
         return;
       }
       const result: RepoConfirmResult = {
@@ -735,6 +852,58 @@ export class MergeConfirmRefresher {
   }
 }
 
+/**
+ * A no-checkout repo's unconfirmed PRs, confirmed from a remote export.
+ * Only the UNCONFIRMED ones, like the `gh` path — the export lists every merged
+ * PR of the repo, and a row already confirmed (from git or `gh`) is left as it
+ * is. `confirmedAt` is the repo's `listedAt` — when the laptop last fetched that
+ * list, not when the file was written — and a re-read writes nothing (the
+ * upsert ignores a moved `confirmed_at`).
+ */
+function fromRemote(
+  opts: RefreshOptions,
+  repo: string,
+  slug: string,
+  remote: RemoteExport,
+): RepoConfirmResult {
+  const result: RepoConfirmResult = {
+    repo,
+    path: null,
+    skipped: null,
+    scanned: 0,
+    confirmed: 0,
+    changed: 0,
+    via: "remote",
+    slug,
+    remoteHost: remote.host,
+    generatedAt: remote.generatedAt,
+    listedAt: remote.listedAt,
+  };
+  for (const { repo: r, prNumber } of opts.unconfirmed ?? []) {
+    if (r !== repo) continue;
+    result.scanned++;
+    const p = remote.prs.get(prNumber);
+    if (!p) continue;
+    try {
+      const changed = opts.sink.upsertMergeConfirm({
+        project: repo,
+        prNumber,
+        sha: p.sha,
+        subject: p.subject,
+        confirmedAt: remote.listedAt,
+        source: "remote-gh",
+      });
+      if (changed !== false) result.changed++;
+      result.confirmed++;
+    } catch (e) {
+      result.skipped = "sink-failed";
+      result.error = (e as Error).message;
+      break;
+    }
+  }
+  return result;
+}
+
 /** What the serve process hands `refreshFromServe`: the store's two halves. */
 export interface ServeConfirmStore extends ConfirmSink {
   pipelineRepoKeys(sinceIso: string, aliases?: ReadonlyMap<string, string>): string[];
@@ -768,6 +937,9 @@ export function refreshFromServe(
     runGit?: GitRunner;
     runGh?: GhRunner;
     log?: (line: string) => void;
+    /** Reads the pushed exports when the refresh is due; absent, none. */
+    loadRemoteExports?: () => RemoteConfirmIndex;
+    ghOwners?: readonly string[];
   },
 ): Promise<MergeConfirmReport> | null {
   const nowMs = opts.nowMs ?? Date.now();
@@ -776,10 +948,14 @@ export function refreshFromServe(
   const sinceIso = new Date(nowMs - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
   let repos: string[];
   let unconfirmed: UnconfirmedPr[];
+  let remoteExports: RemoteConfirmIndex | undefined;
   try {
     const aliases = repoAliasMap(opts.repoPaths);
     repos = opts.store.pipelineRepoKeys(sinceIso, aliases);
     unconfirmed = opts.store.pipelineUnconfirmedPrs?.(sinceIso, aliases) ?? [];
+    remoteExports = opts.loadRemoteExports?.();
+    for (const err of remoteExports?.errors ?? []) log(`[merge-confirm] remote export unreadable: ${err}`);
+    for (const line of refresher.noteExportAges(remoteExports, nowMs)) log(line);
   } catch (e) {
     log(`[merge-confirm] repo list failed: ${(e as Error).message}`);
     return null;
@@ -792,6 +968,9 @@ export function refreshFromServe(
       repoUrls: opts.repoUrls,
       unconfirmed,
       sinceIso,
+      ...(opts.nowMs !== undefined ? { now: () => nowMs } : {}),
+      ...(remoteExports ? { remoteExports } : {}),
+      ...(opts.ghOwners ? { ghOwners: opts.ghOwners } : {}),
       ...(opts.runGit ? { runGit: opts.runGit } : {}),
       ...(opts.runGh ? { runGh: opts.runGh } : {}),
     })

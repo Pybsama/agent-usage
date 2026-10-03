@@ -488,9 +488,20 @@ export interface LedgerConfirm {
    * means — or `gh`, GitHub's own record of the PR (`gh pr view --json
    * state,mergedAt,mergeCommit`) for a repo with no checkout on this host. A
    * `gh` row's `subject` is the PR title in squash-subject shape, not a commit
-   * subject read from history.
+   * subject read from history. `remote-gh` is the same GitHub record
+   * read on ANOTHER machine — a pushed `gh pr list` export (`confirm-export.ts`)
+   * for an owner this host's `gh` may not ask — and is read exactly like `gh`.
    */
-  source?: "git" | "gh";
+  source?: "git" | "gh" | "remote-gh";
+}
+
+/**
+ * A confirmation whose subject is a PR TITLE rather than a commit subject —
+ * `gh` and `remote-gh` — and is therefore held to `confirmFor`'s provenance
+ * rule (a loose subject match on a fallback-keyed row) instead of an exact one.
+ */
+export function confirmIsPrTitle(c: Pick<LedgerConfirm, "source">): boolean {
+  return c.source === "gh" || c.source === "remote-gh";
 }
 
 /**
@@ -4259,7 +4270,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     if (merge.subject && normalizeSubject(merge.subject) === want) return true;
     const c = confirmOf(merge);
     if (!c) return false;
-    return c.source === "gh" ? subjectsAgreeLoosely(c.subject, comp.subject) : normalizeSubject(c.subject) === want;
+    return confirmIsPrTitle(c) ? subjectsAgreeLoosely(c.subject, comp.subject) : normalizeSubject(c.subject) === want;
   };
   {
     const absorber = new Map<string, { session: string; row: MergeRow }>();
@@ -5215,7 +5226,7 @@ export function confirmFor(
     // fallback, and is held to a LOOSE subject match (`subjectsAgreeLoosely`).
     // Keying on slug-vs-path instead (fix round 1) held every EMPLOYER row to the
     // exact subject once `repoPaths` made its key a path.
-    if (own.source === "gh") {
+    if (confirmIsPrTitle(own)) {
       return row.repoExplicit || !row.subject || subjectsAgreeLoosely(own.subject, row.subject)
         ? own
         : null;

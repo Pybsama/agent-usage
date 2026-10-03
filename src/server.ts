@@ -85,6 +85,7 @@ import {
 import { CodexRolloutScanner } from "./codex-ingest";
 import { ingestOpencode } from "./opencode-scan";
 import { MergeConfirmRefresher, refreshFromServe } from "./merge-confirm";
+import { readRemoteConfirmExports } from "./confirm-export";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -279,6 +280,11 @@ export interface StartServerOptions {
    * coordinate. See `SyncConfig.repoUrls`.
    */
   repoUrls?: Record<string, string>;
+  /**
+   * `config.ghConfirmOwners` — the owners the merge-confirm `gh` path may
+   * ask. Absent, any owner no pushed confirm export speaks for.
+   */
+  ghConfirmOwners?: string[];
   /**
    * `config.planDir` — the mimir `plans/` directory the live strip joins
    * against. OMITTED IS THE FEATURE OFF: no index is built, the tick does no
@@ -1340,7 +1346,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     try {
       tickBody();
     } finally {
-      refreshFromServe(mergeConfirm, { store, repoPaths: opts.repoPaths, repoUrls: opts.repoUrls });
+      refreshFromServe(mergeConfirm, {
+        store,
+        repoPaths: opts.repoPaths,
+        repoUrls: opts.repoUrls,
+        // The confirm exports other machines push into their remote trees
+        // (`confirm-export.ts`), read only when the refresh is due.
+        loadRemoteExports: () =>
+          readRemoteConfirmExports(remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir }))),
+        ...(opts.ghConfirmOwners ? { ghOwners: opts.ghConfirmOwners } : {}),
+      });
     }
   };
   const tickBody = () => {

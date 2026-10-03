@@ -179,6 +179,7 @@ import {
   saveWeeklyResetHistory,
 } from "./weeklyreset";
 import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
+import { isConfirmExportFileName } from "./confirm-export";
 import {
   buildPipelineLedger,
   markersVersionCaveat,
@@ -510,6 +511,11 @@ function unknownBucket(m: Map<string, number>): { model: string; tokens: number 
  * mtime read as transport freshness. Reproduced: a tree whose only real file is
  * from 2020, plus a link to a 2026 file elsewhere, reported 2026.
  *
+ * MINUS THE CONFIRM EXPORT (`isConfirmExportFileName`): the laptop rewrites
+ * that file every 10 minutes whether or not it has any session, so counting it
+ * would read an idle laptop as "transport fresh" and turn the documented
+ * "transport fresh + messages stale = ingest stuck" diagnosis into a false one.
+ *
  * CLAMPED TO NOW, because the value feeds `time() - metric` alerting and a
  * timestamp in the future makes that expression negative — permanently below
  * any threshold, so the alert is not merely wrong but disarmed, and stays
@@ -538,6 +544,7 @@ export function newestFileMtimeMs(dir: string): number | null {
         stack.push(p);
         continue;
       }
+      if (isConfirmExportFileName(e.name)) continue;
       try {
         const m = lstatSync(p).mtimeMs;
         if (newest === null || m > newest) newest = m;

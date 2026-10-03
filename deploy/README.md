@@ -1,10 +1,11 @@
 # `deploy/` — which service job goes on which host, and how it is updated
 
-Five LaunchAgent plists and one systemd user unit live here. They are **not**
-interchangeable and there is no target that installs all of them: three are
-templates rendered from this checkout — and two of those three, the serve plist
-and the serve unit, are the *same* job spelled for the two platforms, so exactly
-one of them is ever rendered on a given host. The other two are hand-installed
+Six LaunchAgent plists and one systemd user unit live here. They are **not**
+interchangeable and there is no target that installs all of them: four are
+templates rendered from this checkout — two of those, the serve plist and the
+serve unit, are the *same* job spelled for the two platforms, so exactly one of
+them is ever rendered on a given host, and the confirm-export plist is rendered
+on the laptop only. The other three (push, push-opencode, reap) are hand-installed
 on a machine the dashboard's Makefile never runs on.
 
 | file | Runs on | Placeholders | Needs a checkout there? | Installed by |
@@ -14,6 +15,7 @@ on a machine the dashboard's Makefile never runs on.
 | `com.rune.claude-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
 | `com.rune.claude-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
 | `com.rune.claude-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | none — hardcoded paths | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
+| `com.rune.claude-usage-confirm-export.plist` | the **laptop** (EMPLOYER checkouts + an SSO-authorized `gh`) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__CONFIG_PATH__`, `__HOME__` | **yes** — it runs `bun run src/main.ts confirm-export` | `make install-confirm-export` **on the laptop** |
 | `com.rune.claude-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
 
 The serve job is **one job with two spellings**, not two jobs: `make
@@ -44,6 +46,29 @@ a clone, and its own header says *the checkout must outlive the install*. A host
 running reap needs the repo present (and the path inside the plist edited to
 match); it still needs no bun.
 
+**The confirm-export job feeds the push job; it does not replace it.** It writes
+`~/.claude/projects/.claude-usage-confirm-export.json`, which the unchanged push
+job carries to the mini like any other file in that tree. Install it after
+merge, on the laptop only:
+
+```bash
+cd /Users/rune/source/private/claude-usage && git pull --ff-only
+# the laptop's claude-usage.json must name every example-org repo the mini's ledger
+# holds, in repoPaths, repoUrls or confirmExportRepos
+bun run src/main.ts confirm-export --config claude-usage.json --out /tmp/confirm-export.json
+make install-confirm-export
+tail ~/Library/Logs/claude-usage/claude-usage-confirm-export.out.log
+```
+
+On the mini, `claude-usage.json` **must** carry `"ghConfirmOwners":
+["RuneLind"]` — the owners its `gh` can reach, and nothing else. The export
+stops covering `example-org` after 24 hours, which a closed laptop lid over a
+weekend crosses; without the allowlist the mini then asks `gh` about example-org
+PRs, a call that always fails on SAML. Restart the serve job after the edit
+(`make restart`).
+
+See [`docs/cross-machine.md`](../docs/cross-machine.md#employer-merge-confirmation-the-laptop-exports-the-mini-reads).
+
 ## Logs
 
 Every job writes to **`~/Library/Logs/claude-usage/`**:
@@ -51,6 +76,7 @@ Every job writes to **`~/Library/Logs/claude-usage/`**:
 ```
 claude-usage-serve.{out,err}.log     claude-usage-push.{out,err}.log
 claude-usage-sync.{out,err}.log      claude-usage-reap.{out,err}.log
+claude-usage-confirm-export.{out,err}.log   (laptop)
 ```
 
 They were in `/tmp` until 2026-08, which lost them on every reboot and on
@@ -181,7 +207,7 @@ exports its own health. All of it is additive — no pre-existing series changed
 | `claudeusage_ingest_duration_seconds` | gauge | how long that tick took (a real duration) |
 | `claudeusage_ingest_errors_total` | counter | ticks that threw, since process start |
 | `claudeusage_last_message_timestamp_seconds{host}` | gauge | newest **ingested** message per host — end-to-end freshness |
-| `claudeusage_remote_transport_timestamp_seconds{host}` | gauge | newest **landed file** in that remote's synced tree — transport freshness, upstream of ingest |
+| `claudeusage_remote_transport_timestamp_seconds{host}` | gauge | newest **landed file** in that remote's synced tree, minus the confirm export (rewritten every 10 min) — transport freshness, upstream of ingest |
 
 The last two disagreeing is the diagnosis: transport fresh + messages stale means
 ingest is stuck; both stale means the transport or the source machine is. The

@@ -348,3 +348,26 @@ describe("the serve job's PATH (round-12 PR A, fix round 1)", () => {
     );
   });
 });
+
+describe("the laptop's confirm-export job", () => {
+  const EXPORT = readFileSync(join(DEPLOY, "com.rune.claude-usage-confirm-export.plist"), "utf8").replace(
+    /<!--[\s\S]*?-->/g,
+    "",
+  );
+  const args = [...EXPORT.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]!);
+
+  test("it writes the export INSIDE the tree the push job rsyncs, under the name the mini reads", () => {
+    const push = readFileSync(join(DEPLOY, "com.rune.claude-usage-push.plist"), "utf8");
+    expect(push).toContain("/Users/rune/.claude/projects/ \\");
+    expect(args).toContain("confirm-export");
+    expect(args[args.indexOf("--out") + 1]).toBe("__HOME__/.claude/projects/.claude-usage-confirm-export.json");
+    expect(MAIN_TS).toContain('case "confirm-export":');
+  });
+
+  test("every placeholder it carries is one install-confirm-export renders", () => {
+    const placeholders = new Set(EXPORT.match(/__[A-Z_]+__/g));
+    const recipe = /^install-confirm-export:[\s\S]*?(?=\n\n)/m.exec(MAKEFILE)![0];
+    for (const p of placeholders) expect(recipe).toContain(`s#${p}#`);
+    expect([...placeholders].sort()).toEqual(["__BUN__", "__CONFIG_PATH__", "__HOME__", "__LOGDIR__", "__REPO__"]);
+  });
+});

@@ -365,6 +365,25 @@ export interface SyncConfig {
    */
   repoUrls?: Record<string, string>;
   /**
+   * Merge confirmation: the GitHub owners this host's `gh pr view` path
+   * may ask about, case-insensitive — e.g. `["RuneLind"]` on a host whose `gh`
+   * is not authorized for an organization's SAML SSO. Absent, any owner — except
+   * one a pushed confirm export speaks for, which is never asked whatever this
+   * says (`confirm-export.ts`).
+   */
+  ghConfirmOwners?: string[];
+  /**
+   * Merge confirmation, on the machine that EXPORTS: the owners whose
+   * `repoPaths`/`repoUrls` repos `confirm-export` lists. Default `["example-org"]`.
+   */
+  confirmExportOwners?: string[];
+  /**
+   * Merge confirmation, on the machine that EXPORTS: extra `owner/repo` slugs
+   * `confirm-export` lists whatever their owner, for a repo the dashboard's
+   * ledger holds but this machine's `repoPaths`/`repoUrls` do not name.
+   */
+  confirmExportRepos?: string[];
+  /**
    * The mimir `plans/` directory on THIS machine — the plan surfaces' source of
    * plan files.
    *
@@ -755,6 +774,25 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  const ownerList = (field: "ghConfirmOwners" | "confirmExportOwners"): string[] | undefined => {
+    const v = o[field];
+    if (v === undefined) return undefined;
+    if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w.-]+$/.test(x))) {
+      throw new Error(`config.${field} must be an array of GitHub owner names (e.g. ["RuneLind"])`);
+    }
+    return [...(v as string[])];
+  };
+  const ghConfirmOwners = ownerList("ghConfirmOwners");
+  const confirmExportOwners = ownerList("confirmExportOwners");
+  let confirmExportRepos: string[] | undefined;
+  if (o.confirmExportRepos !== undefined) {
+    const v = o.confirmExportRepos;
+    if (!Array.isArray(v) || !v.every((x) => typeof x === "string" && /^[\w.-]+\/[\w.-]+$/.test(x))) {
+      throw new Error(`config.confirmExportRepos must be an array of owner/repo slugs (e.g. ["example-org/meadow-gizmo"])`);
+    }
+    confirmExportRepos = [...(v as string[])];
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -827,6 +865,9 @@ export function parseConfig(text: string): SyncConfig {
     notifyCommand,
     repoPaths,
     repoUrls,
+    ...(ghConfirmOwners ? { ghConfirmOwners } : {}),
+    ...(confirmExportOwners ? { confirmExportOwners } : {}),
+    ...(confirmExportRepos ? { confirmExportRepos } : {}),
     planDir: o.planDir as string | undefined,
     muninnUrl,
   };

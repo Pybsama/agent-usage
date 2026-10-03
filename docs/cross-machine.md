@@ -29,6 +29,7 @@ cp claude-usage.example.json claude-usage.json
   "fableWeeklyOffsetUSD": 1098,
   "hostAliases": { "example-mini": "mini", "example-laptop": "macpro" },
   "liveAttach": { "mini": "http://example-mini:7681" },
+  "ghConfirmOwners": ["RuneLind"],
   "remotes": [
     { "host": "macpro", "sshTarget": "macpro:.claude/projects/", "root": "data/remote/macpro" }
   ]
@@ -178,6 +179,25 @@ cp claude-usage.example.json claude-usage.json
   `repoPaths`, and that is not a checkout on this host, has its unconfirmed
   PRs asked of GitHub with `gh pr view` (the `gh` CLI, authenticated on this
   host), at most `MERGE_CONFIRM_GH_MAX_CALLS` per refresh.
+  **Except where another machine exports it**: see
+  [EMPLOYER merge confirmation](#employer-merge-confirmation-the-laptop-exports-the-mini-reads)
+  — an owner a pushed export speaks for is never asked of `gh` here.
+- `ghConfirmOwners` (optional; **required on a host whose `gh` cannot reach an
+  owner in its ledger**) — the GitHub owners this host's `gh pr view` path may
+  ask, case-insensitive (`["RuneLind"]`). Absent, any owner except one a FRESH
+  pushed confirm export speaks for. A skipped repo reads `gh-not-allowed` in the
+  refresh report, with the reason. An export stops speaking for its owners after
+  24 hours, and a laptop with its lid closed over a weekend crosses that, so a
+  host that never works in an owner's repos — the mini, for `example-org` — must
+  list only its own owners here, or every weekend re-enables a `gh` call that
+  always fails.
+- `confirmExportOwners` (optional, **exporting machine only**) — the owners
+  whose `repoPaths`/`repoUrls` repos `confirm-export` lists. Default
+  `["example-org"]`.
+- `confirmExportRepos` (optional, **exporting machine only**) — extra
+  `owner/repo` slugs `confirm-export` lists whatever their owner, for a repo the
+  dashboard's ledger holds that this machine's `repoPaths`/`repoUrls` do not
+  name (`["example-org/meadow-gizmo"]`).
 - `repoUrls` (optional) — repo key → the GitHub **`owner/repo`** its PRs live
   under, which is the ONLY source of PR links on the plan page (`GET /api/plans`).
 
@@ -645,6 +665,75 @@ path differ from `rune@100.64.0.10:/Users/rune/...`, edit the plist target.
 The dashboard host still needs the same `cleanupPeriodDays` for its own local
 tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
 `data/remote/macpro/` and the mini's `serve` ingests it within `--interval`.
+
+## EMPLOYER merge confirmation: the laptop exports, the mini reads
+
+The mini confirms a UI-merged PR from a local checkout (`git log`) or, with no
+checkout, from `gh pr view`. Neither works for EMPLOYER repos there: the mini has no
+example-org checkout and its `gh` is not authorized for example-org SAML SSO (ruled
+2026-10-03: it never will be). The laptop has both, so it does the asking:
+
+1. **Laptop** — `com.rune.claude-usage-confirm-export` (`make
+   install-confirm-export`) runs every 10 minutes:
+   ```bash
+   bun run src/main.ts confirm-export --config claude-usage.json \
+       --out ~/.claude/projects/.claude-usage-confirm-export.json
+   ```
+   Two `gh pr list` calls per repo: a reachability probe without `--search`, then
+   `gh pr list -R <slug> --state merged --search "merged:>=<since> author:@me"`,
+   for every `repoPaths` key or `repoUrls` value whose owner is in
+   `confirmExportOwners` (default `example-org`), plus every `confirmExportRepos`
+   slug, since the ledger's 90-day horizon (`--since` overrides). **Only your
+   own PRs** (`author:@me`, ruled 2026-10-03), so colleagues' merge titles never
+   leave the laptop; a PR you merged but did not author is not confirmed from
+   the export. The file is
+   `{generatedAt, host, owners, repos: {<slug>: [{pr, sha, subject, mergedAt}]}, listedAt: {<slug>: <iso>}}`,
+   written atomically. A successful call replaces that repo's list with the
+   window; a repo whose call fails keeps the previous file's list **and its
+   `listedAt`**, so the mini can tell how old that list is; when every repo
+   fails nothing is written. Each run logs one summary line with the per-repo
+   counts, plus one line per failing repo. Before trusting a repo's list, the
+   export probes the repo with `gh pr list -R <slug> --state merged --limit 1`
+   (no `--search`): search answers `[]` with exit 0 for a repo the token cannot
+   read — a nonexistent slug, or a example-org repo once SSO lapses — while the
+   probe fails, so the repo counts as failed and keeps its previous list.
+   **The laptop config must name every
+   example-org repo the mini's ledger holds**, in `repoPaths`, `repoUrls` or
+   `confirmExportRepos`; the mini's refresh names a gap as `not in any export`.
+2. **Transport** — the file sits inside `~/.claude/projects/`, the tree the
+   existing push job already rsyncs, so it lands at
+   `data/remote/<host>/.claude-usage-confirm-export.json` on the next push tick.
+   The push job is unchanged. No transcript walker reads it (`.json`, not
+   `.jsonl`). The transport-freshness walk behind
+   `claudeusage_remote_transport_timestamp_seconds` reads every file's mtime,
+   so it skips this file and its temp files by name: rewritten every 10
+   minutes, it would otherwise keep that gauge fresh while the laptop is idle.
+3. **Mini** — the merge-confirm refresh (serve tick and `report --pipeline`)
+   reads that file under every `remotes[].root`. A repo with no checkout whose
+   slug the file lists has its **unconfirmed** PRs confirmed from it
+   (`merge_confirm.source = 'remote-gh'`, `confirmed_at` = that repo's
+   `listedAt`), under the same key the ledger rows use, and held to the same
+   provenance rule as a `gh` row. The report line names the repo's `listedAt`,
+   and says when it is older than the file's `generatedAt`. An owner the file
+   lists in `owners` is never asked of `gh`, even for a repo the file does not
+   cover (`gh-not-allowed: <slug> is not in any export`) — **while the export is
+   under 24 hours old** (`CONFIRM_EXPORT_COVERAGE_MAX_MS`). Past that, the
+   owner counts as uncovered and `gh` may be asked unless `ghConfirmOwners`
+   denies it — so the mini's config **must** set `"ghConfirmOwners":
+   ["RuneLind"]`: a closed laptop lid over a weekend crosses 24 hours, and the
+   lapse is only for a host whose `gh` can reach the owner. The serve log warns
+   once when the export crosses the limit (naming what to check: the laptop
+   asleep, or its confirm-export job failing) and once when it is fresh again,
+   and `report --pipeline` prints a line for it. A stale file only delays
+   confirmations; it never removes one.
+
+   The export lists only the exporter's own PRs (`author:@me`), so a covered
+   repo's PR someone else authored stays unconfirmed on the mini (`composed-unconfirmed` or `merge-unconfirmed`); the
+   report line for a covered repo says so.
+
+Check it on the mini: `bun run src/main.ts report --pipeline --config
+claude-usage.json --no-refresh` reads the result, and the refresh lines in a
+plain `report --pipeline` say `from macpro's export (generated …)`.
 
 ## Tailscale auth — stop the recurring "log in with web" prompts
 
