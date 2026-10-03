@@ -42,6 +42,7 @@ import {
   type LedgerEvent,
   type LedgerInput,
   type LedgerReview,
+  type LedgerFixLoopEvent,
   type LedgerVerifyEvent,
   PIPELINE_ASSOC_WINDOW_SEC,
   PIPELINE_REVIEW_CROSS_SESSION_DAYS,
@@ -5511,11 +5512,19 @@ export class SqliteStore
     // clause exists to stop depending on.
     const verifyEvents = this.db
       .query(
-        `SELECT session_id AS sessionId, quote FROM pipeline_event
+        `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event
           WHERE kind = 'gate-verify' AND timestamp >= ?1
           ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerVerifyEvent[];
+    // The fix loop's class and rebuild checks (v21), on the verify read's scope.
+    const fixLoopEvents = this.db
+      .query(
+        `SELECT session_id AS sessionId, kind, quote, timestamp FROM pipeline_event
+          WHERE kind IN ('class-check', 'rebuild-check') AND timestamp >= ?1
+          ORDER BY timestamp, seq, rowid`,
+      )
+      .all(sinceIso) as LedgerFixLoopEvent[];
 
     // The age of the rows this report is about to be built from — see
     // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
@@ -5536,6 +5545,7 @@ export class SqliteStore
     return {
       ...this.ledgerInputForSessions(sessionIds, opts),
       verifyEvents,
+      fixLoopEvents,
       markersVersion: {
         events: floor("pipeline_event"),
         runs: floor("review_run"),

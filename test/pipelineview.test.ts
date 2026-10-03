@@ -173,6 +173,8 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       verifyInertFolded: 0,
       verifyWithInjectedSlot: 0,
       verifyInjectedRounds: 0,
+      classChecks: 0,
+      rebuildChecks: 0,
     },
     campaigns: [campaign()],
     merges: [

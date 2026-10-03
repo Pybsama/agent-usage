@@ -23,6 +23,8 @@ import {
   buildPipelineLedger,
   coverageCount,
   coverageWindowGates,
+  dedupVerifyStatements,
+  parseFixLoopStatement,
   type LedgerConfirm,
   type LedgerEvent,
   type LedgerInput,
@@ -3215,6 +3217,8 @@ describe("parseVerifyStatements", () => {
         // ...and predates the v15 injected slot, so it states no I.
         injected: null,
         disposition: "— red→green 7/7 (2 existence) — fixed.".slice(0, 60).toLowerCase(),
+        opensLine: true,
+        opensSentence: true,
       },
     ]);
   });
@@ -7525,6 +7529,522 @@ describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirma
     expect(api("s_pair", AKSJE).subject).toBe(SUBJECT);
     expect(led("s_pair", AKSJE).confirm?.sha).toBe("c0ffee");
     store.close();
+  });
+});
+
+/**
+ * MARKERS v21 — THE FIX LOOP'S STATEMENTS, READ WHOLE (round-12 R12-5).
+ * Fixtures are invented shapes of the five audited cases, not transcript lines.
+ */
+describe("v21: scoped rounds, template skips and the merge-split dedup", () => {
+  test("a campaign slice scopes a round and survives into the key", () => {
+    const [st] = parseVerifyStatements(
+      "verify pass (P8 fix round 2): 4 findings, 0 defects (0 injected) — red→green n/a — P8 lands.",
+    );
+    expect(st).toMatchObject({ skip: false, round: 2, scope: "p8", findings: 4, defects: 0, injected: 0 });
+    expect(normalizeVerifyScope("p8")).toBe("slice:p8");
+    expect(normalizeVerifyScope("pr d")).toBe("slice:prd");
+    expect(normalizeVerifyScope("p8 #629")).toBe("slice:p8,#629");
+    // `P8` is a slice; `PR 8` is the PR `#8` (fix round 1).
+    expect(normalizeVerifyScope("pr 8")).toBe(normalizeVerifyScope("#8"));
+    expect(normalizeVerifyScope("p8")).not.toBe(normalizeVerifyScope("#8"));
+  });
+
+  test("two slices' round 2 with the same tally are two rounds", () => {
+    const v = (q: string) => ({ sessionId: "s1", quote: q });
+    const l = ledger({
+      merges: [merged(0, 10)],
+      verifyEvents: [
+        v("verify pass (P7 fix round 2): 4 findings, 0 defects — merged"),
+        v("verify pass (P8 fix round 2): 4 findings, 0 defects — merged"),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+  });
+
+  test("the full template written around a skip is one skip carrying the round", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 3): 0 findings, 0 defects (0 injected) — red→green 0/0 — verify pass skipped: the change was reverted, so the tree equals the verified one.",
+    );
+    expect(sts).toHaveLength(1);
+    expect(sts[0]).toMatchObject({ skip: true, round: 3, findings: null });
+    expect(sts[0]!.disposition).toStartWith("the change was reverted");
+  });
+
+  test("...but a pass with a disposition of its own, then a skip, is a pass and a skip", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 1): 0 findings, 0 defects (0 injected) — red→green 0/0 — all four fixed. verify pass skipped (fix round 2): wording only.",
+    );
+    expect(sts.map((s) => s.skip)).toEqual([false, true]);
+  });
+
+  test("...and a non-zero tally before a skip is never read as the template", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 2): 2 findings, 0 defects (0 injected) — red→green 1/1 — verify pass skipped: comments only",
+    );
+    expect(sts.map((s) => s.skip)).toEqual([false, true]);
+    expect(sts[0]!.findings).toBe(2);
+  });
+
+  test("a promised skip after a zero tally leaves the pass standing", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 3): 0 findings, 0 defects — red→green 0/0 — verify pass skipped: pending a decision",
+    );
+    expect(sts).toHaveLength(1);
+    expect(sts[0]).toMatchObject({ skip: false, findings: 0 });
+  });
+
+  test("a note inside the injected slot still states I", () => {
+    const [st] = parseVerifyStatements(
+      "verify pass (fix round 2): 9 findings, 2 defects (0 injected, ikke påvist at runden selv innførte dem) — red→green 0/0 — videre.",
+    );
+    expect(st).toMatchObject({ defects: 2, injected: 0 });
+    expect(st!.disposition).toStartWith("— red→green 0/0");
+  });
+
+  const sv = (quote: string, sec: number, sessionId = "s1") => ({ sessionId, quote, timestamp: at(sec) });
+  const line = "verify pass (fix round 1): 8 findings, 1 defect (1 injected) — red→green 4/4 — fix round 2.";
+
+  test("one key either side of a LANDED merge is two rounds", () => {
+    const l = ledger({ merges: [merged(100, 10)], verifyEvents: [sv(line, 0), sv(line, 200)] });
+    expect(l.compliance.verifyStatements).toBe(2);
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyInjectedRounds).toBe(2);
+  });
+
+  test("...with no merge between, it is one round restated", () => {
+    const l = ledger({ merges: [merged(300, 10)], verifyEvents: [sv(line, 0), sv(line, 200)] });
+    expect(l.compliance.verifyRounds).toBe(1);
+  });
+
+  test("...a merge command that was never confirmed splits nothing (a refused merge is restated after)", () => {
+    const l = ledger({
+      merges: [ev("merge-cmd", 100, { prNumber: 10 })],
+      verifyEvents: [sv(line, 0), sv(line, 200)],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+  });
+
+  test("...another session's merge splits nothing", () => {
+    const l = ledger({
+      merges: [merged(100, 10, { sessionId: "s2", toolUseId: "tu-s2" })],
+      verifyEvents: [sv(line, 0), sv(line, 200)],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+  });
+
+  test("...and a BULLETED restatement after the merge is the recap, not a round", () => {
+    const l = ledger({
+      merges: [merged(100, 10)],
+      verifyEvents: [sv(line, 0), sv(`- **${line}**`, 200), sv(`Review floor: code-reviewer; ${line}`, 250)],
+    });
+    expect(l.compliance.verifyRounds).toBe(1);
+    expect(l.compliance.verifyStatements).toBe(3);
+  });
+
+  test("a round-less skip restated in other words is one skip; a merge between makes two", () => {
+    const a = "verify pass skipped: comment-only fix, no behaviour change.";
+    const b = "verify pass skipped: comments only — the fix adds only comment lines.";
+    expect(ledger({ merges: [merged(500, 10)], verifyEvents: [sv(a, 0), sv(b, 20)] }).compliance.verifySkips).toBe(1);
+    expect(
+      ledger({ merges: [merged(10, 10)], verifyEvents: [sv(a, 0), sv(b, 20)] }).compliance.verifySkips,
+    ).toBe(2);
+  });
+});
+
+describe("v21: class and rebuild checks in the compliance block", () => {
+  const fx = (kind: "class-check" | "rebuild-check", quote: string, sessionId = "s1") => ({ sessionId, kind, quote });
+  const line = "verify pass (fix round 1): 8 findings, 1 defect (1 injected) — red→green 4/4 — fix round 2.";
+
+  test("each kind is counted, a verbatim restatement once", () => {
+    const l = ledger({
+      merges: [merged(0, 10)],
+      fixLoopEvents: [
+        fx("class-check", "class check: round 3 on the lexer — deferring to follow-up, merging."),
+        fx("class-check", "class check:  round 3 on the lexer — deferring to follow-up, merging."),
+        fx("class-check", "class check: round 3 on the lexer — deferring to follow-up, merging.", "s2"),
+        fx("rebuild-check", "rebuild check: PR 2 — 7 decisions, 0 slice-changing — patching because S = 0."),
+        fx("rebuild-check", "rebuild check: PR 3 — 4 decisions, 0 slice-changing — patching because S = 0."),
+        fx("rebuild-check", "rebuild check: PR 4 — 3 decisions, 1 slice-changing — rebuilding because …"),
+      ],
+    });
+    expect(l.compliance.classChecks).toBe(2);
+    expect(l.compliance.rebuildChecks).toBe(3);
+    const md = renderPipelineMarkdown(l, { generatedAt: at(10), sinceIso: at(-3600) });
+    expect(md).toContain("| Class checks stated (round 3 on one surface) | 2 | | |");
+    expect(md).toContain("| Rebuild checks stated (before a campaign fix round) | 3 | | |");
+  });
+
+  test("the store feeds both kinds and the verify timestamp", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-v21-"));
+    try {
+      const store = new SqliteStore(join(dir, "t.db"), { host: "mini" });
+      const base = { host: "mini", seq: 0, project: "/repo", prNumber: null as number | null, repo: "/repo", markersVersion: 21, sessionId: "s1", toolUseId: "" };
+      store.upsertPipelineEvent({ ...base, uuid: "m1", toolUseId: "tu1", timestamp: at(100), kind: "merge-cmd", prNumber: 10, quote: "gh pr merge 10" });
+      store.upsertPipelineEvent({ ...base, uuid: "m2", toolUseId: "tu1", timestamp: at(105), kind: "merge-ok", prNumber: 10, quote: "c0ffee (#10)" });
+      store.upsertPipelineEvent({ ...base, uuid: "v1", timestamp: at(0), kind: "gate-verify", quote: line });
+      store.upsertPipelineEvent({ ...base, uuid: "v2", timestamp: at(200), kind: "gate-verify", quote: line });
+      store.upsertPipelineEvent({ ...base, uuid: "c1", timestamp: at(50), kind: "class-check", quote: "class check: round 3 on x — enumerating the state space" });
+      store.upsertPipelineEvent({ ...base, uuid: "r1", timestamp: at(60), kind: "rebuild-check", quote: "rebuild check: PR 1 — 2 decisions, 0 slice-changing — patching because S = 0." });
+      const c = buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).compliance;
+      expect(c.verifyRounds).toBe(2);
+      expect(c.classChecks).toBe(1);
+      expect(c.rebuildChecks).toBe(1);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * MARKERS v21 FIX ROUND 1 — the fold rules re-measured on the 60-day corpus.
+ * Each `describe` names the finding it pins; fixtures are invented shapes of
+ * the corpus cases the PR body names, not transcript lines.
+ */
+describe("v21 fix round 1: the merge boundary and the recap block (finding 3)", () => {
+  const sv = (quote: string, sec: number, sessionId = "s1") => ({ sessionId, quote, timestamp: at(sec) });
+  const r1 = "**verify pass (fix round 1): 6 findings — red→green 4/4 — 1 defect fixed.**";
+  const r2 = "**verify pass (fix round 2): 6 findings — red→green 4/4 — resolved at class level.**";
+
+  test("a landing summary re-emitting two rounds after the merge is a recap, not two new rounds", () => {
+    const l = ledger({
+      merges: [merged(100, 511)],
+      verifyEvents: [sv(r1, 0), sv(r2, 50), sv(r1, 117), sv(r2, 117)],
+    });
+    expect(l.compliance.verifyStatements).toBe(4);
+    expect(l.compliance.verifyRounds).toBe(2);
+  });
+
+  test("one restated round beside a round restated with no merge between is a recap too", () => {
+    const a = "verify pass (fix round 1): 13 findings, 4 defects — red→green 36/44 — fix round 2 dispatching.";
+    const b = "verify pass (fix round 2): 9 findings, 2 defects — red→green 10/10 — no third code round.";
+    const l = ledger({
+      merges: [merged(100, 206)],
+      verifyEvents: [
+        sv(a, 0),
+        sv(b, 200),
+        sv("verify pass (fix round 1): 13 findings, 4 defects — red→green 36/44 — fix round 2 dispatched.", 230),
+        sv("verify pass (fix round 2): 9 findings, 2 defects — red→green 10/10 — deferred.", 230),
+        sv("verify pass skipped: comments only (fix round 3).", 230),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("a UI merge (a composed squash message) splits one key like a landed one", () => {
+    const line = "verify pass (fix round 1): 8 findings, 1 defect — red→green 4/4 — fix round 2.";
+    const l = ledger({
+      merges: [ev("squash-composed", 100, { prNumber: 10 })],
+      verifyEvents: [sv(line, 0), sv(line, 200)],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+  });
+});
+
+describe("v21 fix round 1: round-less skips placed by merges and time (finding 4)", () => {
+  const sv = (quote: string, sec: number, sessionId = "s1") => ({ sessionId, quote, timestamp: at(sec) });
+
+  test("a skip reads the round it names, before the colon or in a bracket after it", () => {
+    expect(parseVerifyStatements("verify pass skipped (fix round 4): comments only")[0]).toMatchObject({ skip: true, round: 4 });
+    expect(parseVerifyStatements("verify pass skipped: comments only (fix round 3).")[0]).toMatchObject({ skip: true, round: 3 });
+    expect(parseVerifyStatements("verify pass skipped: comments only (fix round 2, PR 2) — checked")[0]).toMatchObject({ round: 2 });
+    expect(parseVerifyStatements("verify pass skipped: comments only — round 2 changed a test")[0]).toMatchObject({ round: null });
+  });
+
+  test("two skips of one session an hour apart with no merge the ledger can see are two", () => {
+    const l = ledger({
+      verifyEvents: [sv("verify pass skipped: comments only — the last commit changes comments.", 0), sv("verify pass skipped: comments only — the diff is comments.", 3300)],
+    });
+    expect(l.compliance.verifySkips).toBe(2);
+  });
+
+  test("a skip opening the second sentence of a landing note, after a merge, is a new skip", () => {
+    const l = ledger({
+      merges: [merged(100, 194)],
+      verifyEvents: [
+        sv("PR5 docs fix committed. verify pass skipped: docs only (mechanical).", 0),
+        sv("PR6 round 3 landed. verify pass skipped: docs and fixture data only.", 200),
+      ],
+    });
+    expect(l.compliance.verifySkips).toBe(2);
+  });
+
+  test("...a skip quoted mid-sentence after a merge is a mention of the last one", () => {
+    const l = ledger({
+      merges: [merged(100, 194)],
+      verifyEvents: [
+        sv("verify pass skipped: comments only — mechanical check.", 0),
+        sv('Round 7 closed with "verify pass skipped: comments only".', 200),
+      ],
+    });
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("a skip restated with its round within the window is the same skip", () => {
+    const l = ledger({
+      verifyEvents: [sv("verify pass skipped: comments only", 0), sv("- verify pass skipped: comments only (round 2: tests/doc only)", 960)],
+    });
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("...and two named rounds' skips stay two", () => {
+    const l = ledger({
+      verifyEvents: [sv("verify pass skipped (fix round 3): comments only", 0), sv("verify pass skipped (fix round 4): tests only", 60)],
+    });
+    expect(l.compliance.verifySkips).toBe(2);
+  });
+});
+
+describe("v21 fix round 1: the template skip and the PR-number scope (findings 5, 6)", () => {
+  test("a clean pass whose red→green ran, then the next PR's skip, is a pass and a skip", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 2): 0 findings, 0 defects — red→green 2/2. verify pass skipped: PR B is docs-only",
+    );
+    expect(sts.map((s) => s.skip)).toEqual([false, true]);
+  });
+
+  test("...and a full stop after red→green 0/0 ends the template too", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 2): 0 findings, 0 defects — red→green 0/0. verify pass skipped: PR B is docs-only",
+    );
+    expect(sts.map((s) => s.skip)).toEqual([false, true]);
+  });
+
+  test("the template's own 0/0 with a note in brackets is still one skip", () => {
+    const sts = parseVerifyStatements(
+      "verify pass (fix round 4): 0 findings — red→green 0/0 (no new red; the test was green) — verify pass skipped: comments only",
+    );
+    expect(sts).toHaveLength(1);
+    expect(sts[0]).toMatchObject({ skip: true, round: 4 });
+  });
+
+  test("`PR 626` scopes a round as the PR #626, not as a slice", () => {
+    const [st] = parseVerifyStatements("verify pass (PR 626 fix round 1): 3 findings, 0 defects — merged.");
+    expect(st).toMatchObject({ round: 1, findings: 3 });
+    expect(normalizeVerifyScope(st!.scope)).toBe("#626");
+    expect(normalizeVerifyScope("#626")).toBe("#626");
+    const [big] = parseVerifyStatements("verify pass (PR 1234 fix round 1): 2 findings, 0 defects — merged.");
+    expect(normalizeVerifyScope(big!.scope)).toBe("#1234");
+  });
+
+  test("a lowercase `pr a` is not a slice", () => {
+    expect(parseVerifyStatements("verify pass (pr a fix round 2): 0 findings, 0 defects — merged.")).toEqual([]);
+  });
+});
+
+describe("v21 fix round 1: class and rebuild checks counted as decisions (finding 2)", () => {
+  const fx = (kind: "class-check" | "rebuild-check", quote: string, sec = 0, sessionId = "s1") => ({
+    sessionId,
+    kind,
+    quote,
+    timestamp: at(sec),
+  });
+
+  test("a class check restated in other words is one decision; another surface is another", () => {
+    const l = ledger({
+      fixLoopEvents: [
+        fx("class-check", "**class check: round 3 on the mark-span safety guard — enumerating the state space.**", 0),
+        fx("class-check", "**class check: round 3 on the mark-span guard — enumerated the state space** rather than patching.", 360),
+        fx("class-check", "- **Fix-round verify:** … class check: round 3 on this surface — enumerated and closed.", 400),
+        fx("class-check", "class check: round 3 on the DeltaTable decimal-comma context — enumerating the state space", 500),
+      ],
+    });
+    expect(l.compliance.classChecks).toBe(2);
+  });
+
+  test("...and one surface either side of a merge is two decisions", () => {
+    const l = ledger({
+      merges: [merged(100, 7)],
+      fixLoopEvents: [
+        fx("class-check", "class check: round 3 on the rail row layout — enumerating the state space", 0),
+        fx("class-check", "class check: round 3 on the rail filter — deferring to follow-up, merging", 200),
+      ],
+    });
+    expect(l.compliance.classChecks).toBe(2);
+  });
+
+  test("a rebuild check is one decision per PR, round, D and S", () => {
+    const l = ledger({
+      fixLoopEvents: [
+        fx("rebuild-check", "Rebuild check: PR 2 (#616) has 7 decisions, 0 slice-changing, so I'm patching rather than rebuilding.", 0),
+        fx("rebuild-check", "All four #616 finders are in. Rebuild check: PR 2 — 7 decisions, 0 slice-changing — patching, because S = 0.", 1100),
+        fx("rebuild-check", "Rebuild check: PR 6 — 3 decisions, S = 0. Patching because S = 0.", 1200),
+        fx("rebuild-check", "Rebuild check: PR 6 — 3 decisions, S = 1 slice-changing. Rebuilding because the slice is wrong.", 1300),
+        fx("rebuild-check", "Rebuild check: PR 6 — 5 decisions, S = 0. Patching because S = 0.", 1400),
+        fx("rebuild-check", "rebuild check (fix round 1): 5 new decisions, 0 slice-changing — patching because S = 0.", 1500),
+        fx("rebuild-check", "rebuild check (fix round 3): 5 decisions, 0 slice-changing — patching because S = 0.", 1600),
+      ],
+    });
+    expect(l.compliance.rebuildChecks).toBe(6);
+  });
+});
+
+/**
+ * MARKERS v21 FIX ROUND 2 — the round-1 verify pass's three defects and one
+ * risk, plus pins for the mutants that survived round 1. Fixtures are invented
+ * shapes of the corpus cases named, not transcript lines.
+ */
+describe("v21 fix round 2: a recap restates one PR's rounds, in order (finding 1)", () => {
+  const sv = (quote: string, sec: number) => ({ sessionId: "s1", quote, timestamp: at(sec) });
+  const r1 = "**verify pass (fix round 1): 6 findings, 0 defects — red→green 1/1 — accepted.**";
+  const s2a = "**verify pass (fix round 2): skipped — comments only.** Checked mechanically.";
+  const s2b = "**verify pass skipped (fix round 2): comments only** — the commit touches one doc.";
+
+  test("a new PR's skip beside its restated round 1 is a new skip, not the merged PR's (f6647009)", () => {
+    const l = ledger({
+      merges: [merged(40, 329)],
+      verifyEvents: [sv(r1, 0), sv(s2a, 0), sv(r1, 14400), sv(r1, 14447), sv(s2b, 14447)],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifySkips).toBe(2);
+  });
+
+  test("...and a recap of three keeps its two in-order rounds while the out-of-order skip splits", () => {
+    const p1 = "verify pass (fix round 1): 4 findings, 1 defect — red→green 2/2 — fix round 2.";
+    const p2 = "verify pass (fix round 2): 2 findings, 0 defects — red→green 1/1 — merging.";
+    const s3 = "verify pass skipped (fix round 3): comments only";
+    const l = ledger({
+      merges: [merged(30, 10)],
+      verifyEvents: [sv(p1, 0), sv(p2, 10), sv(s3, 20), sv(p1, 100), sv(p2, 110), sv(p1, 120), sv(p2, 120), sv(s3, 120)],
+    });
+    expect(l.compliance.verifyRounds).toBe(4);
+    expect(l.compliance.verifySkips).toBe(2);
+  });
+});
+
+describe("v21 fix round 2: the decision is the verb in the mandate's slot (finding 2)", () => {
+  test.each([
+    ["class-check", "class check: round 2 only, no enumeration needed."],
+    ["class-check", "class check: round 3 would trigger if the next verify finds anything — not enumerating yet."],
+    ["class-check", "Class check: runde 3 er ikke nådd, så ingen enumerering ennå."],
+    ["class-check", "Class check (runde 3): ikke utsatt — jeg lapper funnet."],
+    ["rebuild-check", "rebuild check: PR 3 — 4 decisions, 0 slice-changing. Not patching yet: waiting for the fan-out."],
+    ["rebuild-check", "Rebuild check: 6 decisions, 0 slice-changing — no rebuild needed"],
+    // ...and a verb behind a LATER separator is not in the slot either.
+    ["class-check", "class check: round 3 on the lexer — not yet; enumerating only if round 4 comes."],
+    ["rebuild-check", "rebuild check: PR 3 — 4 decisions, 0 slice-changing — waiting on the fan-out; patching after it."],
+  ] as const)("a negation or a promise states no decision: %p %p", (kind, line) => {
+    expect(parseFixLoopStatement(kind, line)).toBeNull();
+  });
+
+  test.each([
+    ["class check: runde 3 på samme flate — utsetter resten til egen sak", "defer"],
+    ["class check: runde 3 på samme flate — utsatt til egen sak, resten merget", "defer"],
+    ["class check: runde 3 på samme flate — utsatte R6 til egen sak", "defer"],
+    ["class check: runde 3 på blokkeringstilstanden — enumererte tilstandsrommet", "enumerate"],
+    ["class check: runde 3 på flaten — enumererer klassen", "enumerate"],
+    ["Class check, round 3 on the stdin seam: I'm enumerating the state space.", "enumerate"],
+    ["class check: round 3 on the lexer — deferred to a follow-up, merging", "defer"],
+  ] as const)("a stated class decision reads: %p", (line, decision) => {
+    expect(parseFixLoopStatement("class-check", line)?.decision).toBe(decision);
+  });
+
+  test.each([
+    ["Rebuild check: PR 4 — 3 decisions, S = 0, all in-slice. Patching because S = 0.", "patch", 0],
+    ["Rebuild check: PR 6 — 3 decisions, S = 1 slice-changing, found by review: the rewrite is the defect. Rebuilding because the slice is wrong.", "rebuild", 1],
+    ["Rebuild check: PR B — 9 decisions, 0 slice-changing (the cut replaces a refuted premise; the rest are choices the brief delegated) — patching.", "patch", 0],
+    ["Rebuild check: PR #594 has 4 decisions, 0 of them slice-changing, so I'm patching rather than rebuilding.", "patch", 0],
+    ["Rebuild check: PR C — 1 decision, 0 slice-changing, since the spec already requires it — patching because S = 0.", "patch", 0],
+    ["Rebuild check: PR 2 — 5 decisions, 0 slice-changing — lapper fordi S = 0.", "patch", 0],
+  ] as const)("a stated rebuild decision reads: %p", (line, decision, s) => {
+    expect(parseFixLoopStatement("rebuild-check", line)).toMatchObject({ decision, sliceChanging: s });
+  });
+
+  test("a surface keeps every content word it names", () => {
+    const st = parseFixLoopStatement(
+      "class-check",
+      "class check: round 3 on the mark-span safety guard for the rail row layout and parser — enumerating",
+    );
+    expect(st?.surface).toEqual(["mark", "span", "safety", "guard", "rail", "row", "layout", "parser"]);
+  });
+});
+
+describe("v21 fix round 2: fold rules and their windows, pinned (findings 4, 5)", () => {
+  const fx = (kind: "class-check" | "rebuild-check", quote: string, sec = 0) => ({ sessionId: "s1", kind, quote, timestamp: at(sec) });
+  const sv = (quote: string, sec: number) => ({ sessionId: "s1", quote, timestamp: at(sec) });
+
+  test("two surfaces sharing one word are two class checks, with no merge between", () => {
+    const l = ledger({
+      fixLoopEvents: [
+        fx("class-check", "class check: round 3 on the rail row layout — enumerating the state space", 0),
+        fx("class-check", "class check: round 3 on the rail filter — deferring to follow-up, merging", 200),
+      ],
+    });
+    expect(l.compliance.classChecks).toBe(2);
+  });
+
+  test("a line naming no surface folds into the round's surfaced check, either way round", () => {
+    const named = "class check: round 3 on the lexer — enumerating the state space";
+    const bare = "class check: round 3 — deferring to follow-up, merging";
+    expect(ledger({ fixLoopEvents: [fx("class-check", named, 0), fx("class-check", bare, 60)] }).compliance.classChecks).toBe(1);
+    expect(ledger({ fixLoopEvents: [fx("class-check", bare, 0), fx("class-check", named, 60)] }).compliance.classChecks).toBe(1);
+  });
+
+  test("an unconfirmed merge between two class checks of one surface does not split them", () => {
+    const line = "class check: round 3 on the lexer — enumerating the state space";
+    const l = ledger({
+      merges: [ev("merge-cmd", 100, { prNumber: 7, mergeOk: 0 })],
+      fixLoopEvents: [fx("class-check", line, 0), fx("class-check", line, 200)],
+    });
+    expect(l.merges[0]!.state).toBe("merge-unconfirmed");
+    expect(l.compliance.classChecks).toBe(1);
+  });
+
+  test("a rebuild check's key carries its PR", () => {
+    const l = ledger({
+      fixLoopEvents: [
+        fx("rebuild-check", "rebuild check: PR 2 — 4 decisions, 0 slice-changing — patching because S = 0.", 0),
+        fx("rebuild-check", "rebuild check: PR 3 — 4 decisions, 0 slice-changing — patching because S = 0.", 60),
+      ],
+    });
+    expect(l.compliance.rebuildChecks).toBe(2);
+  });
+
+  const a = "verify pass skipped: comments only — the last commit changes comments.";
+  const b = "verify pass skipped: comments only — the diff is comments.";
+
+  test("two sentence-opening round-less skips are one at 5 min apart and two one second later", () => {
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(b, 300)] }).compliance.verifySkips).toBe(1);
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(b, 301)] }).compliance.verifySkips).toBe(2);
+  });
+
+  test("a round-naming skip absorbs a round-less one at 20 min and not one second later", () => {
+    const named = "verify pass skipped (fix round 2): comments only";
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1200)] }).compliance.verifySkips).toBe(1);
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1201)] }).compliance.verifySkips).toBe(2);
+  });
+
+  test("...at any distance inside a recap block", () => {
+    const p1 = "verify pass (fix round 1): 4 findings, 1 defect — red→green 2/2 — fix round 2.";
+    const p2 = "verify pass (fix round 2): 2 findings, 0 defects — red→green 1/1 — fix round 3.";
+    const l = ledger({
+      verifyEvents: [
+        sv(p1, -600),
+        sv(p2, -300),
+        sv(a, 0),
+        sv(p1, 2880),
+        sv(p2, 2880),
+        sv("verify pass skipped (fix round 3): comments only", 2880),
+      ],
+    });
+    expect(l.compliance.verifySkips).toBe(1);
+    expect(l.compliance.verifyRounds).toBe(2);
+  });
+
+  test("a restated round-less skip takes the restatement's words", () => {
+    const r = dedupVerifyStatements([sv(a, 0), sv(b, 20)], []);
+    expect(r.rounds).toHaveLength(1);
+    expect(r.rounds[0]!.disposition).toBe(parseVerifyStatements(b)[0]!.disposition);
+  });
+
+  test.each([
+    "Round 7 closed; verify pass skipped: comments only.",
+    "Round 7 closed, verify pass skipped: comments only.",
+  ])("a skip after a semicolon or a comma does not open a sentence: %p", (line) => {
+    const l = ledger({ merges: [merged(100, 194)], verifyEvents: [sv(a, 0), sv(line, 200)] });
+    expect(l.compliance.verifySkips).toBe(1);
   });
 });
 

@@ -57,6 +57,7 @@ import {
   VERIFY_NOT_PROMISED,
   VERIFY_ROUND_SCOPE,
   VERIFY_TERMINATED_BY_COUNT,
+  parseFixLoopStatement,
 } from "./pipeline-ledger";
 import { normalizeProject, stripWorktree } from "./project";
 
@@ -455,8 +456,31 @@ import { normalizeProject, stripWorktree } from "./project";
  * `merge_confirm` gains a `gh` source for repos with no checkout
  * (`src/merge-confirm.ts`). Stored rows keep their old keys until `make
  * backfill-pipeline ARGS="--force --rebuild"`.
+ *
+ * 21 — THE FIX LOOP'S STATEMENTS, read whole (round-12 R12-5, mimir
+ * `blogs/2026-10-02-shipping-pipeline-review-12.mdx`, finding 4).
+ *
+ * (a) A campaign SLICE scopes a verify round: `verify pass (P8 fix round 2): …`
+ * mints and parses (`VERIFY_SLICE_TARGET`, shared by both ends), and the slice
+ * is part of the dedup key.
+ *
+ * (b) Two new kinds, `class-check` and `rebuild-check`, minted off the
+ * mandate's one-liners and counted in the compliance block — only for a line
+ * that states the decision (`parseFixLoopStatement`, fix round 1), and quoted
+ * from the match, the text that parse read (fix round 2). The mandate's own placeholders (`<surface>`,
+ * `<mechanism…>`, `round N`, `PR N`, `D decisions`, `S slice-changing`) outside
+ * a code span mint nothing.
+ *
+ * (c) Ledger-side, no marker change: a full-template skip (`… 0 findings, 0
+ * defects (0 injected) — red→green 0/0 — verify pass skipped: …`) is one skip
+ * carrying the round, not a clean pass plus a skip; `(0 injected, <note>)`
+ * states I; and the dedup splits one key into several rounds where the session
+ * landed a merge between two line-opening statements, while a round-less
+ * statement is no longer keyed on its reason (`dedupVerifyStatements`).
+ *
+ * Needs the same `--rebuild` to reach history.
  */
-export const PIPELINE_MARKERS_VERSION = 19;
+export const PIPELINE_MARKERS_VERSION = 21;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -548,9 +572,32 @@ export const PIPELINE_MARKERS_VERSION = 19;
  * `(I injected)` slot (read since v15). v13 read that line for five kinds and
  * only some joins, which is what v17 closes (see `PIPELINE_MARKERS_VERSION`).
  * `make check-markers` exits 0 at b5d0d24 over both files.
+ *
+ * b5d0d24 → 16b2888 (v21) re-pins the verify line's defining sentence, which
+ * now counts an inert or partial remedy for an older defect in I, the channel
+ * rule (the `pbcopy` channel for a UI merge) and the review-floor count; the
+ * class check's global sentence gained the documentation stop rule. And it adds
+ * `fable-orchestrate/SKILL.md` to the mandate files, because the rebuild check
+ * v21 mints is defined there and nowhere else.
+ *
+ * 16b2888 → 037117a (v21 fix round 1): the clauses 16b2888 inserted into the
+ * channel rule and the verify line moved into sentences of their own, so both
+ * anchors read as they did at b5d0d24 again. The class check's global anchor
+ * is now its first sentence alone, and the rebuild check's ends at "is not a
+ * rebuild check.": the sentences after each changed again on the branch tip
+ * 9ac09b8 (a pointer to the documentation stop rule; "Not ledger-parsed yet"
+ * became "The ledger counts the line"), and neither is the rule's definition.
+ * `make check-markers` exits 0 at 037117a and at 9ac09b8. The checker reads
+ * whitespace runs as one space since this round, so the hard-wrapped
+ * `fable-orchestrate/SKILL.md` counts every mention: six counts rose by its
+ * wrapped ones (split check 11, closing gate 18, CI paused 5, verify pass 3,
+ * verify pass skipped 4, rebuild check 6); `review floor` is 11 = 4 + 5 + 2.
+ *
+ * 037117a → 293a496: the skills merge that lands the round-12 phrase text on
+ * skills `main`; its three mandate files are byte-identical to 9ac09b8.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md @ b5d0d24";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 293a496";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -772,6 +819,19 @@ export type PipelineEventKind =
   | "gate-verify"
   /** A "ceremony check: …" statement — about CHANGE SIZE, not about review. */
   | "ceremony-check"
+  /**
+   * "class check: round 3 on <surface> — enumerating the state space / deferring
+   * to follow-up, merging" (v21) — the stop rule's exit at round 3. A fact about
+   * a fix LOOP, not a merge: like `gate-verify`, queried straight off
+   * `pipeline_event` and never associated.
+   */
+  | "class-check"
+  /**
+   * "rebuild check: PR N — D decisions, S slice-changing — rebuilding because …
+   * / patching because S = 0" (v21) — the campaign's decision before a fix
+   * round. Same standing as `class-check`.
+   */
+  | "rebuild-check"
   | "ci-paused"
   /**
    * A `/fable-orchestrate` invocation — the session declaring itself a CAMPAIGN,
@@ -1264,7 +1324,8 @@ const GATE_LABEL =
  * occurs at all**, `**campaign closing gate`, on 3 lines, and all three are the
  * intended `**Campaign closing gate…` targets. The corpus cost of the other 71
  * is 0 — which is the argument for the leg, and is not the same claim as "the
- * leg admits two shapes".
+ * leg admits two shapes". v21's `class-check` and `rebuild-check` make it 90
+ * shapes; re-priced 2026-10-02 over 80,917 rows, still 1 occurs.
  *
  * The allowlist is still what keeps it narrow, and it is ONE word deep on
  * purpose: `GATE_LABEL_WORD`, not `GATE_LABEL_WORDS`. An emphasis run in front
@@ -1646,6 +1707,19 @@ const VERIFY_PASS_PHRASE =
  * row mint and then parse as nothing.
  */
 /**
+ * THE TWO FIX-LOOP DECISIONS (v21, round-12 R12-5): the class check at round 3
+ * (`review-floor/SKILL.md`, `global/CLAUDE.md`) and the campaign's rebuild check
+ * before a fix round (`fable-orchestrate/SKILL.md`). The phrase is only the
+ * door: `gatesInLine` mints the kind when `parseFixLoopStatement` reads the line
+ * as a statement of the decision — the round and `enumerating`/`deferring`, or
+ * D, S and `patching`/`rebuilding`, the verb in the slot the mandate gives it
+ * (fix round 2) — and the mandate's own placeholders refuse.
+ * See there for what the phrase alone minted (fix round 1).
+ */
+const CLASS_CHECK_PHRASE = String.raw`class\s+check`;
+const REBUILD_CHECK_PHRASE = String.raw`rebuild\s+check`;
+
+/**
  * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
  * (review floor / split check / campaign gate / closing gate / triviality), plus
  * the ceremony check from the same file's change-size tier.
@@ -1669,6 +1743,9 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
   { kind: "gate-closing", re: gateRe(String.raw`closing\s+gate`) },
   { kind: "triviality", re: gateRe(TRIVIALITY_PHRASE) },
   { kind: "ceremony-check", re: gateRe(String.raw`ceremony\s+check`) },
+  // Fix-loop decisions, not gates: never associated with a merge (v21).
+  { kind: "class-check", re: gateRe(CLASS_CHECK_PHRASE) },
+  { kind: "rebuild-check", re: gateRe(REBUILD_CHECK_PHRASE) },
   // "verify pass (fix round 2): 3 findings" reaches its colon through
   // `PHRASE_TAIL`'s 40-char budget; "verify pass skipped: <why>" through the
   // immediate-verdict alternative (the `skipped` is part of the PHRASE here,
@@ -3741,17 +3818,30 @@ const COMMAND_GATE_KINDS: ReadonlySet<PipelineEventKind> = new Set<PipelineEvent
 function gatesInLine(
   line: string,
   insideCode: (at: number) => boolean = () => false,
-): { kind: PipelineEventKind; prNumber: number | null }[] {
-  const out: { kind: PipelineEventKind; prNumber: number | null }[] = [];
+): { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] {
+  const out: { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] = [];
   for (const marker of PROSE_GATE_MARKERS) {
     const hit = marker.re.exec(line);
     if (!hit || insideCode(hit.index)) continue;
+    if (marker.kind === "class-check" || marker.kind === "rebuild-check") {
+      // A fix-loop decision is QUOTED FROM ITS MATCH, and the row is minted
+      // only when that same quote parses (fix round 2): the ledger keys its
+      // count on the round, surface, D and S it re-reads from the quote, so
+      // the two ends read one text. The phrase is outside a code span here, so
+      // every backtick after it pairs as it does in the line; a quote cut 64
+      // bytes BEFORE the match could start inside a span (dd351879), and its
+      // orphan backtick blanked the decision when the ledger re-read it.
+      const q = quote(line.slice(hit.index));
+      if (!parseFixLoopStatement(marker.kind, q)) continue;
+      out.push({ kind: marker.kind, prNumber: null, at: hit.index, quote: q });
+      continue;
+    }
     let prNumber: number | null = null;
     if (marker.kind === "gate-campaign") {
       const m = CAMPAIGN_PR_RE.exec(line);
       if (m) prNumber = Number(m[1]);
     }
-    out.push({ kind: marker.kind, prNumber });
+    out.push({ kind: marker.kind, prNumber, at: hit.index });
     // The compressed campaign line, and the review floor's inline exemption:
     // further gates stated MID-line, only inside a line that has already
     // matched as the gate they ride on. `kind` keeps them apart at the same seq.
@@ -3768,7 +3858,7 @@ function gatesInLine(
     for (const clause of inline ?? []) {
       const c = clause.re.exec(line);
       if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
-        out.push({ kind: clause.kind, prNumber: null });
+        out.push({ kind: clause.kind, prNumber: null, at: c.index });
       }
     }
   }
@@ -3941,7 +4031,9 @@ export function pipelineEventsFromEntry(
       // The line's gates, and the clauses riding inside them — see
       // `gatesInLine`, which the merge command's `# gate:` comment reads with.
       for (const g of gatesInLine(line, insideCode)) {
-        push(g.kind, i, quote(line), { prNumber: g.prNumber });
+        // A fix-loop decision carries the quote it was minted on (from its
+        // match): it rides a campaign gate line as often as it opens one.
+        push(g.kind, i, g.quote ?? quote(line), { prNumber: g.prNumber });
       }
       // The compressed campaign line's third clause needs no special case: the
       // ci-paused scan below is already per-line and not anchored to the opening.

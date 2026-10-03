@@ -39,6 +39,28 @@ describe("check-markers-source", () => {
     expect(why(retired)).toContain("anchor not found verbatim");
   });
 
+  test("a re-wrapped defining sentence still passes, and a wrapped mention counts (v21 fix round 1)", () => {
+    // `fable-orchestrate/SKILL.md` is hard-wrapped; a re-flow changes no word.
+    const wrapped = { ...MANDATE, [SKILL]: "- **Review floor:** any non-trivial PR gets a real\n  review before merge.\n" };
+    expect(why(wrapped)).toBeNull();
+    const split = { ...MANDATE, [GLOBAL]: `${MANDATE[GLOBAL]}the review\n  floor, wrapped\n` };
+    expect(why(split)).toContain("occurs 3x");
+    // ...while a changed WORD inside the wrapped sentence still fails.
+    const reworded = { ...MANDATE, [SKILL]: "- **Review floor:** any non-trivial PR gets a quick\n  review before merge.\n" };
+    expect(why(reworded)).toContain("anchor not found verbatim");
+  });
+
+  test("a fixture anchor or phrase carrying a line break reads as one space (v21 fix round 2)", () => {
+    // The anchor leg: the fixture copies a hard-wrapped sentence, the file is re-flowed.
+    const wrappedAnchor: GateShape = {
+      ...SHAPE,
+      anchors: [{ file: SKILL, text: "- **Review floor:** any non-trivial PR gets a real\n  review before merge." }],
+    };
+    expect(why(MANDATE, wrappedAnchor)).toBeNull();
+    // The phrase leg: a phrase written with a run of whitespace counts the same mentions.
+    expect(why(MANDATE, { ...SHAPE, phrase: "review \n floor" })).toBeNull();
+  });
+
   test("a mention added in EITHER file moves the count", () => {
     const more = "the review floor, once more\n";
     expect(why({ ...MANDATE, [GLOBAL]: MANDATE[GLOBAL] + more })).toContain("occurs 3x");
@@ -228,8 +250,9 @@ describe("check-markers-source CLI", () => {
 
   test("a sentence moved into a new UNTRACKED file of a git checkout fails with MOVED, exit 1", () => {
     const files = faithful();
-    const cls = gateShapes.shapes.find((s) => s.phrase === "class check:")!.anchors[0]!;
-    files[cls.file] = files[cls.file]!.replace(`${cls.text}\n`, "");
+    const cls = gateShapes.shapes.find((s) => s.phrase === "class check")!.anchors[0]!;
+    // Two entries share the class check's anchors, so every copy goes.
+    files[cls.file] = files[cls.file]!.split(`${cls.text}\n`).join("");
     withGitCheckout(files, { "gates/SKILL.md": `${cls.text}\n` }, (root) => {
       const r = run(root);
       expect(r.code).toBe(1);
@@ -239,13 +262,15 @@ describe("check-markers-source CLI", () => {
 
   test("the class-check sentence moved to an unread skill fails with MOVED, exit 1", () => {
     const files = faithful();
-    const cls = gateShapes.shapes.find((s) => s.phrase === "class check:")!.anchors[0]!;
-    files[cls.file] = files[cls.file]!.replace(`${cls.text}\n`, "");
-    files["fable-orchestrate/SKILL.md"] = `${cls.text}\n`;
+    const cls = gateShapes.shapes.find((s) => s.phrase === "class check")!.anchors[0]!;
+    // Two entries share the class check's anchors, so every copy goes.
+    files[cls.file] = files[cls.file]!.split(`${cls.text}\n`).join("");
+    // `fable-orchestrate/SKILL.md` is a mandate file since v21; `ship-pr` is not.
+    files["ship-pr/SKILL.md"] = `${cls.text}\n`;
     withCheckout(files, (root) => {
       const r = run(root);
       expect(r.code).toBe(1);
-      expect(r.out).toContain("MOVED out of the mandate, to fable-orchestrate/SKILL.md");
+      expect(r.out).toContain("MOVED out of the mandate, to ship-pr/SKILL.md");
     });
   });
 });

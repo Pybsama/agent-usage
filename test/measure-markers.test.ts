@@ -46,13 +46,15 @@ describe("the marker sweep derives its own vocabularies", () => {
   });
 
   /**
-   * THE COUNT IS THE POINT, and it is 8 rather than 7 for exactly one reason:
-   * the `triviality` marker carries two alternatives. A derivation that reads
-   * one phrase per marker gives 7 here and 63 below, which is the bug.
+   * THE COUNT IS THE POINT, and it is one more than the markers for exactly one
+   * reason: the `triviality` marker carries two alternatives. A derivation that
+   * reads one phrase per marker gives 9 here and 81 below, which is the bug.
+   * (Seven markers and eight alternatives until v21 added `class-check` and
+   * `rebuild-check`.)
    */
-  test("the seven markers carry eight phrase alternatives", () => {
+  test("the nine markers carry ten phrase alternatives", () => {
     const alts = markerPhraseAlternatives();
-    expect(alts.length).toBe(8);
+    expect(alts.length).toBe(10);
     const triviality = alts.filter((a) => a.kind === "triviality").map((a) => a.label);
     expect(triviality).toEqual(["review skipped", "triviality (line)?"]);
   });
@@ -71,8 +73,8 @@ describe("the marker sweep derives its own vocabularies", () => {
     ]);
   });
 
-  test("the emphasis leg's surface is 72 shapes, not 63", () => {
-    expect(crossProductShapes().length).toBe(72);
+  test("the emphasis leg's surface is 90 shapes, not 81", () => {
+    expect(crossProductShapes().length).toBe(90);
   });
 
   /**
@@ -102,6 +104,8 @@ describe("the marker sweep derives its own vocabularies", () => {
     ["review skipped", "review skipped: docs-only"],
     ["triviality (line)?", "triviality line: docs-only"],
     ["ceremony check", "ceremony check: 11 lines of behavior, ~90 of prose"],
+    ["class check", "class check: round 3 on the lexer — enumerating the state space"],
+    ["rebuild check", "rebuild check: PR 2 — 7 decisions, 0 slice-changing — patching because S = 0"],
     ["verify pass …", "verify pass (fix round 2): 4 findings"],
   ];
   test.each(CANONICAL)("the derived alternative %p matches its own statement", (label, line) => {

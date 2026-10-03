@@ -108,8 +108,12 @@ import { join } from "node:path";
 import gateShapes from "../test/fixtures/gate-shapes.json";
 import { PIPELINE_MARKERS_SOURCE, PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 
-/** The files, relative to the skills checkout, that together are the mandate. */
-export const MANDATE_FILES = ["global/CLAUDE.md", "review-floor/SKILL.md"] as const;
+/**
+ * The files, relative to the skills checkout, that together are the mandate.
+ * `fable-orchestrate/SKILL.md` since v21: the rebuild check is defined there
+ * and nowhere else.
+ */
+export const MANDATE_FILES = ["global/CLAUDE.md", "review-floor/SKILL.md", "fable-orchestrate/SKILL.md"] as const;
 
 /** One file's copy of a defining sentence. A rule stated in both files has two. */
 export type Anchor = { file: string; text: string };
@@ -131,6 +135,21 @@ export type Files = Readonly<Record<string, string>>;
  */
 export const occurrences = (haystack: string, needle: string): number =>
   needle === "" ? 0 : haystack.split(needle).length - 1;
+
+/**
+ * WHITESPACE RUNS READ AS ONE SPACE, on both readings and on both sides (markers
+ * v21 fix round 1). `fable-orchestrate/SKILL.md` is hard-wrapped at ~78
+ * columns where the other two mandate files are not, so its rebuild-check
+ * sentence carried `\n  ` inside the anchor, and a re-flow of that paragraph —
+ * a change to no word of the mandate — would have failed the check as a
+ * rewording. The count leg was blind the other way: `rebuild\n  check:` is a
+ * mention `occurrences` could not see, so every count over that file read low.
+ * Normalizing changes no word a phrase or an anchor can match, only where a
+ * line may break.
+ */
+export const normalizeWhitespace = (s: string): string => s.replace(/\s+/g, " ");
+const normalizeFiles = (files: Files): Record<string, string> =>
+  Object.fromEntries(Object.entries(files).map(([f, t]) => [f, normalizeWhitespace(t)]));
 
 /**
  * Why one anchor fails, or null. Checked in order: unread file, empty, present,
@@ -186,17 +205,22 @@ const anchorProblem = (
  * remedy for "moved", so the count is then reported as a number.
  */
 export const checkShapes = (
-  mandate: Files,
+  rawMandate: Files,
   shapes: readonly GateShape[],
-  elsewhere: Files = {},
+  rawElsewhere: Files = {},
 ): ShapeCheck[] => {
-  const lowered = Object.values(mandate).join("\n").toLowerCase();
+  const mandate = normalizeFiles(rawMandate);
+  const elsewhere = normalizeFiles(rawElsewhere);
+  const lowered = Object.values(mandate).join(" ").toLowerCase();
   return shapes.map((s) => {
-    const count = occurrences(lowered, s.phrase.toLowerCase());
+    const count = occurrences(lowered, normalizeWhitespace(s.phrase).toLowerCase());
     const problems: string[] = [];
     if (s.anchors.length === 0) problems.push("fixture has NO anchors, which would pass vacuously");
-    for (const a of s.anchors) {
-      const twins = new Set(s.anchors.filter((b) => b !== a && b.text === a.text).map((b) => b.file));
+    for (const raw of s.anchors) {
+      const a = { file: raw.file, text: normalizeWhitespace(raw.text) };
+      const twins = new Set(
+        s.anchors.filter((b) => b !== raw && normalizeWhitespace(b.text) === a.text).map((b) => b.file),
+      );
       const why = anchorProblem(a, twins, mandate, elsewhere);
       if (why !== null) problems.push(why);
     }

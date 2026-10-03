@@ -64,6 +64,7 @@ import {
   type PipelineEventKind,
 } from "../src/pipeline-markers";
 import {
+  parseFixLoopStatement,
   parseVerifyStatements,
   VERIFY_GRAMMAR,
   VERIFY_PARSER_SOURCES,
@@ -1670,7 +1671,15 @@ describe("the mandated statements still mint (markers v12)", () => {
       // mints only when its value slot opens with a COUNT, and a probe whose
       // value is a bare word would report the mandate's own phrase as one this
       // parser cannot read. Every other kind takes a count as happily as a word.
-      const probe = phrase.endsWith(":") ? `${phrase} 0 findings` : `${phrase}: 0 findings`;
+      // A fix-loop kind mints only off a stated DECISION (v21 fix round 1), so
+      // its probe carries one — still with the fixture's phrase as its head.
+      const probe = kinds.includes("class-check")
+        ? `${phrase}: round 3 on the probe — enumerating the state space`
+        : kinds.includes("rebuild-check")
+          ? `${phrase}: PR 2 — 3 decisions, 0 slice-changing — patching`
+          : phrase.endsWith(":")
+            ? `${phrase} 0 findings`
+            : `${phrase}: 0 findings`;
       const minted = kindsMintedFor(probe).map(String);
       expect(minted.filter((k) => !kinds.includes(k))).toEqual([]);
       expect(minted.length > 0).toBe(kinds.length > 0);
@@ -4254,6 +4263,221 @@ describe("v18: the model-started /code-review (`review-skill`)", () => {
       newPipelineScanState(),
     );
     expect(evs.map((e) => e.kind)).toEqual(["review-typed"]);
+  });
+});
+
+/**
+ * MARKERS v21 (round-12 R12-5): the campaign-slice verify scope, and the two
+ * fix-loop decisions minted as kinds of their own.
+ */
+describe("v21: slice-scoped verify lines, class checks and rebuild checks", () => {
+  const minted = (text: string): string[] =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v21-probe",
+        timestamp: "2026-10-02T00:00:00.000Z",
+        sessionId: "v21-probe",
+        message: { role: "assistant", content: [{ type: "text", text }] },
+      },
+      { sourceFile: "v21", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    ).map((e) => String(e.kind));
+
+  test.each([
+    "verify pass (P8 fix round 2): 4 findings, 0 defects (0 injected) — red→green n/a — P8 lands.",
+    "verify pass (PR D fix round 1): 3 findings, 0 defects — merged.",
+    "verify pass (PR 3 fix round 2): 1 finding, 0 defects — merged.",
+    "verify pass (slice 4b fix round 1): 2 findings, 1 defect (1 injected) — fixed.",
+    "verify pass (P8 #629 fix round 2): 0 findings, 0 defects — merged.",
+  ])("a slice-scoped verify line mints: %p", (line) => {
+    expect(minted(line)).toEqual(["gate-verify"]);
+  });
+
+  test.each([
+    "verify pass (P fix round 2): 0 findings",
+    "verify pass (PR fix round 2): 0 findings",
+    "verify pass (slice fix round 2): 0 findings",
+    "verify pass (PR Do fix round 2): 0 findings",
+  ])("a slice word with no coordinate does not: %p", (line) => {
+    expect(minted(line)).toEqual([]);
+  });
+
+  test.each([
+    ["class check: round 3 on the lexer — enumerating the state space", "class-check"],
+    ["class check: round 4 on the rail's hiding — deferring to follow-up, merging", "class-check"],
+    ["Class check (runde 3 på samme flate): enumererer klassen, ikke funnet.", "class-check"],
+    ["Rebuild check: PR B — 10 decisions, 0 slice-changing — patching because S = 0.", "rebuild-check"],
+    ["Rebuild check, PR #619: 8 decisions, 0 slice-changing. Patching.", "rebuild-check"],
+    ["PR 2 is open as #616. Rebuild check: PR 2 — 7 decisions, S = 0 — patching because S = 0.", "rebuild-check"],
+  ])("a stated fix-loop decision mints: %p", (line, kind) => {
+    expect(minted(line)).toEqual([kind]);
+  });
+
+  test.each([
+    "class check: round 3 on <surface> — enumerating the state space",
+    "class check: round N on the lexer — deferring to follow-up, merging",
+    "rebuild check: PR N — D decisions, S slice-changing — rebuilding because … / patching because S = 0",
+    "rebuild check: PR 2 — D decisions, S slice-changing — patching",
+  ])("the mandate's template mints nothing: %p", (line) => {
+    expect(minted(line)).toEqual([]);
+  });
+
+  test("neither decision rides a merge command's `# gate:` line", () => {
+    const V = "gh pr " + "merge";
+    const evs = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v21-cmd",
+        timestamp: "2026-10-02T00:00:00.000Z",
+        sessionId: "v21-cmd",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_v21",
+              name: "Bash",
+              input: { command: `# gate: rebuild check: PR 2 — 3 decisions, 0 slice-changing — patching\n${V} 7 --squash` },
+            },
+          ],
+        },
+      },
+      { sourceFile: "v21", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    ).map((e) => String(e.kind));
+    expect(evs).toEqual(["merge-cmd"]);
+  });
+});
+
+/**
+ * MARKERS v21 FIX ROUND 1: a fix-loop row mints only for a line that states
+ * the decision (finding 2), the template refusal reads only the mandate's own
+ * placeholders outside code spans (finding 1), and `PR <digits>` is a PR while
+ * `PR <capital>` is a slice, case-sensitively (finding 6).
+ */
+describe("v21 fix round 1: fix-loop statements and the slice grammar", () => {
+  const minted = (text: string): string[] =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v21r1-probe",
+        timestamp: "2026-10-03T00:00:00.000Z",
+        sessionId: "v21r1-probe",
+        message: { role: "assistant", content: [{ type: "text", text }] },
+      },
+      { sourceFile: "v21r1", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    ).map((e) => String(e.kind));
+
+  test.each([
+    [
+      "Rebuild check: PR 626 has 8 decisions, 1 slice-changing (S = 1) — rebuilding because the executor's `Cases: <file>` is the only behaviour that works.",
+      "rebuild-check",
+    ],
+    ["class check: round 3 on the <NextMoves> lane parser — enumerating the state space", "class-check"],
+    ["class check: a third round on the retry code — deferring the two nits.", "class-check"],
+    ["rebuild check: PR 2 — 3 decisions, 0 slice-changing — patching; the template's `PR N — D decisions` is quoted.", "rebuild-check"],
+    ["**class check: runde 3 på rapportflaten — enumererer den komplett nå.**", "class-check"],
+  ])("a real statement carrying a non-placeholder `<…>` or an ordinal mints: %p", (line, kind) => {
+    expect(minted(line)).toEqual([kind]);
+  });
+
+  test.each([
+    "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch.",
+    "No class check needed: only round 2.",
+    "**Class check:** stated and taken at round 3 on the config validator's arms — enumerated the state space.",
+    "- **Class check was stated at round 3** and taken: the geometry numbers moved into a derived rule.",
+    "Class check already fired: finding 2 is a design residual, deferring to a follow-up.",
+    "The class check held: the reviewer proved it by construction.",
+    "**Class check: round 2 on `x.ts` — if round 3 touches the same surface I'll enumerate the state space.**",
+    "**class check: round 3 on the upgrade surface would be the trigger — anything further goes to a follow-up.**",
+    "Class check (runde 3 på samme flate): jeg retter dem i én samlet runde.",
+    "PR A is open as #561. Rebuild check first: reading its Decisions section.",
+    "Rebuild check next: reading the Decisions section, then fanning out finders.",
+    "Rebuild check: PR 2 — ~9 decisions — patching because none contradicts the slice.",
+    "Rebuild check: PR 2 — 7 decisions, 0 slice-changing. Launching the fan-out.",
+  ])("a mention, a promise, an intent or a line without the decision mints nothing: %p", (line) => {
+    expect(minted(line)).toEqual([]);
+  });
+
+  test("the quote of a fix-loop row starts AT its match, so a long host line keeps it", () => {
+    const head = "campaign gate PR 1/4 (muninn #541): reviewed by four finders " + "x".repeat(600);
+    const evs = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v21r1-quote",
+        timestamp: "2026-10-03T00:00:00.000Z",
+        sessionId: "v21r1-quote",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: `${head}; class check: round 3 on the snapshot-write seam — enumerating the state space.` }],
+        },
+      },
+      { sourceFile: "v21r1", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    );
+    const row = evs.find((e) => e.kind === "class-check");
+    expect(row?.quote).toContain("snapshot-write seam — enumerating");
+  });
+
+  test.each([
+    "verify pass (PR 1234 fix round 1): 2 findings, 0 defects — merged.",
+    "verify pass (PR 626 fix round 2): 1 finding, 0 defects — merged.",
+  ])("a PR number after `PR` scopes a verify line: %p", (line) => {
+    expect(minted(line)).toEqual(["gate-verify"]);
+  });
+
+  test.each(["verify pass (pr a fix round 2): 0 findings", "verify pass (p8 fix round 2): 0 findings"])(
+    "a lowercase slice spelling does not: %p",
+    (line) => {
+      expect(minted(line)).toEqual([]);
+    },
+  );
+});
+
+/**
+ * MARKERS v21 FIX ROUND 2: the decision is bound to the mandate's slot
+ * (finding 2), and a fix-loop row's quote is the text its mint was decided on
+ * (finding 3).
+ */
+describe("v21 fix round 2: fix-loop decisions and their quotes", () => {
+  const rows = (text: string) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "v21r2-probe",
+        timestamp: "2026-10-03T00:00:00.000Z",
+        sessionId: "v21r2-probe",
+        message: { role: "assistant", content: [{ type: "text", text }] },
+      },
+      { sourceFile: "v21r2", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    );
+
+  test.each([
+    "class check: round 2 only, no enumeration needed.",
+    "class check: round 3 would trigger if the next verify finds anything — not enumerating yet.",
+    "Class check: runde 3 er ikke nådd, så ingen enumerering ennå.",
+    "Class check (runde 3): ikke utsatt — jeg lapper funnet.",
+    "rebuild check: PR 3 — 4 decisions, 0 slice-changing. Not patching yet: waiting for the fan-out.",
+    "Rebuild check: 6 decisions, 0 slice-changing — no rebuild needed",
+  ])("a negation or a promise mints nothing: %p", (line) => {
+    expect(rows(line).map((e) => String(e.kind))).toEqual([]);
+  });
+
+  // dd351879: a 674-byte line whose phrase sits 64 bytes past an inline code
+  // span's opening backtick. The quote cut before the match started inside the
+  // span, and its orphan backtick paired with the next one and blanked the phrase.
+  const LONG =
+    "verify pass (fix round 2, huginn #128): 7 findings — red→green 11/11 (0 existence) — 6/6 mutations killed — one high: the hand-rolled host split raises `IndexError` on an http(s) scheme with no authority, which would abort a whole collection update. Class check: round 3 on the image-keep rule — enumerating the state space: parse with `urlsplit` (catching `ValueError`), then scheme ∈ {none, http(s), other} × authority ∈ {present, absent} × AWS host × signed query. Kept: no scheme with no authority; protocol-relative or http(s) with an authority that is not AWS (trailing dot stripped); and in every kept case an unsigned query. Everything else dropped.";
+  test.each([
+    ["a long line with a code span before the phrase (dd351879)", LONG],
+    ["a short line with the template's placeholder before the phrase", "The rule reads round N on <surface>. Class check: round 3 on the lexer — enumerating the state space."],
+  ])("a fix-loop row's stored quote parses as the statement it was minted on: %s", (_label, line) => {
+    const row = rows(line).find((e) => e.kind === "class-check");
+    expect(row).toBeDefined();
+    expect(parseFixLoopStatement("class-check", row!.quote)).toMatchObject({ decision: "enumerate", round: 3 });
   });
 });
 

@@ -66,3 +66,5 @@ console.log(
       : "undefined (no row carries the slot)"
   }`,
 );
+console.log(`classChecks:   ${c.classChecks}`);
+console.log(`rebuildChecks: ${c.rebuildChecks}`);

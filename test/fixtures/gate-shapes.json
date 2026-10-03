@@ -3,8 +3,9 @@
     "THE ONE CHECKED-IN COPY OF THE MANDATED GATE SHAPES.",
     "",
     "`src/pipeline-markers.ts` is one end of a versioned contract; the other end is",
-    "the shipping-pipeline mandate in claude-skills' `global/CLAUDE.md` and the",
-    "`review-floor/SKILL.md` it points to (the checker's `MANDATE_FILES`). This file is",
+    "the shipping-pipeline mandate in claude-skills' `global/CLAUDE.md`, the",
+    "`review-floor/SKILL.md` it points to and, since markers v21, the rebuild check's",
+    "`fable-orchestrate/SKILL.md` (the checker's `MANDATE_FILES`). This file is",
     "the transcription of that mandate: one entry per statement the mandate spells.",
     "",
     "Five fields, and each is read by exactly one of the two consumers:",
@@ -17,8 +18,10 @@
     "  * `anchors` + `expectCount` are the MANDATE side. `scripts/check-markers-source.ts`",
     "    (`make check-markers`) requires each anchor's `text` VERBATIM (case-sensitive) in",
     "    the mandate file its `file` names — one anchor per file that states the rule —",
-    "    and requires the `phrase` to occur `expectCount` times across both mandate files",
-    "    (case-insensitively). A phrase reworded THERE and not here is what silently",
+    "    and requires the `phrase` to occur `expectCount` times across all mandate files",
+    "    (case-insensitively). Both readings treat a run of whitespace as one space, so a",
+    "    re-wrapped paragraph is not a rewording (markers v21 fix round 1).",
+    "    A phrase reworded THERE and not here is what silently",
     "    turns compliant sessions into ledger violations.",
     "",
     "`phrase` is what ties the two halves together: it is the `phrase` the mandate",
@@ -29,7 +32,7 @@
     "the 11 entries a `PROSE_GATE_MARKERS` rule read when this file held 12, 7 are spelled differently",
     "from that rule — 5 if a trailing colon is not counted as a difference, since",
     "no parser phrase carries one (a stated line reaches its colon through",
-    "`PHRASE_TAIL`). The twelfth, `class check:`, is matched by nothing at all. Read",
+    "`PHRASE_TAIL`). The twelfth, `class check:`, was matched by nothing until v21. Read",
     "2026-09-06 against `PROSE_GATE_MARKERS` and `CI_PAUSED_RE`, comparing each",
     "`phrase` with the literal its rule spells (a rule carrying an alternation or an",
     "optional group spells none, so its entry counts as different either way). So",
@@ -86,14 +89,14 @@
     "quoting its old defining sentence verbatim elsewhere still passes — as does",
     "prose reworded away from every anchor while the counts land back where they",
     "were. Two anchors also still START at their template quote rather than at",
-    "their label — `ceremony check` and `class check`",
+    "their label — `ceremony check` and the review-floor `class check` anchor",
     "— so for those the clause AROUND the quote can still be reworded green, the",
     "same hole the two campaign-form anchors were extended to close. Known, and",
     "left for the round that measures it rather than closed by analogy.",
     "",
     "`kinds: []` means the mandate spells this line and the parser deliberately does",
     "NOT read it. Removing that entry would lose the record that the omission is a",
-    "decision.",
+    "decision. No entry carries it since v21, when the class check began to mint.",
     "",
     "Entries may share a `phrase` (the campaign gate has two joinings) or an",
     "`anchor` (the mandate defines the review floor and its triviality line in one",
@@ -101,7 +104,7 @@
     "the mandate independently rather than deduplicated, so the mandate — not the",
     "sibling entry — is what settles a disagreement between them."
   ],
-  "source": "claude-skills global/CLAUDE.md + review-floor/SKILL.md",
+  "source": "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md",
   "shapes": [
     {
       "name": "campaign gate (compressed campaign line, semicolon-joined)",
@@ -112,7 +115,7 @@
           "text": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred."
         }
       ],
-      "expectCount": 5,
+      "expectCount": 10,
       "kinds": ["gate-campaign", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory); split check: 3 PRs / ~4h — continuing because the slate is nearly done."
@@ -126,7 +129,7 @@
           "text": "- **Campaign form:** inside a fable-orchestrate campaign the per-merge statement is one compressed line — \"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …\" — with the split check live at every merge, never deferred."
         }
       ],
-      "expectCount": 5,
+      "expectCount": 10,
       "kinds": ["gate-campaign", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 3/6: reviewed by three opus-finders (empirical mandatory) — split check: 3 PRs / ~4h — continuing because the slate is nearly done."
@@ -144,7 +147,7 @@
           "text": "- **Split check:** when a session lands its 2nd PR (the countable trigger), or you can tell it has run long (~5h — timestamps in command output, a compaction, \"this morning\" now being hours ago), state a one-line check out loud — \"split check: N PRs / running long — continuing because …\" or run /checkpoint-handoff."
         }
       ],
-      "expectCount": 7,
+      "expectCount": 11,
       "kinds": ["gate-split-check"],
       "channels": ["prose"],
       "line": "split check: 2 PRs / running long — continuing because the last leg is small."
@@ -158,7 +161,7 @@
           "text": "The campaign additionally ends with a closing gate enumerating every landed PR + review mechanism; if the split trigger fires mid-campaign, that closing gate goes into the /checkpoint-handoff."
         }
       ],
-      "expectCount": 9,
+      "expectCount": 18,
       "kinds": ["gate-closing"],
       "channels": ["prose", "command"],
       "line": "closing gate: PR 1 #191, PR 2 #192 — both code-reviewer, empirical pass run."
@@ -176,7 +179,7 @@
           "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
         }
       ],
-      "expectCount": 9,
+      "expectCount": 18,
       "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory); split check: 6 PRs / ~5h — continuing because this is the last merge; closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
@@ -194,7 +197,7 @@
           "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the user reads and the ledger parses*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge)."
         }
       ],
-      "expectCount": 9,
+      "expectCount": 18,
       "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory) — split check: 6 PRs / ~5h — continuing because this is the last merge — closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
@@ -208,7 +211,7 @@
           "text": "**PR-per-session campaigns** (a session that lands exactly ONE PR of a slate, chained by /checkpoint-handoff — a shape the SPLIT TRIGGER produces, never a planning default: a plan does not prescribe \"one PR per session\", the ≥4-PRs-or-~5h check at each merge decides where a session ends, and a planning agent that writes that line into a plan is mis-reading this accounting rule as a recommendation): the per-merge and closing gate collapse into ONE combined line at the merge — \"closing gate (campaign session): PR N/M — <repo> #X — reviewed by <mechanism, incl. empirical>; split check: …\" — with N/M carried in from the handoff prompt."
         }
       ],
-      "expectCount": 1,
+      "expectCount": 2,
       "kinds": ["gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three opus-finders (empirical); split check: 1 PR / ~2h — session ends here."
@@ -226,7 +229,7 @@
           "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
         }
       ],
-      "expectCount": 8,
+      "expectCount": 11,
       "kinds": ["gate-review-floor"],
       "channels": ["prose", "command"],
       "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed."
@@ -244,7 +247,7 @@
           "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
         }
       ],
-      "expectCount": 8,
+      "expectCount": 11,
       "kinds": ["gate-review-floor", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed; split check: 2 PRs / ~3h — continuing because the last leg is small."
@@ -262,7 +265,7 @@
           "text": "- **Review floor:** any non-trivial PR merged outside a campaign gets a real review before merge, or one stated triviality line (\"review skipped: docs-only\")."
         }
       ],
-      "expectCount": 8,
+      "expectCount": 11,
       "kinds": ["gate-review-floor", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "Review floor: reviewed by the code-reviewer agent, empirical pass executed — split check: 2 PRs / ~3h — continuing because the last leg is small."
@@ -334,7 +337,7 @@
           "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
         }
       ],
-      "expectCount": 3,
+      "expectCount": 5,
       "kinds": ["gate-review-floor", "ci-paused"],
       "channels": ["prose", "command"],
       "line": "Review floor: reviewed by a 3-finder fan-out; CI paused — review is the only gate."
@@ -352,7 +355,7 @@
           "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
         }
       ],
-      "expectCount": 3,
+      "expectCount": 5,
       "kinds": ["ci-paused", "gate-review-floor"],
       "channels": ["prose", "command"],
       "line": "Review floor: reviewed by a 3-finder fan-out — CI paused — review is the only gate."
@@ -370,7 +373,7 @@
           "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
         }
       ],
-      "expectCount": 3,
+      "expectCount": 5,
       "kinds": ["ci-paused", "gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three opus-finders (empirical); split check: 1 PR this session / ~2h; CI paused — review is the only gate"
@@ -402,7 +405,7 @@
           "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (fix round N): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"* (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
         }
       ],
-      "expectCount": 2,
+      "expectCount": 3,
       "kinds": ["gate-verify"],
       "channels": ["prose"],
       "line": "verify pass (fix round 2): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
@@ -420,24 +423,74 @@
           "text": "Skipping it is stated too (\"verify pass skipped: <why>\", e.g. a pure-revert or docs-only fix) — silence is the violation, not the skip."
         }
       ],
-      "expectCount": 3,
+      "expectCount": 4,
       "kinds": ["gate-verify"],
       "channels": ["prose"],
       "line": "verify pass skipped: comments only"
     },
     {
-      "name": "class check — mandated, deliberately NOT parsed (round-8 candidate)",
-      "phrase": "class check:",
+      "name": "class check (enumerating the state space)",
+      "phrase": "class check",
       "anchors": [
         {
           "file": "review-floor/SKILL.md",
           "text": "*\"class check: round 3 on <surface> — enumerating the state space\"* or *\"class check: round 3 on <surface> — deferring to follow-up, merging\"* — then do that, not a fourth per-finding patch."
+        },
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
         }
       ],
-      "expectCount": 2,
-      "kinds": [],
+      "expectCount": 11,
+      "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the ledger's gate association — enumerating the state space."
+    },
+    {
+      "name": "class check (deferring to follow-up)",
+      "phrase": "class check",
+      "anchors": [
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "*\"class check: round 3 on <surface> — enumerating the state space\"* or *\"class check: round 3 on <surface> — deferring to follow-up, merging\"* — then do that, not a fourth per-finding patch."
+        },
+        {
+          "file": "global/CLAUDE.md",
+          "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
+        }
+      ],
+      "expectCount": 11,
+      "kinds": ["class-check"],
+      "channels": ["prose"],
+      "line": "class check: round 3 on the merge-command shell lexer — deferring to follow-up, merging."
+    },
+    {
+      "name": "rebuild check (patching)",
+      "phrase": "rebuild check",
+      "anchors": [
+        {
+          "file": "fable-orchestrate/SKILL.md",
+          "text": "- **Rebuild check, before any fix round** (added 2026-09-03 — the WRITE side of the decision section): read the PR body's `## Decisions not in the spec`. Classify each decision as **in-slice** (a choice the slice left open) or **slice-changing** (it alters what the slice asked for, contradicts it, or is a user overrule). If **S ≥ 1 slice-changing** decisions exist, do not open a fix round on that branch — state one line, count first, \"rebuild check: PR N — D decisions, S slice-changing — rebuilding because … / patching because S = 0\", and on rebuild correct the plan slice, close the PR unmerged, and dispatch a fresh `opus-implementer` from the corrected slice. Rationale: fix rounds are the least-reviewed code shipped (12/12 injecting, round 8), and a PR whose executor decided the design is a spec defect, not a code defect. An overrule always re-enters as a spec correction, never as a review comment. **The ≥3-total-decisions trigger is retired (round 9, 2026-09-10):** 16 of 16 rebuild-check lines that window chose \"patching\" against PRs declaring 4–10 decisions, every one \"inside the slice\" — a total count does not fork. S is the trigger; a line that states no S is not a rebuild check."
+        }
+      ],
+      "expectCount": 6,
+      "kinds": ["rebuild-check"],
+      "channels": ["prose"],
+      "line": "rebuild check: PR 3 — 6 decisions, 0 slice-changing — patching because S = 0."
+    },
+    {
+      "name": "rebuild check (rebuilding)",
+      "phrase": "rebuild check",
+      "anchors": [
+        {
+          "file": "fable-orchestrate/SKILL.md",
+          "text": "- **Rebuild check, before any fix round** (added 2026-09-03 — the WRITE side of the decision section): read the PR body's `## Decisions not in the spec`. Classify each decision as **in-slice** (a choice the slice left open) or **slice-changing** (it alters what the slice asked for, contradicts it, or is a user overrule). If **S ≥ 1 slice-changing** decisions exist, do not open a fix round on that branch — state one line, count first, \"rebuild check: PR N — D decisions, S slice-changing — rebuilding because … / patching because S = 0\", and on rebuild correct the plan slice, close the PR unmerged, and dispatch a fresh `opus-implementer` from the corrected slice. Rationale: fix rounds are the least-reviewed code shipped (12/12 injecting, round 8), and a PR whose executor decided the design is a spec defect, not a code defect. An overrule always re-enters as a spec correction, never as a review comment. **The ≥3-total-decisions trigger is retired (round 9, 2026-09-10):** 16 of 16 rebuild-check lines that window chose \"patching\" against PRs declaring 4–10 decisions, every one \"inside the slice\" — a total count does not fork. S is the trigger; a line that states no S is not a rebuild check."
+        }
+      ],
+      "expectCount": 6,
+      "kinds": ["rebuild-check"],
+      "channels": ["prose"],
+      "line": "rebuild check: PR 6 — 3 decisions, 1 slice-changing — rebuilding because the slice asked for the opposite."
     }
   ]
 }
