@@ -649,8 +649,11 @@ export function opencodeLine(
   // rather than a property of this machine (see `opencodeSource`), so the line
   // an operator reads to check the ingest worked has to say which label the rows
   // landed under — otherwise the only way to find out is to query the database.
+  const pipeline = counts.opencodePipeline
+    ? `, ${num(counts.opencodePipeline)} pipeline rows offered`
+    : "";
   return (
-    `opencode message rows: ${num(total)} total, ${num(counts.opencode)} new ` +
+    `opencode message rows: ${num(total)} total, ${num(counts.opencode)} new${pipeline} ` +
     `(${path} as host ${source!.host})`
   );
 }
@@ -1033,12 +1036,15 @@ export function makeIngestLogger(
     // PER PROVIDER, because one number could not say which source moved: 5,723
     // opencode rows landing while the Claude push is broken must not read as a
     // healthy Claude ingest.
+    // Pipeline OFFERS ride along on a line that prints, but never make one
+    // print: the overlap window re-offers them on every caught-up tick.
     const opencode =
       counts.opencodeSkipped !== null
         ? `, opencode SKIPPED (${counts.opencodeSkipped})`
-        : counts.opencode
-          ? `, ${num(counts.opencode)} new opencode rows`
-          : "";
+        : (counts.opencode ? `, ${num(counts.opencode)} new opencode rows` : "") +
+          (counts.opencodePipeline
+            ? `, ${num(counts.opencodePipeline)} opencode pipeline rows offered`
+            : "");
     log(
       `[${new Date(at).toISOString()}] ingest: ${num(counts.claude)} new Claude message rows ` +
         `(${num(total())} total)${opencode}`,

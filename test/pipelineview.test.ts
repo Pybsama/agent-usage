@@ -82,6 +82,7 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
     sessionId: "sess-aaaaaaaa-1",
     sessionTitle: "a campaign",
     host: "mini",
+    provider: "claude",
     project: "/Users/rune/source/private/muninn",
     timestamp: T,
     via: "merge-cmd",

@@ -28,6 +28,7 @@ import {
   readOpencodeUsage,
   type OpencodeReadOptions,
 } from "./opencode-ingest";
+import { readOpencodePipeline } from "./opencode-pipeline";
 import { SessionFileAggregate } from "./session-files";
 import type { SqliteStore } from "./store";
 
@@ -48,6 +49,12 @@ export interface OpencodeIngestResult {
    */
   touches: number;
   /**
+   * Pipeline-ledger rows this pass offered — `pipeline_event`s, reviewer
+   * `agent_links` and `review_run`s (markers v23). An offer, not a write: all
+   * three sinks are replay-safe.
+   */
+  pipeline: number;
+  /**
    * Root-session titles this pass MOVED. Zero on a pass where opencode has not
    * retitled anything, however many titles were read: both writes carry a
    * `WHERE title IS NOT` guard, so an unchanged title costs no row.
@@ -67,7 +74,7 @@ export interface OpencodeIngestResult {
 
 /** A pass that did nothing, and why. */
 function skip(reason: string): OpencodeIngestResult {
-  return { added: 0, read: 0, titles: 0, touches: 0, watermark: null, skipped: reason };
+  return { added: 0, read: 0, titles: 0, touches: 0, pipeline: 0, watermark: null, skipped: reason };
 }
 
 /**
@@ -222,6 +229,24 @@ export function ingestOpencode(
     warn(`[opencode] file-touch read failed (usage rows are unaffected): ${reason}`);
   }
 
+  // The pipeline-ledger rows, on the same window. The READ is soft, under the
+  // touches' rule: a derived table the backfill refills, so a failed read warns
+  // and leaves the usage rows and the watermark alone. The WRITE is outside the
+  // catch, by the policy in this function's header: a row the store refuses is
+  // a fault in this process and throws.
+  let pipelineRead: ReturnType<typeof readOpencodePipeline> | null = null;
+  try {
+    pipelineRead = readOpencodePipeline(dbPath, {
+      host: opts.host,
+      ...(since === null ? {} : { sinceTimeUpdated: since }),
+      ...(opts.isProjectRoot ? { isProjectRoot: opts.isProjectRoot } : {}),
+    });
+  } catch (err) {
+    const reason = (err instanceof Error ? err.message : String(err)) || "unknown error";
+    warn(`[opencode] pipeline read failed (usage rows are unaffected): ${reason}`);
+  }
+  const pipeline = pipelineRead ? storeOpencodePipeline(store, pipelineRead) : 0;
+
   // LAST, and only on a pass that got this far — see `setOpencodeWatermark`.
   store.setOpencodeWatermark(dbPath, result.watermark);
   return {
@@ -229,7 +254,24 @@ export function ingestOpencode(
     read: result.rows.length,
     titles,
     touches,
+    pipeline,
     watermark: result.watermark,
     skipped: null,
   };
+}
+
+/**
+ * Write one `readOpencodePipeline` result through the store methods the Claude
+ * scanner's sinks call, in one transaction. Returns the rows offered.
+ */
+export function storeOpencodePipeline(
+  store: SqliteStore,
+  p: ReturnType<typeof readOpencodePipeline>,
+): number {
+  store.db.transaction(() => {
+    for (const e of p.events) store.upsertPipelineEvent(e);
+    for (const l of p.links) store.upsertLink(l);
+    for (const r of p.runs) store.upsertReviewRun(r);
+  })();
+  return p.events.length + p.links.length + p.runs.length;
 }

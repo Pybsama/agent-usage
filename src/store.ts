@@ -766,6 +766,7 @@ CREATE TABLE IF NOT EXISTS pipeline_event (
   repo            TEXT,
   quote           TEXT    NOT NULL,
   markers_version INTEGER NOT NULL DEFAULT 1,
+  provider        TEXT    NOT NULL DEFAULT 'claude',
   UNIQUE (uuid, kind, tool_use_id, seq)
 );
 -- The two joins the ledger views are built from: gates and merges of one
@@ -875,7 +876,7 @@ ${SESSION_FILES_SQL}
 -- gh pr merges into one row.
 CREATE VIEW IF NOT EXISTS pipeline_merge_event AS
   SELECT p.host, p.session_id, p.uuid, p.tool_use_id, p.seq, p.timestamp,
-         p.project, p.kind, p.pr_number, p.repo, p.quote,
+         p.project, p.kind, p.pr_number, p.repo, p.quote, p.provider,
          EXISTS (SELECT 1 FROM pipeline_event ok
                   WHERE ok.kind = 'merge-ok'
                     AND ok.tool_use_id = p.tool_use_id
@@ -895,7 +896,7 @@ CREATE VIEW IF NOT EXISTS pipeline_merge_event AS
 -- the ledger reads it as an index and says so.
 CREATE VIEW IF NOT EXISTS pipeline_gate_event AS
   SELECT p.host, p.session_id, p.uuid, p.tool_use_id, p.seq, p.timestamp,
-         p.project, p.kind, p.pr_number, p.repo, p.quote
+         p.project, p.kind, p.pr_number, p.repo, p.quote, p.provider
     FROM pipeline_event p
    WHERE p.kind IN ('gate-review-floor', 'gate-split-check', 'gate-campaign',
                     'gate-closing', 'triviality', 'ceremony-check', 'ci-paused')
@@ -2353,10 +2354,10 @@ export class SqliteStore
     this.upsertPipelineEventStmt = this.own(this.db.query(
       `INSERT INTO pipeline_event
          (host, session_id, uuid, tool_use_id, seq, timestamp, project, kind,
-          pr_number, repo, quote, markers_version)
+          pr_number, repo, quote, markers_version, provider)
        VALUES
          ($host, $session_id, $uuid, $tool_use_id, $seq, $timestamp, $project,
-          $kind, $pr_number, $repo, $quote, $markers_version)
+          $kind, $pr_number, $repo, $quote, $markers_version, $provider)
        ON CONFLICT (uuid, kind, tool_use_id, seq) DO NOTHING`,
     ));
     // The unpaired merge commands an append-resume read seeds its pairing with
@@ -2579,6 +2580,12 @@ export class SqliteStore
       name: "review-run-parent-agent",
       phase: "post-schema",
       run: (s) => s.migrateReviewRunParentAgent(),
+    },
+    {
+      version: 17,
+      name: "pipeline-event-provider",
+      phase: "post-schema",
+      run: (s) => s.migratePipelineEventProvider(),
     },
   ];
 
@@ -2958,6 +2965,32 @@ export class SqliteStore
       }
       if (!this.hasColumn("review_run", "is_fork")) {
         this.db.exec("ALTER TABLE review_run ADD COLUMN is_fork INTEGER");
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Seventeenth upgrade: add `pipeline_event.provider` (markers v23), so an
+   * opencode merge row says which agent CLI it came from. The DEFAULT is the
+   * backfill, as in `migrateMessageProvider`: every existing row was read from
+   * a Claude transcript. The two pipeline views name the column and are
+   * re-created by `SCHEMA` in the same `migrate` pass, before this step runs;
+   * SQLite resolves a view's columns when it is read, not when it is created
+   * (measured on the bundled build), so the window between the two is safe.
+   */
+  private migratePipelineEventProvider(): boolean {
+    if (this.hasColumn("pipeline_event", "provider")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("pipeline_event", "provider")) {
+        this.db.exec(
+          "ALTER TABLE pipeline_event ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'",
+        );
       }
       this.db.exec("COMMIT");
     } catch (e) {
@@ -4833,6 +4866,7 @@ export class SqliteStore
       $repo: event.repo,
       $quote: event.quote,
       $markers_version: event.markersVersion,
+      $provider: event.provider ?? DEFAULT_PROVIDER,
     });
   }
 
@@ -5655,7 +5689,7 @@ export class SqliteStore
   ): LedgerInput {
     const evCols =
       `host, session_id AS sessionId, uuid, tool_use_id AS toolUseId, seq, ` +
-      `timestamp, project, kind, pr_number AS prNumber, repo, quote`;
+      `timestamp, project, kind, pr_number AS prNumber, repo, quote, provider`;
     const holes = sessionIds.map(() => "?").join(", ");
     const bySession = <T>(sql: string, extra: unknown[] = []): T[] =>
       sessionIds.length
@@ -5682,7 +5716,7 @@ export class SqliteStore
     // agent its call launched (v22): a forked run's finders name it as their
     // parent and inherit the run's placement through it.
     const skillCols = `p.host, p.session_id AS sessionId, p.uuid, p.tool_use_id AS toolUseId, p.seq,
-              p.timestamp, p.project, p.kind, p.pr_number AS prNumber, p.repo, p.quote,
+              p.timestamp, p.project, p.kind, p.pr_number AS prNumber, p.repo, p.quote, p.provider,
               (SELECT l.agent_id FROM agent_links l WHERE l.tool_use_id = p.tool_use_id
                  AND p.tool_use_id <> '') AS agentId`;
     const reviewSkill = bySession<LedgerEvent>(

@@ -1668,6 +1668,44 @@ themselves live in one place, `PIPELINE_CORPUS_MEASURED` in
   outside the heredoc, and an unconfirmed `squash-composed` never renders as a
   merge on its own.
 
+#### opencode merges (markers v23)
+
+EMPLOYER merges run in opencode, so `src/opencode-pipeline.ts` reads them out of
+opencode's database. It reshapes each ROOT session's `bash` and `task` parts
+into the entries a Claude Code transcript would hold, and hands them to
+`pipelineEventsFromEntry` and `reviewRunFromEntry`. The lexer, `mergeRepo`'s
+`cd`/`-R` keying, the `# gate:` grammar and the reviewer-launch rule are
+therefore the Claude ones, unchanged.
+
+- A `bash` part carries the command, its output and `metadata.exit` in one
+  blob, so `merge-ok` pairs inside the part. A non-zero exit, an `error`
+  status, or a killed command is the `is_error` result; a `running` part mints
+  the command only. opencode records a timed-out or user-aborted command as
+  `completed` with `metadata.exit: null` and a trailing `<bash_metadata>` or
+  `<shell_metadata>` block, and either signal vetoes `merge-ok`.
+- Only a fork's copied parts are skipped; the calls the fork makes itself are
+  read, under the fork. An opencode fork copies every part into a new root
+  session with the same `callID` and `state.time`, so a part whose call started
+  before its session was created is a fork's copy, and only the original
+  session's part mints rows.
+- The repo key is the command's own `cd`/`-R`, else the message's `path.cwd`.
+- A `task` part with a reviewer brief — a reviewer type, or any type whose
+  brief passes `isReviewLaunchPrompt`, a leading `Review target:` line included
+  — mints `review-launch`, writes an `agent_links` row to its child session,
+  and reads the child's report in `state.output` as that launch's `review_run`
+  (`empirical` from the child's own bash calls). The run stores
+  `parent_agent_id` NULL and `is_fork` 0: the main session launched it, and an
+  opencode child session is never a Claude fork.
+- Rows carry `provider = 'opencode'` (store migration 17), opencode's own
+  `ses_…` session id and the opencode database's host label.
+- Prose is not read: an opencode gate counts in the command channel only.
+
+`ingestOpencode` reads them on the usage watermark and overlap, and
+`scripts/backfill-pipeline.ts` reads the whole configured `opencodeDb`. The
+backfill reads it before anything else, so `--rebuild` can clear that
+database's host label too, and refuses, deleting nothing, when the database is
+configured but missing or unreadable.
+
 #### Backfilling them
 
 Same problem as the search corpus, same shape of answer. Cursors are **per file

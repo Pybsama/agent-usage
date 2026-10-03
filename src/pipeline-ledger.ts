@@ -422,6 +422,8 @@ export interface LedgerEvent {
   prNumber: number | null;
   repo: string | null;
   quote: string;
+  /** `pipeline_event.provider` (v23); absent reads as `claude`. */
+  provider?: string;
   /** `pipeline_merge_event.merge_ok` — 0/1 as SQLite stores it. */
   mergeOk?: number;
   /**
@@ -786,6 +788,12 @@ export interface PipelineMerge {
   sessionId: string | null;
   sessionTitle: string | null;
   host: string;
+  /**
+   * The agent CLI the merging session ran in — `claude`, or `opencode` for a
+   * `gh pr merge` read out of opencode's database (markers v23). Its session
+   * id is opencode's own (`ses_…`), never a Claude transcript's.
+   */
+  provider: string;
   project: string;
   timestamp: string;
   /** Which marker kind this row was built from (the precedence winner). */
@@ -5113,6 +5121,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         sessionId,
         sessionTitle: (sessionId && sessionTitles?.get(sessionId)) || null,
         host: e.host,
+        provider: e.provider ?? "claude",
         project: e.project,
         timestamp: e.timestamp,
         via: row.via,
@@ -6070,6 +6079,7 @@ export function renderPipelineMarkdown(
         `${m.campaignIndex === null ? "" : ` ${m.campaignIndex}`} | ${floor} | ` +
         `${gate("gate-split-check")} | ${reviews} | ` +
         `${m.sessionId ? m.sessionId.slice(0, 8) : "—"} #${m.indexInSession}` +
+        `${m.provider === "claude" ? "" : ` · ${m.provider}`}` +
         `${m.ciPaused ? " · CI paused" : ""} |`,
     );
   }

@@ -1939,7 +1939,7 @@ describe("fix round 1 — a bad opencodeDb refuses BEFORE the store opens", () =
       }),
     );
     expect(
-      opencodeLine(opencodeSource(cfg), { claude: 0, opencode: 3, opencodeSkipped: null }, 12),
+      opencodeLine(opencodeSource(cfg), { claude: 0, opencode: 3, opencodeSkipped: null, opencodePipeline: 0 }, 12),
     ).toBe("opencode message rows: 12 total, 3 new (/srv/macpro.db as host macpro)");
   });
 });

@@ -1201,8 +1201,8 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
       idleMs,
     });
     /** One tick's counts, spelled the way the serve loop spells them. */
-    const tick = (claude: number, opencode = 0, opencodeSkipped: string | null = null) =>
-      log({ claude, opencode, opencodeSkipped });
+    const tick = (claude: number, opencode = 0, opencodeSkipped: string | null = null, opencodePipeline = 0) =>
+      log({ claude, opencode, opencodeSkipped, opencodePipeline });
     return { lines, log: tick, advance: (ms: number) => (nowMs += ms) };
   }
 
@@ -1266,6 +1266,16 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     h.advance(60_000);
     h.log(0);
     expect(h.lines).toHaveLength(4);
+  });
+
+  test("a line that prints names the opencode pipeline offers too", () => {
+    const h = harness();
+    h.log(0, 3, null, 7);
+    expect(h.lines[0]).toContain("3 new opencode rows, 7 opencode pipeline rows offered");
+    // Offers are re-offers on a caught-up tick, so they never break the quiet.
+    h.advance(60_000);
+    h.log(0, 0, null, 7);
+    expect(h.lines).toHaveLength(1);
   });
 
   test("a skip reason that does not CHANGE stops being news after one line", () => {
@@ -1450,7 +1460,7 @@ describe("serveIngestLogger (the total the unattended verb prints)", () => {
 
     const lines: string[] = [];
     const log = serveIngestLogger(store, { log: (l) => lines.push(l) });
-    log({ claude: 1, opencode: 3, opencodeSkipped: null });
+    log({ claude: 1, opencode: 3, opencodeSkipped: null, opencodePipeline: 0 });
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("1 new Claude message rows (2 total)");
     expect(lines[0]).not.toContain("(5 total)");
@@ -1467,7 +1477,7 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
 
   test("names the reason when the pass was skipped", () => {
     expect(
-      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 0, opencodeSkipped: "boom" }, 0),
+      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 0, opencodeSkipped: "boom", opencodePipeline: 0 }, 0),
     ).toBe("opencode: SKIPPED — boom");
   });
 
@@ -1479,7 +1489,7 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     // pins the reader half, which is the half a future empty string would reach.
     const line = opencodeLine(
       opencodeSource(cfgWithDb()),
-      { claude: 0, opencode: 0, opencodeSkipped: "" },
+      { claude: 0, opencode: 0, opencodeSkipped: "", opencodePipeline: 0 },
       99,
     );
     expect(line).toContain("SKIPPED");
@@ -1488,7 +1498,7 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
 
   test("no configured database says so rather than saying nothing", () => {
     expect(
-      opencodeLine(null, { claude: 0, opencode: 0, opencodeSkipped: null }, 0),
+      opencodeLine(null, { claude: 0, opencode: 0, opencodeSkipped: null, opencodePipeline: 0 }, 0),
     ).toBe("opencode: no database configured (config.opencodeDb)");
   });
 
@@ -1497,7 +1507,13 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     // machine (`opencodeSource`), so the line has to name it: on the dashboard
     // host the rows can belong to the OTHER machine.
     expect(
-      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 12, opencodeSkipped: null }, 5723),
-    ).toBe("opencode message rows: 5,723 total, 12 new (/srv/opencode.db as host mini)");
+      opencodeLine(
+        opencodeSource(cfgWithDb()),
+        { claude: 0, opencode: 12, opencodeSkipped: null, opencodePipeline: 9 },
+        5723,
+      ),
+    ).toBe(
+      "opencode message rows: 5,723 total, 12 new, 9 pipeline rows offered (/srv/opencode.db as host mini)",
+    );
   });
 });

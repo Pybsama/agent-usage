@@ -510,8 +510,19 @@ import { readFileSync } from "node:fs";
  * `agent-<id>.meta.json`.
  *
  * Needs `--rebuild`.
+ *
+ * 23 — OPENCODE MERGES (round-12 R12-2). EMPLOYER merges run in opencode, and the
+ * extractor read Claude Code transcripts only, so the round-12 window's seven
+ * opencode `gh pr merge` calls had no row. `src/opencode-pipeline.ts` re-shapes
+ * each root session's `bash` and `task` parts into the entries a Claude Code
+ * transcript would hold and runs them through `pipelineEventsFromEntry` and
+ * `reviewRunFromEntry` — this module's rules, unchanged. Rows carry
+ * `provider = 'opencode'` (store migration 17) and opencode's own `ses_…`
+ * session id. Reviewer dispatches are readable there (the `task` part holds the
+ * child session and its report), so they associate like Claude launches.
+ * Needs `--force --rebuild` with an `opencodeDb` in the config to reach history.
  */
-export const PIPELINE_MARKERS_VERSION = 22;
+export const PIPELINE_MARKERS_VERSION = 23;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -760,6 +771,12 @@ export const PIPELINE_CORPUS_MEASURED = "2026-08-07";
 export interface PipelineEvent {
   /** Host label from the scan root; the store falls back to its own default. */
   host?: string;
+  /**
+   * Which agent CLI the session ran in — `messages.provider`'s vocabulary.
+   * Absent means `claude`, which is every row the transcript scan writes; the
+   * opencode reader (`src/opencode-pipeline.ts`, v23) sets `opencode`.
+   */
+  provider?: string;
   sessionId: string | null;
   /** The entry's own uuid — part of the idempotency key. */
   uuid: string;

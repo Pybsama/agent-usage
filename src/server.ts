@@ -448,6 +448,12 @@ export interface IngestCounts {
    * value means "ran" or "failed with nothing to say".
    */
   opencodeSkipped: string | null;
+  /**
+   * Pipeline-ledger rows the opencode pass OFFERED (`OpencodeIngestResult.
+   * pipeline`) — routinely non-zero on a caught-up pass, because the overlap
+   * window re-offers rows the store already holds.
+   */
+  opencodePipeline: number;
 }
 
 /**
@@ -491,7 +497,7 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
   const claudeSide = store.count() - before;
 
   if (!sources.opencodeDbPath) {
-    return { claude: claudeSide, opencode: 0, opencodeSkipped: null };
+    return { claude: claudeSide, opencode: 0, opencodeSkipped: null, opencodePipeline: 0 };
   }
   // NO FALLBACK TO `store.host`, which is what this used to do. That is the
   // store's CLAUDE label — on a producer host, the label of the machine that
@@ -517,6 +523,7 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
     claude: claudeSide,
     opencode: oc.added,
     opencodeSkipped: oc.skipped,
+    opencodePipeline: oc.pipeline,
   };
 }
 

@@ -84,7 +84,11 @@
 // separate step that needs the audited repos fetched on the dashboard host; it is
 // not this script's job and never writes here.
 
+import { existsSync } from "node:fs";
 import { isSubagentTranscript } from "../src/parse";
+import { readOpencodePipeline, type OpencodePipeline } from "../src/opencode-pipeline";
+import type { IsProjectRoot } from "../src/project";
+import { storeOpencodePipeline } from "../src/opencode-scan";
 import {
   PIPELINE_MARKERS_VERSION,
   isReviewerTranscriptHead,
@@ -99,7 +103,7 @@ import {
   type ReviewRun,
 } from "../src/pipeline-markers";
 import { type RootConfig } from "../src/scan";
-import { openStore } from "../src/main";
+import { openStore, opencodeSource } from "../src/main";
 import { SqliteStore } from "../src/store";
 import {
   checkCursors,
@@ -344,6 +348,72 @@ export function backfill(
   return result;
 }
 
+/** The configured opencode database, read whole — or why it could not be. */
+export type OpencodeBackfillRead =
+  | null
+  | { source: { path: string; host: string }; read: OpencodePipeline }
+  | { source: { path: string; host: string }; skipped: string };
+
+/**
+ * The opencode half of the walk (markers v23), READ: every `gh pr merge` and
+ * reviewer dispatch in the configured opencode database, read WHOLE — no
+ * watermark, so a `--rebuild` re-derives what it deleted. Null when no database
+ * is configured. A missing file or a failed read is a `skipped` reason rather
+ * than a throw, so `run()` can decide BEFORE any delete: a plain backfill
+ * warns and goes on, a `--rebuild` refuses (`rebuildHosts`).
+ */
+export function readOpencodeBackfill(
+  source: { path: string; host: string } | null,
+  isProjectRoot?: IsProjectRoot,
+): OpencodeBackfillRead {
+  if (!source) return null;
+  if (!existsSync(source.path)) return { source, skipped: `no opencode database at ${source.path}` };
+  try {
+    return {
+      source,
+      read: readOpencodePipeline(source.path, {
+        host: source.host,
+        ...(isProjectRoot ? { isProjectRoot } : {}),
+      }),
+    };
+  } catch (err) {
+    return { source, skipped: (err instanceof Error ? err.message : String(err)) || "unknown error" };
+  }
+}
+
+/** The opencode half of the walk, WRITTEN. Null when there was nothing read. */
+export function backfillOpencode(
+  store: SqliteStore,
+  oc: OpencodeBackfillRead,
+): { events: number; inserted: number; runs: number } | null {
+  if (!oc || !("read" in oc)) return null;
+  const before = (store.db.query("SELECT COUNT(*) AS n FROM pipeline_event").get() as { n: number }).n;
+  storeOpencodePipeline(store, oc.read);
+  const after = (store.db.query("SELECT COUNT(*) AS n FROM pipeline_event").get() as { n: number }).n;
+  return { events: oc.read.events.length, inserted: after - before, runs: oc.read.runs.length };
+}
+
+/**
+ * The hosts a `--rebuild` deletes: every root's label, plus the opencode
+ * database's — the opencode pass re-derives its rows too, and a label no root
+ * carries would otherwise keep its stale rows through the rebuild.
+ *
+ * REFUSES when an opencode database is configured and could not be read: the
+ * delete would take that host's opencode rows, and nothing would put them back.
+ * Called before `clearPipelineMarkers`, so the refusal deletes nothing.
+ */
+export function rebuildHosts(rootHosts: string[], oc: OpencodeBackfillRead): string[] {
+  if (oc && "skipped" in oc) {
+    throw new Error(
+      `--rebuild refused: config.opencodeDb is set, but ${oc.skipped}. The rebuild ` +
+        `would delete host ${oc.source.host}'s opencode pipeline rows and could not ` +
+        `re-derive them. Make the database readable (a \`.backup\` copy with ` +
+        `journal_mode=DELETE opens without sidecars) and re-run; nothing was deleted.`,
+    );
+  }
+  return [...new Set([...rootHosts, ...(oc ? [oc.source.host] : [])])];
+}
+
 /**
  * `--rebuild`: DELETE the two tables' rows for the hosts this walk covers, so
  * the walk that follows RE-EXTRACTS them instead of stepping over them.
@@ -519,12 +589,17 @@ function run(): void {
       );
     }
 
+    // The opencode database is read BEFORE any delete, so a `--rebuild` can
+    // refuse when it cannot re-derive what it would delete.
+    const opencodeRead = readOpencodeBackfill(cfg ? opencodeSource(cfg) : null);
+
     if (rebuild) {
       assertRebuildScope(args);
       // The label each root's rows carry, which is the scope of the delete — see
       // `clearPipelineMarkers`. A root with no label of its own is stamped with
       // the store's default host, exactly as the walk will stamp its rows.
-      const hosts = [...new Set(roots.map((r) => r.host ?? store.host))];
+      // `rebuildHosts` adds the opencode label, or refuses before the delete.
+      const hosts = rebuildHosts(roots.map((r) => r.host ?? store.host), opencodeRead);
       const cleared = clearPipelineMarkers(store, hosts);
       console.log(
         `  --rebuild: deleted ${cleared.events} pipeline events and ${cleared.runs} ` +
@@ -547,6 +622,8 @@ function run(): void {
       throw e;
     }
 
+    const opencode = backfillOpencode(store, opencodeRead);
+
     const cursors = checkCursors(cursorsBefore, store.db);
     const bytes =
       (store.db.query("PRAGMA page_count").get() as { page_count: number }).page_count *
@@ -560,6 +637,14 @@ function run(): void {
         `entries offered; several per reviewer is normal, the latest one wins) from ` +
         `${result.files} files in ${result.seconds.toFixed(1)}s`,
     );
+    if (opencode) {
+      console.log(
+        `Backfilled ${opencode.inserted} opencode pipeline events (${opencode.events} offered) ` +
+          `and ${opencode.runs} opencode review-run offers from ${opencodeRead!.source.path}`,
+      );
+    } else if (opencodeRead && "skipped" in opencodeRead) {
+      console.log(`WARNING: opencode pipeline rows not backfilled: ${opencodeRead.skipped}`);
+    }
     console.log(`Database now ${humanBytes(bytes)}`);
     if (result.filesUnreadable) {
       const share = result.filesUnreadable / (result.files || 1);

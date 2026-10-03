@@ -639,7 +639,7 @@ describe("runIngest, the one pass all three verbs call", () => {
   test("no opencodeDbPath is a no-op, not a skip", () => {
     const s = store();
     const counts = runIngest(s, { roots: [] });
-    expect(counts).toEqual({ claude: 0, opencode: 0, opencodeSkipped: null });
+    expect(counts).toEqual({ claude: 0, opencode: 0, opencodeSkipped: null, opencodePipeline: 0 });
     expect(s.count()).toBe(0);
     s.close();
   });
