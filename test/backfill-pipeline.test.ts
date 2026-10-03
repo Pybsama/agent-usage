@@ -393,3 +393,51 @@ describe("the backfill is idempotent and leaves cursors alone", () => {
     store.close();
   });
 });
+
+describe("known repositories reach the backfill's extractor as the scanner's (markers v19 fix round 2)", () => {
+  const dot = "/Users/rune/dotfiles";
+  const sub = `${dot}/nvim`;
+  /** A remote tree with one session in `~/dotfiles/nvim` that merges from `~/dotfiles`. */
+  function writeTree(): RootConfig {
+    const tree = join(dir, "tree");
+    const proj = join(tree, "-Users-rune-dotfiles-nvim");
+    mkdirSync(proj, { recursive: true });
+    const line = JSON.stringify({
+      type: "assistant",
+      uuid: "known-merge",
+      timestamp: "2026-10-01T13:00:00.000Z",
+      sessionId: "known-s",
+      cwd: sub,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_km", name: "Bash", input: { command: `cd ${dot} && gh pr merge 5 --squash` } }],
+      },
+    });
+    writeFileSync(join(proj, "known-s.jsonl"), line + "\n");
+    return { dir: tree, host: "macpro", remote: true };
+  }
+  const mergeRepo = (store: SqliteStore) =>
+    (store.db.query("SELECT repo FROM pipeline_event WHERE kind = 'merge-cmd'").get() as { repo: string }).repo;
+  const confirmDot = (store: SqliteStore) =>
+    store.upsertMergeConfirm({ project: dot, prNumber: 1, sha: "abc", subject: "x (#1)", confirmedAt: "2026-10-01T00:00:00Z" });
+
+  test("a confirmation key and a configured checkout are known to both walks", () => {
+    const tree = writeTree();
+    const live = openStore("live.db");
+    confirmDot(live);
+    makeScanner(live).scan([tree]);
+    const back = openStore("back.db");
+    confirmDot(back);
+    backfill(back, [tree]);
+    expect([mergeRepo(live), mergeRepo(back)]).toEqual([dot, dot]);
+    // A configured checkout, with no confirmation.
+    const cfg = openStore("cfg.db");
+    backfill(cfg, [{ ...tree, knownRepos: new Set([dot]) }]);
+    expect(mergeRepo(cfg)).toBe(dot);
+    // Nothing known: the depth rule reads `~/dotfiles` as a container.
+    const none = openStore("none.db");
+    backfill(none, [tree]);
+    expect(mergeRepo(none)).toBe(sub);
+    for (const s of [live, back, cfg, none]) s.close();
+  });
+});

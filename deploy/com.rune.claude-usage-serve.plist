@@ -76,6 +76,17 @@
   <key>WorkingDirectory</key>
   <string>__REPO__</string>
 
+  <!-- launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which holds no
+       Homebrew binary. The merge-confirm refresh asks `gh pr view` for a repo
+       with no checkout here (src/merge-confirm.ts); it also probes
+       /opt/homebrew/bin/gh and /usr/local/bin/gh itself, and this PATH makes
+       the job find gh (and git) where an interactive shell does. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+
   <!-- Keep it up: relaunch if it exits. -->
   <key>RunAtLoad</key>
   <true/>

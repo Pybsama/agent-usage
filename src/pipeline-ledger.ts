@@ -453,6 +453,15 @@ export interface LedgerConfirm {
   sha: string;
   subject: string;
   confirmedAt: string;
+  /**
+   * Where the confirmation came from (v19, round-12 R12-2): `git` — the
+   * checkout's history, the only source through v18 and what a NULL column
+   * means — or `gh`, GitHub's own record of the PR (`gh pr view --json
+   * state,mergedAt,mergeCommit`) for a repo with no checkout on this host. A
+   * `gh` row's `subject` is the PR title in squash-subject shape, not a commit
+   * subject read from history.
+   */
+  source?: "git" | "gh";
 }
 
 /**
@@ -1038,7 +1047,8 @@ export interface PipelineCompliance {
    *
    * `gatedByCommand` — landed merges holding CREDITED command evidence of any
    *   gate kind: a `# gate:` comment on one of the row's own `gh pr merge`
-   *   commands, on a row that is a `merge-cmd` and landed.
+   *   commands, on a row that is a `merge-cmd` and landed — or, since v19, on
+   *   the `pbcopy` command that composed a confirmed composed row's message.
    * `gatedByProse` — landed merges holding an ASSOCIATED prose gate of any kind.
    *
    * "ANY KIND" IS THE VERDICT'S KINDS (fix round 4) — `GATING_GATE_KINDS`, i.e.
@@ -1606,6 +1616,22 @@ const FOLDED_ALIAS_PREFIX = "\x1flc:";
 export const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
 
 /**
+ * A WORKTREE DIRECTORY BESIDE THE CHECKOUT, `<parent>/<X>-worktrees/<name>`
+ * (v19, round-12 R12-1). The other hand-made shape: huginn #139 merged from
+ * `cd …/huginn-worktrees/youtube-ingest-capture-fields` and keyed `muninn #139`
+ * on the mini, where that path does not exist and the key fell back to the
+ * session's project.
+ *
+ * NEVER BLINDLY, like `SIBLING_WORKTREE_RE` (fix round 1): `<X>` must be a
+ * repository the ledger already knows (`repoFoldRoots`) — the extractor asks
+ * its project-root predicate instead. The first cut folded on shape alone, and
+ * `muninn-bench-worktrees/<name>` folded onto a `muninn-bench` that exists on
+ * no host. Anchored to `<name>` as the LAST segment, for the nested-checkout
+ * reason the sibling rule gives.
+ */
+export const WORKTREES_DIR_RE = /^(\/.*?[^/])-worktrees\/[^/]+\/?$/;
+
+/**
  * The repo key one merge row is filed under: worktree folded (both shapes),
  * alias resolved, and — failing both — resolved through the alias map's
  * case-folded spelling.
@@ -1613,8 +1639,8 @@ export const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
  * The case fold is LAST and never overrides an exact hit, so a configured key
  * decides its own casing (see `repoAliasMap`).
  *
- * `knownRoots` is what makes the SIBLING fold safe rather than a guess — see
- * `SIBLING_WORKTREE_RE` and `repoFoldRoots`, which is how every caller builds
+ * `knownRoots` is what makes both worktree folds safe rather than a guess — see
+ * `SIBLING_WORKTREE_RE`, `WORKTREES_DIR_RE` and `repoFoldRoots`, which is how every caller builds
  * one. A caller with no such set gets the pre-v13 reading exactly.
  */
 export function canonRepoKey(
@@ -1624,8 +1650,13 @@ export function canonRepoKey(
 ): string {
   let base = stripWorktree(repo);
   if (knownRoots?.size && base.startsWith("/")) {
-    const sibling = SIBLING_WORKTREE_RE.exec(base);
-    if (sibling && knownRoots.has(sibling[1]!)) base = sibling[1]!;
+    for (const re of [SIBLING_WORKTREE_RE, WORKTREES_DIR_RE]) {
+      const fold = re.exec(base);
+      if (fold && knownRoots.has(fold[1]!)) {
+        base = fold[1]!;
+        break;
+      }
+    }
   }
   return (
     aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base
@@ -1676,6 +1707,16 @@ function slugKeyUnresolved(repo: string, aliases?: Map<string, string>): boolean
   );
 }
 
+/**
+ * How far apart a composition and another session's landed merge of the same
+ * PR may be and still be one merge (fix round 2). Measured 2026-10-03 over
+ * both machines' transcripts: the three real cross-session cases are a
+ * re-composition 45 min and 20.6 h after the merge (muninn #11, #175) and a
+ * composition 11.0 days before it (claude-usage #91, a PR left open); 14 days
+ * keeps all three.
+ */
+const ABSORB_MAX_GAP_MS = 14 * 86_400_000;
+
 /** One deduplicated merge: everything one PR's Bash blocks said about it. */
 interface MergeRow {
   key: string;
@@ -1703,6 +1744,15 @@ interface MergeRow {
    * may not union in is a block that ran no merge.
    */
   mergeCmdToolUseIds: Set<string>;
+  /**
+   * ...and the `tool_use_id` of the blocks that COMPOSED this row's squash
+   * message and ran no merge (v19, round-12 R12-1). A `# gate:` comment on one
+   * of them is the statement for a merge done in the GitHub UI (skills
+   * `16b2888`), so it is command evidence for a row that has NO merge command —
+   * and only for such a row: where a `gh pr merge` exists, that invocation is
+   * what the hook reads and what the gate rides on, as through v18.
+   */
+  composeToolUseIds: Set<string>;
   /** The CANONICAL repo key — aliases resolved, one per Bash block. */
   repo: string;
   prNumber: number | null;
@@ -1858,6 +1908,7 @@ function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): 
       // block could become a merge's command evidence through this door, which
       // is the leak fix round 3 closed one level up.
       mergeCmdToolUseIds: new Set(keep.mergeCmdToolUseIds),
+      composeToolUseIds: new Set(sorted.flatMap((r) => [...r.composeToolUseIds])),
       repo: winner.repo,
       repoExplicit: keep.repoExplicit || winner.repoExplicit,
       landMs: foldLandMs(sorted),
@@ -1926,6 +1977,7 @@ function dedupeMerges(
       // ...and the block's id again, only where the block ran a merge — see
       // `MergeRow.mergeCmdToolUseIds`.
       mergeCmdToolUseIds: new Set(cmd?.toolUseId ? [cmd.toolUseId] : []),
+      composeToolUseIds: new Set(!cmd && comp?.toolUseId ? [comp.toolUseId] : []),
       repo,
       prNumber,
       mergeOk: list.some((e) => !!e.mergeOk),
@@ -1954,6 +2006,7 @@ function dedupeMerges(
       // gate on whichever attempt the author wrote it on.
       toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
       mergeCmdToolUseIds: new Set([...prev.mergeCmdToolUseIds, ...row.mergeCmdToolUseIds]),
+      composeToolUseIds: new Set([...prev.composeToolUseIds, ...row.composeToolUseIds]),
       landMs: foldLandMs([prev, row]),
     });
   }
@@ -3542,6 +3595,78 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   for (const [key, b] of sessions) {
     if (b.merges.length) rowsBySession.set(key, dedupeMerges(b.merges, canon, anchored));
   }
+  // A COMPOSITION WHOSE MERGE RAN IN ANOTHER SESSION is that merge, not a row
+  // of its own (v19, round-12 R12-1): one canonical (repo, PR) merged once is
+  // one merge. A composed-only row is dropped when another loaded session
+  // holds a `merge-cmd` row with the same canonical (repo, PR) that LANDED —
+  // its own invocation reported `merge-ok`.
+  //
+  // IN EITHER ORDER (fix round 1). The first cut dropped only a composition
+  // made at or before the merge, so a CLI merge in one session and a compose
+  // of the same PR a minute later in another read as two merged rows; a
+  // canonical (repo, PR) cannot be merged twice, so the order says nothing.
+  //
+  // ONLY A LANDED MERGE ABSORBS (fix round 1). A `merge-cmd` that failed is
+  // not the merge: a UI merge after it is, and its composed row keeps its own
+  // gate. A merge command whose result half was lost has no `merge-ok` either
+  // and absorbs nothing; that rare row stays beside the composition.
+  //
+  // THE COMPOSE GATE MOVES WITH IT (fix round 1). The dropped row's blocks'
+  // gate events move to the absorbing row's session and are credited to that
+  // row in the command channel, per kind, only where its own merge command
+  // stated none of that kind (`absorbedGateIds` below). Left behind, they
+  // were lost from the row and, once the row was gone, sat in the composing
+  // session's prose pool.
+  //
+  // ONLY THE SAME PR, ON EVIDENCE (fix round 2). The key match alone moved a
+  // gate stated days later onto another PR that shared the key: a composition
+  // is absorbed only when its subject is the merge row's own subject (its
+  // session's composition, else its `--subject`) or its
+  // confirmed commit subject (exactly, as `normalizeSubject` reads them) or
+  // its `gh` title (loosely, `subjectsAgreeLoosely`), and only within
+  // `ABSORB_MAX_GAP_MS` of the merge, either side.
+  const absorbedGateIds = new Map<MergeRow, Set<string>>();
+  const sameMergeAs = (comp: MergeRow, merge: MergeRow): boolean => {
+    const gap = Math.abs(msOf(merge.ev.timestamp) - msOf(comp.ev.timestamp));
+    if (!comp.subject || !(gap <= ABSORB_MAX_GAP_MS)) return false;
+    const want = normalizeSubject(comp.subject);
+    if (merge.subject && normalizeSubject(merge.subject) === want) return true;
+    const c = confirmOf(merge);
+    if (!c) return false;
+    return c.source === "gh" ? subjectsAgreeLoosely(c.subject, comp.subject) : normalizeSubject(c.subject) === want;
+  };
+  {
+    const absorber = new Map<string, { session: string; row: MergeRow }>();
+    for (const [session, rows] of rowsBySession) {
+      for (const r of rows) {
+        if (r.via !== "merge-cmd" || !r.mergeOk || r.prNumber === null) continue;
+        const k = `${r.repo}\x1f${r.prNumber}`;
+        if (!absorber.has(k)) absorber.set(k, { session, row: r });
+      }
+    }
+    for (const [key, rows] of [...rowsBySession]) {
+      const kept = rows.filter((r) => {
+        if (r.via !== "squash-composed" || r.mergeOk || r.prNumber === null) return true;
+        const into = absorber.get(`${r.repo}\x1f${r.prNumber}`);
+        if (!into || into.session === key || !sameMergeAs(r, into.row)) return true;
+        const from = sessions.get(key)!;
+        const to = sessions.get(into.session)!;
+        const moved = from.gates.filter((g) => g.toolUseId && r.toolUseIds.has(g.toolUseId));
+        if (moved.length) {
+          from.gates = from.gates.filter((g) => !moved.includes(g));
+          to.gates = [...to.gates, ...moved].sort((a, b) => msOf(a.timestamp) - msOf(b.timestamp));
+          const ids = absorbedGateIds.get(into.row) ?? new Set<string>();
+          for (const g of moved) ids.add(g.toolUseId!);
+          absorbedGateIds.set(into.row, ids);
+        }
+        return false;
+      });
+      if (kept.length !== rows.length) {
+        if (kept.length) rowsBySession.set(key, kept);
+        else rowsBySession.delete(key);
+      }
+    }
+  }
   // ...and the REACH rows: the merges of the PRs a loaded launch names, from
   // sessions this ledger does not report (fix round 1). Association only.
   const reachBySession = new Map<string, LedgerEvent[]>();
@@ -3654,9 +3779,18 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // from, which is the one thing this rebuild promises not to do.
     const rowByMergeCmd = new Map<string, number>();
     const blockIds = new Set<string>();
+    /** Compose blocks of a composition another session's merge absorbed — see above. */
+    const rowByAbsorbed = new Map<string, number>();
     rows.forEach((r, i) => {
       for (const id of r.mergeCmdToolUseIds) rowByMergeCmd.set(id, i);
+      // A row with NO merge command takes its compose blocks' comments as
+      // command evidence instead (v19) — see `MergeRow.composeToolUseIds`.
+      if (r.via === "squash-composed") for (const id of r.composeToolUseIds) rowByMergeCmd.set(id, i);
       for (const id of r.toolUseIds) blockIds.add(id);
+      for (const id of absorbedGateIds.get(r) ?? []) {
+        rowByAbsorbed.set(id, i);
+        blockIds.add(id);
+      }
     });
     /**
      * The merge commands whose OWN invocation reported `merge-ok` — the blocks
@@ -3691,6 +3825,15 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // the reviewer's handback) answers — the last statement is the complete one.
       const held = commandGateEvents[m]!.get(g.kind);
       if (held && landedCmdIds.has(held.toolUseId!) && !landedCmdIds.has(g.toolUseId)) continue;
+      commandGateEvents[m]!.set(g.kind, g);
+    }
+    const ownKinds = commandGateEvents.map((byKind) => new Set(byKind.keys()));
+    // ...and an absorbed composition's compose gate, only for a kind the row's
+    // own merge commands did not state (fix round 1, see `absorbedGateIds`).
+    for (const g of b.gates) {
+      if (!g.toolUseId || !isAssociable(g.kind)) continue;
+      const m = rowByAbsorbed.get(g.toolUseId);
+      if (m === undefined || ownKinds[m]!.has(g.kind)) continue;
       commandGateEvents[m]!.set(g.kind, g);
     }
     /**
@@ -4166,7 +4309,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
        * a mutation dropping it survives, and the corpus rebuild confirms it: 0
        * of 996 rows carry command evidence with `via !== "merge-cmd"`.
        */
-      const commandGateCounts = row.via === "merge-cmd" && state === "merged";
+      //
+      // ...OR A COMPOSED ROW, since v19: the UI merge's statement rides on the
+      // `pbcopy` that composed its message (skills `16b2888`), and a composed
+      // row reads `merged` only through a confirmation, git or gh. The
+      // structural half above is what keeps a merge-cmd row from reaching a
+      // compose comment: `composeToolUseIds` is mapped only for composed rows.
+      const commandGateCounts =
+        (row.via === "merge-cmd" || row.via === "squash-composed") && state === "merged";
       /**
        * The channels of one association this row may be CREDITED with.
        *
@@ -4389,12 +4539,26 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
  */
 export function confirmFor(
   index: ConfirmIndex,
-  row: { repo: string; prNumber: number | null; subject: string | null },
+  row: { repo: string; prNumber: number | null; subject: string | null; repoExplicit?: boolean },
   soleRepo: boolean,
 ): LedgerConfirm | null {
   if (row.prNumber === null) return null;
   const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
   if (own) {
+    // A `gh` confirmation answered for exactly one (repo, PR), and its subject
+    // is the PR title, which a hand-edited squash subject need not match (v19).
+    // What can be wrong is the row's KEY, so the rule turns on where the key
+    // came from (fix round 2): a key the command or the session named
+    // (`repoExplicit` — a `-R`, a URL, Skill args, a `cd`, a view hint) takes
+    // the answer as is; a key equal to the session's project may be the
+    // fallback, and is held to a LOOSE subject match (`subjectsAgreeLoosely`).
+    // Keying on slug-vs-path instead (fix round 1) held every EMPLOYER row to the
+    // exact subject once `repoPaths` made its key a path.
+    if (own.source === "gh") {
+      return row.repoExplicit || !row.subject || subjectsAgreeLoosely(own.subject, row.subject)
+        ? own
+        : null;
+    }
     if (row.subject && normalizeSubject(own.subject) !== normalizeSubject(row.subject)) {
       return null;
     }
@@ -4404,6 +4568,28 @@ export function confirmFor(
     return null;
   }
   return index.bySubject.get(`${row.prNumber}\x1f${normalizeSubject(row.subject)}`) ?? null;
+}
+
+/**
+ * Two subjects that share at least half their words (Dice coefficient over
+ * lower-cased letter/digit words, `(#N)` dropped) — `confirmFor`'s test for a
+ * `gh` title against a row whose key may be the fallback.
+ *
+ * Measured 2026-10-03 on the 47 EMPLOYER compositions of the last 60 days against
+ * their PR titles: the 9 that differ score 0.52–0.95 (meadow-api #3508
+ * "…fra skattehendelser" vs "…fra meadow-skattehendelser", 0.93); the same
+ * number's PR in the other EMPLOYER repos scores at most 0.23 (169 titles; a 170th,
+ * meadow-e2e-tests #317, is the composition's own PR under a wrong key).
+ */
+function subjectsAgreeLoosely(a: string, b: string): boolean {
+  const words = (s: string) =>
+    new Set(s.replace(/\s*\(#\d+\)\s*$/, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
+  const x = words(a);
+  const y = words(b);
+  if (!x.size || !y.size) return false;
+  let shared = 0;
+  for (const w of x) if (y.has(w)) shared++;
+  return (2 * shared) / (x.size + y.size) >= 0.5;
 }
 
 /** What `confirmFor` reads — see `buildConfirmIndex`. */
@@ -4704,9 +4890,9 @@ function complianceOf(
     // round-10 audit is asking for. They differ only where a landed row states a
     // gate that gates nothing — a closing gate in a session that merged twice —
     // and `docs/api.md` says so.
-    gatedByCommand: landedRows.filter(
-      (m) => m.via === "merge-cmd" && hasChannel(m, "command"),
-    ).length,
+    // A composed row's compose-command gate counts too (v19): it is the UI
+    // merge's statement, credited only once the row is confirmed merged.
+    gatedByCommand: landedRows.filter((m) => hasChannel(m, "command")).length,
     gatedByProse: landedRows.filter((m) => hasChannel(m, "prose")).length,
     verifyStatements,
     verifyRounds,

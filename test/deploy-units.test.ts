@@ -337,3 +337,14 @@ describe("the templates and the Makefile that renders them", () => {
     }
   });
 });
+
+describe("the serve job's PATH (round-12 PR A, fix round 1)", () => {
+  test("the plist puts Homebrew on PATH, where gh lives on macOS", () => {
+    const env = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(PLIST_BODY);
+    expect(env).not.toBeNull();
+    const path = /<key>PATH<\/key>\s*<string>([^<]*)<\/string>/.exec(env![1]!);
+    expect(path?.[1]?.split(":")).toEqual(
+      expect.arrayContaining(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]),
+    );
+  });
+});

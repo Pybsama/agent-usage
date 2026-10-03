@@ -132,12 +132,52 @@ cp claude-usage.example.json claude-usage.json
   "repoPaths": { "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e" }
   ```
 
+  **One repo, one key** (markers v19, round-12 R12-1): an entry is also the
+  ALIAS between a checkout directory and its GitHub slug, and it is the only
+  one the ledger has, because a host that reads another machine's transcripts
+  cannot ask `git remote` about a checkout it does not have. Add one for every
+  repo whose merges can be keyed both ways — a checkout whose directory name
+  is not the repo name especially: `example-org/meadow-muninn` is checked out at
+  `~/source/acme/muninn-cloud`, and without the entry its merges split into a
+  directory key and a slug key. The same entry, read backwards, gives the
+  `merge_confirm` refresh the slug it asks `gh pr view` under when the path
+  is not a checkout on this host (see below). A value that names no checkout
+  HERE is fine: the mini has no EMPLOYER checkouts and still needs these entries.
+
+  The rule: **every repo whose merges appear in the ledger gets an entry,
+  whether or not this host has its checkout.** Without one, a single repo
+  splits into a slug key and a path key (`example-org/meadow-web` #3121 under the
+  slug, #3108 and #3154 under the path). A second checkout of the same repo
+  is a path key whose value is the first checkout, so both fold into one key.
+  For the EMPLOYER repos in the ledger's last 60 days:
+
+  ```json
+  "repoPaths": {
+    "example-org/meadow-api": "/Users/rune/source/acme/meadow-api",
+    "/Users/rune/source/acme/meadow-api-claude": "/Users/rune/source/acme/meadow-api",
+    "example-org/meadow-web": "/Users/rune/source/acme/meadow-web",
+    "example-org/meadow-console": "/Users/rune/source/acme/meadow-console",
+    "example-org/meadow-e2e-tests": "/Users/rune/source/acme/meadow-e2e-tests",
+    "example-org/meadow-docker-compose": "/Users/rune/source/acme/meadow-docker-compose",
+    "example-org/meadow-skattehendelser": "/Users/rune/source/acme/meadow-skattehendelser",
+    "example-org/meadow-muninn": "/Users/rune/source/acme/muninn-cloud"
+  }
+  ```
+
+  The `gh pr view` path needs a `gh` binary the serve job can find. The
+  LaunchAgent template sets `PATH` to include `/opt/homebrew/bin` and
+  `/usr/local/bin`, and the refresh also probes those two paths itself.
+
   Values must be **absolute** and are deliberately NOT resolved against the
   config's directory: a checkout is not a path relative to the config file, and
   quietly rebasing a typo'd one would point `git log` at some sibling directory.
   An unresolvable repo is not an error — its merges stay "composed, unconfirmed"
   and the refresh report names it, so that state is never mistaken for
-  "we looked and it was not there".
+  "we looked and it was not there". **Except where a slug is known** (v19): a
+  repo key that is a slug, or a path with a `repoUrls` entry or a slug key in
+  `repoPaths`, and that is not a checkout on this host, has its unconfirmed
+  PRs asked of GitHub with `gh pr view` (the `gh` CLI, authenticated on this
+  host), at most `MERGE_CONFIRM_GH_MAX_CALLS` per refresh.
 - `repoUrls` (optional) — repo key → the GitHub **`owner/repo`** its PRs live
   under, which is the ONLY source of PR links on the plan page (`GET /api/plans`).
 

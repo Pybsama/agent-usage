@@ -323,6 +323,14 @@ export interface SyncConfig {
    * An unresolvable repo is not an error: its merges simply stay "composed,
    * unconfirmed", and the refresh report says which repos it could not resolve
    * so that state is never mistaken for "we looked".
+   *
+   * ALSO THE DIR ↔ SLUG ALIAS (markers v19, round-12 R12-1). Every entry makes
+   * its slug and its path one ledger key, which is the only way a checkout
+   * whose directory name is not the repo name (`example-org/meadow-muninn` at
+   * `~/source/acme/muninn-cloud`) keeps one key, and read backwards it is the slug
+   * the refresh asks `gh pr view` under when the path is no checkout on this
+   * host (`ghSlugFor`). A value need not exist here: the mini has no EMPLOYER
+   * checkouts and needs these entries regardless.
    */
   repoPaths?: Record<string, string>;
   /**
@@ -923,11 +931,19 @@ export function codexRootDir(cfg?: SyncConfig | null): string {
  * (data-derived project detection, its own host label).
  */
 export function rootsFromConfig(cfg: SyncConfig): RootConfig[] {
+  // The configured checkouts, keys and values alike, are repositories on any
+  // host (`RootConfig.knownRepos`).
+  const knownRepos = new Set(
+    Object.entries(cfg.repoPaths ?? {})
+      .flat()
+      .filter((p) => p.startsWith("/")),
+  );
+  const known = knownRepos.size ? { knownRepos } : {};
   const roots: RootConfig[] = [
-    { dir: localRootDir(cfg), host: cfg.localHost ?? shortHostname() },
+    { dir: localRootDir(cfg), host: cfg.localHost ?? shortHostname(), ...known },
   ];
   for (const r of cfg.remotes) {
-    roots.push({ dir: remoteRootDir(r), host: r.host, remote: true });
+    roots.push({ dir: remoteRootDir(r), host: r.host, remote: true, ...known });
   }
   return roots;
 }

@@ -1333,7 +1333,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     try {
       tickBody();
     } finally {
-      refreshFromServe(mergeConfirm, { store, repoPaths: opts.repoPaths });
+      refreshFromServe(mergeConfirm, { store, repoPaths: opts.repoPaths, repoUrls: opts.repoUrls });
     }
   };
   const tickBody = () => {

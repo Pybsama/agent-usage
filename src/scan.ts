@@ -81,6 +81,27 @@ export interface RootConfig {
    * `collectStartCwds`.
    */
   remote?: boolean;
+  /**
+   * Directories known to be repositories on any host — the configured
+   * `repoPaths` checkouts (`rootsFromConfig`). See `knownRepoTest`.
+   */
+  knownRepos?: ReadonlySet<string>;
+}
+
+/**
+ * `ParseContext.isKnownRepo` for one root: its `knownRepos`, the keys a
+ * confirmation is filed under (`PipelineEventStore.knownRepoKeys`), and — on a
+ * LOCAL root only — every project root, since there the predicate is the
+ * `.git` check. A remote root's start-cwd predicate also answers yes for
+ * `~/source/private`, so it is not knowledge.
+ */
+export function knownRepoTest(
+  root: RootConfig,
+  isProjectRoot: IsProjectRoot,
+  ledgerKeys: Iterable<string> = [],
+): (path: string) => boolean {
+  const known = new Set([...(root.knownRepos ?? []), ...ledgerKeys]);
+  return (path) => known.has(path) || (!root.remote && isProjectRoot(path));
 }
 
 export interface FileCursor {
@@ -218,6 +239,12 @@ export interface PipelineEventStore {
    * without it the pairing is per read, as it was through v14.
    */
   pendingMergeCommands?(sessionId: string): PendingMergeCommand[];
+  /**
+   * The repo PATHS a `merge_confirm` row is filed under — keys the confirm
+   * refresher resolved, so repositories (`knownRepoTest`). Optional; without
+   * it only the configured checkouts are known.
+   */
+  knownRepoKeys?(): string[];
 }
 
 /**
@@ -589,6 +616,7 @@ export class UsageScanner {
    * trees, switch project-root detection to the data-derived heuristic.
    */
   scan(roots: Array<string | RootConfig>): void {
+    const ledgerKeys = this.pipelineEventStore.knownRepoKeys?.() ?? [];
     for (const r of roots) {
       const cfg: RootConfig = typeof r === "string" ? { dir: r } : r;
       const files = [...walkJsonl(cfg.dir)];
@@ -620,8 +648,9 @@ export class UsageScanner {
         isProjectRoot = remoteProjectRoot(collectStartCwds(cfg.dir, files));
         this.prepassMs += performance.now() - prepassStart;
       }
+      const isKnownRepo = knownRepoTest(cfg, isProjectRoot, ledgerKeys);
       for (const file of files) {
-        this.scanFile(file, cfg.dir, isProjectRoot, cfg.host);
+        this.scanFile(file, cfg.dir, isProjectRoot, cfg.host, isKnownRepo);
       }
     }
   }
@@ -648,6 +677,7 @@ export class UsageScanner {
     root: string,
     isProjectRoot: IsProjectRoot,
     host: string | undefined,
+    isKnownRepo?: (path: string) => boolean,
   ): void {
     let st;
     try {
@@ -681,6 +711,7 @@ export class UsageScanner {
     const ctx = {
       sourceFile: file,
       isProjectRoot,
+      isKnownRepo,
       fallbackProject,
       host,
     };
@@ -736,10 +767,16 @@ export class UsageScanner {
     // transcript starts from the session's stored merge commands that are
     // still waiting for a result, so the result half pairs in whichever
     // increment it lands. A main transcript is named after its session.
+    //
+    // ...AND THE REPO HINTS (v19): a composition in this increment may name its
+    // repo only through a Skill call or a `gh pr view` an EARLIER increment
+    // carried, so the head of the file is handed over lazily — read at most
+    // once, and only by a composition that found no hint in this read.
     const pipeline = newPipelineScanState(
       start > 0 && !subagentFile
         ? (this.pipelineEventStore.pendingMergeCommands?.(basename(file, ".jsonl")) ?? [])
         : [],
+      start > 0 && !subagentFile ? () => buf.subarray(0, start).toString("utf8") : undefined,
     );
 
     // The structured file-touch and Jira-key rows for THIS read, folded here and

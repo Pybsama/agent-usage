@@ -53,6 +53,7 @@ import {
   PIPELINE_QUOTE_MAX_BYTES,
   quoteMayBeTruncated,
   SIBLING_WORKTREE_RE,
+  WORKTREES_DIR_RE,
   VERIFY_NOT_PROMISED,
   VERIFY_ROUND_SCOPE,
   VERIFY_TERMINATED_BY_COUNT,
@@ -408,8 +409,54 @@ import { normalizeProject, stripWorktree } from "./project";
  * failed calls, 0 from Bash output), and the ledger associates it with
  * a merge exactly like a typed review (`ReviewState.modelRun`). Needs the same
  * `--rebuild` to reach history.
+ *
+ * 19 — THE REPO KEY COMES FROM WHAT THE COMMAND NAMES (round-12 R12-1, mimir
+ * `blogs/2026-10-02-shipping-pipeline-review-12.mdx`, finding 2). Every
+ * remaining row defect in that window was a repo key inferred from where the
+ * session stood:
+ *
+ * (a) `-R`/`--repo` and a PR URL are read from the `gh pr merge` SEGMENT only
+ * (`ghPrSegmentEnd`), never from a later command of the same `&&` chain —
+ * meadow-muninn #5 took its key from a following `gh workflow run -R …`.
+ *
+ * (b) A `squash-composed` row reads its repo, in order, from the composing
+ * command (a URL or `-R` for the same PR), the `/squash-pr-message` Skill args,
+ * the composing command's `cd`, a `gh pr view <N>` that named its repo, and
+ * only then the session's project — every hint within 1,200 s before
+ * (`composedRepo`, `RepoHint`). meadow-api #3523 was keyed `meadow-e2e-tests
+ * #3523` for standing in that repo. The hints survive a scan increment: an
+ * append-resume read hands the file's head over before any hint is weighed
+ * (`PipelineScanState.priorText`).
+ *
+ * (c) `cd <parent>/<X>-worktrees/<name>` folds to `<X>` when `<X>` is a
+ * project root here (`WORKTREES_DIR_RE`; the ledger's `canonRepoKey` folds it
+ * onto a known repo) — huginn #139 was keyed `muninn #139` on the mini.
+ *
+ * (d) A `# gate:` first line on a `pbcopy` compose command that merges nothing
+ * mints its gate kinds on that block's `tool_use_id`, read with the merge
+ * comment's own phrase rule. Skills `16b2888` makes that line the statement
+ * for a merge done in the GitHub UI; the ledger credits it, channel `command`,
+ * to the composed row only (`MergeRow.composeToolUseIds`).
+ *
+ * Fix round 1 also reads `-R` and a PR URL on the quote-blanked view (a URL
+ * must name the merged PR), keeps a backslash-continued line in the segment,
+ * keys a `cd` into a repository from its subdirectory to the repository, and
+ * detects a composition as the merge-gate hook does (`COPY_AT_COMMAND_RE`).
+ *
+ * Fix round 2 reads a quoted PR URL that is the segment's first argument
+ * (`positionalPrUrl`), lets only a key that differs from the entry's project
+ * into the compose chain, and asks `ParseContext.isKnownRepo` before the
+ * parent-dir depth rule.
+ *
+ * The ledger half: a composition folds into its merge in the same session
+ * (`dedupeMerges`, `reconcileRepos`), and across sessions into a LANDED merge
+ * command of the same canonical (repo, PR), in either order, when the
+ * subjects agree and the two are within 14 days (fix round 2); and
+ * `merge_confirm` gains a `gh` source for repos with no checkout
+ * (`src/merge-confirm.ts`). Stored rows keep their old keys until `make
+ * backfill-pipeline ARGS="--force --rebuild"`.
  */
-export const PIPELINE_MARKERS_VERSION = 18;
+export const PIPELINE_MARKERS_VERSION = 19;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -2730,7 +2777,49 @@ export interface PipelineScanState {
     string,
     { prNumber: number | null; repo: string | null; landed: LandedExpectation | null }
   >;
+  /**
+   * What the session said earlier about WHICH repo a PR number lives in (v19,
+   * round-12 R12-1) — read by a `squash-composed` row whose own command names
+   * no repo. See `RepoHint` and `composedRepo`.
+   */
+  repoHints: RepoHint[];
+  /**
+   * The part of the file BEFORE this read, for an append-resume read (v19):
+   * called at most once, by the first composition that needs a hint, so the
+   * Skill call or `gh pr view` an earlier increment carried is still seen.
+   * `seedRepoHints` reads it. Absent on a whole-file read.
+   */
+  priorText?: () => string;
 }
+
+/**
+ * One statement of where PR `prs` lives, from the session's own tool calls:
+ *
+ * - `skill`: a `/squash-pr-message` Skill invocation's args — the PR URL
+ *   (`https://github.com/example-org/meadow-api/pull/3523`, session f8bed36a), an
+ *   `owner/repo#N`, or an absolute checkout path beside the number.
+ * - `view`: a `gh pr view <N>` whose own segment names the repo (`-R`, a URL)
+ *   or ran after a `cd <repo>`.
+ * - `compose`: an earlier composition of the same PR that one of the other
+ *   sources keyed (fix round 1) — see `composedRepo`.
+ */
+export interface RepoHint {
+  sessionId: string | null;
+  source: "skill" | "view" | "compose";
+  prs: Set<number>;
+  repo: string;
+  ms: number;
+}
+
+/**
+ * How far before a composition a hint may be and still name its repo —
+ * `PIPELINE_ASSOC_WINDOW_SEC`, the ledger's own window. The skill composes the
+ * message within seconds of being called (13:51:23 → 13:52:05 in f8bed36a).
+ * A `view` hint takes the same window since fix round 1: unbounded, a `gh pr
+ * view` of another repo's PR with the same number hours earlier keyed the
+ * composition.
+ */
+const HINT_WINDOW_MS = 1200 * 1000;
 
 /**
  * A stored merge command with no `merge-ok` yet — what an APPEND-RESUME read
@@ -2774,6 +2863,7 @@ function landedFromQuote(q: string): LandedExpectation | null {
  */
 export function newPipelineScanState(
   seed: Iterable<PendingMergeCommand> = [],
+  priorText?: () => string,
 ): PipelineScanState {
   const pendingMerges: PipelineScanState["pendingMerges"] = new Map();
   for (const m of seed) {
@@ -2783,7 +2873,7 @@ export function newPipelineScanState(
       landed: m.quote ? landedFromQuote(m.quote) : null,
     });
   }
-  return { pendingMerges };
+  return { pendingMerges, repoHints: [], ...(priorText ? { priorText } : {}) };
 }
 
 /** A trimmed quote, cut the same way the searchable-text sink cuts its corpus. */
@@ -2862,7 +2952,8 @@ interface ShellReading {
   outside: string;
   view: string;
   code: string;
-  bodies: { opener: string; body: string[] }[];
+  /** `tabs`: the opener was `<<-`, so bash strips each body line's leading tabs. */
+  bodies: { opener: string; body: string[]; tabs: boolean }[];
 }
 
 /**
@@ -2987,7 +3078,7 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
         body.push(lines[i++]!);
       }
       i++;
-      bodies.push({ opener: line, body });
+      bodies.push({ opener: line, body, tabs });
     }
   }
   // The OUTERMOST quote left open: the shell rejects the command from its line.
@@ -3012,8 +3103,123 @@ const PUBLISHING_HEREDOC_RE = /\b(?:pbcopy|gh)\b/;
 /** Whether a heredoc's opener publishes its body — see `PUBLISHING_HEREDOC_RE`. */
 const isPublishing = (h: { opener: string }) => PUBLISHING_HEREDOC_RE.test(h.opener);
 
-/** `-R owner/repo` / `--repo=owner/repo` — the repo the command names outright. */
+/**
+ * `-R owner/repo` / `--repo=owner/repo` — the repo the command names outright.
+ *
+ * READ FROM ONE `gh pr` SEGMENT, never from the whole command (v19, round-12
+ * R12-1). example-org/meadow-muninn #5 merged as `cd …/muninn-cloud && gh pr merge 5
+ * … && gh workflow run deploy.yml -R example-org/meadow-muninn`, and the flag of the
+ * LATER command keyed the merge — right repo by luck, wrong key, so the row
+ * split from its siblings #3, #4 and #6. See `ghPrSegmentEnd`.
+ */
 const GH_REPO_FLAG_RE = /(?:^|\s)(?:-R|--repo)(?:[= ]\s*)['"]?([\w.-]+\/[\w.-]+)/;
+
+/** A PR URL, `https://github.com/<owner>/<repo>/pull/<n>`. Global: read with `matchAll`. */
+const GH_PR_URL_RE = /\bgithub\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)\b/g;
+
+/** `-R` / `--repo` as a word of its own — matched on the VIEW, read on the code. */
+const GH_REPO_FLAG_WORD_RE = /(?:^|\s)(?:-R|--repo)(?=[=\s]|$)/;
+
+/**
+ * Where the `gh pr …` invocation starting at `at` ends: the first unquoted
+ * command separator after it (`&&`, `||`, `;`, `|`, `&`, a newline), read on
+ * the lexer's VIEW so a separator inside a quoted `--body` does not end it.
+ *
+ * A newline after an odd run of backslashes is a LINE CONTINUATION, not a
+ * separator (fix round 1): `gh pr merge 5 \` with `-R acme/x --squash` on
+ * the next line is one command, and ending the segment at the newline lost its
+ * `-R`.
+ */
+function ghPrSegmentEnd(reading: Pick<ShellReading, "view" | "code">, at: number): number {
+  const re = /[;&|\n]/g;
+  re.lastIndex = at;
+  for (let m = re.exec(reading.view); m; m = re.exec(reading.view)) {
+    if (m[0] === "\n") {
+      let slashes = 0;
+      while (reading.code[m.index - 1 - slashes] === "\\") slashes++;
+      if (slashes % 2 === 1) continue;
+    }
+    return m.index;
+  }
+  return reading.view.length;
+}
+
+/**
+ * The `owner/repo` one `gh pr` segment names, by `-R` or by a PR URL for `pr`,
+ * or null.
+ *
+ * BOTH ARE FOUND ON THE VIEW (fix round 1), where every quoted span is blank:
+ * `gh pr merge 12 --subject "Revert https://github.com/acme/other/pull/2 (#12)"`
+ * named `acme/other` through its own subject. The `-R` VALUE is then read off
+ * the code at the flag's offset, so a quoted `-R "acme/x"` still counts. A URL
+ * must ALSO name the merged PR: a URL for another PR is a reference, never the
+ * repo this one lives in. The one quoted URL that counts is the segment's
+ * first argument (`positionalPrUrl`, fix round 2), which names the PR itself.
+ */
+function segmentSlug(
+  reading: Pick<ShellReading, "view" | "code">,
+  at: number,
+  pr: number | null,
+): string | null {
+  const end = ghPrSegmentEnd(reading, at);
+  const view = reading.view.slice(at, end);
+  const flag = GH_REPO_FLAG_WORD_RE.exec(view);
+  if (flag) {
+    const value = GH_REPO_FLAG_RE.exec(reading.code.slice(at + flag.index, end));
+    if (value) return value[1]!;
+  }
+  if (pr !== null) for (const m of view.matchAll(GH_PR_URL_RE)) if (Number(m[2]) === pr) return m[1]!;
+  const arg = positionalPrUrl(reading.code.slice(at, end));
+  return arg && (pr === null || arg.pr === pr) ? arg.slug : null;
+}
+
+/**
+ * The PR URL that IS a `gh pr <verb>` segment's first argument, quoted or not
+ * (fix round 2): `gh pr merge "https://github.com/acme/widget/pull/5"`. Read
+ * on the CODE, because the view blanks the quotes; only the argument right
+ * after the verb counts, so a URL inside a later `--subject`/`--body` value
+ * still names nothing.
+ */
+function positionalPrUrl(segment: string): { slug: string; pr: number } | null {
+  const m = /^gh\s+pr\s+[a-z-]+\s+(['"]?)https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)\b/.exec(
+    segment,
+  );
+  return m ? { slug: m[2]!, pr: Number(m[3]) } : null;
+}
+
+/**
+ * `gh pr <verb> …` at command position — the anchor `GH_PR_MERGE_RE` uses, for
+ * every verb. Global: read with `matchAll` over a lexer VIEW.
+ */
+const GH_PR_VERB_RE = /(?:^|[\n;&|(`{]|\b(?:then|do|else)[ \t])[ \t]*gh\s+pr\s+([a-z-]+)/g;
+
+/** The PR number a `gh pr <verb>` segment names right after the verb, or by URL. */
+function segmentPrNumber(segment: string): number | null {
+  const m = /^gh\s+pr\s+[a-z-]+\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b)/.exec(segment);
+  return m ? Number(m[1] ?? m[2]) : null;
+}
+
+/**
+ * Every `gh pr <verb>` invocation of one lexed command: its verb, the PR it
+ * names, the repo its OWN segment names (`-R`, a URL for that PR), and its
+ * offset in the code view — so a caller can ask for the `cd` that ran before
+ * it. The number is read on the view, like the merge verb's.
+ */
+function ghPrInvocations(
+  reading: Pick<ShellReading, "view" | "code">,
+): { verb: string; pr: number | null; slug: string | null; at: number }[] {
+  const out: { verb: string; pr: number | null; slug: string | null; at: number }[] = [];
+  for (const m of reading.view.matchAll(GH_PR_VERB_RE)) {
+    const at = m.index! + m[0].indexOf("gh");
+    const end = ghPrSegmentEnd(reading, at);
+    const pr =
+      segmentPrNumber(reading.view.slice(at, end)) ??
+      positionalPrUrl(reading.code.slice(at, end))?.pr ??
+      null;
+    out.push({ verb: m[1]!, pr, slug: segmentSlug(reading, at, pr), at });
+  }
+  return out;
+}
 /**
  * A `cd /abs/path &&` at the start of a command STAGE — the directory the merge
  * really runs in. Real merges are issued as
@@ -3087,13 +3293,29 @@ const HOME_PREFIX_RE = /^\/(?:Users|home)\/[^/]+(?=\/|$)/;
  * at the one it was standing in, not at the first one it visited.
  */
 function mergeRepo(
+  reading: Pick<ShellReading, "view" | "code">,
+  at: number,
+  pr: number | null,
+  ctx: ParseContext,
+  fallback: string,
+): string {
+  // The flag or URL of the merge's OWN segment (v19) — see `segmentSlug`.
+  const own = segmentSlug(reading, at, pr);
+  if (own) return own;
+  return cdRepo(reading.code, at, ctx, fallback) ?? fallback;
+}
+
+/**
+ * The repo the LAST `cd` before `at` stood in, normalized — or null when no
+ * usable `cd` precedes it. The `cd` half of what `mergeRepo` reads, shared with
+ * the squash composition and the repo hints (v19).
+ */
+function cdRepo(
   command: string,
   at: number,
   ctx: ParseContext,
   fallback: string,
-): string {
-  const flag = GH_REPO_FLAG_RE.exec(command);
-  if (flag) return flag[1]!;
+): string | null {
   const before = command.slice(0, at);
   const home = HOME_PREFIX_RE.exec(fallback)?.[0];
   let path: string | undefined;
@@ -3121,7 +3343,23 @@ function mergeRepo(
       ? (expandable && home ? home + tilde.slice(1) : undefined)
       : (m[1] ?? m[2] ?? m[3]);
   }
-  if (!path) return fallback;
+  if (!path) return null;
+  return pathRepo(path, ctx, fallback);
+}
+
+/**
+ * A directory a command stood in (or a skill argument named), as a repo key:
+ * worktree shapes folded, then normalized to its project root, then the
+ * parent-of-the-project rule.
+ */
+function pathRepo(path: string, ctx: ParseContext, fallback: string): string {
+  // `<X>-worktrees/<name>` names `<X>` (v19) — see `WORKTREES_DIR_RE` — when
+  // `<X>` is a project root here (fix round 1: the fold was unconditional, and
+  // `muninn-bench-worktrees/x` folded onto a `muninn-bench` no host has). Before
+  // `normalizeProject`, which on a host without the worktree walks up to its
+  // parent and lands on the rule at the bottom.
+  const worktrees = WORKTREES_DIR_RE.exec(stripWorktree(path));
+  if (worktrees && ctx.isProjectRoot(worktrees[1]!)) return worktrees[1]!;
   // A HAND-MADE SIBLING WORKTREE THIS HOST CANNOT SEE folds onto its checkout
   // by path shape (v15, round-11 R11-3, claude-usage #210). The mini reads the
   // laptop's `cd …/claude-usage-wt-r10 && gh pr merge 209`: no such directory
@@ -3154,7 +3392,253 @@ function mergeRepo(
   // and not of `/a/bc`, and a key EQUAL to the project cannot satisfy it — a
   // string never starts with itself plus a slash — which is the ordinary `cd`
   // into the session's own repo and stays exactly as it was.
-  return fallback.startsWith(`${key}/`) ? fallback : key;
+  //
+  // ...AND ONLY FOR A CONTAINER (fix round 1). A `cd` into the repo ITSELF from
+  // a subdirectory session is the same shape: f22614a7 ran `cd
+  // …/meadow-console && gh pr view 256` while its cwd was `…/frontend`, and
+  // this rule keyed the hint — and so the composition — to `…/frontend`. A
+  // path the context resolves as a project root names a repository, except
+  // within two segments of a home directory (`isHomeContainer`), where a
+  // remote tree's start-cwd predicate also answers yes for `~/source/private`.
+  //
+  // A KNOWN REPOSITORY IS ONE AT ANY DEPTH (fix round 2): `~/dotfiles` and
+  // `~/private/youtube-transcripts` are checkouts within two segments of home.
+  // `ctx.isKnownRepo` (a configured `repoPaths` checkout, a key a
+  // confirmation is filed under, a `.git` on a local root) answers first; the
+  // depth rule decides only what nothing knows.
+  const repo = ctx.isKnownRepo?.(key) || (ctx.isProjectRoot(key) && !isHomeContainer(key));
+  return fallback.startsWith(`${key}/`) && !repo ? fallback : key;
+}
+
+/**
+ * A home directory or one of the two levels under it (`~`, `~/source`,
+ * `~/source/private`). Measured over the laptop's 35,733 transcripts
+ * (2026-10-03): every `cd` that hit the parent rule above named either one of
+ * these — `~`, `~/source/acme`, `~/source/private` — or a repository three or
+ * more levels down (`meadow-console`, `meadow-docker-compose`, `huginn`).
+ */
+function isHomeContainer(path: string): boolean {
+  return /^\/(?:Users|home)\/[^/]+(?:\/[^/]+){0,2}$/.test(path);
+}
+
+/** The skill whose invocation args name the PR a composition is for. */
+const SQUASH_SKILL = "squash-pr-message";
+
+/** `owner/repo#N`, not inside a path. Global: read with `matchAll`. */
+const SLUG_PR_RE = /(?<![\w./~-])([A-Za-z][\w.-]*\/[\w.-]+)#(\d+)\b/g;
+/**
+ * An absolute path of two or more segments, at a word start. One segment is
+ * prose more often than a checkout: `under /ship-pr` keyed muninn #632's
+ * composition to `/ship-pr` (fix round 1).
+ */
+const ABS_PATH_RE = /(?:^|[\s(=,'"])(\/[^\s,;()'"/]+\/[^\s,;()'"]+)/;
+/**
+ * A `#N` PR reference standing alone — never part of a word, a path or a
+ * version. Global: read with `matchAll`.
+ */
+const HASH_PR_RE = /(?:^|[^\w/.#-])#(\d+)(?![\w/.-])/g;
+
+/**
+ * `PR N` / `PR #N`, the args' own prose spelling — never `PR N/M`, a campaign
+ * ordinal. Global: read with `matchAll`.
+ */
+const PR_WORD_RE = /\bPR[ \t]+#?(\d+)(?![\w/.-])/g;
+
+/**
+ * A bare number as the skill's ARGUMENT: the first word after any leading
+ * `--flags` (`--auto 3 (repo …)`, `615`), and nothing else.
+ */
+const LEADING_PR_ARG_RE = /^\s*(?:--?[A-Za-z][\w-]*\s+)*#?(\d+)(?=$|[\s,(])/;
+
+/**
+ * The hints one `/squash-pr-message` Skill invocation's args state. A URL or an
+ * `owner/repo#N` names its own PR; an absolute path names the repo of the PR
+ * the args name beside it (`--auto 3 (repo /Users/rune/source/acme/muninn-cloud,
+ * example-org/meadow-muninn)`, session 5b765fb3). A bare `owner/repo` with no `#N`
+ * is NOT read: prose like `and/or` has the same shape.
+ *
+ * ONLY PR-SHAPED NUMBERS name that PR (fix round 1): a `#N` or `PR N` anywhere,
+ * or a bare number that is the argument itself (`LEADING_PR_ARG_RE`). Any standalone
+ * number used to count, so `--auto (repo /src/huginn) wait 20 min` made `/src/huginn`
+ * the repo of a later composition for PR 20.
+ */
+function skillRepoHints(
+  args: string,
+  ctx: ParseContext,
+  fallback: string,
+): { prs: Set<number>; repo: string }[] {
+  const out: { prs: Set<number>; repo: string }[] = [];
+  for (const m of args.matchAll(GH_PR_URL_RE)) out.push({ prs: new Set([Number(m[2])]), repo: m[1]! });
+  for (const m of args.matchAll(SLUG_PR_RE)) out.push({ prs: new Set([Number(m[2])]), repo: m[1]! });
+  if (out.length) return out;
+  const path = ABS_PATH_RE.exec(args)?.[1]?.replace(/[.:]+$/, "");
+  if (!path) return out;
+  const prs = new Set<number>();
+  for (const m of args.matchAll(HASH_PR_RE)) prs.add(Number(m[1]));
+  for (const m of args.matchAll(PR_WORD_RE)) prs.add(Number(m[1]));
+  const lead = LEADING_PR_ARG_RE.exec(args);
+  if (lead) prs.add(Number(lead[1]));
+  if (prs.size) out.push({ prs, repo: pathRepo(path, ctx, fallback) });
+  return out;
+}
+
+/**
+ * The repo hints ONE assistant tool_use block states — see `RepoHint`. A Bash
+ * block's command is read exactly as the merge extractor reads it: leading
+ * comments blanked, then lexed, so a `gh pr view` inside a quoted body is none.
+ */
+function repoHintsOfBlock(
+  block: any,
+  ctx: ParseContext,
+  fallback: () => string,
+): { source: RepoHint["source"]; prs: Set<number>; repo: string }[] {
+  if (block?.type !== "tool_use") return [];
+  if (block.name === "Skill" && block.input?.skill === SQUASH_SKILL) {
+    const args = typeof block.input?.args === "string" ? block.input.args : "";
+    return skillRepoHints(args, ctx, fallback()).map((h) => ({ source: "skill" as const, ...h }));
+  }
+  if (block.name !== "Bash") return [];
+  const raw = block.input?.command;
+  if (typeof raw !== "string" || !/gh\s+pr\s+view/.test(raw)) return [];
+  const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+  const out: { source: RepoHint["source"]; prs: Set<number>; repo: string }[] = [];
+  for (const g of ghPrInvocations(reading)) {
+    if (g.verb !== "view" || g.pr === null) continue;
+    const repo = g.slug ?? cdRepo(reading.code, g.at, ctx, fallback());
+    if (repo) out.push({ source: "view", prs: new Set([g.pr]), repo });
+  }
+  return out;
+}
+
+/** Record the hints one entry's tool_use blocks state, in block order. */
+function noteRepoHints(
+  obj: any,
+  ctx: ParseContext,
+  state: PipelineScanState,
+  fallback: () => string,
+  block?: unknown,
+): void {
+  const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
+  const ms = Date.parse(typeof obj?.timestamp === "string" ? obj.timestamp : "");
+  if (!Number.isFinite(ms)) return;
+  const blocks = block === undefined ? (Array.isArray(obj?.message?.content) ? obj.message.content : []) : [block];
+  for (const b of blocks) {
+    for (const h of repoHintsOfBlock(b, ctx, fallback)) state.repoHints.push({ sessionId, ms, ...h });
+  }
+}
+
+/**
+ * Read the repo hints out of the text BEFORE an append-resume read (v19). Only
+ * the lines that can carry one are parsed — a whole transcript is mostly lines
+ * that cannot, and this runs on the serve tick.
+ */
+export function seedRepoHints(text: string, ctx: ParseContext, state: PipelineScanState): void {
+  for (const line of text.split("\n")) {
+    const composes = line.includes("pbcopy") || line.includes("clip.sh");
+    if (!composes && !line.includes(SQUASH_SKILL) && !/gh\s+pr\s+view/.test(line)) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (obj?.type !== "assistant") continue;
+    const project = () => projectOf(obj, ctx);
+    const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
+    const timestamp = typeof obj?.timestamp === "string" ? obj.timestamp : "";
+    for (const block of Array.isArray(obj?.message?.content) ? obj.message.content : []) {
+      noteRepoHints(obj, ctx, state, project, block);
+      // ...and the head's compositions, which are `compose` hints in turn.
+      const raw = block?.type === "tool_use" && block.name === "Bash" ? block.input?.command : null;
+      if (!composes || typeof raw !== "string") continue;
+      const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+      const subject = composedSubjectOf(reading);
+      if (subject) composedRepo(reading, subject.pr, ctx, state, sessionId, timestamp, project);
+    }
+  }
+}
+
+/** The squash subject a lexed command composes onto the clipboard, or null. */
+function composedSubjectOf(reading: ShellReading): { line: string; pr: number } | null {
+  return COPY_AT_COMMAND_RE.test(reading.view) ? squashSubjectIn(reading.bodies) : null;
+}
+
+/**
+ * The repo a `squash-composed` row is filed under (v19, round-12 R12-1), in
+ * order of evidence:
+ *
+ * 1. the composing command itself: a PR URL for this PR, or a `gh pr <verb>
+ *    <this PR>` segment carrying `-R` or a URL;
+ * 2. the `/squash-pr-message` invocation that asked for it — meadow-api #3523
+ *    was composed from a session standing in meadow-e2e-tests with no `cd`,
+ *    and the skill's args were the PR URL;
+ * 3. the last `cd` of the composing command (fix round 1: it used to rank
+ *    below step 4, so a `gh pr view` of another repo's same-numbered PR
+ *    outranked the block's own explicit `cd`);
+ * 4. a `gh pr view <this PR>` earlier in the session that named its repo;
+ * 5. an earlier composition of this PR in the session that steps 1–4 keyed
+ *    (fix round 1, no window — see below);
+ * 6. the entry's own project — which until v19 was the answer whenever the
+ *    command had no `-R` and no `cd`.
+ *
+ * Every hint must be for THIS PR number, from THIS session, and at most
+ * `HINT_WINDOW_MS` before the composition (the `view` hint had no window until
+ * fix round 1); the latest wins.
+ *
+ * THE FILE'S HEAD IS READ BEFORE ANY HINT IS WEIGHED (fix round 1). It used to
+ * be read only when this read held no hint at all, so the answer depended on
+ * where an increment happened to split the file: session f8bed36a read whole
+ * gave `example-org/meadow-api` (a skill hint in the head), and split at line 760
+ * gave the path of a `view` hint in the tail.
+ */
+function composedRepo(
+  reading: Pick<ShellReading, "view" | "code">,
+  pr: number,
+  ctx: ParseContext,
+  state: PipelineScanState,
+  sessionId: string | null,
+  timestamp: string,
+  fallback: () => string,
+): string {
+  const ms = Date.parse(timestamp);
+  const keyed = (repo: string) => {
+    state.repoHints.push({ sessionId, source: "compose", prs: new Set([pr]), repo, ms });
+    return repo;
+  };
+  for (const m of reading.code.matchAll(GH_PR_URL_RE)) if (Number(m[2]) === pr) return keyed(m[1]!);
+  for (const g of ghPrInvocations(reading)) if (g.pr === pr && g.slug) return keyed(g.slug);
+  if (state.priorText) {
+    const text = state.priorText();
+    delete state.priorText;
+    seedRepoHints(text, ctx, state);
+  }
+  const pick = (source: "skill" | "view") => {
+    let best: RepoHint | undefined;
+    for (const h of state.repoHints) {
+      if (h.source !== source || h.sessionId !== sessionId || !h.prs.has(pr) || h.ms > ms) continue;
+      if (ms - h.ms > HINT_WINDOW_MS) continue;
+      if (!best || h.ms >= best.ms) best = h;
+    }
+    return best?.repo;
+  };
+  const repo =
+    pick("skill") ?? cdRepo(reading.code, reading.code.length, ctx, fallback()) ?? pick("view");
+  // A RE-COMPOSITION OF THE SAME PR keeps the key evidence gave the earlier
+  // one (fix round 1). With the view hint windowed, session bb58c2da's second
+  // compose of meadow-api #3469, 35 min after its `gh pr view`, fell back to
+  // the session's project. Unwindowed, because it chains only a key one of
+  // the windowed sources produced; a composition keyed by the fallback adds no
+  // hint — nor does a key EQUAL to the fallback (fix round 2): `cd /src &&
+  // pbcopy …` from `/src/a` resolves to `/src/a` through `pathRepo`'s parent
+  // rule, which is the fallback by another road. The ledger reads the same
+  // equality as "not explicit" (`MergeRow.repoExplicit`).
+  if (repo) return repo === fallback() ? repo : keyed(repo);
+  let chained: RepoHint | undefined;
+  for (const h of state.repoHints) {
+    if (h.source !== "compose" || h.sessionId !== sessionId || !h.prs.has(pr) || h.ms > ms) continue;
+    if (!chained || h.ms >= chained.ms) chained = h;
+  }
+  return chained?.repo ?? fallback();
 }
 
 /**
@@ -3479,6 +3963,10 @@ export function pipelineEventsFromEntry(
     seq++;
     if (block?.type !== "tool_use") continue;
     const id = typeof block.id === "string" ? block.id : "";
+    // Where this block says a PR lives, for a later composition (v19) — see
+    // `RepoHint`. Before the block is read, which costs nothing: a block that
+    // names its own PR's repo is step 1 of `composedRepo` anyway.
+    noteRepoHints(obj, ctx, state, project, block);
 
     // The campaign declaring itself, tool-side. `campaign-skill`'s comment has
     // the arithmetic; the short version is that the skill TAG survives for
@@ -3571,7 +4059,7 @@ export function pipelineEventsFromEntry(
       // merge's own `--subject` — see `subjectPrNumber` for why the paired
       // result's `/pull/N` is NOT the third source it looks like.
       const prNumber = pr ? Number(pr) : subjectPrNumber(outside, verbAt, reading.view);
-      const repo = mergeRepo(reading.code, verbAt, ctx, project());
+      const repo = mergeRepo(reading, verbAt, prNumber, ctx, project());
       // Remembered for the result half — see `PipelineScanState`.
       if (id) {
         state.pendingMerges.set(id, {
@@ -3621,14 +4109,35 @@ export function pipelineEventsFromEntry(
     // every line is subject-shaped — and searching only INSIDE the bodies is
     // what keeps `git log … | pbcopy && cat > notes.md <<EOF` from taking its
     // subject off the git-log side of the `&&`.
-    if (uncommented.includes("pbcopy")) {
-      const subject = squashSubjectIn(bodies);
+    {
+      const subject = composedSubjectOf(reading);
       if (subject) {
         push("squash-composed", seq, quote(subject.line), {
           toolUseId: id,
           prNumber: subject.pr,
-          repo: mergeRepo(outside, outside.length, ctx, project()),
+          repo: composedRepo(reading, subject.pr, ctx, state, sessionId, timestamp, project),
         });
+        // THE GATE ON THE COMPOSE COMMAND (v19, round-12 R12-1), for a merge
+        // done in the GitHub UI: skills `16b2888` makes the `# gate:` first line
+        // of the `pbcopy` command that composes the squash message the
+        // statement, because a UI merge has no merge command to carry it. Read
+        // exactly as the merge command's comment is, and keyed on THIS block's
+        // `tool_use_id` — the ledger credits it to the composed row only (see
+        // `MergeRow.composeToolUseIds`). A block that also merged has already
+        // minted the same kinds at the same seq above, and `push` keeps one.
+        if (
+          !merge &&
+          gateComment &&
+          GATE_COMMENT_PHRASE_RE.test(gateComment) &&
+          !GATE_COMMENT_TEMPLATE_RE.test(gateComment)
+        ) {
+          for (const g of gatesInLine(gateComment)) {
+            if (!COMMAND_GATE_KINDS.has(g.kind)) continue;
+            push(g.kind, seq, quote(gateComment), { toolUseId: id, prNumber: g.prNumber });
+          }
+          const ciGate = CI_PAUSED_RE.exec(gateComment);
+          if (ciGate) push("ci-paused", seq, quoteAround(gateComment, ciGate.index), { toolUseId: id });
+        }
       }
     }
 
@@ -3646,6 +4155,19 @@ export function pipelineEventsFromEntry(
   }
   return out;
 }
+
+/**
+ * `pbcopy`, or the clipboard skill's `clip.sh` by basename, at COMMAND
+ * POSITION on the lexer's view — the merge-gate hook's `COPY_RE`
+ * (claude-skills `037117a`), so the hook and the ledger agree about which
+ * commands compose (fix round 1). Until then the test was `includes("pbcopy")`
+ * on the raw text: `echo "then pbcopy it"` beside a `cat > /tmp/m.txt <<'EOF'`
+ * composed, and `cat <<'EOF' | ~/.claude/skills/clipboard/clip.sh` did not.
+ * The prefixes are the hook's: assignments, `command`, `nohup`, `!`, `time`,
+ * and `env`/`timeout`/`xargs` with their options.
+ */
+const COPY_AT_COMMAND_RE =
+  /(?:^|[\n;&|(`{]|\b(?:then|do|else|if|elif|while|until)[ \t])[ \t]*(?:(?:[A-Za-z_]\w*=\S*|command|nohup|!|time(?:[ \t]+-p)?|(?:env|timeout|xargs)(?:[ \t]+-\S+(?:[ \t]+\S+)??)*?(?:[ \t]+\d\S*)?)[ \t]+)*(?:\S*\/)?(?:pbcopy|clip\.sh)(?![\w.-])/;
 
 /**
  * The squash subject a command composes, or null.
@@ -3667,10 +4189,14 @@ export function pipelineEventsFromEntry(
  * these rows to a confirmed merge before showing one.
  */
 function squashSubjectIn(
-  bodies: { opener: string; body: string[] }[],
+  bodies: { opener: string; body: string[]; tabs?: boolean }[],
 ): { line: string; pr: number } | null {
-  for (const { body } of bodies) {
-    const first = body.find((l) => l.trim());
+  for (const { body, tabs } of bodies) {
+    // As bash hands the body over (`<<-` strips leading tabs), and past a
+    // leading `# gate:` line, which is a copy of the statement and never the
+    // subject (fix round 1, the merge-gate hook's `compose_body`).
+    const rows = body.map((l) => (tabs ? l.replace(/^\t+/, "") : l)).filter((l) => l.trim());
+    const first = rows[0] !== undefined && GATE_COMMENT_RE.test(rows[0]) ? rows[1] : rows[0];
     if (first === undefined) continue;
     const line = first.replace(/[ \t\r]+$/, "");
     const m = SQUASH_SUBJECT_RE.exec(line);

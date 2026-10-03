@@ -42,7 +42,7 @@ import {
   SqliteStore,
   type SqliteStoreOptions,
 } from "./store";
-import { MergeConfirmRefresher } from "./merge-confirm";
+import { formatConfirmLine, MergeConfirmRefresher } from "./merge-confirm";
 import {
   buildPipelineLedger,
   parsePipelineSince,
@@ -833,7 +833,7 @@ async function pipelineReport(
     console.error(`Reading ${dbPath} (no merge_confirm refresh: --no-refresh).`);
   } else {
     console.error(
-      `Refreshing merge_confirm in ${dbPath} from local git checkouts ` +
+      `Refreshing merge_confirm in ${dbPath} from local git checkouts (gh for repos with none) ` +
         `(read-only elsewhere; pass --no-refresh to skip the write).`,
     );
     const refresher = new MergeConfirmRefresher();
@@ -844,16 +844,15 @@ async function pipelineReport(
         // confirmation is filed under the key a ledger row carries.
         repos: store.pipelineRepoKeys(sinceIso, repoAliasMap(cfg?.repoPaths)),
         repoPaths: cfg?.repoPaths,
+        // The `gh` path's inputs (v19): a repo with no checkout here is asked
+        // of GitHub about these, and only these.
+        repoUrls: cfg?.repoUrls,
+        unconfirmed: store.pipelineUnconfirmedPrs(sinceIso, repoAliasMap(cfg?.repoPaths)),
         sinceIso,
       },
       true,
     );
-    const lines = report.repos.map((r) =>
-      r.skipped
-        ? `\`${r.repo}\` — ${r.skipped}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}`
-        : `\`${r.repo}\` — ${r.confirmed} confirmation${r.confirmed === 1 ? "" : "s"} from ` +
-          `${r.scanned} commit${r.scanned === 1 ? "" : "s"} in ${r.path}`,
-    );
+    const lines = report.repos.map(formatConfirmLine);
     refresh = { ranAt: report.ranAt, caveat: report.caveat, lines };
   }
   const ledger = buildPipelineLedger(

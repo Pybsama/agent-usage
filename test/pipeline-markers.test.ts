@@ -34,7 +34,8 @@ import { expect, test, describe } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { UsageScanner, makeScanner, type RootConfig } from "../src/scan";
+import { UsageScanner, knownRepoTest, makeScanner, type RootConfig } from "../src/scan";
+import { rootsFromConfig, type SyncConfig } from "../src/config";
 import { SqliteStore } from "../src/store";
 import {
   CAMPAIGN_SKILL_TYPED_RE,
@@ -4140,7 +4141,7 @@ describe("v18: the model-started /code-review (`review-skill`)", () => {
     expect(evs.map((e) => [e.toolUseId, e.quote, e.seq])).toEqual([
       ["tu-skill", "Launching skill: code-review", 0],
     ]);
-    expect(evs[0]!.markersVersion).toBe(18);
+    expect(evs[0]!.markersVersion).toBe(PIPELINE_MARKERS_VERSION);
   });
 
   test("the forked result mints, with the whole result text as its quote", () => {
@@ -4253,5 +4254,539 @@ describe("v18: the model-started /code-review (`review-skill`)", () => {
       newPipelineScanState(),
     );
     expect(evs.map((e) => e.kind)).toEqual(["review-typed"]);
+  });
+});
+
+/**
+ * MARKERS v19 — THE REPO KEY COMES FROM WHAT THE COMMAND NAMES (round-12
+ * R12-1). Each case is a row the round-12 audit adjudicated mis-keyed, reduced.
+ */
+describe("v19: repo key from the command", () => {
+  const V = ["gh", "pr", "merge"].join(" ");
+  const SID = "v19-session";
+  const ctx = (isProjectRoot: (p: string) => boolean = () => false, fallbackProject = "/src/muninn") => ({
+    sourceFile: "probe",
+    isProjectRoot,
+    fallbackProject,
+    host: "h",
+  });
+  const at = (sec: number) => new Date(Date.parse("2026-10-01T13:00:00.000Z") + sec * 1000).toISOString();
+  const bash = (id: string, command: string) => ({ type: "tool_use", id, name: "Bash", input: { command } });
+  const skill = (id: string, args: string, name = "squash-pr-message") => ({
+    type: "tool_use",
+    id,
+    name: "Skill",
+    input: { skill: name, args },
+  });
+  const entry = (sec: number, block: unknown, sessionId = SID) => ({
+    type: "assistant",
+    uuid: `v19-${sec}-${(block as { id: string }).id}`,
+    timestamp: at(sec),
+    sessionId,
+    message: { role: "assistant", content: [block] },
+  });
+  /** Feed entries in order through one state; return every event. */
+  const run = (
+    entries: unknown[],
+    c = ctx(),
+    state = newPipelineScanState(),
+  ): PipelineEvent[] => entries.flatMap((e) => pipelineEventsFromEntry(e, c, state));
+  const compose = (n: number, title = "Ship it") => `pbcopy <<'EOF'\n${title} (#${n})\n\nThe body.\nEOF`;
+  const repoOf = (evs: PipelineEvent[], kind: PipelineEventKind) => evs.find((e) => e.kind === kind)?.repo;
+
+  test("-R is read from the merge's own segment, not a later command (meadow-muninn #5)", () => {
+    const cmd =
+      `cd /Users/rune/source/acme/muninn-cloud && ${V} 5 --squash --delete-branch && ` +
+      "gh workflow run deploy.yml -R example-org/meadow-muninn";
+    const evs = run([entry(0, bash("tu1", cmd))]);
+    expect(repoOf(evs, "merge-cmd")).toBe("/Users/rune/source/acme/muninn-cloud");
+    // ...while the merge's OWN flag still wins over the `cd`.
+    const own = run([entry(0, bash("tu2", `cd /src/x && ${V} 5 -R acme/widget --squash && echo done`))]);
+    expect(repoOf(own, "merge-cmd")).toBe("acme/widget");
+  });
+
+  test("a PR URL argument keys the merge to its owner/repo", () => {
+    const evs = run([entry(0, bash("tu1", `${V} https://github.com/example-org/meadow-api/pull/3523 --squash`))]);
+    expect(evs.find((e) => e.kind === "merge-cmd")).toMatchObject({
+      prNumber: 3523,
+      repo: "example-org/meadow-api",
+    });
+  });
+
+  test("cd <X>-worktrees/<name> keys to <X> when <X> is a project root here (huginn #139)", () => {
+    const cmd = `cd /Users/rune/source/private/huginn-worktrees/youtube-ingest-capture-fields && ${V} 139 --squash`;
+    const huginnRoot = (p: string) => p === "/Users/rune/source/private/huginn";
+    const evs = run([entry(0, bash("tu1", cmd))], ctx(huginnRoot, "/Users/rune/source/private/muninn"));
+    expect(repoOf(evs, "merge-cmd")).toBe("/Users/rune/source/private/huginn");
+    // An <X> no host has is not folded onto (fix round 1): `muninn-bench` is
+    // no repository, and the path falls to the ordinary rules.
+    const bench = `cd /Users/rune/source/private/muninn-bench-worktrees/a && ${V} 4 --squash`;
+    const benchEvs = run([entry(0, bash("tu3", bench))], ctx(huginnRoot, "/Users/rune/source/private/muninn"));
+    expect(repoOf(benchEvs, "merge-cmd")).not.toBe("/Users/rune/source/private/muninn-bench");
+    // A nested directory inside the worktree is not the shape: no fold.
+    const nested = run(
+      [entry(0, bash("tu2", `cd /a/huginn-worktrees/b/sub && ${V} 9 --squash`))],
+      ctx((p) => p === "/a/huginn-worktrees/b/sub", "/a/muninn"),
+    );
+    expect(repoOf(nested, "merge-cmd")).toBe("/a/huginn-worktrees/b/sub");
+  });
+
+  test("a composition takes its repo from the /squash-pr-message URL argument (meadow-api #3523)", () => {
+    const evs = run(
+      [
+        entry(0, skill("tu1", "https://github.com/example-org/meadow-api/pull/3523")),
+        entry(40, bash("tu2", compose(3523))),
+      ],
+      ctx(() => false, "/Users/rune/source/acme/meadow-e2e-tests"),
+    );
+    expect(repoOf(evs, "squash-composed")).toBe("example-org/meadow-api");
+  });
+
+  test("...from a checkout path beside the number in the args (meadow-muninn #3)", () => {
+    const evs = run([
+      entry(0, skill("tu1", "--auto 3 (repo /Users/rune/source/acme/muninn-cloud, example-org/meadow-muninn)")),
+      entry(20, bash("tu2", compose(3))),
+    ]);
+    expect(repoOf(evs, "squash-composed")).toBe("/Users/rune/source/acme/muninn-cloud");
+  });
+
+  test("...and from `owner/repo#N` in the args", () => {
+    const evs = run([
+      entry(0, skill("tu1", "example-org/meadow-muninn#4 (repo at /Users/rune/source/acme/muninn-cloud)")),
+      entry(15, bash("tu2", compose(4))),
+    ]);
+    expect(repoOf(evs, "squash-composed")).toBe("example-org/meadow-muninn");
+  });
+
+  test("a skill hint must name THIS PR, in THIS session, shortly before", () => {
+    const fallback = "/src/muninn";
+    const cases: [string, unknown[]][] = [
+      ["another PR", [entry(0, skill("tu1", "https://github.com/acme/x/pull/8")), entry(10, bash("tu2", compose(9)))]],
+      [
+        "another session",
+        [entry(0, skill("tu1", "https://github.com/acme/x/pull/9"), "other"), entry(10, bash("tu2", compose(9)))],
+      ],
+      [
+        "too long before",
+        [entry(0, skill("tu1", "https://github.com/acme/x/pull/9")), entry(1201, bash("tu2", compose(9)))],
+      ],
+      ["another skill", [entry(0, skill("tu1", "https://github.com/acme/x/pull/9", "create-pr")), entry(10, bash("tu2", compose(9)))]],
+      // `PR 4/5` is a campaign ordinal, not PR 4.
+      ["an N/M ordinal", [entry(0, skill("tu1", "--auto 615 (repo /src/huginn). Campaign gate PR 4/5")), entry(10, bash("tu2", compose(4)))]],
+    ];
+    for (const [, entries] of cases) {
+      expect(repoOf(run(entries, ctx(() => false, fallback)), "squash-composed")).toBe(fallback);
+    }
+  });
+
+  test("a gh pr view naming the repo earlier in the session keys a composition (meadow-muninn #6)", () => {
+    const evs = run([
+      entry(0, bash("tu1", "cd /Users/rune/source/acme/muninn-cloud && gh pr view 6 --json body -q .body > /tmp/b.md")),
+      entry(600, bash("tu2", compose(6))),
+    ]);
+    expect(repoOf(evs, "squash-composed")).toBe("/Users/rune/source/acme/muninn-cloud");
+    // ...within the skill hint's window (fix round 1): hours later it is no hint.
+    const late = run([
+      entry(0, bash("tu1", "cd /Users/rune/source/acme/muninn-cloud && gh pr view 6 --json body -q .body > /tmp/b.md")),
+      entry(1201, bash("tu2", compose(6))),
+    ]);
+    expect(repoOf(late, "squash-composed")).toBe("/src/muninn");
+    // `-R` on the view, and a view of ANOTHER PR is no hint.
+    const flagged = run([
+      entry(0, bash("tu1", "gh pr view 7 -R acme/other --json title; gh pr view 6 -R acme/widget --json title")),
+      entry(60, bash("tu2", compose(6))),
+    ]);
+    expect(repoOf(flagged, "squash-composed")).toBe("acme/widget");
+  });
+
+  test("the skill hint outranks the composition's own cd, which outranks a view hint", () => {
+    const evs = run([
+      entry(0, bash("tu1", "gh pr view 6 -R acme/viewed --json title")),
+      entry(10, skill("tu2", "https://github.com/acme/skilled/pull/6")),
+      entry(20, bash("tu3", `cd /src/elsewhere && ${compose(6)}`)),
+    ]);
+    expect(repoOf(evs, "squash-composed")).toBe("acme/skilled");
+    // Fix round 1: the block's own explicit `cd` beats a view of another
+    // repo's same-numbered PR…
+    const cdOverView = run(
+      [
+        entry(0, bash("tu1", "gh pr view 6 -R acme/viewed --json title")),
+        entry(20, bash("tu3", `cd /src/elsewhere && ${compose(6)}`)),
+      ],
+      ctx((p) => p === "/src/elsewhere"),
+    );
+    expect(repoOf(cdOverView, "squash-composed")).toBe("/src/elsewhere");
+    // …and the view hint still beats the bare project when there is no cd.
+    const viewOverProject = run([
+      entry(0, bash("tu1", "gh pr view 6 -R acme/viewed --json title")),
+      entry(20, bash("tu3", compose(6))),
+    ]);
+    expect(repoOf(viewOverProject, "squash-composed")).toBe("acme/viewed");
+    // ...and the composing command's own URL for this PR beats every hint.
+    const own = run([
+      entry(10, skill("tu2", "https://github.com/acme/skilled/pull/6")),
+      entry(20, bash("tu3", `gh pr view https://github.com/acme/own/pull/6 --json title && ${compose(6)}`)),
+    ]);
+    expect(repoOf(own, "squash-composed")).toBe("acme/own");
+  });
+
+  test("an append-resume read finds the hint in the file's head", () => {
+    const head = JSON.stringify(entry(0, skill("tu1", "https://github.com/example-org/meadow-api/pull/3523")));
+    let reads = 0;
+    const state = newPipelineScanState([], () => {
+      reads++;
+      return head + "\n";
+    });
+    const evs = run([entry(40, bash("tu2", compose(3523)))], ctx(), state);
+    expect(repoOf(evs, "squash-composed")).toBe("example-org/meadow-api");
+    // Read once, however many compositions follow.
+    run([entry(50, bash("tu3", compose(77)))], ctx(), state);
+    expect(reads).toBe(1);
+  });
+
+  test("a `# gate:` line on a pbcopy compose command mints its gates on that block", () => {
+    const gate =
+      "# gate: review skipped: pin-only — one hash changed; split check: 1 PR / ~20m — continuing because the deploy is the task";
+    const evs = run([entry(0, bash("tu-c", `${gate}\n${compose(4)}`))]);
+    const gates = evs.filter((e) => e.kind !== "squash-composed").map((e) => [e.kind, e.toolUseId]);
+    expect(gates).toEqual([
+      ["gate-split-check", "tu-c"],
+      ["triviality", "tu-c"],
+    ]);
+    // The phrase rule is the merge comment's own: no contract phrase, no gate…
+    const bare = run([entry(0, bash("tu-d", `# gate: reviewed by code-reviewer\n${compose(4)}`))]);
+    expect(bare.map((e) => e.kind)).toEqual(["squash-composed"]);
+    // …template text, no gate…
+    const tmpl = run([entry(0, bash("tu-e", `# gate: Review floor: reviewed by <mechanism>\n${compose(4)}`))]);
+    expect(tmpl.map((e) => e.kind)).toEqual(["squash-composed"]);
+    // …and a pbcopy that composes no squash message states a gate for nothing.
+    const none = run([entry(0, bash("tu-f", `${gate}\necho notes | pbcopy`))]);
+    expect(none).toEqual([]);
+  });
+
+  // --- fix round 1 ----------------------------------------------------------
+
+  test("a PR URL inside the merge's own --subject does not key it (fix round 1)", () => {
+    const cmd = `cd /src/mine && ${V} 12 --squash --subject "Revert https://github.com/acme/other/pull/2 (#12)"`;
+    const evs = run([entry(0, bash("tu1", cmd))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(evs, "merge-cmd")).toBe("/src/mine");
+    // Quoted text is never read for the repo, even a URL with this PR's number.
+    const same = run(
+      [entry(0, bash("tu4", `cd /src/mine && ${V} 12 --squash --body "Ports https://github.com/acme/other/pull/12"`))],
+      ctx((p) => p === "/src/mine"),
+    );
+    expect(repoOf(same, "merge-cmd")).toBe("/src/mine");
+  });
+
+  test("a positional URL for ANOTHER PR does not key the merge (fix round 1)", () => {
+    const other = run([entry(0, bash("tu2", `cd /src/mine && ${V} 12 --squash https://github.com/acme/other/pull/2`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(other, "merge-cmd")).toBe("/src/mine");
+    // ...and a quoted -R value still counts: the flag is found on the view.
+    const quoted = run([entry(0, bash("tu3", `cd /src/mine && ${V} 12 -R "acme/widget" --squash`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(quoted, "merge-cmd")).toBe("acme/widget");
+  });
+
+  test("a QUOTED PR URL that is the positional argument still names the repo (fix round 2)", () => {
+    const merge = run([entry(0, bash("tu1", `cd /src/mine && ${V} "https://github.com/acme/widget/pull/5" --squash`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(merge, "merge-cmd")).toBe("acme/widget");
+    // ...a `gh pr view '<url>'` is a hint for that PR and repo…
+    const view = run([
+      entry(0, bash("tu2", `gh pr view 'https://github.com/acme/widget/pull/6' --json title`)),
+      entry(30, bash("tu3", compose(6))),
+    ]);
+    expect(repoOf(view, "squash-composed")).toBe("acme/widget");
+    // …and a quoted URL in a later --body is still no key, positional or not.
+    const body = run(
+      [entry(0, bash("tu4", `cd /src/mine && ${V} 12 --squash --body "https://github.com/acme/other/pull/12"`))],
+      ctx((p) => p === "/src/mine"),
+    );
+    expect(repoOf(body, "merge-cmd")).toBe("/src/mine");
+    // A positional URL names ITS PR: a merge numbered otherwise (here from
+    // `--subject`, in a create&&merge) is not keyed by it.
+    const other = run(
+      [entry(0, bash("tu5", `cd /src/mine && gh pr create --fill && ${V} "https://github.com/acme/other/pull/2" --squash --subject "Ship it (#12)"`))],
+      ctx((p) => p === "/src/mine"),
+    );
+    expect(other.filter((e) => e.kind === "merge-cmd").map((e) => [e.prNumber, e.repo])).toEqual([[12, "/src/mine"]]);
+  });
+
+  test("a backslash-continued -R stays in the merge's segment (fix round 1)", () => {
+    const evs = run([entry(0, bash("tu1", `cd /src/mine && ${V} 5 \\\n  -R acme/x --squash`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(evs, "merge-cmd")).toBe("acme/x");
+    // A plain newline still ends it: the next line is another command.
+    const two = run([entry(0, bash("tu2", `cd /src/mine && ${V} 5 --squash\ngh workflow run d.yml -R acme/x`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(two, "merge-cmd")).toBe("/src/mine");
+    // An EVEN run of backslashes is escaped backslashes, and the newline after
+    // it still ends the command (fix round 2).
+    const even = run([entry(0, bash("tu5", `cd /src/mine && ${V} 5 --squash --body x\\\\\ngh workflow run d.yml -R acme/x`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(even, "merge-cmd")).toBe("/src/mine");
+  });
+
+  test("a -R inside a quoted --body is no flag: it is found on the view (fix round 2)", () => {
+    const evs = run([entry(0, bash("tu1", `cd /src/mine && ${V} 5 --squash --body "rerun with -R acme/other"`))], ctx((p) => p === "/src/mine"));
+    expect(repoOf(evs, "merge-cmd")).toBe("/src/mine");
+  });
+
+  test("the composing block's own cd outranks an earlier view of another repo's same PR (fix round 1)", () => {
+    const evs = run(
+      [
+        entry(0, bash("tu1", "gh pr view 6 -R acme/other --json title")),
+        entry(60, bash("tu2", `cd /src/mine && ${compose(6)}`)),
+      ],
+      ctx((p) => p === "/src/mine"),
+    );
+    expect(repoOf(evs, "squash-composed")).toBe("/src/mine");
+  });
+
+  test("an increment and a whole-file read key a composition the same (fix round 1, f8bed36a)", () => {
+    // The head holds a skill hint naming the slug; the tail a view hint
+    // naming a path for the same PR, then the composition.
+    const head = [entry(0, skill("tu1", "https://github.com/acme/api/pull/3523"))];
+    const tail = [
+      entry(20, bash("tu2", "cd /src/api && gh pr view 3523 --json title")),
+      entry(40, bash("tu3", compose(3523))),
+    ];
+    const whole = repoOf(run([...head, ...tail]), "squash-composed");
+    const state = newPipelineScanState([], () => head.map((e) => JSON.stringify(e)).join("\n") + "\n");
+    const split = repoOf(run(tail, ctx(), state), "squash-composed");
+    expect(whole).toBe("acme/api");
+    expect(split).toBe(whole);
+  });
+
+  test("a re-composition of the same PR keeps the earlier composition's key, past the window (fix round 1, bb58c2da #3469)", () => {
+    const view = entry(0, bash("tu1", "cd /src/api && gh pr view 3469 --json title"));
+    const first = entry(50, bash("tu2", compose(3469)));
+    const again = entry(50 + 34 * 60, bash("tu3", compose(3469)));
+    const c = ctx((p) => p === "/src/api");
+    const evs = run([view, first, again], c);
+    expect(evs.filter((e) => e.kind === "squash-composed").map((e) => e.repo)).toEqual(["/src/api", "/src/api"]);
+    // ...the same when the increment splits between the two compositions.
+    const state = newPipelineScanState([], () => [view, first].map((e) => JSON.stringify(e)).join("\n") + "\n");
+    expect(repoOf(run([again], c, state), "squash-composed")).toBe("/src/api");
+    // A composition keyed by the fallback chains nothing: another PR's
+    // compositions are untouched — in the SAME state as the chained ones (fix
+    // round 2) — and so is a lone one.
+    const shared = run([view, first, again, entry(60 * 60, bash("tu4", compose(77)))], c);
+    expect(shared.filter((e) => e.kind === "squash-composed").map((e) => [e.prNumber, e.repo])).toEqual([
+      [3469, "/src/api"],
+      [3469, "/src/api"],
+      [77, "/src/muninn"],
+    ]);
+    expect(repoOf(run([entry(0, bash("tu4", compose(77)))], c), "squash-composed")).toBe("/src/muninn");
+    const at = (sec: number, cwd: string, id: string) => ({ ...entry(sec, bash(id, compose(78))), cwd });
+    const moved = run([at(0, "/src/a", "tu5"), at(60, "/src/b", "tu6")], ctx((p) => p === "/src/a" || p === "/src/b"));
+    expect(moved.map((e) => e.repo)).toEqual(["/src/a", "/src/b"]);
+  });
+
+  test("the compose chain takes only an earlier, same-session, same-PR, latest evidence key (fix round 2)", () => {
+    const c = ctx((p) => p === "/src/x" || p === "/src/y");
+    const keyed = (sec: number, dir: string, id: string, sid = SID) =>
+      entry(sec, bash(id, `cd ${dir} && ${compose(5)}`), sid);
+    const bare = (sec: number, id: string, sid = SID) => entry(sec, bash(id, compose(5)), sid);
+    const last = (evs: PipelineEvent[]) => evs.filter((e) => e.kind === "squash-composed").at(-1)!.repo;
+    // The LATEST of two keyed compositions, not the first.
+    expect(last(run([keyed(0, "/src/x", "t1"), keyed(10, "/src/y", "t2"), bare(7200, "t3")], c))).toBe("/src/y");
+    // A hint stamped AFTER the composition is no hint (a file's entries out of
+    // timestamp order).
+    expect(last(run([keyed(100, "/src/x", "t1"), bare(50, "t2")], c))).toBe("/src/muninn");
+    // Another session's composition is no hint.
+    expect(last(run([keyed(0, "/src/x", "t1", "other"), bare(7200, "t2")], c))).toBe("/src/muninn");
+    // Another PR's composition is no hint.
+    expect(last(run([entry(0, bash("t1", `cd /src/x && ${compose(6)}`)), bare(7200, "t2")], c))).toBe("/src/muninn");
+  });
+
+  test("a parent-dir cd that resolves to the fallback enters no chain (fix round 2)", () => {
+    // `cd /src && pbcopy …` from /src/a is /src/a by `pathRepo`'s parent rule:
+    // the fallback. A re-composition 2 h later from /src/b is /src/b's.
+    const c = ctx((p) => p === "/src/a" || p === "/src/b");
+    const a = { ...entry(0, bash("t1", `cd /src && ${compose(78)}`)), cwd: "/src/a" };
+    const b = { ...entry(7200, bash("t2", compose(78))), cwd: "/src/b" };
+    expect(run([a, b], c).map((e) => e.repo)).toEqual(["/src/a", "/src/b"]);
+  });
+
+  test("a cd into the repo from a subdirectory session keys the repo (fix round 1, f22614a7 #256)", () => {
+    const repo = "/Users/rune/source/acme/meadow-console";
+    const sub = `${repo}/frontend`;
+    // Both are project roots here, as on a remote tree whose start cwds hold both.
+    const c = ctx((p) => p === repo || p === sub, sub);
+    const subEntry = (sec: number, block: unknown) => ({ ...entry(sec, block), cwd: sub });
+    const evs = run(
+      [
+        subEntry(0, bash("tu1", `cd ${repo} && gh pr view 256 --json title`)),
+        subEntry(30, bash("tu2", compose(256))),
+        subEntry(60, bash("tu3", `cd ${repo} && ${V} 256 --squash`)),
+      ],
+      c,
+    );
+    expect(repoOf(evs, "squash-composed")).toBe(repo);
+    expect(repoOf(evs, "merge-cmd")).toBe(repo);
+    // The v12 rule still holds for a container under home, root or not.
+    const parent = run(
+      [subEntry(0, bash("tu4", `cd /Users/rune/source/acme && ${V} 9 --squash`))],
+      ctx((p) => p === "/Users/rune/source/acme" || p === repo, repo),
+    );
+    expect(repoOf(parent, "merge-cmd")).toBe(repo);
+  });
+
+  test("a KNOWN repository within two segments of home keys the repo; the depth rule decides the rest (fix round 2)", () => {
+    const home = "/Users/rune";
+    const dot = `${home}/dotfiles`;
+    const sub = `${dot}/nvim`;
+    // A remote tree: both are start cwds, so both are "project roots".
+    const roots = (p: string) => p === dot || p === sub || p === `${home}/source`;
+    const known = (isKnownRepo?: (p: string) => boolean) => ({ ...ctx(roots, sub), ...(isKnownRepo ? { isKnownRepo } : {}) });
+    const merge = (dir: string, c: ReturnType<typeof known>) =>
+      repoOf(run([{ ...entry(0, bash("tu1", `cd ${dir} && ${V} 5 --squash`)), cwd: sub }], c), "merge-cmd");
+    // Known (repoPaths, a confirmation key, a local .git): the repo.
+    expect(merge(dot, known((p) => p === dot))).toBe(dot);
+    // Nothing known: the depth rule, which reads `~/dotfiles` as a container.
+    expect(merge(dot, known())).toBe(sub);
+    expect(merge(dot, known((p) => p === "/elsewhere"))).toBe(sub);
+  });
+
+  test("rootsFromConfig: every root knows the repoPaths checkouts, keys and values", () => {
+    const roots = rootsFromConfig({
+      localRoot: "/l",
+      localHost: "lap",
+      remotes: [{ host: "mini", root: "/r" }],
+      repoPaths: { "example-org/meadow-api": "/acme/meadow-api", "/acme/meadow-api-claude": "/acme/meadow-api" },
+    } as unknown as SyncConfig);
+    expect(roots.map((r) => [r.dir, [...(r.knownRepos ?? [])].sort()])).toEqual([
+      ["/l", ["/acme/meadow-api", "/acme/meadow-api-claude"]],
+      ["/r", ["/acme/meadow-api", "/acme/meadow-api-claude"]],
+    ]);
+  });
+
+  test("knownRepoTest: configured repos and ledger keys on every root, project roots on a local one only", () => {
+    const isRoot = (p: string) => p === "/src/git";
+    const local = knownRepoTest({ dir: "/l", knownRepos: new Set(["/cfg"]) }, isRoot, ["/ledger"]);
+    const remote = knownRepoTest({ dir: "/r", remote: true, knownRepos: new Set(["/cfg"]) }, isRoot, ["/ledger"]);
+    expect(["/cfg", "/ledger", "/src/git", "/none"].map(local)).toEqual([true, true, true, false]);
+    expect(["/cfg", "/ledger", "/src/git", "/none"].map(remote)).toEqual([true, true, false, false]);
+  });
+
+  test("skill args: only PR-shaped numbers name the PR (fix round 1)", () => {
+    const fallback = "/src/muninn";
+    const c = ctx((p) => p === "/src/huginn", fallback);
+    // An incidental number is no PR.
+    const incidental = run([entry(0, skill("tu1", "--auto (repo /src/huginn) wait 20 min")), entry(10, bash("tu2", compose(20)))], c);
+    expect(repoOf(incidental, "squash-composed")).toBe(fallback);
+    // The argument itself, after flags, and a `#N` anywhere, are.
+    const arg = run([entry(0, skill("tu1", "--auto 615 (repo /src/huginn)")), entry(10, bash("tu2", compose(615)))], c);
+    expect(repoOf(arg, "squash-composed")).toBe("/src/huginn");
+    const hash = run([entry(0, skill("tu1", "land #77 from /src/huginn")), entry(10, bash("tu2", compose(77)))], c);
+    expect(repoOf(hash, "squash-composed")).toBe("/src/huginn");
+     // `PR N` in prose is PR-shaped (corpus: `--auto huginn PR 139 (repo …)`)…
+    const word = run([entry(0, skill("tu1", "--auto huginn PR 139 (repo /src/huginn)")), entry(10, bash("tu2", compose(139)))], c);
+    expect(repoOf(word, "squash-composed")).toBe("/src/huginn");
+    // …and a one-segment "path" is prose, not a checkout (`under /ship-pr`).
+    const prose = run([entry(0, skill("tu1", "PR 632, non-interactive under /ship-pr")), entry(10, bash("tu2", compose(632)))], c);
+    expect(repoOf(prose, "squash-composed")).toBe(fallback);
+  });
+
+  const kinds = (command: string) => run([entry(0, bash("tu1", command))]).map((e) => e.kind);
+
+  test("a `pbcopy` mentioned in a quoted string composes nothing (fix round 1, the hook's COPY_RE)", () => {
+    expect(kinds(`cat > /tmp/m.txt <<'EOF'\nShip it (#4)\nEOF\necho "then pbcopy it"`)).toEqual([]);
+  });
+
+  test("the clipboard skill's clip.sh at command position composes (fix round 1)", () => {
+    expect(kinds(`cat <<'EOF' | ~/.claude/skills/clipboard/clip.sh\nShip it (#4)\n\nBody.\nEOF`)).toEqual([
+      "squash-composed",
+    ]);
+  });
+
+  test("`<<-` strips the subject's leading tabs (fix round 1)", () => {
+    expect(kinds(`pbcopy <<-'EOF'\n\tShip it (#4)\n\tBody.\n\tEOF`)).toEqual(["squash-composed"]);
+  });
+
+  test("a `# gate:` line inside the heredoc is a copy: still a compose, and no gate (fix round 1)", () => {
+    const gate =
+      "# gate: review skipped: pin-only — one hash changed; split check: 1 PR / ~20m — continuing because the deploy is the task";
+    const evs = run([entry(0, bash("tu1", `pbcopy <<'EOF'\n${gate}\nShip it (#4)\n\nBody.\nEOF`))]);
+    expect(evs.map((e) => [e.kind, e.prNumber])).toEqual([["squash-composed", 4]]);
+  });
+});
+
+describe("v19: a repo hint survives a scan increment, through the real scanner", () => {
+  const SID = "a1b2c3d4-0000-4000-8000-000000003523";
+  const line = (uuid: string, ts: string, block: unknown) =>
+    JSON.stringify({
+      type: "assistant",
+      uuid,
+      timestamp: ts,
+      sessionId: SID,
+      cwd: "/acme/e2e",
+      message: { role: "assistant", content: [block] },
+    });
+  const skillLine = line("inc-skill", "2026-10-01T13:51:23.055Z", {
+    type: "tool_use",
+    id: "tu_skill",
+    name: "Skill",
+    input: { skill: "squash-pr-message", args: "https://github.com/example-org/meadow-api/pull/3523" },
+  });
+  const composeLine = line("inc-compose", "2026-10-01T13:52:05.126Z", {
+    type: "tool_use",
+    id: "tu_compose",
+    name: "Bash",
+    input: { command: "pbcopy <<'EOF'\n8307 Avvist vedtaksfatting (#3523)\n\nBody.\nEOF" },
+  });
+
+  test("the scanner hands a root's known repos and the store's confirmation keys to the extractor (fix round 2)", () => {
+    const dot = "/Users/rune/dotfiles";
+    const sub = `${dot}/nvim`;
+    const mergeLine = JSON.stringify({
+      type: "assistant",
+      uuid: "known-merge",
+      timestamp: "2026-10-01T13:00:00.000Z",
+      sessionId: "known-s",
+      cwd: sub,
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "tu_km", name: "Bash", input: { command: `cd ${dot} && gh pr merge 5 --squash` } }],
+      },
+    });
+    const keyed = (root: Partial<RootConfig>, ledgerKeys?: string[]) => {
+      const dir = mkdtempSync(join(tmpdir(), "cu-known-"));
+      try {
+        const events: PipelineEvent[] = [];
+        const scanner = new UsageScanner({
+          pipelineEvents: {
+            upsertPipelineEvent: (e) => void events.push(e),
+            ...(ledgerKeys ? { knownRepoKeys: () => ledgerKeys } : {}),
+          },
+        });
+        const proj = join(dir, "-Users-rune-dotfiles-nvim");
+        mkdirSync(proj, { recursive: true });
+        writeFileSync(join(proj, "known-s.jsonl"), mergeLine + "\n");
+        scanner.scan([{ dir, host: "h", remote: true, ...root }]);
+        return events.find((e) => e.kind === "merge-cmd")?.repo;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+    expect(keyed({})).toBe(sub);
+    expect(keyed({ knownRepos: new Set([dot]) })).toBe(dot);
+    expect(keyed({}, [dot])).toBe(dot);
+  });
+
+  test("the Skill call in one read keys the composition in the next", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cu-hint-"));
+    try {
+      const scanner = new UsageScanner({ isProjectRoot: (p) => p === "/acme/e2e" });
+      const proj = join(dir, "-acme-e2e");
+      mkdirSync(proj, { recursive: true });
+      const file = join(proj, `${SID}.jsonl`);
+      writeFileSync(file, skillLine + "\n");
+      scanner.scan([{ dir, host: "h" }]);
+      appendFileSync(file, composeLine + "\n");
+      const later = new Date(Date.now() + 5_000);
+      utimesSync(file, later, later);
+      scanner.scan([{ dir, host: "h" }]);
+      const comp = [...scanner.pipelineEvents.values()].filter((e) => e.kind === "squash-composed");
+      expect(comp.map((e) => [e.prNumber, e.repo])).toEqual([[3523, "example-org/meadow-api"]]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

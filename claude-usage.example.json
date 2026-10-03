@@ -15,7 +15,8 @@
     "mac": "http://example-mini:7681"
   },
   "repoPaths": {
-    "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e"
+    "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e",
+    "acme-org/acme-platform-deploy": "/Users/rune/source/work/platform-cloud"
   },
   "repoUrls": {
     "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",

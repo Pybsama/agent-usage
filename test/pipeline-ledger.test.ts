@@ -41,14 +41,21 @@ import {
   mergeSubjectArg,
   normalizeVerifyScope,
   repoAliasMap,
+  repoFoldRoots,
   soleNamedPr,
 } from "../src/pipeline-ledger";
 import {
+  confirmationFromGh,
   confirmationsFrom,
+  formatConfirmLine,
+  ghSlugFor,
+  MERGE_CONFIRM_GH_MAX_CALLS,
   MERGE_CONFIRM_REFS,
   MergeConfirmRefresher,
   parseGitLog,
   refreshFromServe,
+  resolveGhBinary,
+  spawnGhPrView,
   resolveRepoPath,
 } from "../src/merge-confirm";
 
@@ -5096,12 +5103,12 @@ describe("fix round 3 — command evidence comes off the merge command", () => {
     expect(l.merges[0]!.gateChannel).toBe("command");
   });
 
-  test("a composition git CONFIRMS takes no command gate — the `via` clause", () => {
-    // The other side of the same rule, and the shape finding F4 named: a
-    // composition with no merge command in the session is promoted to `merged`
-    // by `merge_confirm`, so a credit predicate reading `state === "merged"`
-    // alone would credit it — off a `# gate:` comment that rode on the block
-    // that copied a message to the clipboard.
+  test("v19: a composition git CONFIRMS takes the gate its compose command states", () => {
+    // Until v19 this was the other side of the fix-round-3 rule: a composition
+    // with no merge command is promoted to `merged` by `merge_confirm`, and its
+    // compose block's `# gate:` comment was refused. Skills `16b2888` made that
+    // comment the statement for a UI merge (round-12 R12-1), so a CONFIRMED
+    // composed row with no merge command now takes it, in the command channel.
     const l = ledger({
       merges: [compose(0, 400, { toolUseId: "tu-compose", quote: "Land it (#400)" })],
       gates: [comment(0, "tu-compose")],
@@ -5117,9 +5124,39 @@ describe("fix round 3 — command evidence comes off the merge command", () => {
     });
     expect(l.merges[0]!.state).toBe("merged");
     expect(l.merges[0]!.via).toBe("squash-composed");
+    expect(l.merges[0]!.gated).toBe(true);
+    expect(l.merges[0]!.gateChannel).toBe("command");
+    expect(l.compliance.gatedByCommand).toBe(1);
+  });
+
+  test("v19: an UNCONFIRMED composition's compose gate is not credited", () => {
+    // `state === "merged"` still gates the credit: a composed-unconfirmed row
+    // may be an abandoned PR, and a gate for a merge that did not happen is
+    // not coverage.
+    const l = ledger({
+      merges: [compose(0, 400, { toolUseId: "tu-compose", quote: "Land it (#400)" })],
+      gates: [comment(0, "tu-compose")],
+    });
+    expect(l.merges[0]!.state).toBe("composed-unconfirmed");
     expect(l.merges[0]!.gated).toBe(false);
-    expect(l.merges[0]!.silentUnreviewed).toBe(true);
     expect(l.compliance.gatedByCommand).toBe(0);
+  });
+
+  test("v19: a merge command's row never takes its compose block's gate", () => {
+    // Composed in one block with a `# gate:` comment, merged by `gh pr merge` in
+    // the next with none: the merge command is the invocation the hook reads,
+    // so the compose comment stays what fix round 3 made it — out of the prose
+    // pool and no command evidence.
+    const l = ledger({
+      merges: [
+        compose(0, 400, { toolUseId: "tu-compose", quote: "Land it (#400)" }),
+        merged(30, 400, { toolUseId: "tu-merge" }),
+      ],
+      gates: [comment(0, "tu-compose")],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]!.via).toBe("merge-cmd");
+    expect(l.merges[0]!.gated).toBe(false);
   });
 });
 
@@ -7488,5 +7525,561 @@ describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirma
     expect(api("s_pair", AKSJE).subject).toBe(SUBJECT);
     expect(led("s_pair", AKSJE).confirm?.sha).toBe("c0ffee");
     store.close();
+  });
+});
+
+/**
+ * ROUND-12 R12-1/R12-2 (markers v19): one repo, one key; a composition folds
+ * into its merge at any delay; and a repo with no checkout here is confirmed
+ * through `gh pr view`.
+ */
+describe("v19: keys, the composed fold, and the gh confirmation", () => {
+  test("canonRepoKey folds <X>-worktrees/<name> onto a known <X>", () => {
+    const known = new Set(["/src/huginn"]);
+    expect(canonRepoKey("/src/huginn-worktrees/youtube-ingest", undefined, known)).toBe("/src/huginn");
+    expect(canonRepoKey("/src/huginn-worktrees/youtube-ingest/", undefined, known)).toBe("/src/huginn");
+    // Only the last segment: a directory inside the worktree is not the shape.
+    expect(canonRepoKey("/src/huginn-worktrees/a/e2e", undefined, known)).toBe("/src/huginn-worktrees/a/e2e");
+    // ...and the fold happens before the aliases, so a configured slug follows it.
+    const aliases = repoAliasMap({ "RuneLind/huginn": "/src/huginn" });
+    expect(canonRepoKey("/src/huginn-worktrees/x", aliases, repoFoldRoots(aliases, []))).toBe("/src/huginn");
+  });
+
+  test("a checkout dir and its slug are one key through repoPaths (meadow-muninn #3–#6)", () => {
+    const aliases = repoAliasMap({ "example-org/meadow-muninn": "/acme/muninn-cloud" });
+    const l = ledger({
+      merges: [
+        merged(0, 4, { repo: "/acme/muninn-cloud", project: "/muninn", sessionId: "a" }),
+        merged(100, 5, { repo: "example-org/meadow-muninn", project: "/muninn", sessionId: "a" }),
+      ],
+      repoAliases: aliases,
+    });
+    expect(l.merges.map((m) => [m.repo, m.prNumber, m.repoKeyUnresolved])).toEqual([
+      ["/acme/muninn-cloud", 5, false],
+      ["/acme/muninn-cloud", 4, false],
+    ]);
+  });
+
+  test("a composition whose merge ran in ANOTHER session folds into it, hours later", () => {
+    const comp = ev("squash-composed", 0, {
+      sessionId: "composer",
+      prNumber: 6,
+      toolUseId: "tu-c",
+      repo: "/acme/muninn-cloud",
+      project: "/muninn",
+      quote: "Si fra om utløpt innlogging (#6)",
+    });
+    const cmd = merged(13 * 3600, 6, {
+      sessionId: "merger",
+      repo: "/acme/muninn-cloud",
+      project: "/muninn",
+      quote: `gh pr merge 6 --squash --subject "Si fra om utløpt innlogging (#6)"`,
+    });
+    const l = ledger({ merges: [comp, cmd] });
+    expect(l.merges.map((m) => [m.sessionId, m.via, m.state])).toEqual([["merger", "merge-cmd", "merged"]]);
+    // A composition with no merge command anywhere — a UI merge — stays its own row…
+    expect(ledger({ merges: [comp] }).merges.map((m) => m.state)).toEqual(["composed-unconfirmed"]);
+    // …and one keyed to ANOTHER repo is another PR.
+    const other = merged(60, 6, { sessionId: "merger", repo: "/src/muninn", project: "/muninn" });
+    expect(ledger({ merges: [comp, other] }).merges).toHaveLength(2);
+  });
+
+  test("a gh confirmation confirms whatever subject the composition carries", () => {
+    const comp = ev("squash-composed", 0, {
+      prNumber: 3523,
+      toolUseId: "tu-c",
+      repo: "example-org/meadow-api",
+      quote: "8307 Hand-edited squash subject (#3523)",
+    });
+    const confirm = (source?: "gh") => ({
+      project: "example-org/meadow-api",
+      prNumber: 3523,
+      sha: "de3fc61",
+      subject: "8307 PR title (#3523)",
+      confirmedAt: at(100),
+      ...(source ? { source } : {}),
+    });
+    expect(ledger({ merges: [comp], confirms: [confirm("gh")] }).merges[0]!.state).toBe("merged");
+    // A git row is still held to its subject: a reused number in history.
+    expect(ledger({ merges: [comp], confirms: [confirm()] }).merges[0]!.state).toBe("composed-unconfirmed");
+  });
+});
+
+describe("v19: merge confirmation through gh, for a repo with no checkout", () => {
+  const slugOk = (oid = "de3fc6153d", title = "8307 Avvist vedtaksfatting") =>
+    JSON.stringify({ state: "MERGED", mergedAt: "2026-10-01T13:53:11Z", mergeCommit: { oid }, title });
+
+  test("ghSlugFor: a slug key, a repoUrls entry, then repoPaths read backwards", () => {
+    const repoPaths = { "example-org/meadow-muninn": "/acme/muninn-cloud" };
+    const repoUrls = { "/acme/meadow-api": "example-org/meadow-api" };
+    expect(ghSlugFor("example-org/meadow-e2e-tests", repoPaths, repoUrls)).toBe("example-org/meadow-e2e-tests");
+    expect(ghSlugFor("/acme/meadow-api", repoPaths, repoUrls)).toBe("example-org/meadow-api");
+    expect(ghSlugFor("/acme/muninn-cloud", repoPaths, repoUrls)).toBe("example-org/meadow-muninn");
+    expect(ghSlugFor("/acme/unknown", repoPaths, repoUrls)).toBeNull();
+    // A null-prototype-free object must not answer `constructor`.
+    expect(ghSlugFor("constructor", undefined, {})).toBeNull();
+  });
+
+  test("confirmationFromGh: MERGED with a merge commit, and nothing else", () => {
+    const c = confirmationFromGh("example-org/meadow-api", 3523, slugOk(), "now");
+    expect(c).toEqual({
+      project: "example-org/meadow-api",
+      prNumber: 3523,
+      sha: "de3fc6153d",
+      subject: "8307 Avvist vedtaksfatting (#3523)",
+      confirmedAt: "now",
+      source: "gh",
+    });
+    const open = JSON.stringify({ state: "OPEN", mergedAt: null, mergeCommit: null, title: "x" });
+    expect(confirmationFromGh("a/b", 1, open, "now")).toBeNull();
+    expect(confirmationFromGh("a/b", 1, "not json", "now")).toBeNull();
+  });
+
+  test("no checkout: the unconfirmed PRs of that repo are asked of gh, and only those", async () => {
+    const written: LedgerConfirm[] = [];
+    const asked: string[] = [];
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: (c) => void written.push(c) },
+      repos: ["/acme/meadow-e2e-tests"],
+      repoPaths: { "example-org/meadow-e2e-tests": "/acme/meadow-e2e-tests" },
+      unconfirmed: [
+        { repo: "/acme/meadow-e2e-tests", prNumber: 358 },
+        { repo: "/src/muninn", prNumber: 9 },
+      ],
+      sinceIso: at(0),
+      isCheckout: () => false,
+      runGit: async () => {
+        throw new Error("git must not run for a repo with no checkout");
+      },
+      runGh: async (slug, pr) => {
+        asked.push(`${slug}#${pr}`);
+        return { ok: true, out: slugOk("b7c86028") };
+      },
+    });
+    expect(asked).toEqual(["example-org/meadow-e2e-tests#358"]);
+    expect(written.map((c) => [c.project, c.prNumber, c.sha, c.source])).toEqual([
+      ["/acme/meadow-e2e-tests", 358, "b7c86028", "gh"],
+    ]);
+    expect(report.repos).toEqual([
+      expect.objectContaining({ repo: "/acme/meadow-e2e-tests", via: "gh", slug: "example-org/meadow-e2e-tests", scanned: 1, confirmed: 1, skipped: null }),
+    ]);
+  });
+
+  test("a repo WITH a checkout keeps the git path; one with no slug keeps its skip", async () => {
+    let ghCalls = 0;
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: () => {} },
+      repos: ["/src/muninn", "/acme/nope"],
+      repoPaths: { "/src/muninn": "/src/muninn" },
+      unconfirmed: [
+        { repo: "/src/muninn", prNumber: 9 },
+        { repo: "/acme/nope", prNumber: 2 },
+      ],
+      sinceIso: at(0),
+      isCheckout: (p) => p === "/src/muninn",
+      runGit: async () => ({ ok: true, out: "a\x1fNine (#9)\x1e" }),
+      runGh: async () => {
+        ghCalls++;
+        return { ok: true, out: slugOk() };
+      },
+    });
+    expect(ghCalls).toBe(0);
+    expect(report.repos.map((r) => [r.repo, r.skipped, r.via ?? "git"])).toEqual([
+      ["/src/muninn", null, "git"],
+      ["/acme/nope", "unresolved", "git"],
+    ]);
+  });
+
+  test("gh calls are capped per refresh, and a not-merged PR waits before it is asked again", async () => {
+    const asked: number[] = [];
+    const prs = Array.from({ length: MERGE_CONFIRM_GH_MAX_CALLS + 3 }, (_, i) => i + 1);
+    const refresher = new MergeConfirmRefresher(0);
+    let now = Date.parse("2026-10-02T00:00:00Z");
+    const opts = {
+      sink: { upsertMergeConfirm: () => {} },
+      repos: ["acme/x"],
+      repoPaths: undefined,
+      unconfirmed: prs.map((prNumber) => ({ repo: "acme/x", prNumber })),
+      sinceIso: at(0),
+      now: () => now,
+      runGh: async (_slug: string, pr: number) => {
+        asked.push(pr);
+        return { ok: true, out: JSON.stringify({ state: "OPEN", mergedAt: null, mergeCommit: null }) };
+      },
+    };
+    await refresher.refresh(opts);
+    expect(asked).toEqual(prs.slice(0, MERGE_CONFIRM_GH_MAX_CALLS));
+    // Ten minutes on: the open ones wait out their hour, the rest are asked.
+    asked.length = 0;
+    now += 10 * 60_000;
+    await refresher.refresh(opts);
+    expect(asked).toEqual(prs.slice(MERGE_CONFIRM_GH_MAX_CALLS));
+    asked.length = 0;
+    now += 61 * 60_000;
+    await refresher.refresh(opts);
+    expect(asked).toEqual(prs.slice(0, MERGE_CONFIRM_GH_MAX_CALLS));
+  });
+
+  test("a failing gh call is reported, and the confirmations before it are kept", async () => {
+    const written: LedgerConfirm[] = [];
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: (c) => void written.push(c) },
+      repos: ["acme/x"],
+      repoPaths: undefined,
+      unconfirmed: [
+        { repo: "acme/x", prNumber: 1 },
+        { repo: "acme/x", prNumber: 2 },
+      ],
+      sinceIso: at(0),
+      runGh: async (_s, pr) =>
+        pr === 1 ? { ok: true, out: slugOk() } : { ok: false, out: "", error: "HTTP 502" },
+    });
+    expect(written.map((c) => c.prNumber)).toEqual([1]);
+    expect(report.repos[0]).toMatchObject({ skipped: "gh-failed", confirmed: 1, error: "HTTP 502" });
+  });
+
+  test("the store lists unconfirmed merges by canonical key, and the gh row joins the ledger", () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-ghconfirm-"));
+    const store = new SqliteStore(join(dir, "gh.db"), { host: "mini" });
+    try {
+      const pe = (over: Partial<PipelineEvent>): PipelineEvent => ({
+        host: "mini",
+        sessionId: "s",
+        uuid: `u-${over.toolUseId}`,
+        toolUseId: "",
+        seq: 0,
+        timestamp: "2026-10-01T13:52:05.000Z",
+        project: "/acme/meadow-e2e-tests",
+        kind: "squash-composed",
+        prNumber: null,
+        repo: null,
+        quote: "q",
+        markersVersion: PIPELINE_MARKERS_VERSION,
+        ...over,
+      });
+      store.upsertPipelineEvent(
+        pe({ toolUseId: "tu1", prNumber: 3523, repo: "example-org/meadow-api", quote: "8307 Avvist (#3523)" }),
+      );
+      store.upsertPipelineEvent(pe({ toolUseId: "tu2", prNumber: 358, repo: "/acme/meadow-e2e-tests" }));
+      store.upsertPipelineEvent(
+        pe({ toolUseId: "tu3", kind: "merge-cmd", prNumber: 12, repo: "/acme/meadow-e2e-tests" }),
+      );
+      store.upsertPipelineEvent(pe({ toolUseId: "tu3", kind: "merge-ok", prNumber: 12 }));
+      const aliases = repoAliasMap({ "example-org/meadow-e2e-tests": "/acme/meadow-e2e-tests" });
+      expect(store.pipelineUnconfirmedPrs("2026-09-01T00:00:00Z", aliases)).toEqual([
+        { repo: "/acme/meadow-e2e-tests", prNumber: 358 },
+        { repo: "example-org/meadow-api", prNumber: 3523 },
+      ]);
+      store.upsertMergeConfirm({
+        project: "example-org/meadow-api",
+        prNumber: 3523,
+        sha: "de3fc61",
+        subject: "8307 Avvist vedtaksfatting (#3523)",
+        confirmedAt: "2026-10-02T00:00:00Z",
+        source: "gh",
+      });
+      expect(store.pipelineUnconfirmedPrs("2026-09-01T00:00:00Z", aliases)).toEqual([
+        { repo: "/acme/meadow-e2e-tests", prNumber: 358 },
+      ]);
+      const l = buildPipelineLedger(store.pipelineLedgerInput("2026-09-01T00:00:00Z", {}));
+      const row = l.merges.find((m) => m.prNumber === 3523)!;
+      expect(row.state).toBe("merged");
+      expect(row.confirm).toMatchObject({ sha: "de3fc61", source: "gh" });
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+/**
+ * ROUND-12 PR A, FIX ROUND 1 — the cross-session fold and the gh subject rule.
+ */
+describe("v19 fix round 1: one canonical (repo, PR) is one merge", () => {
+  const comp = (sec: number, over: Partial<LedgerEvent> = {}) =>
+    ev("squash-composed", sec, {
+      sessionId: "composer",
+      prNumber: 6,
+      toolUseId: "tu-c",
+      repo: "/acme/x",
+      project: "/acme/x",
+      quote: "Ship it (#6)",
+      ...over,
+    });
+  const gate = (sec: number, toolUseId: string, sessionId: string) =>
+    ev("gate-review-floor", sec, {
+      sessionId,
+      toolUseId,
+      quote: "# gate: Review floor: reviewed by code-reviewer",
+    });
+  const confirmed = { project: "/acme/x", prNumber: 6, sha: "abc", subject: "Ship it (#6)", confirmedAt: at(500) };
+
+  test("a composition AFTER another session's landed merge folds into it too", () => {
+    const l = ledger({
+      merges: [
+        merged(0, 6, { sessionId: "merger", repo: "/acme/x", project: "/acme/x" }),
+        comp(60),
+      ],
+      confirms: [confirmed],
+    });
+    expect(l.merges.map((m) => [m.sessionId, m.via, m.state])).toEqual([["merger", "merge-cmd", "merged"]]);
+  });
+
+  test("a merge command that FAILED absorbs nothing: the UI merge keeps its row and gate", () => {
+    // The failed attempt runs AFTER the composition, the order the first cut
+    // dropped on.
+    const failed = ev("merge-cmd", 120, { sessionId: "merger", prNumber: 6, repo: "/acme/x", project: "/acme/x" });
+    const l = ledger({
+      merges: [comp(0), failed],
+      gates: [gate(0, "tu-c", "composer")],
+      confirms: [confirmed],
+    });
+    const composed = l.merges.find((m) => m.via === "squash-composed");
+    expect(composed).toMatchObject({ sessionId: "composer", state: "merged", gated: true, gateChannel: "command" });
+  });
+
+  test("an absorbed composition's gate is credited to an UNGATED merge row, command channel", () => {
+    const l = ledger({
+      merges: [merged(0, 6, { sessionId: "merger", toolUseId: "tu-m", repo: "/acme/x", project: "/acme/x" }), comp(60)],
+      gates: [gate(60, "tu-c", "composer")],
+      confirms: [confirmed],
+    });
+    expect(l.merges).toHaveLength(1);
+    expect(l.merges[0]).toMatchObject({ sessionId: "merger", via: "merge-cmd", gated: true, gateChannel: "command" });
+    expect(l.compliance.gatedByCommand).toBe(1);
+  });
+
+  test("...and never replaces the merge command's own gate of that kind", () => {
+    const own = ev("gate-review-floor", 0, {
+      sessionId: "merger",
+      toolUseId: "tu-m",
+      quote: "# gate: Review floor: own merge command",
+    });
+    const l = ledger({
+      merges: [merged(0, 6, { sessionId: "merger", toolUseId: "tu-m", repo: "/acme/x", project: "/acme/x" }), comp(60)],
+      gates: [own, gate(60, "tu-c", "composer")],
+      confirms: [confirmed],
+    });
+    expect(l.merges[0]!.gates["gate-review-floor"]!.quote).toBe("# gate: Review floor: own merge command");
+  });
+
+  test("a moved compose gate does not stay in the composing session's prose pool", () => {
+    // The composing session merges another PR with no gate of its own. The
+    // absorbed composition's comment must not reach it by the clock.
+    const l = ledger({
+      merges: [
+        comp(0),
+        merged(30, 7, { sessionId: "composer", toolUseId: "tu-7", repo: "/acme/x", project: "/acme/x" }),
+        merged(120, 6, { sessionId: "merger", toolUseId: "tu-m", repo: "/acme/x", project: "/acme/x" }),
+      ],
+      gates: [gate(0, "tu-c", "composer")],
+    });
+    const seven = l.merges.find((m) => m.prNumber === 7)!;
+    expect(seven.gated).toBe(false);
+  });
+
+  // Fix round 2, F7: the key match alone is not one merge.
+  const landedB = (sec: number, subject: string) =>
+    merged(sec, 256, {
+      sessionId: "merger",
+      toolUseId: "tu-m",
+      repo: "/src/muninn",
+      project: "/src/muninn",
+      quote: `gh pr merge 256 --squash --subject "${subject}"`,
+    });
+  const composedA = (sec: number, subject: string) =>
+    ev("squash-composed", sec, {
+      sessionId: "composer",
+      prNumber: 256,
+      toolUseId: "tu-c",
+      repo: "/src/muninn",
+      project: "/src/muninn",
+      quote: subject,
+    });
+
+  test("a composition of ANOTHER PR under the same key is not absorbed, and its gate stays", () => {
+    // Session B lands muninn #256 ungated; session A composes a different PR's
+    // message under the same key 5 days later, gated.
+    const l = ledger({
+      merges: [landedB(0, "Add the thing (#256)"), composedA(5 * 86400, "Fix the console grid (#256)")],
+      gates: [gate(5 * 86400, "tu-c", "composer")],
+    });
+    expect(l.merges.map((m) => [m.sessionId, m.via]).sort()).toEqual([
+      ["composer", "squash-composed"],
+      ["merger", "merge-cmd"],
+    ]);
+    expect(l.merges.find((m) => m.sessionId === "merger")!.gated).toBe(false);
+  });
+
+  test("the same subject absorbs within 14 days of the merge, either side, and not beyond", () => {
+    const one = (compSec: number) =>
+      ledger({ merges: [landedB(0, "Ship it (#256)"), composedA(compSec, "Ship it (#256)")] }).merges.length;
+    expect(one(11 * 86400)).toBe(1);
+    expect(one(-11 * 86400)).toBe(1);
+    expect(one(13.9 * 86400)).toBe(1);
+    expect(one(14.1 * 86400)).toBe(2);
+    expect(one(-14.1 * 86400)).toBe(2);
+  });
+
+  test("a merge with no subject of its own absorbs on its confirmation: git exactly, gh loosely", () => {
+    const bare = merged(0, 256, { sessionId: "merger", repo: "/src/muninn", project: "/src/muninn" });
+    const conf = (subject: string, source?: "gh") => ({
+      project: "/src/muninn",
+      prNumber: 256,
+      sha: "abc",
+      subject,
+      confirmedAt: at(10),
+      ...(source ? { source } : {}),
+    });
+    const rows = (c: ReturnType<typeof conf>[]) =>
+      ledger({ merges: [bare, composedA(600, "Ship the console grid (#256)")], confirms: c }).merges.length;
+    expect(rows([])).toBe(2);
+    expect(rows([conf("Ship the console grid (#256)")])).toBe(1);
+    expect(rows([conf("Ship the console grid fix (#256)")])).toBe(2);
+    expect(rows([conf("Ship the console grid fix (#256)", "gh")])).toBe(1);
+    expect(rows([conf("Unrelated title (#256)", "gh")])).toBe(2);
+  });
+
+  // Fix round 2: the rule turns on where the KEY came from, not on its shape.
+  // With the documented `repoPaths` aliases every EMPLOYER key is a path.
+  const gh = (project: string, pr: number, title: string) => ({
+    project,
+    prNumber: pr,
+    sha: "de3fc61",
+    subject: `${title} (#${pr})`,
+    confirmedAt: at(100),
+    source: "gh" as const,
+  });
+  const navAliases = repoAliasMap({
+    "example-org/meadow-api": "/acme/meadow-api",
+    "example-org/meadow-docker-compose": "/acme/meadow-docker-compose",
+  });
+
+  test("gh confirms a FALLBACK-keyed composition whose subject is a shortened title (meadow-api #3508)", () => {
+    // Session 34b78955: composed in meadow-api with no `cd`, no `-R`, no URL
+    // — the key IS the session's project — and the title was cut to fit 72.
+    const c = ev("squash-composed", 0, {
+      prNumber: 3508,
+      toolUseId: "tu-c",
+      repo: "/acme/meadow-api",
+      project: "/acme/meadow-api",
+      quote: "8045 Start årsavregningskjøringen med år fra skattehendelser (#3508)",
+    });
+    const conf = gh("/acme/meadow-api", 3508, "8045 Start årsavregningskjøringen med år fra meadow-skattehendelser");
+    const row = ledger({ merges: [c], confirms: [conf], repoAliases: navAliases }).merges[0]!;
+    expect(row.state).toBe("merged");
+  });
+
+  test("gh confirms an EVIDENCE-keyed composition whatever its subject (meadow-docker-compose #156)", () => {
+    // Session 12e8440b stood in meadow-e2e-tests and named docker-compose.
+    const c = ev("squash-composed", 0, {
+      prNumber: 156,
+      toolUseId: "tu-c",
+      repo: "/acme/meadow-docker-compose",
+      project: "/acme/meadow-e2e-tests",
+      quote: "NOJIRA Fjern Kotlin-default (#156)",
+    });
+    const conf = gh("/acme/meadow-docker-compose", 156, "Something else entirely");
+    const row = ledger({ merges: [c], confirms: [conf], repoAliases: navAliases }).merges[0]!;
+    expect(row.state).toBe("merged");
+  });
+
+  test("gh does NOT confirm a fallback-keyed composition with another repo's same-numbered PR", () => {
+    // The F8 probe: the composition fell back to the session's project, and gh
+    // answered for that repo's #3523, a different PR.
+    const c = ev("squash-composed", 0, {
+      prNumber: 3523,
+      toolUseId: "tu-c",
+      repo: "/acme/meadow-api",
+      project: "/acme/meadow-api",
+      quote: "8307 Avvist vedtaksfatting etterlater ikke resultattypen (#3523)",
+    });
+    const conf = gh("/acme/meadow-api", 3523, "Fikser mottak av SEDer som ikke behandles automatisk");
+    const row = ledger({ merges: [c], confirms: [conf], repoAliases: navAliases }).merges[0]!;
+    expect(row.state).toBe("composed-unconfirmed");
+  });
+
+  test("canonRepoKey folds <X>-worktrees/<name> only onto a KNOWN <X>", () => {
+    expect(canonRepoKey("/src/muninn-bench-worktrees/a", undefined, new Set(["/src/muninn"]))).toBe(
+      "/src/muninn-bench-worktrees/a",
+    );
+    expect(canonRepoKey("/src/huginn-worktrees/a", undefined, new Set(["/src/huginn"]))).toBe("/src/huginn");
+  });
+});
+
+describe("v19 fix round 1: the gh path", () => {
+  const open = JSON.stringify({ state: "OPEN", mergedAt: null, mergeCommit: null, title: "x" });
+
+  test("no gh binary is its own skip, and the PR is asked again on the next refresh", async () => {
+    let calls = 0;
+    const asked: number[] = [];
+    let now = Date.parse("2026-10-03T00:00:00Z");
+    const refresher = new MergeConfirmRefresher(0);
+    const opts = {
+      sink: { upsertMergeConfirm: () => {} },
+      repos: ["acme/x"],
+      repoPaths: undefined,
+      unconfirmed: [
+        { repo: "acme/x", prNumber: 1 },
+        { repo: "acme/x", prNumber: 2 },
+      ],
+      sinceIso: at(0),
+      now: () => now,
+      runGh: async (_slug: string, pr: number) => {
+        calls++;
+        asked.push(pr);
+        return { ok: false, out: "", notFound: true, error: "gh not found" };
+      },
+    };
+    const first = await refresher.refresh(opts);
+    expect(first.repos[0]).toMatchObject({ skipped: "gh-not-found", scanned: 0, error: "gh not found" });
+    // One probe, not one per PR.
+    expect(calls).toBe(1);
+    now += 10 * 60_000;
+    await refresher.refresh(opts);
+    expect(calls).toBe(2);
+    // ...and the probe is the SAME PR again, well inside the retry window:
+    // "no binary" held nothing back (fix round 2).
+    expect(asked).toEqual([1, 1]);
+  });
+
+  test("spawnGhPrView with no gh binary answers notFound, without spawning", async () => {
+    const res = await spawnGhPrView("acme/x", 1, null);
+    expect(res).toMatchObject({ ok: false, notFound: true });
+    expect(res.error).toContain("/opt/homebrew/bin/gh");
+  });
+
+  test("resolveGhBinary: PATH first, then the Homebrew paths", () => {
+    expect(resolveGhBinary(() => "/x/gh", () => true)).toBe("/x/gh");
+    expect(resolveGhBinary(() => null, (p) => p === "/usr/local/bin/gh")).toBe("/usr/local/bin/gh");
+    expect(resolveGhBinary(() => null, (p) => p === "/opt/homebrew/bin/gh")).toBe("/opt/homebrew/bin/gh");
+    expect(resolveGhBinary(() => null, () => false)).toBeNull();
+    // Both Homebrew paths present: Apple silicon's first (fix round 2).
+    expect(resolveGhBinary(() => null, () => true)).toBe("/opt/homebrew/bin/gh");
+  });
+
+  test("the budget goes to the newest PRs across repos, and the rest are reported deferred", async () => {
+    const asked: string[] = [];
+    // Newest first, as the store hands them over; `acme/a` sorts first by key
+    // and holds only OLD PRs.
+    const unconfirmed = [
+      ...Array.from({ length: MERGE_CONFIRM_GH_MAX_CALLS }, (_, i) => ({ repo: "acme/z", prNumber: 100 + i })),
+      ...Array.from({ length: 3 }, (_, i) => ({ repo: "acme/a", prNumber: i + 1 })),
+    ];
+    const report = await new MergeConfirmRefresher(0).refresh({
+      sink: { upsertMergeConfirm: () => {} },
+      repos: ["acme/a", "acme/z"],
+      repoPaths: undefined,
+      unconfirmed,
+      sinceIso: at(0),
+      runGh: async (slug, pr) => {
+        asked.push(`${slug}#${pr}`);
+        return { ok: true, out: open };
+      },
+    });
+    expect(asked).toEqual(unconfirmed.slice(0, MERGE_CONFIRM_GH_MAX_CALLS).map((u) => `${u.repo}#${u.prNumber}`));
+    const a = report.repos.find((r) => r.repo === "acme/a")!;
+    expect(a).toMatchObject({ scanned: 0, deferred: 3 });
+    expect(formatConfirmLine(a)).toBe("`acme/a` — 3 PRs deferred (budget) on acme/a (no checkout here)");
   });
 });

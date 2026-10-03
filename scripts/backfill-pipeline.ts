@@ -269,7 +269,7 @@ export function backfill(
   onProgress?: (done: number, total: number, events: number) => void,
 ): BackfillResult {
   const started = Date.now();
-  const files = collectFiles(roots, { includeSubagents: true });
+  const files = collectFiles(roots, { includeSubagents: true, knownRepoKeys: store.knownRepoKeys() });
   const changes = store.db.query("SELECT changes() AS n");
 
   let batch: FileMarkers[] = [];

@@ -75,7 +75,7 @@ import {
   type MessageTextRecord,
   type ParseContext,
 } from "../src/parse";
-import { collectStartCwds, projectDirName, walkJsonl, type RootConfig } from "../src/scan";
+import { collectStartCwds, knownRepoTest, projectDirName, walkJsonl, type RootConfig } from "../src/scan";
 import { remoteProjectRoot, type IsProjectRoot } from "../src/project";
 import { gitProjectRoot } from "../src/projectroot";
 import { loadConfig, type SyncConfig } from "../src/config";
@@ -106,6 +106,8 @@ export interface PendingFile {
   mtimeMs: number;
   host: string | undefined;
   isProjectRoot: IsProjectRoot;
+  /** `ParseContext.isKnownRepo` — the scanner's `knownRepoTest`, per root. */
+  isKnownRepo?: (path: string) => boolean;
   /** Root dir, for the no-cwd project fallback (`projectDirName`'s job). */
   root: string;
 }
@@ -150,6 +152,8 @@ export interface CollectOptions {
    * one.
    */
   includeSubagents?: boolean;
+  /** The store's `knownRepoKeys`, as the scanner reads them (`knownRepoTest`). */
+  knownRepoKeys?: Iterable<string>;
 }
 
 /**
@@ -168,6 +172,7 @@ export function collectFiles(roots: RootConfig[], opts: CollectOptions = {}): Pe
     const isProjectRoot: IsProjectRoot = root.remote
       ? remoteProjectRoot(collectStartCwds(root.dir))
       : gitProjectRoot;
+    const isKnownRepo = knownRepoTest(root, isProjectRoot, opts.knownRepoKeys);
     for (const file of walkJsonl(root.dir)) {
       if (!opts.includeSubagents && isSubagentTranscript(file)) continue;
       let mtimeMs: number;
@@ -176,7 +181,7 @@ export function collectFiles(roots: RootConfig[], opts: CollectOptions = {}): Pe
       } catch {
         continue; // vanished between walk and stat
       }
-      out.push({ file, mtimeMs, host: root.host, isProjectRoot, root: root.dir });
+      out.push({ file, mtimeMs, host: root.host, isProjectRoot, isKnownRepo, root: root.dir });
     }
   }
   // Ties broken by path so a re-run visits an unchanged tree in the same order.
@@ -224,6 +229,7 @@ export function readEntries(f: PendingFile): FileEntries | null {
   const ctx: ParseContext = {
     sourceFile: f.file,
     isProjectRoot: f.isProjectRoot,
+    isKnownRepo: f.isKnownRepo,
     fallbackProject: projectDirName(f.file, f.root),
     host: f.host,
   };

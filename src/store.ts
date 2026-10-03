@@ -833,12 +833,17 @@ CREATE TABLE IF NOT EXISTS review_run (
 -- ON CONFLICT DO UPDATE, not DO NOTHING: a refresh re-reads a repo that has
 -- moved on, and the newest scrape is the truth (a subject can be amended, and a
 -- rewritten sha for the same PR number must not keep the old one).
+--
+-- source: where the confirmation came from -- NULL or 'git' (the checkout's
+-- history) or 'gh' (GitHub's record of the PR, for a repo with no checkout on
+-- this host; migration 15, round-12 R12-2).
 CREATE TABLE IF NOT EXISTS merge_confirm (
   project      TEXT    NOT NULL,
   pr_number    INTEGER NOT NULL,
   sha          TEXT    NOT NULL,
   subject      TEXT    NOT NULL,
   confirmed_at TEXT    NOT NULL,
+  source       TEXT,
   PRIMARY KEY (project, pr_number)
 );
 
@@ -2385,14 +2390,16 @@ export class SqliteStore
     // stays the first time this commit was seen, and `changes` tells the serve
     // log what was new.
     this.upsertMergeConfirmStmt = this.own(this.db.query(
-      `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at)
-       VALUES ($project, $pr_number, $sha, $subject, $confirmed_at)
+      `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at, source)
+       VALUES ($project, $pr_number, $sha, $subject, $confirmed_at, $source)
        ON CONFLICT(project, pr_number) DO UPDATE SET
          sha = excluded.sha,
          subject = excluded.subject,
-         confirmed_at = excluded.confirmed_at
+         confirmed_at = excluded.confirmed_at,
+         source = excluded.source
        WHERE excluded.sha IS NOT merge_confirm.sha
-          OR excluded.subject IS NOT merge_confirm.subject`,
+          OR excluded.subject IS NOT merge_confirm.subject
+          OR excluded.source IS NOT merge_confirm.source`,
     ));
     this.getCursorStmt = this.own(this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -2539,6 +2546,12 @@ export class SqliteStore
       name: "opencode-reread-reasoning",
       phase: "post-schema",
       run: (s) => s.migrateOpencodeReread(),
+    },
+    {
+      version: 15,
+      name: "merge-confirm-source",
+      phase: "post-schema",
+      run: (s) => s.migrateMergeConfirmSource(),
     },
   ];
 
@@ -2874,6 +2887,26 @@ export class SqliteStore
         return true;
       }
       this.db.exec("ALTER TABLE review_run ADD COLUMN markers_version INTEGER");
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Fifteenth upgrade: `merge_confirm.source`, so a confirmation read from
+   * GitHub (`gh pr view`, round-12 R12-2) is told apart from one read from a
+   * checkout's history. NULL on every existing row, which is what `git` was.
+   */
+  private migrateMergeConfirmSource(): boolean {
+    if (this.hasColumn("merge_confirm", "source")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("merge_confirm", "source")) {
+        this.db.exec("ALTER TABLE merge_confirm ADD COLUMN source TEXT");
+      }
       this.db.exec("COMMIT");
     } catch (e) {
       this.db.exec("ROLLBACK");
@@ -4531,7 +4564,7 @@ export class SqliteStore
       ? (this.db
           .query(
             `SELECT project, pr_number AS prNumber, sha, subject,
-                    confirmed_at AS confirmedAt FROM merge_confirm
+                    confirmed_at AS confirmedAt, source FROM merge_confirm
               WHERE pr_number IN (${prs.map(() => "?").join(", ")})`,
           )
           .all(...(prs as never[])) as LedgerConfirm[])
@@ -4754,6 +4787,15 @@ export class SqliteStore
   /** See `PipelineEventStore.pendingMergeCommands`. */
   pendingMergeCommands(sessionId: string): PendingMergeCommand[] {
     return this.pendingMergeCommandsStmt.all(sessionId) as PendingMergeCommand[];
+  }
+
+  /** See `PipelineEventStore.knownRepoKeys`. */
+  knownRepoKeys(): string[] {
+    return (
+      this.db
+        .query("SELECT DISTINCT project FROM merge_confirm WHERE project LIKE '/%'")
+        .all() as { project: string }[]
+    ).map((r) => r.project);
   }
 
   // --- ReviewRunStore ---------------------------------------------------------
@@ -5682,7 +5724,7 @@ export class SqliteStore
     const confirms = this.db
       .query(
         `SELECT project, pr_number AS prNumber, sha, subject,
-                confirmed_at AS confirmedAt FROM merge_confirm`,
+                confirmed_at AS confirmedAt, source FROM merge_confirm`,
       )
       .all() as LedgerConfirm[];
 
@@ -5748,6 +5790,52 @@ export class SqliteStore
       repoUrls: opts.repoUrls,
       sessionTitles,
     };
+  }
+
+  /**
+   * The merges in the window that nothing has confirmed yet — no `merge-ok` on
+   * any of their events and no `merge_confirm` row — keyed exactly as
+   * `pipelineRepoKeys` keys their repo, newest first. What the refresher's
+   * `gh` path may ask about for a repo with no checkout here (v19, round-12
+   * R12-2).
+   */
+  pipelineUnconfirmedPrs(
+    sinceIso: string,
+    aliases?: ReadonlyMap<string, string>,
+  ): { repo: string; prNumber: number }[] {
+    const rows = this.db
+      .query(
+        `SELECT COALESCE(repo, project) AS r, project, pr_number AS pr,
+                MAX(merge_ok) AS ok, MAX(timestamp) AS ts
+           FROM pipeline_merge_event
+          WHERE timestamp >= ?1 AND pr_number IS NOT NULL
+          GROUP BY r, project, pr_number`,
+      )
+      .all(sinceIso) as { r: string; project: string; pr: number; ok: number; ts: string }[];
+    const foldRoots = repoFoldRoots(aliases, rows.map((row) => row.project));
+    const canon = (repo: string) =>
+      canonRepoKey(repo, aliases as Map<string, string> | undefined, foldRoots);
+    const confirmed = new Set(
+      (this.db.query(`SELECT project, pr_number AS pr FROM merge_confirm`).all() as {
+        project: string;
+        pr: number;
+      }[]).map((c) => `${canon(c.project)}\x1f${c.pr}`),
+    );
+    const groups = new Map<string, { repo: string; prNumber: number; ok: boolean; ts: string }>();
+    for (const row of rows) {
+      const repo = canon(row.r);
+      const k = `${repo}\x1f${row.pr}`;
+      const g = groups.get(k);
+      if (g) {
+        g.ok ||= !!row.ok;
+        if (row.ts > g.ts) g.ts = row.ts;
+      } else groups.set(k, { repo, prNumber: row.pr, ok: !!row.ok, ts: row.ts });
+    }
+    return [...groups.entries()]
+      .filter(([k, g]) => !g.ok && !confirmed.has(k))
+      .map(([, g]) => g)
+      .sort((a, b) => b.ts.localeCompare(a.ts))
+      .map(({ repo, prNumber }) => ({ repo, prNumber }));
   }
 
   /**
@@ -6390,6 +6478,7 @@ export class SqliteStore
       $sha: c.sha,
       $subject: c.subject,
       $confirmed_at: c.confirmedAt,
+      $source: c.source ?? null,
     }).changes > 0;
   }
 

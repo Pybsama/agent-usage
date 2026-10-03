@@ -1104,6 +1104,43 @@ Two columns to read carefully:
   `cd <checkout>-wt-<name>` keys to `<checkout>` when the worktree is not a
   project root on the ingesting host and `<checkout>` is one; otherwise the key
   stands and the ledger fold above applies.
+  **The key comes from what the command names** (markers v19, round-12 R12-1).
+  `-R`/`--repo` and a PR URL argument are read from the `gh pr merge` SEGMENT
+  only — up to the next unquoted `&&`, `||`, `;`, `|` or newline — so a later
+  `gh workflow run -R …` in the same chain no longer keys the merge.
+  Both are read on the lexer's view, so a URL inside a quoted `--subject` or
+  `--body` is never the repo, and a URL counts only when it names the merged
+  PR; the one quoted URL that counts is the segment's first argument (`gh pr
+  merge "<url>"`, `gh pr view '<url>'`). A backslash-continued line stays in
+  the segment.
+  `cd <parent>/<X>-worktrees/<name>` keys to `<parent>/<X>` when `<X>` is a
+  project root on the reading host (the extractor) or a repo the ledger
+  already knows (`canonRepoKey`), never by shape alone. A `cd` into a strict
+  parent of the entry's project keys to that parent when it is a KNOWN
+  repository — a `repoPaths` checkout (key or value), a key a `merge_confirm`
+  row is filed under, or, on a local root, any `.git` project root — at any
+  depth (`~/dotfiles`). When nothing knows it, the parent is a repository only
+  when it is a project root more than two levels below a home directory;
+  otherwise (`~`, `~/source/private`) the key stays the project. A
+  `squash-composed` row reads its
+  repo, in order, from: a PR URL or `-R` for the same PR in the composing
+  command; the `/squash-pr-message` Skill invocation's args (a PR URL, an
+  `owner/repo#N`, or an absolute path of two or more segments beside a
+  PR-shaped number: `#N`, `PR N`, or the bare argument after any `--flags`);
+  the composing command's `cd`; a `gh pr view <N>` that named its repo by
+  `-R`, URL or a preceding `cd`; an earlier composition of the same PR in the
+  session that one of those keyed (the compose chain); and only then the
+  entry's project. Every hint must be for the same PR number and from the same
+  session; every hint but the chain must also be within 1,200 s before the
+  composition. The chain has no window: it holds only keys that differ from
+  the composing entry's own project, so a `cd` that resolved to the project
+  (`cd /src` from `/src/a`) adds nothing to it, and the latest earlier link
+  wins. An append-resume read reads the head of the file
+  before it weighs any hint, so the answer does not depend on where the scan
+  increment split the file. A composition is `pbcopy` or the clipboard skill's
+  `clip.sh` at command position with a heredoc whose first line — after a
+  leading `# gate:` line, and with `<<-` tabs stripped — is a squash subject:
+  the merge-gate hook's own rule.
 - **`pr_number` on a `merge-cmd` row has two sources, both in the command
   itself, and the second one is SCOPED.** The verb's own argument first
   (`gh pr merge 113 …`), and it always wins. When there is none — `gh pr merge
@@ -1852,6 +1889,46 @@ on a side branch which was merged later is an ancestor of the default branch and
 not on its first-parent chain, which is exactly how mimir#3 (`3ff0461`) landed. It **never fetches**: a PR merged in the GitHub UI stays
 unconfirmed here until an operator runs `git fetch` in that repo, and every
 report carries that caveat.
+
+A repo with **no checkout on this host** (markers v19, round-12 R12-2) is
+confirmed through GitHub instead, because no fetch could ever reach it: the mini
+checks out no EMPLOYER repo, so a UI merge there stayed `composed-unconfirmed` for
+good. When the key resolves to no checkout and a slug is known for it (the key
+itself, its `repoUrls` value, or a `repoPaths` slug key whose value is this
+path), each of its unconfirmed PRs is asked with `gh pr view <N> -R
+<owner/repo> --json state,mergedAt,mergeCommit,title`, spawned as an argv
+array with a 15 s timeout. A `MERGED` answer is written to `merge_confirm`
+with the merge commit's sha, the PR title in squash-subject shape and
+`source = 'gh'`. What decides whether the ledger accepts it is where the
+row's KEY came from, not the key's shape: a key the command or session named
+(differs from the entry's project — a `-R`, a URL, Skill args, a `cd`, a view
+hint) takes the answer whatever subject the row carried; a key equal to the
+project may be the fallback, and needs the PR title and the row's subject to
+share at least half their words (Dice ≥ 0.5; the EMPLOYER titles that differ from
+their composition score 0.52–0.95, another repo's same-numbered PR at most
+0.23). The refresh
+asks at most 10 PRs per run (`MERGE_CONFIRM_GH_MAX_CALLS`), newest first
+across every repo, reports the PRs it did not reach as `N PRs deferred
+(budget)`, and waits an hour before asking again about a PR `gh` reported not
+merged. `gh` is looked up on `PATH`, then at `/opt/homebrew/bin/gh` and
+`/usr/local/bin/gh` (launchd's default `PATH` holds neither); when there is no
+binary at all the repo reports `gh-not-found` and nothing is held back. A repo
+with a checkout keeps the git path above and its no-fetch rule.
+
+A `# gate:` first line on the `pbcopy` command that composes a squash message
+for a UI merge (skills `16b2888`) mints its gate kinds on that block, read with
+the merge command's phrase rule. The ledger credits it, channel `command`, to a
+composed row with no merge command once that row reads `merged`; a row that ran
+`gh pr merge` in the same session takes its gate from the merge command only. A
+composed-only row whose merge ran in another loaded session under the same
+canonical repo and PR, and landed (its own `merge-ok`), is dropped in favour of
+that merge's row, before or after it, when it is the same PR: its subject
+equals the merge row's own subject (the merging session's composition, else its `--subject`) or its confirmed commit subject, or loosely
+matches its `gh` title, and the two are at most 14 days apart (the corpus's
+three real cases span 20.6 h after to 11.0 days before). The dropped composition's gate events
+move with it and are credited to that row in the `command` channel, per kind,
+only where its own merge command stated none of that kind. A merge command that
+failed absorbs nothing.
 
 ## Validation against ccusage
 

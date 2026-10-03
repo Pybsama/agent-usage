@@ -147,6 +147,14 @@ export interface ParseContext {
   sourceFile: string;
   isProjectRoot: IsProjectRoot;
   /**
+   * Whether a directory is KNOWN to be a repository — a configured
+   * `repoPaths` checkout, a key a `merge_confirm` row is filed under, or, on a
+   * local root, any project root (`knownRepoTest`). The pipeline extractor's
+   * parent-dir rule reads it before its depth rule (markers v19 fix round 2).
+   * Absent, nothing is known.
+   */
+  isKnownRepo?: (path: string) => boolean;
+  /**
    * Project to attribute to when an entry has no `cwd` (subagent files inherit
    * from their parent session, and a missing cwd falls back to the dir name).
    */

@@ -21,11 +21,46 @@
 // own, from a dashboard that is supposed to be read-only about the world; an
 // operator runs it (see docs/architecture.md) and the report carries the
 // staleness caveat so a missing confirmation is never read as "not merged".
+//
+// THE ONE NETWORK READ (v19, round-12 R12-2). A repo with NO checkout on this
+// host can never be confirmed from git: the mini checks out no EMPLOYER repo, so
+// meadow-api #3523 and meadow-e2e-tests #358 — merged in the GitHub UI —
+// stayed "composed, unconfirmed" there for good. For those repos only, and only
+// for their unconfirmed PRs, the refresher asks GitHub with `gh pr view <N> -R
+// <owner/repo> --json state,mergedAt,mergeCommit,title`: a read of one PR, not a
+// fetch into a checkout, bounded per refresh (`MERGE_CONFIRM_GH_MAX_CALLS`) and
+// per PR (`MERGE_CONFIRM_GH_RETRY_MS`). A repo WITH a checkout keeps the git
+// path and its no-fetch rule unchanged.
 
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
 import { PIPELINE_MAX_DAYS, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
+
+/** One unconfirmed merge the store holds — what the `gh` path may ask about. */
+export interface UnconfirmedPr {
+  /** The canonical repo key, as `pipelineRepoKeys` spells it. */
+  repo: string;
+  prNumber: number;
+}
+
+/** Per-call timeout for one `gh pr view`. */
+export const MERGE_CONFIRM_GH_TIMEOUT_MS = 15_000;
+
+/**
+ * `gh pr view` calls per refresh, across every repo. The refresher runs every
+ * ten minutes on the serve tick; a window holds a handful of unconfirmed EMPLOYER
+ * merges, and the cap keeps a misconfigured one from spending the GitHub rate
+ * limit (5,000 an hour) on a backlog.
+ */
+export const MERGE_CONFIRM_GH_MAX_CALLS = 10;
+
+/**
+ * How long a PR that `gh` reported NOT merged (open, closed, or an error) waits
+ * before it is asked again — per refresher, in memory. An open PR is the
+ * common case and stays open for days.
+ */
+export const MERGE_CONFIRM_GH_RETRY_MS = 60 * 60_000;
 
 /**
  * Minimum gap between two refreshes of the same refresher.
@@ -55,7 +90,8 @@ export const MERGE_CONFIRM_GIT_TIMEOUT_MS = 15_000;
 export const MERGE_CONFIRM_STALE_CAVEAT =
   "Confirmations are read from the LOCAL checkout without fetching; a PR merged " +
   "in the GitHub UI stays unconfirmed here until someone runs `git fetch` (or " +
-  "pulls) in that repo.";
+  "pulls) in that repo. A repo with no checkout on this host is asked of GitHub " +
+  "instead (`gh pr view`), a bounded number of PRs per refresh.";
 
 /** Why one repo produced no confirmations. Absent means the scrape ran. */
 export type MergeConfirmSkip =
@@ -71,7 +107,18 @@ export type MergeConfirmSkip =
    * could not keep what we found" are different facts about the same missing
    * confirmation, and the second one is not about the repo at all.
    */
-  | "sink-failed";
+  | "sink-failed"
+  /**
+   * No checkout, so the `gh` path ran (v19), and a call failed — the message
+   * is carried alongside. Confirmations from the calls before it are kept.
+   */
+  | "gh-failed"
+  /**
+   * No checkout and a slug to ask under, but no `gh` binary on this host (fix
+   * round 1). Its own state, because it says nothing about any PR: nothing is
+   * held back for an hour, and the next refresh asks again.
+   */
+  | "gh-not-found";
 
 export interface RepoConfirmResult {
   /** The ledger's repo key: an owner/repo coordinate or a checkout path. */
@@ -85,6 +132,44 @@ export interface RepoConfirmResult {
   /** ...of which new or changed since the last scrape (v15 fix round 1). */
   changed: number;
   error?: string;
+  /**
+   * `gh` when the repo has no checkout here and its unconfirmed PRs were asked
+   * of GitHub instead (v19); then `scanned` counts the PRs asked and `path` is
+   * null. Absent for the git path.
+   */
+  via?: "gh";
+  /** The `owner/repo` the `gh` path asked under. */
+  slug?: string;
+  /**
+   * PRs the `gh` path did not ask this refresh because the call budget
+   * (`MERGE_CONFIRM_GH_MAX_CALLS`) ran out first — newest PRs across all repos
+   * are asked first (fix round 1). Absent when none were deferred.
+   */
+  deferred?: number;
+}
+
+/**
+ * One line of the CLI's refresh report for one repo. A `gh` repo whose PRs
+ * all waited for budget says so, rather than reading "0 confirmations".
+ */
+export function formatConfirmLine(r: RepoConfirmResult): string {
+  const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  const deferred = r.deferred ? `${plural(r.deferred, "PR")} deferred (budget)` : "";
+  if (r.skipped) {
+    return (
+      `\`${r.repo}\` — ${r.skipped}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}` +
+      (deferred ? `; ${deferred}` : "")
+    );
+  }
+  if (r.via === "gh") {
+    if (r.scanned === 0 && deferred) return `\`${r.repo}\` — ${deferred} on ${r.slug} (no checkout here)`;
+    return (
+      `\`${r.repo}\` — ${plural(r.confirmed, "confirmation")} from ` +
+      `${r.scanned} \`gh pr view\` call${r.scanned === 1 ? "" : "s"} on ${r.slug} (no checkout here)` +
+      (deferred ? `; ${deferred}` : "")
+    );
+  }
+  return `\`${r.repo}\` — ${plural(r.confirmed, "confirmation")} from ${plural(r.scanned, "commit")} in ${r.path}`;
 }
 
 export interface MergeConfirmReport {
@@ -136,6 +221,129 @@ export function resolveRepoPath(repo: string, repoPaths: RepoPaths): string | nu
   }
   if (isAbsolute(repo) && existsSync(join(repo, ".git"))) return repo;
   return null;
+}
+
+/** Where a repo key's GitHub coordinate is, as configured: `config.repoUrls`. */
+export type RepoUrls = Record<string, string> | undefined;
+
+const SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
+
+/**
+ * The `owner/repo` a ledger repo key lives under, for the `gh` path — or null.
+ * A slug key is its own answer; a path key is looked up in `repoUrls` (key →
+ * slug), then BACKWARDS in `repoPaths` (a slug key whose value is this path),
+ * which is how `"example-org/meadow-muninn": "/Users/rune/source/acme/muninn-cloud"`
+ * answers for a checkout this host does not have. Never `git remote`: the repo
+ * this is asked about is exactly the one with no checkout to ask.
+ */
+export function ghSlugFor(repo: string, repoPaths: RepoPaths, repoUrls: RepoUrls): string | null {
+  if (!repo.startsWith("/")) return SLUG_RE.test(repo) ? repo : null;
+  const url = repoUrls ? (Object.hasOwn(repoUrls, repo) ? repoUrls[repo] : undefined) : undefined;
+  if (typeof url === "string" && SLUG_RE.test(url)) return url;
+  for (const [key, path] of Object.entries(repoPaths ?? {})) {
+    if (path.replace(/\/+$/, "") === repo && SLUG_RE.test(key)) return key;
+  }
+  return null;
+}
+
+/**
+ * One `gh pr view` answer. `notFound` means no `gh` binary could be found at
+ * all — a fact about this host, not about the PR, so the refresher neither
+ * holds the PR back for `MERGE_CONFIRM_GH_RETRY_MS` nor asks the next one.
+ */
+export type GhRunner = (
+  slug: string,
+  prNumber: number,
+) => Promise<{ ok: boolean; out: string; error?: string; notFound?: boolean }>;
+
+/**
+ * Where `gh` is looked for after `PATH` (fix round 1). The mini's launchd job
+ * runs with launchd's default `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, and
+ * Homebrew installs `gh` under `/opt/homebrew/bin` (Apple silicon) or
+ * `/usr/local/bin` (Intel), so a bare `"gh"` argv was `Executable not found`
+ * on the one host the `gh` path exists for.
+ */
+export const GH_FALLBACK_PATHS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] as const;
+
+/** The `gh` binary: `PATH` first, then `GH_FALLBACK_PATHS`, or null. */
+export function resolveGhBinary(
+  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
+  isFile: (path: string) => boolean = existsSync,
+): string | null {
+  const onPath = which("gh");
+  if (onPath) return onPath;
+  for (const path of GH_FALLBACK_PATHS) if (isFile(path)) return path;
+  return null;
+}
+
+/**
+ * `gh pr view` for one PR, as an ARGV ARRAY through `Bun.spawn` — never a
+ * shell string, for the reason `spawnGitLog` gives. Read-only: `view` changes
+ * nothing on GitHub. `gh` is the resolved binary, a parameter so a test can
+ * hand it "none".
+ */
+export async function spawnGhPrView(
+  slug: string,
+  prNumber: number,
+  gh: string | null = resolveGhBinary(),
+): ReturnType<GhRunner> {
+  if (!gh) {
+    return {
+      ok: false,
+      out: "",
+      notFound: true,
+      error: `gh not found on PATH or at ${GH_FALLBACK_PATHS.join(", ")}`,
+    };
+  }
+  try {
+    const proc = Bun.spawn(
+      [gh, "pr", "view", String(prNumber), "-R", slug, "--json", "state,mergedAt,mergeCommit,title"],
+      { stdout: "pipe", stderr: "pipe", stdin: "ignore" },
+    );
+    const timer = setTimeout(() => proc.kill(), MERGE_CONFIRM_GH_TIMEOUT_MS);
+    const [out, err, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    clearTimeout(timer);
+    if (code !== 0) return { ok: false, out: "", error: err.trim() || `gh exited ${code}` };
+    return { ok: true, out };
+  } catch (e) {
+    return { ok: false, out: "", error: (e as Error).message };
+  }
+}
+
+/**
+ * The confirmation one `gh pr view` answer carries, or null when the PR is not
+ * merged. `subject` is the title in squash-subject shape — the subject GitHub
+ * writes for a squash merge unless it was edited — and `source` says so.
+ */
+export function confirmationFromGh(
+  repo: string,
+  prNumber: number,
+  out: string,
+  nowIso: string,
+): LedgerConfirm | null {
+  let j: any;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  const oid = j?.mergeCommit?.oid;
+  if (j?.state !== "MERGED" || typeof oid !== "string" || !oid || typeof j.mergedAt !== "string") {
+    return null;
+  }
+  const title = typeof j.title === "string" ? j.title.trim() : "";
+  return {
+    project: repo,
+    prNumber,
+    sha: oid,
+    subject: `${title} (#${prNumber})`,
+    confirmedAt: nowIso,
+    source: "gh",
+  };
 }
 
 /** One commit, as `readCommits` yields it. */
@@ -283,6 +491,17 @@ export interface RefreshOptions {
   sinceIso: string;
   runGit?: GitRunner;
   now?: () => number;
+  /** `config.repoUrls`, for `ghSlugFor` (v19). */
+  repoUrls?: RepoUrls;
+  /**
+   * The unconfirmed merges — `SqliteStore.pipelineUnconfirmedPrs(since)`,
+   * newest first. The `gh` path asks about these and nothing else; absent,
+   * it does not run.
+   */
+  unconfirmed?: UnconfirmedPr[];
+  runGh?: GhRunner;
+  /** Whether a path is a git checkout — `existsSync(<path>/.git)` unless a test says otherwise. */
+  isCheckout?: (path: string) => boolean;
 }
 
 /**
@@ -297,6 +516,8 @@ export interface RefreshOptions {
 export class MergeConfirmRefresher {
   private lastRunMs = 0;
   private inFlight: Promise<MergeConfirmReport> | null = null;
+  /** `slug#N` → when `gh` last said it is not merged — see `MERGE_CONFIRM_GH_RETRY_MS`. */
+  private readonly ghAskedMs = new Map<string, number>();
 
   constructor(private readonly minIntervalMs = MERGE_CONFIRM_MIN_INTERVAL_MS) {}
 
@@ -346,8 +567,36 @@ export class MergeConfirmRefresher {
 
   private async run(opts: RefreshOptions, nowMs: number): Promise<MergeConfirmReport> {
     const runGit = opts.runGit ?? spawnGitLog;
+    const isCheckout = opts.isCheckout ?? ((p: string) => existsSync(join(p, ".git")));
     const ranAt = new Date(nowMs).toISOString();
     const repos: RepoConfirmResult[] = [];
+    // NO CHECKOUT HERE: the repo's unconfirmed PRs are asked of GitHub instead,
+    // or the skip is reported as through v18 when there is no slug or nothing
+    // to ask. The repos are collected first and asked AFTER the loop, newest PR
+    // first across every repo (fix round 1): the budget used to be spent in
+    // repo-key order, so a backlog in an early key starved a fresh merge in a
+    // later one.
+    const ghRepos = new Map<string, RepoConfirmResult>();
+    const viaGh = (repo: string, path: string | null, skipped: MergeConfirmSkip) => {
+      const slug = ghSlugFor(repo, opts.repoPaths, opts.repoUrls);
+      const hasPrs = (opts.unconfirmed ?? []).some((u) => u.repo === repo);
+      if (!slug || !hasPrs) {
+        repos.push({ repo, path, skipped, scanned: 0, confirmed: 0, changed: 0 });
+        return;
+      }
+      const result: RepoConfirmResult = {
+        repo,
+        path: null,
+        skipped: null,
+        scanned: 0,
+        confirmed: 0,
+        changed: 0,
+        via: "gh",
+        slug,
+      };
+      repos.push(result);
+      ghRepos.set(repo, result);
+    };
     for (const repo of opts.repos) {
       // Per repo, because one unreadable checkout must not cost the others
       // their confirmations — and because `resolveRepoPath` touches the
@@ -371,11 +620,11 @@ export class MergeConfirmRefresher {
       // stay "composed, unconfirmed", and a reader has to be able to tell that
       // apart from "we looked and it was not there".
       if (!path) {
-        repos.push({ repo, path: null, skipped: "unresolved", scanned: 0, confirmed: 0, changed: 0 });
+        viaGh(repo, null, "unresolved");
         continue;
       }
-      if (!existsSync(join(path, ".git"))) {
-        repos.push({ repo, path, skipped: "not-a-checkout", scanned: 0, confirmed: 0, changed: 0 });
+      if (!isCheckout(path)) {
+        viaGh(repo, path, "not-a-checkout");
         continue;
       }
       const res = await runGit(path, opts.sinceIso);
@@ -419,13 +668,77 @@ export class MergeConfirmRefresher {
         ...(sinkError ? { error: sinkError } : {}),
       });
     }
+    if (ghRepos.size) await this.askGh(opts, ghRepos, nowMs, ranAt);
     return { ranAt, repos, throttled: null, caveat: MERGE_CONFIRM_STALE_CAVEAT };
+  }
+
+  /**
+   * The `gh` half of a refresh: `opts.unconfirmed` is newest first, so the
+   * budget goes to the newest PRs whichever repo they are in, and what it
+   * does not reach is counted on its repo as `deferred`.
+   */
+  private async askGh(
+    opts: RefreshOptions,
+    ghRepos: Map<string, RepoConfirmResult>,
+    nowMs: number,
+    ranAt: string,
+  ): Promise<void> {
+    const runGh = opts.runGh ?? spawnGhPrView;
+    let budget = MERGE_CONFIRM_GH_MAX_CALLS;
+    let notFound: string | null = null;
+    for (const { repo, prNumber: pr } of opts.unconfirmed ?? []) {
+      const result = ghRepos.get(repo);
+      // A repo whose write failed asks nothing more: the sink is the problem.
+      if (!result || result.skipped === "sink-failed") continue;
+      const k = `${result.slug}#${pr}`;
+      const asked = this.ghAskedMs.get(k);
+      if (asked !== undefined && nowMs - asked < MERGE_CONFIRM_GH_RETRY_MS) continue;
+      if (notFound !== null) {
+        result.skipped = "gh-not-found";
+        result.error = notFound;
+        continue;
+      }
+      if (budget <= 0) {
+        result.deferred = (result.deferred ?? 0) + 1;
+        continue;
+      }
+      budget--;
+      const res = await runGh(result.slug!, pr);
+      if (!res.ok && res.notFound) {
+        // No binary: says nothing about this PR, so it is not held back, and
+        // no other PR is asked either.
+        notFound = res.error ?? "gh not found";
+        result.skipped = "gh-not-found";
+        result.error = notFound;
+        continue;
+      }
+      result.scanned++;
+      if (!res.ok) {
+        this.ghAskedMs.set(k, nowMs);
+        result.skipped = "gh-failed";
+        result.error = res.error ?? "gh failed";
+        continue;
+      }
+      const c = confirmationFromGh(repo, pr, res.out, ranAt);
+      if (!c) {
+        this.ghAskedMs.set(k, nowMs);
+        continue;
+      }
+      try {
+        if (opts.sink.upsertMergeConfirm(c) !== false) result.changed++;
+        result.confirmed++;
+      } catch (e) {
+        result.skipped = "sink-failed";
+        result.error = (e as Error).message;
+      }
+    }
   }
 }
 
 /** What the serve process hands `refreshFromServe`: the store's two halves. */
 export interface ServeConfirmStore extends ConfirmSink {
   pipelineRepoKeys(sinceIso: string, aliases?: ReadonlyMap<string, string>): string[];
+  pipelineUnconfirmedPrs?(sinceIso: string, aliases?: ReadonlyMap<string, string>): UnconfirmedPr[];
 }
 
 /**
@@ -450,8 +763,10 @@ export function refreshFromServe(
   opts: {
     store: ServeConfirmStore;
     repoPaths: RepoPaths;
+    repoUrls?: RepoUrls;
     nowMs?: number;
     runGit?: GitRunner;
+    runGh?: GhRunner;
     log?: (line: string) => void;
   },
 ): Promise<MergeConfirmReport> | null {
@@ -460,8 +775,11 @@ export function refreshFromServe(
   const log = opts.log ?? ((line: string) => console.log(line));
   const sinceIso = new Date(nowMs - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
   let repos: string[];
+  let unconfirmed: UnconfirmedPr[];
   try {
-    repos = opts.store.pipelineRepoKeys(sinceIso, repoAliasMap(opts.repoPaths));
+    const aliases = repoAliasMap(opts.repoPaths);
+    repos = opts.store.pipelineRepoKeys(sinceIso, aliases);
+    unconfirmed = opts.store.pipelineUnconfirmedPrs?.(sinceIso, aliases) ?? [];
   } catch (e) {
     log(`[merge-confirm] repo list failed: ${(e as Error).message}`);
     return null;
@@ -471,8 +789,11 @@ export function refreshFromServe(
       sink: opts.store,
       repos,
       repoPaths: opts.repoPaths,
+      repoUrls: opts.repoUrls,
+      unconfirmed,
       sinceIso,
       ...(opts.runGit ? { runGit: opts.runGit } : {}),
+      ...(opts.runGh ? { runGh: opts.runGh } : {}),
     })
     .then((report) => {
       // A failed run first: it carries no repos, so the quiet rule below
