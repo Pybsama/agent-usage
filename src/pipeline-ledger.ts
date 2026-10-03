@@ -130,6 +130,9 @@ export const CAMPAIGN_SKILL = "fable-orchestrate";
  * Association is still per merge and consuming, so a wider window cannot spread
  * one typed review across a session — it can only reach further back for the one
  * merge that has no nearer candidate.
+ *
+ * Since markers v22 the window holds only runs whose arguments named no PR. A
+ * run naming a PR is placed on that PR's row (`codeReviewArgsTarget`).
  */
 export const PIPELINE_REVIEW_TYPED_WINDOW_SEC = 3600;
 
@@ -144,6 +147,14 @@ export const PIPELINE_REVIEW_TYPED_WINDOW_SEC = 3600;
  * life, which the repo check alone cannot tell apart.
  */
 export const PIPELINE_REVIEW_CROSS_SESSION_DAYS = 14;
+
+/**
+ * How far a typed `/code-review`'s `review-fork` event may follow the typed
+ * command and still be its fork (fix round 1). The CLI writes the
+ * `<forked-skill-launch>` entry 4 ms after the command in session 30e3ee02;
+ * a minute leaves room for a slow write and none for a second command.
+ */
+export const REVIEW_FORK_LINK_SEC = 60;
 
 /**
  * How far back the ledger looks when no window is given — shared by
@@ -413,6 +424,12 @@ export interface LedgerEvent {
   quote: string;
   /** `pipeline_merge_event.merge_ok` — 0/1 as SQLite stores it. */
   mergeOk?: number;
+  /**
+   * The agent a `review-skill` event's call launched, through `agent_links`
+   * (v22): a forked `/code-review`'s own agent id, which its finders name as
+   * their `parentAgentId`. Absent on every other kind.
+   */
+  agentId?: string | null;
 }
 
 /** A reviewer launch joined through `agent_links` to its verdict, if any. */
@@ -444,6 +461,16 @@ export interface LedgerReview {
   verdictQuote: string;
   /** Whether a `review_run` row exists at all. False = crashed / 529'd. */
   hasVerdict: boolean;
+  /**
+   * The run's launching subagent (`review_run.parent_agent_id`, v22). When it
+   * is a forked `/code-review`, an orphan run takes that run's placement — see
+   * `associateReviews`.
+   */
+  parentAgentId?: string | null;
+  /** The launch prompt's stored quote (v22), read by the weak-target fallback. */
+  quote?: string | null;
+  /** `review_run.is_fork` (fix round 1): an orphan fork's verdict credits nothing. */
+  isFork?: boolean;
 }
 
 /** A `merge_confirm` row, keyed the same way the table is. */
@@ -510,14 +537,30 @@ export function markersVersionCaveat(v: MarkersVersionSpread | null): string | n
 export interface LedgerInput {
   merges: LedgerEvent[];
   gates: LedgerEvent[];
-  /** `review-typed` events — the typed `/code-review`, associated like a gate. */
+  /**
+   * `review-typed` events — the typed `/code-review`. Placed by the PRs its
+   * arguments name, or by the clock when they name none (v22,
+   * `codeReviewArgsTarget`).
+   */
   reviewTyped: LedgerEvent[];
   /**
    * `review-skill` events — the MODEL-started `/code-review` (markers v18),
-   * associated exactly like `reviewTyped` and in its own pool. Optional, so a
-   * caller that predates the kind reads as "none".
+   * placed like `reviewTyped` by its `reviewSkillTargets`, in its own pool.
+   * Optional, so a caller that predates the kind reads as "none".
    */
   reviewSkill?: LedgerEvent[];
+  /**
+   * `review-skill-target` events (v22): what a model-started `/code-review`'s
+   * `args` named, joined to its `review-skill` by `toolUseId`. A run with none
+   * is placed by the clock.
+   */
+  reviewSkillTargets?: LedgerEvent[];
+  /**
+   * `review-fork` events (fix round 1): a typed `/code-review` that forked,
+   * `toolUseId` holding the fork's agent id. Its verdict and its finders'
+   * inherit the typed run's placement.
+   */
+  reviewForks?: LedgerEvent[];
   reviews: LedgerReview[];
   confirms: LedgerConfirm[];
   /** Sessions with a fable-orchestrate skill span — the campaign fallback. */
@@ -690,10 +733,12 @@ export interface ReviewState {
    * Per merge, never per session. A session fact here would mean one typed
    * review at 09:00 clears the alarm on every merge of the day, which is
    * precisely the silence the floor exists to catch; the event carries a
-   * timestamp and is associated and consumed like a gate.
+   * timestamp and is associated and consumed like a gate. Since v22 only a run
+   * whose arguments named no PR is; one naming a PR lands on that PR's row
+   * (in any session within reach).
    */
   typed: boolean;
-  /** The typed review's distance from the merge, in seconds (always ≤ 0). */
+  /** The nearest typed run's distance from the merge, in seconds (≤ 0). */
   typedDeltaSec: number | null;
   /**
    * The MODEL started `/code-review` (a `Skill` tool call, markers v18) and that
@@ -704,10 +749,12 @@ export interface ReviewState {
    * steals the other's merge. WITHIN one pool the typed rule's known spill is
    * inherited: two model-runs before one PR leave one of them free to land on
    * the session's next merge — measured, the earlier one, on a cost tie (see
-   * `modelRunFor`).
+   * `modelRunFor`). Since v22 that clock covers only a call whose `args` named
+   * nothing; the rest are placed by their `review-skill-target` events, as for
+   * `typed`.
    */
   modelRun: boolean;
-  /** The model-run's distance from the merge, in seconds (always ≤ 0). */
+  /** The nearest model-run's distance from the merge, in seconds (≤ 0). */
   modelRunDeltaSec: number | null;
 }
 
@@ -3629,14 +3676,49 @@ export function parseLaunchRepoToken(token: string | null): {
   word: string | null;
   marked: boolean;
   joined: boolean;
+  /** A `Review target:` ref or a `/code-review` argument (`=…`, v22). */
+  declared: boolean;
+  /**
+   * A declared ref whose word is only a HINT (`=~word`, fix round 1): a
+   * `/code-review` argument's word before `#N`. Used when it resolves, else
+   * the ref names no repo.
+   */
+  hint?: boolean;
 } {
-  if (token === null) return { word: null, marked: false, joined: false };
+  if (token === null) return { word: null, marked: false, joined: false, declared: false };
+  if (token.startsWith("=~")) return { word: token.slice(2) || null, marked: true, joined: false, declared: true, hint: true };
+  if (token.startsWith("=")) return { word: token.slice(1) || null, marked: true, joined: false, declared: true };
   const joined = token.startsWith("+");
   const rest = joined ? token.slice(1) : token;
-  if (!rest) return { word: null, marked: false, joined };
+  if (!rest) return { word: null, marked: false, joined, declared: false };
   const m = /^(?:(\S+) )?PR$/.exec(rest);
-  return m ? { word: m[1] ?? null, marked: true, joined } : { word: rest, marked: false, joined };
+  return m
+    ? { word: m[1] ?? null, marked: true, joined, declared: false }
+    : { word: rest, marked: false, joined, declared: false };
 }
+
+/**
+ * Where an orphan run inherits its placement from (v22): the forked
+ * `/code-review` that launched it, keyed by that run's agent id. A forked run
+ * passes on what it got (fix round 1):
+ *
+ * - `prs`: the PRs its arguments named, placed as the run's own refs — from the
+ *   run's LAUNCH time, session and project, never the finder's (a background
+ *   fork launched before the merge reports after it);
+ * - `row`: the merge row the clock gave the run (`typedFor`/`modelRunFor`);
+ * - `clock`: the clock gave the run no row; its verdicts are placed by the
+ *   orphan clock from the run's launch.
+ */
+export type InheritedPlacement =
+  | {
+      kind: "prs";
+      refs: { prNumber: number; repo: string }[];
+      at: string;
+      sessionId: string | null;
+      project: string | null;
+    }
+  | { kind: "row"; sessionKey: string; i: number }
+  | { kind: "clock"; at: string; sessionId: string | null };
 
 /**
  * Every review launch placed on the merge row it reviewed (markers v16,
@@ -3671,7 +3753,19 @@ export function parseLaunchRepoToken(token: string | null): {
  * recorded under muninn from a `-wt-` sibling, R10-4).
  *
  * A launch that names NO PR is placed by the clock inside its own session,
- * exactly as v13 did.
+ * exactly as v13 did — and so is one whose target is only a WEAK guess that
+ * reached no row, onto a merge whose checkout the brief names by path (v22,
+ * see the weak-target fallback below).
+ *
+ * A DECLARED TARGET (v22, round-12 R12-4) replaces all of the above: a launch
+ * whose brief opens with `Review target:` lines, and a `/code-review` run whose
+ * arguments named a PR (`codeReviewArgsTarget`). Each declared PR is placed
+ * like a named ref; a declaration with no PR (a branch) places nothing, and no
+ * clock runs for it. The finders a forked `/code-review` launched, and the
+ * forked run's own verdict, are orphans: they take the run's placement through
+ * `inherited`, keyed by the run's agent id — its PRs from its launch time, the
+ * clock row it took, or the orphan clock from its launch. A FORK agent's
+ * orphan verdict credits nothing (fix round 1).
  *
  * ROUTE-INDEPENDENT by input: `reachRows` holds every merge row of every PR a
  * loaded launch names, from sessions the caller did not report, so a row's
@@ -3685,6 +3779,8 @@ function associateReviews(
   resolveRepo: (token: string) => string | undefined,
   canon: (repo: string) => string,
   landed: (row: MergeRow) => boolean,
+  inherited: Map<string, InheritedPlacement> = new Map(),
+  checkoutOf: (path: string) => string | undefined = () => undefined,
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
   const placed = new Set<string>();
@@ -3739,30 +3835,109 @@ function associateReviews(
     else groups.set(g, [r]);
   });
 
-  for (const [group, members] of groups) {
-    members.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
-    const first = members[0]!;
-    const sessionKey = first.sessionId ?? "";
-    const at = msOf(first.timestamp);
+  /**
+   * Place one named ref; true when it reached a row, reported or not. `named`
+   * is the canonical repo it names, undefined for none.
+   */
+  const placeRef = (r: LedgerReview, named: string | undefined, at: number, group: string): boolean => {
+    const sessionKey = r.sessionId ?? "";
+    const cands = (byNumber.get(r.prNumber!) ?? []).filter((c) => inReach(c, at));
+    const project = r.project ? canon(r.project) : null;
+    // A ref that names no repo means the one the launch works in: its
+    // session's project, or a merge of that number in its own session.
+    let hit = choose(
+      named !== undefined
+        ? cands.filter((c) => sameRepo(c.row.repo, named))
+        : cands.filter((c) => c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project))),
+    );
+    // The mis-keyed fallback: a resolved repo with NO row of that (repo, PR)
+    // anywhere in reach reaches a same-numbered row of the launching session
+    // under another key (`cd …/claude-usage-wt-r10 && gh pr merge 209`, keyed
+    // muninn). A (repo, PR) row that exists elsewhere always wins.
+    if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
+    if (hit && hit.i >= 0) place(hit.key, hit.i, r, group);
+    return hit !== null;
+  };
+
+  /**
+   * The UNNUMBERED fallback, bounded by ORDER rather than by a window. A review
+   * reviews what comes after it, so it attaches to the first merge at or after
+   * it — which is a real bound (no merge can hold a review stated after a later
+   * merge) and does not cut off the legitimate long waits: a real fan-out runs
+   * 10 to 337 minutes before its merge, so a ±20-minute window would have
+   * dropped most of them. The only reach BACKWARDS is a review with no merge
+   * after it at all, which is window-bounded because there is nothing else to
+   * bound it. `accept` vetoes the row it picked (the weak-target fallback).
+   */
+  const placeByClock = (r: LedgerReview, at: number, group: string, accept?: (row: MergeRow) => boolean) => {
+    const sessionKey = r.sessionId ?? "";
+    const rows = rowsBySession.get(sessionKey) ?? [];
+    if (!rows.length || Number.isNaN(at)) return;
+    let i = rows.findIndex((row) => msOf(row.ev.timestamp) >= at);
+    if (i < 0) {
+      const last = rows.length - 1;
+      if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) > windowMs) return;
+      i = last;
+    }
+    if (accept && !accept(rows[i]!)) return;
+    place(sessionKey, i, r, group);
+  };
+
+  for (const [group, launched] of groups) {
+    launched.sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+    const first = launched[0]!;
+
+    // A FORK agent's orphan verdict is its launcher's review continued — a
+    // reviewer's fork (a718cf59 under verify agent a265ae7e), or a main-loop
+    // fork that inherited a target line from the session's first message — and
+    // credits nothing of its own (fix round 1).
+    if (!first.toolUseId && first.isFork) continue;
+    // An orphan run a forked `/code-review` launched — or the forked run's own
+    // verdict — takes the run's placement: its PRs, its clock row, or the clock
+    // from its launch.
+    const from = first.toolUseId
+      ? undefined
+      : ((first.parentAgentId ? inherited.get(first.parentAgentId) : undefined) ??
+        (first.agentId ? inherited.get(first.agentId) : undefined));
+    if (from?.kind === "row") {
+      place(from.sessionKey, from.i, first, group);
+      continue;
+    }
+    if (from?.kind === "clock") {
+      placeByClock({ ...first, sessionId: from.sessionId }, msOf(from.at), group);
+      continue;
+    }
+    const at = msOf(from?.kind === "prs" ? from.at : first.timestamp);
+    const members: LedgerReview[] =
+      from?.kind === "prs"
+        ? from.refs.map((t, k) => ({
+            ...first,
+            sessionId: from.sessionId,
+            project: from.project,
+            prNumber: t.prNumber,
+            repo: t.repo,
+            seq: k,
+          }))
+        : launched;
+
+    // THE DECLARED TARGET (v22): placed by its own refs and nothing else.
+    const tokens = members.map((r) => ({ r, ...parseLaunchRepoToken(r.repo ?? null) }));
+    if (tokens.some((t) => t.declared)) {
+      if (Number.isNaN(at)) continue;
+      for (const t of tokens) {
+        if (!t.declared || t.r.prNumber === null) continue;
+        let named = t.word === null ? undefined : resolveRepo(t.word);
+        // A declared repo the corpus does not know reaches nothing; a HINT
+        // word that resolves to none is no repo at all (`the diff for #632`).
+        if (t.word !== null && named === undefined && !t.hint) continue;
+        placeRef(t.r, named, at, group);
+      }
+      continue;
+    }
 
     const numbered = members.filter((r) => r.prNumber !== null);
     if (!numbered.length) {
-      const rows = rowsBySession.get(sessionKey) ?? [];
-      if (!rows.length || Number.isNaN(at)) continue;
-      // The UNNUMBERED fallback, bounded by ORDER rather than by a window. A
-      // review reviews what comes after it, so it attaches to the first merge
-      // at or after it — which is a real bound (no merge can hold a review
-      // stated after a later merge) and does not cut off the legitimate long
-      // waits: a real fan-out runs 10 to 337 minutes before its merge, so a
-      // ±20-minute window would have dropped most of them. The only reach
-      // BACKWARDS is a review with no merge after it at all, which is
-      // window-bounded because there is nothing else to bound it.
-      const after = rows.findIndex((row) => msOf(row.ev.timestamp) >= at);
-      if (after >= 0) place(sessionKey, after, first, group);
-      else {
-        const last = rows.length - 1;
-        if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) <= windowMs) place(sessionKey, last, first, group);
-      }
+      placeByClock(first, at, group);
       continue;
     }
     if (Number.isNaN(at)) continue;
@@ -3784,9 +3959,8 @@ function associateReviews(
     const resolves = (x: { word: string | null }) => x.word !== null && resolveRepo(x.word) !== undefined;
     // With no qualifying head, the first bare ref ALONE: a list of bare `#7`,
     // `#8` with no repo word is as likely ranks or steps as PRs (yggdrasil).
-    const target =
-      lists.find(([h]) => resolves(h!) || (!isSlug(h!) && h!.marked)) ??
-      lists.find(([h]) => !isSlug(h!))?.slice(0, 1);
+    const strong = lists.find(([h]) => resolves(h!) || (!isSlug(h!) && h!.marked));
+    const target = strong ?? lists.find(([h]) => !isSlug(h!))?.slice(0, 1);
     if (!target) continue;
     const refs = target
       .map((x) => ({ r: x.r, named: x.word === null ? undefined : resolveRepo(x.word), slug: isSlug(x) }))
@@ -3794,26 +3968,62 @@ function associateReviews(
       // resolves to none means no repo.
       .filter((x) => !x.slug || x.named !== undefined);
 
-    for (const { r, named } of refs) {
-      const pr = r.prNumber!;
-      const cands = (byNumber.get(pr) ?? []).filter((c) => inReach(c, at));
-      const project = r.project ? canon(r.project) : null;
-      // A ref that names no repo means the one the launch works in: its
-      // session's project, or a merge of that number in its own session.
-      let hit = choose(
-        named !== undefined
-          ? cands.filter((c) => sameRepo(c.row.repo, named))
-          : cands.filter((c) => c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project))),
-      );
-      // The mis-keyed fallback: a resolved repo with NO row of that (repo, PR)
-      // anywhere in reach reaches a same-numbered row of the launching session
-      // under another key (`cd …/claude-usage-wt-r10 && gh pr merge 209`, keyed
-      // muninn). A (repo, PR) row that exists elsewhere always wins.
-      if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
-      if (hit && hit.i >= 0) place(hit.key, hit.i, r, group);
-    }
+    let reached = false;
+    for (const { r, named } of refs) reached = placeRef(r, named, at, group) || reached;
+    // THE WEAK-TARGET FALLBACK (v22): a target that is only a guess — a bare
+    // `#N` whose word resolves to no repo and that no `PR` mark backs — and
+    // that reached no row at all was no PR of this work. Such a launch is
+    // placed by the clock like one naming none, but only onto a merge whose
+    // checkout its brief names by absolute path (`briefNamesRepo`).
+    // meadow-e2e-tests #358's reviewer, briefed "on branch `shard-matrise` in
+    // /…/meadow-e2e-tests", named "console #271", a meadow-console PR it was
+    // told about, and lost the launch. Without the path gate a bare `#51` of
+    // another repo would clear the alarm on this session's `#52`.
+    if (!strong && !reached) placeByClock(first, at, group, (row) => briefNamesRepo(first.quote ?? "", row.repo, checkoutOf));
   }
   return out;
+}
+
+/** An absolute path in a brief: `/Users/…` or `/home/…`. */
+const BRIEF_PATH_RE = /(?<![\w.~/-])\/(?:Users|home)\/[\w.@+-]+(?:\/[\w.@+-]+)+/g;
+
+/**
+ * Whether `text` names `repo`'s checkout by an absolute path (v22): a path
+ * that IS a known checkout root or lies inside one (`checkoutOf`, the longest
+ * such root), and that root is `repo` — a `-wt-` sibling folds onto its base
+ * through `canon`. A merge row keyed by an `owner/repo` slug matches a root of
+ * the same last segment. A path whose segment merely SPELLS the repo
+ * (`…/mimir/projects/muninn/wiki.md`) is inside mimir, not muninn (fix round
+ * 1). Read on the launch's stored quote, its first `PIPELINE_QUOTE_MAX_BYTES`.
+ */
+export function briefNamesRepo(
+  text: string,
+  repo: string,
+  checkoutOf: (path: string) => string | undefined,
+): boolean {
+  for (const m of text.matchAll(BRIEF_PATH_RE)) {
+    const root = checkoutOf(m[0].replace(/[.,;:]+$/, ""));
+    if (root === undefined) continue;
+    if (root === repo || (!repo.startsWith("/") && repoLeaf(root) === repoLeaf(repo))) return true;
+  }
+  return false;
+}
+
+/**
+ * The known checkout an absolute path is, or lies inside: its longest prefix
+ * whose canonical key is a known repo. `undefined` for a path inside none.
+ */
+function checkoutOfPath(
+  path: string,
+  canon: (repo: string) => string,
+  known: ReadonlySet<string>,
+): string | undefined {
+  const segs = path.split("/");
+  for (let n = segs.length; n > 3; n--) {
+    const key = canon(segs.slice(0, n).join("/"));
+    if (known.has(key)) return key;
+  }
+  return undefined;
 }
 
 /**
@@ -3896,8 +4106,106 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   };
   for (const e of mergeEvents) bucket(e.sessionId).merges.push(e);
   for (const e of gates) bucket(e.sessionId).gates.push(e);
-  for (const e of reviewTyped) bucket(e.sessionId).typed.push(e);
-  for (const e of reviewSkill) bucket(e.sessionId).modelRun.push(e);
+  // THE `/code-review` RUNS (v22, ruled FINAL 2026-10-03), split two ways by
+  // what their arguments named (`codeReviewArgsTarget`): a PR → placed on that
+  // PR's row like a declared launch target, in any session within reach;
+  // anything else (and every row extracted before v22) → the clock pool below,
+  // unchanged. A declared run is a pseudo-launch with no verdict, and its rows
+  // become the `typed` / `modelRun` flags.
+  const declaredRun = (e: LedgerEvent, toolUseId: string, prNumber: number | null, repo: string, seq: number): LedgerReview => ({
+    toolUseId,
+    sessionId: e.sessionId,
+    timestamp: e.timestamp,
+    prNumber,
+    repo,
+    project: e.project,
+    seq,
+    agentId: null,
+    findingsCount: null,
+    empirical: false,
+    verdictQuote: "",
+    hasVerdict: false,
+  });
+  const typedRuns: LedgerReview[] = [];
+  const typedByUuid = new Map<string, LedgerEvent[]>();
+  for (const e of reviewTyped) {
+    // A declared token with no PR is a pre-fix-round row's "names none": the
+    // clock, as ruled.
+    if (e.repo?.startsWith("=") && e.prNumber !== null) {
+      typedRuns.push(declaredRun(e, `typed\x1f${e.uuid}`, e.prNumber, e.repo, e.seq));
+      const k = `${e.sessionId ?? ""}\x1f${e.uuid}`;
+      const list = typedByUuid.get(k);
+      if (list) list.push(e);
+      else typedByUuid.set(k, [e]);
+    } else bucket(e.sessionId).typed.push(e);
+  }
+  const skillTargets = new Map<string, LedgerEvent[]>();
+  for (const e of input.reviewSkillTargets ?? []) {
+    const k = `${e.sessionId ?? ""}\x1f${e.toolUseId}`;
+    const list = skillTargets.get(k);
+    if (list) list.push(e);
+    else skillTargets.set(k, [e]);
+  }
+  const skillRuns: LedgerReview[] = [];
+  // ...and a forked run's agent id → its placement, which its own orphan
+  // verdict and its finders' inherit (`LedgerReview.parentAgentId`). A run
+  // placed by the clock is resolved once the clock has run (`clockInherit`).
+  const inherited = new Map<string, InheritedPlacement>();
+  const clockInherit: { agentId: string; pool: "typed" | "modelRun"; e: LedgerEvent }[] = [];
+  const declaredInherit = (agentId: string, run: LedgerEvent, targets: LedgerEvent[]) => {
+    const refs = [...targets]
+      .filter((t) => t.prNumber !== null)
+      .sort((x, y) => x.seq - y.seq)
+      .map((t) => ({ prNumber: t.prNumber!, repo: t.repo?.startsWith("=") ? t.repo : `=${t.repo ?? ""}` }));
+    inherited.set(agentId, {
+      kind: "prs",
+      refs,
+      at: run.timestamp,
+      sessionId: run.sessionId,
+      project: run.project ?? null,
+    });
+    return refs;
+  };
+  for (const e of reviewSkill) {
+    const targets = e.toolUseId ? skillTargets.get(`${e.sessionId ?? ""}\x1f${e.toolUseId}`) : undefined;
+    if (!targets?.some((t) => t.prNumber !== null)) {
+      bucket(e.sessionId).modelRun.push(e);
+      if (e.agentId) clockInherit.push({ agentId: e.agentId, pool: "modelRun", e });
+      continue;
+    }
+    const refs = e.agentId
+      ? declaredInherit(e.agentId, e, targets)
+      : targets
+          .filter((t) => t.prNumber !== null)
+          .sort((x, y) => x.seq - y.seq)
+          .map((t) => ({ prNumber: t.prNumber!, repo: t.repo?.startsWith("=") ? t.repo : `=${t.repo ?? ""}` }));
+    refs.forEach((t, k) => skillRuns.push(declaredRun(e, `skill\x1f${e.toolUseId}`, t.prNumber, t.repo, k)));
+  }
+  // A TYPED run that forked (fix round 1): its `review-fork` event names the
+  // fork's agent and follows the typed command by milliseconds, so it belongs
+  // to the latest `review-typed` of its session at or before it, within
+  // `REVIEW_FORK_LINK_SEC`.
+  const typedOfSession = new Map<string, LedgerEvent[]>();
+  for (const e of reviewTyped) {
+    const k = e.sessionId ?? "";
+    const list = typedOfSession.get(k);
+    if (list) list.push(e);
+    else typedOfSession.set(k, [e]);
+  }
+  for (const f of input.reviewForks ?? []) {
+    if (!f.toolUseId || inherited.has(f.toolUseId)) continue;
+    const forkMs = msOf(f.timestamp);
+    let run: LedgerEvent | null = null;
+    for (const e of typedOfSession.get(f.sessionId ?? "") ?? []) {
+      const d = forkMs - msOf(e.timestamp);
+      if (!(d >= 0 && d <= REVIEW_FORK_LINK_SEC * 1000)) continue;
+      if (!run || e.timestamp > run.timestamp || (e.timestamp === run.timestamp && e.uuid > run.uuid)) run = e;
+    }
+    if (!run) continue;
+    if (run.repo?.startsWith("=") && run.prNumber !== null) {
+      declaredInherit(f.toolUseId, run, typedByUuid.get(`${run.sessionId ?? ""}\x1f${run.uuid}`) ?? [run]);
+    } else clockInherit.push({ agentId: f.toolUseId, pool: "typed", e: run });
+  }
 
   // Every session's merge rows, built once: the review join (v16) reaches
   // across sessions, so it needs them all before any session is scored.
@@ -4040,14 +4348,53 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     return leaf;
   };
   const landed = (row: MergeRow) => row.mergeOk || confirmOf(row) !== null;
-  const reviewsBySession = associateReviews(
-    reviews,
-    rowsBySession,
-    reachRows,
-    resolveLaunchRepo,
-    canon,
-    landed,
-  );
+
+  // THE CLOCK POOLS' picks, per session, computed BEFORE the review join so a
+  // forked run placed by the clock can hand its row to its finders (fix round
+  // 1). Same rule, same inputs as before; the session loop below reads them.
+  //
+  // KNOWN SPILL, inherited from the typed association and not fixed here: the
+  // rule keys on time, not on the PR, so a second run for the SAME PR lands on
+  // the next merge inside the window (runs at -1200 s and -60 s, PR 10 merged
+  // at 0 and PR 11 at +900 s: PR 11 gets a model-run at -2100 s). A run whose
+  // arguments name its PR is out of this pool (v22).
+  const clockPicks = new Map<string, { typedFor: Map<number, AssocCandidate>; modelRunFor: Map<number, AssocCandidate> }>();
+  for (const [key, b] of sessions) {
+    const rows = rowsBySession.get(key) ?? [];
+    if (!rows.length) continue;
+    clockPicks.set(key, {
+      typedFor: assignExact(
+        rows.length,
+        b.typed.length,
+        candidatesFor(rows, b.typed, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
+      ),
+      modelRunFor: assignExact(
+        rows.length,
+        b.modelRun.length,
+        candidatesFor(rows, b.modelRun, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
+      ),
+    });
+  }
+  for (const { agentId, pool, e } of clockInherit) {
+    const key = e.sessionId ?? "";
+    const b = sessions.get(key);
+    const picks = clockPicks.get(key);
+    const idx = b ? b[pool].indexOf(e) : -1;
+    let row: number | undefined;
+    if (picks && idx >= 0) {
+      for (const [i, c] of pool === "typed" ? picks.typedFor : picks.modelRunFor) if (c.event === idx) row = i;
+    }
+    inherited.set(
+      agentId,
+      row !== undefined ? { kind: "row", sessionKey: key, i: row } : { kind: "clock", at: e.timestamp, sessionId: e.sessionId },
+    );
+  }
+  const checkoutOf = (path: string) => checkoutOfPath(path, canon, knownRepos);
+  const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>) =>
+    associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf);
+  const reviewsBySession = associate(reviews, inherited);
+  const typedBySession = associate(typedRuns);
+  const skillBySession = associate(skillRuns);
 
   const out: PipelineMerge[] = [];
   /** Split-check compliance, scored per session from the RAW gate list. */
@@ -4437,26 +4784,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     // Same machinery, its own window, and BEFORE the merge only. A session fact
     // here — "someone typed /code-review at some point today" — would clear the
     // alarm on every merge of the session, which is the silence the floor exists
-    // to catch.
-    const typedFor = assignExact(
-      rows.length,
-      b.typed.length,
-      candidatesFor(rows, b.typed, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
-    );
-    // ...and the model-started run (markers v18): the same rule over its own
-    // pool, so a typed review and a model-run near one merge both land on it.
-    // KNOWN SPILL, inherited from the typed association and not fixed here:
-    // the rule keys on time, not on the PR, so a second run for the SAME PR
-    // lands on the next merge inside the window (runs at -1200 s and -60 s,
-    // PR 10 merged at 0 and PR 11 at +900 s: PR 11 gets a model-run at
-    // -2100 s). The fix is to key by PR. The `Skill` tool_use's `args` alone
-    // cannot supply it: 12 of 107 measured code-review calls name a PR or
-    // branch there, and 43 pass no args at all.
-    const modelRunFor = assignExact(
-      rows.length,
-      b.modelRun.length,
-      candidatesFor(rows, b.modelRun, PIPELINE_REVIEW_TYPED_WINDOW_SEC, PIPELINE_AFTER_PENALTY, true),
-    );
+    // to catch. ...and the model-started run (markers v18): the same rule over
+    // its own pool, so a typed review and a model-run near one merge both land
+    // on it. Both are computed above (`clockPicks`), before the review join.
+    const { typedFor, modelRunFor } = clockPicks.get(sessionKey)!;
 
     // Session-level facts: see the note on `buildPipelineLedger` for ci-paused.
     const ciPaused = b.gates.some((g) => g.kind === "ci-paused");
@@ -4657,15 +4988,26 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       const rs = reviewByRow.get(i) ?? [];
       const typedPick = typedFor.get(i);
       const modelRunPick = modelRunFor.get(i);
+      // A declared run's distance is its nearest one before the merge; reach
+      // puts each at or before the row's landing.
+      const nearest = (pick: { deltaSec: number } | undefined, runs: LedgerReview[] | undefined) => {
+        const ds = [
+          ...(pick ? [pick.deltaSec] : []),
+          ...(runs ?? []).map((r) => (msOf(r.timestamp) - msOf(row.ev.timestamp)) / 1000),
+        ];
+        return ds.length ? Math.round(Math.max(...ds)) : null;
+      };
+      const typedDelta = nearest(typedPick, typedBySession.get(sessionKey)?.get(i));
+      const modelRunDelta = nearest(modelRunPick, skillBySession.get(sessionKey)?.get(i));
       const review: ReviewState = {
         verdicts: rs.filter((r) => r.hasVerdict).length,
         launchedNoVerdict: rs.filter((r) => !r.hasVerdict).length,
         findings: rs.reduce((n, r) => n + (r.hasVerdict ? (r.findingsCount ?? 0) : 0), 0),
         empirical: rs.some((r) => r.hasVerdict && r.empirical),
-        typed: !!typedPick,
-        typedDeltaSec: typedPick ? Math.round(typedPick.deltaSec) : null,
-        modelRun: !!modelRunPick,
-        modelRunDeltaSec: modelRunPick ? Math.round(modelRunPick.deltaSec) : null,
+        typed: typedDelta !== null,
+        typedDeltaSec: typedDelta,
+        modelRun: modelRunDelta !== null,
+        modelRunDeltaSec: modelRunDelta,
       };
       const reviewed = review.verdicts > 0 || review.typed || review.modelRun;
       // A merge that never landed cannot be an unreviewed MERGE. The composed-

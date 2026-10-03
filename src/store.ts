@@ -801,6 +801,13 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_event_tool_use ON pipeline_event(tool_us
 -- A handback row is never replaced by a later text row of the same agent -- the
 -- "Report delivered: ..." closer that follows every handback -- so the rule is
 -- source first, then timestamp. NULL (a row older than the column) ranks as text.
+--
+-- parent_agent_id (markers v22) is the subagent that launched this one, read off
+-- the transcript's agent-<id>.meta.json: a forked /code-review's finders carry
+-- the run's agent id, which is how they inherit its placement. NULL for an agent
+-- the main loop launched, and on rows older than the column. is_fork (same
+-- migration) is 1 for a fork agent, whose orphan verdict the ledger folds away,
+-- 0 for a known non-fork, and NULL until a meta file is read (a later read fills it).
 CREATE TABLE IF NOT EXISTS review_run (
   agent_id        TEXT PRIMARY KEY,
   host            TEXT NOT NULL,
@@ -810,7 +817,9 @@ CREATE TABLE IF NOT EXISTS review_run (
   empirical       INTEGER NOT NULL DEFAULT 0,
   verdict_quote   TEXT NOT NULL,
   markers_version INTEGER,
-  source          TEXT
+  source          TEXT,
+  parent_agent_id TEXT,
+  is_fork         INTEGER
 );
 
 -- A git-log CONFIRMATION that a composed squash message actually landed: the
@@ -2054,6 +2063,7 @@ export class SqliteStore
   private readonly upsertPipelineEventStmt;
   private readonly pendingMergeCommandsStmt;
   private readonly upsertReviewRunStmt;
+  private readonly fillReviewRunMetaStmt;
   private readonly upsertMergeConfirmStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
@@ -2368,10 +2378,10 @@ export class SqliteStore
     this.upsertReviewRunStmt = this.own(this.db.query(
       `INSERT INTO review_run
          (agent_id, host, session_id, timestamp, findings_count, empirical,
-          verdict_quote, markers_version, source)
+          verdict_quote, markers_version, source, parent_agent_id, is_fork)
        VALUES
          ($agent_id, $host, $session_id, $timestamp, $findings_count, $empirical,
-          $verdict_quote, $markers_version, $source)
+          $verdict_quote, $markers_version, $source, $parent_agent_id, $is_fork)
        ON CONFLICT(agent_id) DO UPDATE SET
          host = excluded.host,
          session_id = excluded.session_id,
@@ -2380,10 +2390,20 @@ export class SqliteStore
          empirical = excluded.empirical,
          verdict_quote = excluded.verdict_quote,
          markers_version = excluded.markers_version,
-         source = excluded.source
+         source = excluded.source,
+         parent_agent_id = COALESCE(excluded.parent_agent_id, review_run.parent_agent_id),
+         is_fork = COALESCE(excluded.is_fork, review_run.is_fork)
        WHERE (excluded.source IS 'handback') > (review_run.source IS 'handback')
           OR ((excluded.source IS 'handback') = (review_run.source IS 'handback')
               AND excluded.timestamp > review_run.timestamp)`,
+    ));
+    this.fillReviewRunMetaStmt = this.own(this.db.query(
+      `UPDATE review_run
+          SET parent_agent_id = COALESCE(parent_agent_id, $parent_agent_id),
+              is_fork = COALESCE(is_fork, $is_fork)
+        WHERE agent_id = $agent_id
+          AND ((parent_agent_id IS NULL AND $parent_agent_id IS NOT NULL)
+               OR (is_fork IS NULL AND $is_fork IS NOT NULL))`,
     ));
     // Newest scrape wins WHEN IT SAYS SOMETHING NEW: an amended subject or a
     // rewritten sha for the same PR number replaces the old answer, and an
@@ -2553,6 +2573,12 @@ export class SqliteStore
       name: "merge-confirm-source",
       phase: "post-schema",
       run: (s) => s.migrateMergeConfirmSource(),
+    },
+    {
+      version: 16,
+      name: "review-run-parent-agent",
+      phase: "post-schema",
+      run: (s) => s.migrateReviewRunParentAgent(),
     },
   ];
 
@@ -2907,6 +2933,31 @@ export class SqliteStore
     try {
       if (!this.hasColumn("merge_confirm", "source")) {
         this.db.exec("ALTER TABLE merge_confirm ADD COLUMN source TEXT");
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Sixteenth upgrade: add `review_run.parent_agent_id` (markers v22), the
+   * launching subagent a forked `/code-review`'s finders inherit their
+   * placement from, and `review_run.is_fork` (fix round 1), a fork agent the
+   * ledger folds away. Same shape as `migrateReviewRunSource`; existing rows keep NULL until
+   * `make backfill-pipeline ARGS="--force --rebuild"`.
+   */
+  private migrateReviewRunParentAgent(): boolean {
+    if (this.hasColumn("review_run", "parent_agent_id") && this.hasColumn("review_run", "is_fork")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("review_run", "parent_agent_id")) {
+        this.db.exec("ALTER TABLE review_run ADD COLUMN parent_agent_id TEXT");
+      }
+      if (!this.hasColumn("review_run", "is_fork")) {
+        this.db.exec("ALTER TABLE review_run ADD COLUMN is_fork INTEGER");
       }
       this.db.exec("COMMIT");
     } catch (e) {
@@ -4802,6 +4853,19 @@ export class SqliteStore
   // --- ReviewRunStore ---------------------------------------------------------
 
   upsertReviewRun(run: ReviewRun): void {
+    const isFork = run.isFork == null ? null : run.isFork ? 1 : 0;
+    // The launch facts are not part of the "which verdict wins" race below: a
+    // row first written without them (no meta file yet, or a pre-v22 row) gets
+    // them on the next read that has them, whichever text row won (fix round
+    // 1). Run FIRST, so `changes()` after this method is still the verdict
+    // upsert's own, which the backfill counts.
+    if (run.parentAgentId || isFork !== null) {
+      this.fillReviewRunMetaStmt.run({
+        $agent_id: run.agentId,
+        $parent_agent_id: run.parentAgentId ?? null,
+        $is_fork: isFork,
+      });
+    }
     this.upsertReviewRunStmt.run({
       $agent_id: run.agentId,
       $host: run.host ?? this.host,
@@ -4814,6 +4878,8 @@ export class SqliteStore
       $verdict_quote: run.verdictQuote,
       $markers_version: run.markersVersion,
       $source: run.source,
+      $parent_agent_id: run.parentAgentId ?? null,
+      $is_fork: isFork,
     });
   }
 
@@ -5612,10 +5678,26 @@ export class SqliteStore
       `SELECT ${evCols} FROM pipeline_event
         WHERE kind = 'review-typed' AND session_id IN (${holes}) ORDER BY timestamp`,
     );
-    // ...and the model-started one (markers v18), read the same way.
+    // ...and the model-started one (markers v18), read the same way, with the
+    // agent its call launched (v22): a forked run's finders name it as their
+    // parent and inherit the run's placement through it.
+    const skillCols = `p.host, p.session_id AS sessionId, p.uuid, p.tool_use_id AS toolUseId, p.seq,
+              p.timestamp, p.project, p.kind, p.pr_number AS prNumber, p.repo, p.quote,
+              (SELECT l.agent_id FROM agent_links l WHERE l.tool_use_id = p.tool_use_id
+                 AND p.tool_use_id <> '') AS agentId`;
     const reviewSkill = bySession<LedgerEvent>(
+      `SELECT ${skillCols} FROM pipeline_event p
+        WHERE p.kind = 'review-skill' AND p.session_id IN (${holes}) ORDER BY p.timestamp`,
+    );
+    // ...and what those runs' calls were told to review (v22), joined by id.
+    const reviewSkillTargets = bySession<LedgerEvent>(
       `SELECT ${evCols} FROM pipeline_event
-        WHERE kind = 'review-skill' AND session_id IN (${holes}) ORDER BY timestamp`,
+        WHERE kind = 'review-skill-target' AND session_id IN (${holes}) ORDER BY timestamp`,
+    );
+    // ...and the forks typed runs launched (fix round 1), `toolUseId` = agent.
+    const reviewForks = bySession<LedgerEvent>(
+      `SELECT ${evCols} FROM pipeline_event
+        WHERE kind = 'review-fork' AND session_id IN (${holes}) ORDER BY timestamp`,
     );
 
     // Reviewer launches, LEFT-joined to their verdicts: a launch with no
@@ -5627,7 +5709,7 @@ export class SqliteStore
               l.agent_id AS agentId,
               r.findings_count AS findingsCount, r.empirical AS empiricalInt,
               COALESCE(r.verdict_quote, '') AS verdictQuote,
-              r.agent_id IS NOT NULL AS hasVerdictInt
+              r.agent_id IS NOT NULL AS hasVerdictInt, p.quote AS quote
          FROM pipeline_event p
          LEFT JOIN agent_links l ON l.tool_use_id = p.tool_use_id
          LEFT JOIN review_run r ON r.agent_id = l.agent_id`;
@@ -5669,14 +5751,100 @@ export class SqliteStore
           .all(...([reachFrom, ...sessionIds, ...sessionIds] as never[])) as LaunchRow[]),
       );
     }
+    // ...and the `/code-review` runs of OTHER sessions whose arguments named a
+    // PR these sessions merged (v22): the same reach, for a run placed by its
+    // arguments. A model-started run is its `review-skill` event plus its
+    // targets, read whole by tool_use_id.
+    if (earliest) {
+      const reachFrom = new Date(Date.parse(earliest) - reachMs).toISOString();
+      const others = (kind: string) =>
+        this.db
+          .query(
+            `SELECT ${evCols} FROM pipeline_event
+              WHERE kind = ? AND timestamp >= ? AND session_id IS NOT NULL
+                AND pr_number IS NOT NULL AND repo LIKE '=%'
+                AND session_id NOT IN (${holes})
+                AND pr_number IN (SELECT pr_number FROM pipeline_merge_event
+                                   WHERE session_id IN (${holes}))
+              ORDER BY timestamp`,
+          )
+          .all(...([kind, reachFrom, ...sessionIds, ...sessionIds] as never[])) as LedgerEvent[];
+      const otherTyped = others("review-typed");
+      reviewTyped.push(...otherTyped);
+      // ...with the forks those typed runs launched, whose verdicts inherit the
+      // run's placement (fix round 1): read from the run's own session. Only a
+      // fork whose latest typed run (the ledger's pairing rule) is one loaded
+      // here: the session's clock-placed runs are not loaded, and their forks
+      // would pair with a loaded run before them (fix round 2).
+      const typedSessions = [...new Set(otherTyped.map((e) => e.sessionId).filter((x): x is string => !!x))];
+      if (typedSessions.length) {
+        const sessionHoles = typedSessions.map(() => "?").join(", ");
+        const allTyped = this.db
+          .query(
+            `SELECT session_id AS sessionId, uuid, timestamp FROM pipeline_event
+              WHERE kind = 'review-typed' AND session_id IN (${sessionHoles})`,
+          )
+          .all(...(typedSessions as never[])) as { sessionId: string; uuid: string; timestamp: string }[];
+        const loaded = new Set(otherTyped.map((e) => `${e.sessionId}\x1f${e.uuid}`));
+        const forks = this.db
+          .query(
+            `SELECT ${evCols} FROM pipeline_event
+              WHERE kind = 'review-fork' AND session_id IN (${sessionHoles})
+              ORDER BY timestamp`,
+          )
+          .all(...(typedSessions as never[])) as LedgerEvent[];
+        reviewForks.push(
+          ...forks.filter((f) => {
+            let latest: { uuid: string; timestamp: string } | null = null;
+            for (const t of allTyped) {
+              if (t.sessionId !== f.sessionId || t.timestamp > f.timestamp) continue;
+              if (!latest || t.timestamp > latest.timestamp || (t.timestamp === latest.timestamp && t.uuid > latest.uuid))
+                latest = t;
+            }
+            return !!latest && loaded.has(`${f.sessionId}\x1f${latest.uuid}`);
+          }),
+        );
+      }
+      const targets = others("review-skill-target");
+      const ids = [...new Set(targets.map((t) => t.toolUseId).filter(Boolean))];
+      if (ids.length) {
+        // Every target of each such call, not only the matching one: the
+        // ledger reads a run's targets whole.
+        const idHoles = ids.map(() => "?").join(", ");
+        reviewSkillTargets.push(
+          ...(this.db
+            .query(
+              `SELECT ${evCols} FROM pipeline_event
+                WHERE kind = 'review-skill-target' AND tool_use_id IN (${idHoles})
+                  AND session_id NOT IN (${holes}) ORDER BY timestamp`,
+            )
+            .all(...([...ids, ...sessionIds] as never[])) as LedgerEvent[]),
+        );
+        reviewSkill.push(
+          ...(this.db
+            .query(
+              `SELECT ${skillCols} FROM pipeline_event p
+                WHERE p.kind = 'review-skill' AND p.tool_use_id IN (${idHoles})
+                  AND p.session_id NOT IN (${holes}) ORDER BY p.timestamp`,
+            )
+            .all(...([...ids, ...sessionIds] as never[])) as LedgerEvent[]),
+        );
+      }
+    }
     // ...and the REACH merges (fix round 1): every merge event of a PR any
-    // loaded launch names, from any session, inside the forward reach of the
-    // earliest such launch. The ledger chooses THE row of a (repo, PR) among
-    // them, so it has to see them all whichever sessions this caller loaded.
-    const namedPrs = [...new Set(launches.map((l) => l.prNumber).filter((n): n is number => n !== null))];
+    // loaded launch or declared `/code-review` run names, from any session,
+    // inside the forward reach of the earliest such launch. The ledger chooses
+    // THE row of a (repo, PR) among them, so it has to see them all whichever
+    // sessions this caller loaded.
+    const named: { prNumber: number | null; timestamp: string }[] = [
+      ...launches,
+      ...reviewTyped.filter((e) => e.repo?.startsWith("=")),
+      ...reviewSkillTargets,
+    ].filter((l) => l.prNumber !== null);
+    const namedPrs = [...new Set(named.map((l) => l.prNumber!))];
     let reachMerges: LedgerEvent[] = [];
     if (namedPrs.length) {
-      const firstLaunch = launches.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), launches[0]!.timestamp);
+      const firstLaunch = named.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), named[0]!.timestamp);
       reachMerges = this.db
         .query(
           `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
@@ -5703,20 +5871,47 @@ export class SqliteStore
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because
     // losing one understates the alarm rather than overstating it.
-    const orphans = bySession<(typeof launches)[number]>(
-      `SELECT '' AS toolUseId, r.session_id AS sessionId, r.timestamp,
+    const orphanCols = `SELECT '' AS toolUseId, r.session_id AS sessionId, r.timestamp,
               0 AS seq, NULL AS prNumber, NULL AS repo, NULL AS project, r.agent_id AS agentId,
               r.findings_count AS findingsCount, r.empirical AS empiricalInt,
-              r.verdict_quote AS verdictQuote, 1 AS hasVerdictInt
-         FROM review_run r
-        WHERE r.session_id IN (${holes})
-          AND NOT EXISTS (SELECT 1 FROM agent_links l
+              r.verdict_quote AS verdictQuote, 1 AS hasVerdictInt,
+              r.parent_agent_id AS parentAgentId, NULL AS quote, r.is_fork AS isForkInt
+         FROM review_run r`;
+    const unlinked = `NOT EXISTS (SELECT 1 FROM agent_links l
                            WHERE l.agent_id = r.agent_id
                              AND EXISTS (SELECT 1 FROM pipeline_event p
                                           WHERE p.kind = 'review-launch'
-                                            AND p.tool_use_id = l.tool_use_id))`,
+                                            AND p.tool_use_id = l.tool_use_id))`;
+    type OrphanRow = (typeof launches)[number] & { isForkInt?: number | null };
+    const orphans = bySession<OrphanRow>(
+      `${orphanCols}
+        WHERE r.session_id IN (${holes})
+          AND ${unlinked}`,
     );
-    const reviews: LedgerReview[] = [...launches, ...orphans].map((r) => ({
+    // ...and the orphans of forked runs loaded from OTHER sessions (fix round
+    // 1): a run whose arguments name a PR these sessions merged brings its own
+    // verdict and its finders', so the merge's verdict count does not depend on
+    // whether the run's session was loaded too.
+    const runAgents = [
+      ...new Set([
+        ...reviewSkill.map((e) => e.agentId).filter((x): x is string => !!x),
+        ...reviewForks.map((e) => e.toolUseId).filter((x): x is string => !!x),
+      ]),
+    ];
+    if (runAgents.length && sessionIds.length) {
+      const agentHoles = runAgents.map(() => "?").join(", ");
+      orphans.push(
+        ...(this.db
+          .query(
+            `${orphanCols}
+              WHERE (r.parent_agent_id IN (${agentHoles}) OR r.agent_id IN (${agentHoles}))
+                AND r.session_id NOT IN (${holes})
+                AND ${unlinked}`,
+          )
+          .all(...([...runAgents, ...runAgents, ...sessionIds] as never[])) as OrphanRow[]),
+      );
+    }
+    const reviews: LedgerReview[] = [...launches, ...orphans].map((r: OrphanRow) => ({
       toolUseId: r.toolUseId,
       sessionId: r.sessionId,
       timestamp: r.timestamp,
@@ -5729,6 +5924,9 @@ export class SqliteStore
       empirical: !!r.empiricalInt,
       verdictQuote: r.verdictQuote,
       hasVerdict: !!r.hasVerdictInt,
+      parentAgentId: r.parentAgentId ?? null,
+      quote: r.quote ?? null,
+      ...(r.isForkInt ? { isFork: true } : {}),
     }));
 
     const confirms = this.db
@@ -5785,6 +5983,8 @@ export class SqliteStore
       gates,
       reviewTyped,
       reviewSkill,
+      reviewSkillTargets,
+      reviewForks,
       reviews,
       confirms,
       campaignSessions: new Set([

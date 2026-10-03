@@ -14,7 +14,9 @@
     "    names, and asserts `kinds`, so a widening that stops minting a mandated shape",
     "    is red. `prose` is an assistant text line; `command` is the same line as the",
     "    merge command's first line, `# gate: <line>`, which since skills `b5d0d24` is",
-    "    the statement for every line a merge carries (markers v17).",
+    "    the statement for every line a merge carries (markers v17). `brief` is the line",
+    "    as a reviewer launch prompt's first line (`Review target:`, markers v22), and",
+    "    such a shape also carries the `pr` and `repo` token the launch must store.",
     "  * `anchors` + `expectCount` are the MANDATE side. `scripts/check-markers-source.ts`",
     "    (`make check-markers`) requires each anchor's `text` VERBATIM (case-sensitive) in",
     "    the mandate file its `file` names — one anchor per file that states the rule —",
@@ -445,6 +447,34 @@
       "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the ledger's gate association — enumerating the state space."
+    },
+    {
+      "name": "review target line (PR URL)",
+      "phrase": "Review target:",
+      "anchors": [
+        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." },
+        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." }
+      ],
+      "expectCount": 9,
+      "kinds": ["review-launch"],
+      "channels": ["brief"],
+      "pr": 632,
+      "repo": "=RuneLind/muninn",
+      "line": "Review target: https://github.com/RuneLind/muninn/pull/632"
+    },
+    {
+      "name": "review target line (branch, before a PR exists)",
+      "phrase": "Review target:",
+      "anchors": [
+        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." },
+        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." }
+      ],
+      "expectCount": 9,
+      "kinds": ["review-launch"],
+      "channels": ["brief"],
+      "pr": null,
+      "repo": "=RuneLind/muninn@wiki-ref-links",
+      "line": "Review target: RuneLind/muninn@wiki-ref-links"
     },
     {
       "name": "class check (deferring to follow-up)",

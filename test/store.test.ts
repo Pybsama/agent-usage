@@ -4479,3 +4479,39 @@ describe("migration 13 (review-run-source, markers v16)", () => {
     s.close();
   });
 });
+
+describe("migration 16 (review-run-parent-agent, markers v22)", () => {
+  test("a v15 database gains review_run.parent_agent_id and is_fork, keeps its rows as NULL, and stores them from then on", () => {
+    const p = join(dir, "v15.db");
+    const s0 = new SqliteStore(p, { host: "h" });
+    const run = (agentId: string, parentAgentId?: string | null) => ({
+      agentId,
+      sessionId: "s",
+      timestamp: "2026-10-01T10:00:00.000Z",
+      findingsCount: 3,
+      empirical: false,
+      verdictQuote: "Verdict: 3 findings",
+      source: "handback" as const,
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      parentAgentId,
+      ...(parentAgentId ? { isFork: true } : {}),
+    });
+    s0.upsertReviewRun(run("a_old"));
+    // Rewind to the v15 schema: the table as it stood before the columns.
+    s0.db.exec("ALTER TABLE review_run DROP COLUMN parent_agent_id");
+    s0.db.exec("ALTER TABLE review_run DROP COLUMN is_fork");
+    s0.db.exec("PRAGMA user_version = 15");
+    s0.close();
+
+    const s = new SqliteStore(p, { host: "h" });
+    expect((s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(
+      SqliteStore.latestVersion(),
+    );
+    s.upsertReviewRun(run("a_finder", "afork"));
+    expect(s.db.query("SELECT agent_id AS a, parent_agent_id AS p, is_fork AS f FROM review_run ORDER BY a").all()).toEqual([
+      { a: "a_finder", p: "afork", f: 1 },
+      { a: "a_old", p: null, f: null },
+    ]);
+    s.close();
+  });
+});

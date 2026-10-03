@@ -60,6 +60,7 @@ import {
   parseFixLoopStatement,
 } from "./pipeline-ledger";
 import { normalizeProject, stripWorktree } from "./project";
+import { readFileSync } from "node:fs";
 
 /**
  * Bumped whenever a phrase's SHAPE changes (not when a comment does), and
@@ -479,8 +480,38 @@ import { normalizeProject, stripWorktree } from "./project";
  * statement is no longer keyed on its reason (`dedupVerifyStatements`).
  *
  * Needs the same `--rebuild` to reach history.
+ *
+ * 22 — A REVIEW IS ASSOCIATED BY THE TARGET IT DECLARES (round-12 R12-4, mimir
+ * `blogs/2026-10-02-shipping-pipeline-review-12.mdx` finding 1; rulings of
+ * 2026-10-03 in `plans/claude-usage-pipeline-review-12-fixes.mdx`). Skills
+ * `037117a` opens every review and verify brief with `Review target: <PR URL>`,
+ * or `<owner>/<repo>@<branch>` before a PR exists.
+ *
+ * (a) A launch whose brief OPENS with `Review target:` lines
+ * (`reviewTargetLines`, the leading block only) is stored by those lines only,
+ * each repo token marked declared (`=owner/repo`); a branch target stores a
+ * declared token with no PR and credits no merge.
+ * (b) `isReviewLaunchPrompt` also takes a brief with a leading target line, or
+ * one whose first line after it is the verify template's `Adversarial verify
+ * of fix round`, for any agent type. A quoted or pasted template further down
+ * is neither.
+ * (c) `launchPrRefs` no longer reads a bare `#N` that numbers an item of the
+ * brief's own list (`#1/#2/#3`, a3d1cda6 for muninn #632), an ordinal (`#N/M`,
+ * `#N of M`, `#N–M`), or one whose word names an item (`finding #2`).
+ * (d) A `/code-review` run is placed by its own arguments
+ * (`codeReviewArgsTarget`): a PR named there → that PR; anything else → the
+ * clock window, as before. The typed form carries it on `review-typed`, the
+ * model-started form on a new kind, `review-skill-target`, minted from the
+ * `Skill` call. A forked run — model-started through `agent_links`, typed
+ * through a new kind, `review-fork` — passes its placement, PRs or clock row,
+ * to its own verdict and its finders' (`review_run.parent_agent_id`), anchored
+ * at the run's launch; a FORK agent's orphan verdict (`review_run.is_fork`)
+ * credits nothing. Both columns are migration 16, read off
+ * `agent-<id>.meta.json`.
+ *
+ * Needs `--rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 21;
+export const PIPELINE_MARKERS_VERSION = 22;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -592,6 +623,11 @@ export const PIPELINE_MARKERS_VERSION = 21;
  * `fable-orchestrate/SKILL.md` counts every mention: six counts rose by its
  * wrapped ones (split check 11, closing gate 18, CI paused 5, verify pass 3,
  * verify pass skipped 4, rebuild check 6); `review floor` is 11 = 4 + 5 + 2.
+ *
+ * 037117a also adds the `Review target:` line to `global/CLAUDE.md` and
+ * `review-floor/SKILL.md`, which v22 reads (two fixture shapes in a `brief`
+ * channel). It occurs 9 times over the three files: 7 in those two, 2 in
+ * `fable-orchestrate/SKILL.md`'s hard-wrapped brief rule.
  *
  * 037117a → 293a496: the skills merge that lands the round-12 phrase text on
  * skills `main`; its three mandate files are byte-identical to 9ac09b8.
@@ -870,7 +906,25 @@ export type PipelineEventKind =
    * two measured shapes, why a failure cannot match, and which skill names
    * count.
    */
-  | "review-skill";
+  | "review-skill"
+  /**
+   * What a model-started `/code-review` was told to review (markers v22), read
+   * off the `Skill` tool_USE's `args` (`codeReviewArgsTarget`) and keyed on its
+   * `tool_use_id`, which the `review-skill` event from the result carries too —
+   * the result has no arguments. One event per PR named (repo token `=owner/repo`,
+   * `=~word` or `=`). Args naming no PR mint NOTHING, and the ledger then
+   * places the run by the clock, as before v22.
+   */
+  | "review-skill-target"
+  /**
+   * A TYPED `/code-review` that ran forked (v22, fix round 1), read off the
+   * `<forked-skill-launch>` system entry the CLI writes right after the typed
+   * command. `tool_use_id` holds the FORK's agent id — a typed run has no
+   * tool_use, and this is the only place its agent is named — and the ledger
+   * ties it to the `review-typed` event it follows, so the fork's own verdict
+   * and its finders' inherit that run's placement as a model-started fork's do.
+   */
+  | "review-fork";
 
 /**
  * What a reviewer subagent said about its own review, keyed on the agent id.
@@ -938,6 +992,22 @@ export interface ReviewRun {
    * one of the two tables can answer only half the question a reader asks.
    */
   markersVersion: number;
+  /**
+   * The agent that launched this one when that was itself a subagent (v22):
+   * the `parentAgentId` of the transcript's `agent-<id>.meta.json`. A forked
+   * `/code-review` launches its finders from its own transcript, where no
+   * `review-launch` is minted, so this is what ties their verdicts to the run.
+   * Null for an agent the main loop launched.
+   */
+  parentAgentId?: string | null;
+  /**
+   * The agent is a FORK (`isFork` in its `agent-<id>.meta.json`, fix round 1):
+   * it inherits its launcher's conversation, a reviewer's brief or the
+   * session's first message included, so its verdict is not an independent
+   * review. The ledger folds a forked ORPHAN into nothing. Null or absent:
+   * not known yet (no meta file), which a later read fills.
+   */
+  isFork?: boolean | null;
 }
 
 /**
@@ -1093,6 +1163,125 @@ function briefSubject(head: string): string {
   return stop < 0 ? head : head.slice(0, stop + 1);
 }
 
+// --- The declared review target (markers v22, round-12 R12-4) ---------------
+
+/**
+ * `Review target: <ref>`, the line skills `037117a` puts FIRST in every review
+ * and verify brief: `<ref>` a PR URL, one line per PR, or `<owner>/<repo>@<branch>`
+ * before a PR exists. `<owner>/<repo>#<n>` is accepted as a PR too.
+ *
+ * Read ONLY in the brief's leading block (fix round 1): the first non-empty
+ * lines, consecutive target lines with blank lines between them allowed.
+ * Emphasis around the label does not hide it; a `>` quote mark, a bullet, a
+ * code fence or any other line before it does. A fix-round brief that pastes
+ * the verify template it will dispatch ("After you push, I dispatch this
+ * verify brief:\n\nReview target: …") is an implementer brief, not a review.
+ */
+const REVIEW_TARGET_LINE_RE = /^[ \t]*[*_]*Review[ \t]+target[*_]*:[*_]*[ \t]*(\S*)/i;
+const TARGET_URL_RE = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d{1,6})(?![\w])/;
+const TARGET_SLUG_RE = /^([A-Za-z0-9][\w-]*\/[\w.-]+?)#(\d{1,6})(?![\w])/;
+const TARGET_BRANCH_RE = /^([A-Za-z0-9][\w-]*\/[\w.-]+?)@([\w./-]*[\w-])/;
+
+/**
+ * The brief's leading `Review target:` block: each line's raw ref, and the
+ * text from the first line after the block.
+ */
+function leadingTargetBlock(text: string): { refs: string[]; rest: string } {
+  const lines = text.split("\n");
+  const refs: string[] = [];
+  let i = 0;
+  for (; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) continue;
+    const m = REVIEW_TARGET_LINE_RE.exec(line);
+    if (!m) break;
+    refs.push(m[1]!);
+  }
+  return { refs, rest: lines.slice(i).join("\n") };
+}
+
+/** One PR a `Review target:` line or a `/code-review` argument names. */
+export interface ReviewTargetPr {
+  pr: number;
+  /** `owner/repo`, or null for a bare number (`/code-review high 237`). */
+  repo: string | null;
+  /**
+   * `repo` is only the word before a bare `#N` in `/code-review` arguments
+   * (`review muninn #632`), which MAY name the repo: the ledger uses it when it
+   * resolves and reads no repo otherwise (`the diff for #632`).
+   */
+  hint?: boolean;
+}
+
+/** What a brief's target lines declare: the PRs, in line order, and the branches. */
+export interface ReviewTargets {
+  prs: ReviewTargetPr[];
+  branches: string[];
+}
+
+/** One target ref — a URL, a slug or a branch — with wrapping punctuation off. */
+function parseTargetRef(raw: string): ReviewTargetPr | { branch: string } | null {
+  const ref = raw.replace(/^[`<("'*_]+/, "");
+  const url = TARGET_URL_RE.exec(ref);
+  if (url) return { pr: Number(url[2]), repo: url[1]! };
+  const slug = TARGET_SLUG_RE.exec(ref);
+  if (slug && !FILE_NAME_TAIL_RE.test(slug[1]!)) return { pr: Number(slug[2]), repo: slug[1]! };
+  const branch = TARGET_BRANCH_RE.exec(ref);
+  return branch ? { branch: `${branch[1]}@${branch[2]}` } : null;
+}
+
+/**
+ * The `Review target:` lines of a brief's leading block (`leadingTargetBlock`),
+ * or null when it has none. A line counts
+ * only when its ref parses — a PR URL, `owner/repo#N` or `owner/repo@branch` —
+ * so the template's own `Review target: <PR URL>`, pasted into a brief that
+ * asks for it, is no declaration. One entry per (repo, PR), at most
+ * `LAUNCH_REFS_MAX`.
+ */
+export function reviewTargetLines(text: string): ReviewTargets | null {
+  let out: ReviewTargets | null = null;
+  const seen = new Set<string>();
+  for (const raw of leadingTargetBlock(text).refs) {
+    const t = parseTargetRef(raw);
+    if (!t) continue;
+    out ??= { prs: [], branches: [] };
+    if ("branch" in t) {
+      if (!out.branches.includes(t.branch)) out.branches.push(t.branch);
+      continue;
+    }
+    const key = `${t.repo!.toLowerCase()}#${t.pr}`;
+    if (seen.has(key) || out.prs.length >= LAUNCH_REFS_MAX) continue;
+    seen.add(key);
+    out.prs.push(t);
+  }
+  return out;
+}
+
+/**
+ * The repo token a DECLARED target is stored under (v22): `=` before the
+ * `owner/repo`, `=` alone for a bare number or for a declaration naming no PR,
+ * `=owner/repo@branch` for a branch, and `=~word` for a `/code-review`
+ * argument's hint word (`ReviewTargetPr.hint`). Nothing `launchPrRefs` stores
+ * starts with `=`, so the ledger tells a declared ref from a guessed one by the
+ * column alone (`parseLaunchRepoToken`).
+ */
+export function declaredRepoToken(repo: string | null, hint = false): string {
+  return repo !== null && hint ? `=~${repo}` : `=${repo ?? ""}`;
+}
+
+/**
+ * The verify-brief template's opening (skills `review-floor/SKILL.md`): the
+ * brief's first line after its leading target block, emphasis allowed. A brief
+ * opening this way is a review whatever agent type it went to. A quote mark
+ * (`>`, `"`) before it is a QUOTED template, not this brief's opening.
+ */
+const VERIFY_TEMPLATE_OPEN_RE = /^[ \t*_]*Adversarial verify of fix round\b/i;
+
+/** The brief from its first line after the leading `Review target:` block. */
+function afterTargetLines(prompt: string): string {
+  return leadingTargetBlock(prompt).rest;
+}
+
 /**
  * Is this launch prompt a CODE-REVIEW brief? The agent-type-independent half of
  * the reviewer gate, applied on both sides of the ledger: to the parent's `Agent`
@@ -1120,6 +1309,12 @@ function briefSubject(head: string): string {
  *   two named reviewer types, which the type gate takes anyway.
  */
 export function isReviewLaunchPrompt(prompt: string): boolean {
+  // A brief that DECLARES its target, or opens with the verify template, is a
+  // review for any agent type (v22, ruled 2026-10-03). Both run before the veto:
+  // the template's own subject, "verify of fix round N", is where the
+  // implementer veto's `fix … code-review` would otherwise read.
+  if (VERIFY_TEMPLATE_OPEN_RE.test(afterTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN)))) return true;
+  if (reviewTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN))) return true;
   const head = prompt.slice(0, REVIEW_PROMPT_HEAD);
   if (NOT_A_REVIEW_RE.test(briefSubject(head))) return false;
   return (
@@ -1894,6 +2089,102 @@ export const REVIEW_TYPED_TAG_RE = /<command-name>\/?code-review<\/command-name>
 /** ...and the bare shape. See `REVIEW_TYPED_TAG_RE`. */
 export const REVIEW_TYPED_BARE_RE = /^\/code-review\b/;
 
+/** The arguments of a typed `/code-review`, in either shape (v22). */
+export function typedReviewArgs(typed: string): string {
+  const env = /<command-args>([\s\S]*?)<\/command-args>/.exec(typed);
+  if (env) return env[1]!;
+  return REVIEW_TYPED_TAG_RE.test(typed) ? "" : typed.replace(REVIEW_TYPED_BARE_RE, "");
+}
+
+/** `/code-review`'s effort words. */
+const CODE_REVIEW_LEVEL_RE = /^(?:low|medium|high|xhigh|max|ultra)$/i;
+/** Its flags that take a value as the next word (`--max-findings 5`, `--effort high`). */
+const CODE_REVIEW_VALUE_FLAG_RE = /^--(?:max-findings|effort)$/i;
+/**
+ * `PR 237`, `pr 237`, `pull request 237` with no `#`, and the word before it as
+ * the repo hint. The `#` forms go through `launchPrRefs`.
+ */
+const CODE_REVIEW_PR_WORD_RE =
+  /(?:^|[\s(\[`'"*_])(?:([A-Za-z][\w-]{0,60})[ \t]+)?(?:PR|pull[ \t]+request)[ \t]+(\d{1,6})\b(?=([^\n]{0,24}))/gi;
+/**
+ * The longest bare leading number read as a PR: 5 digits. The largest PR
+ * number in the corpus is meadow-docker-compose's 7,553, so 5 digits leaves
+ * an order of magnitude; a 6-digit word is as likely a commit-hash prefix or
+ * an id as a PR.
+ */
+const CODE_REVIEW_BARE_NUMBER_RE = /^#?(\d{1,5})$/;
+
+/**
+ * Where a `/code-review` run's ARGUMENTS place it (v22; ruled FINAL
+ * 2026-10-03) — the typed command's text after `/code-review`, or a
+ * model-started `Skill` call's `args`:
+ *
+ * - `prs`: the arguments name a PR. Read in this order, the first form that
+ *   names any wins: the leading `Review target:` lines; PR URLs and
+ *   `owner/repo#N` anywhere; bare `#N` and `PR N` anywhere (`medium PR #237`,
+ *   `medium pr 237`, `low the diff for #632`, `medium review muninn #632`),
+ *   each with the word before it as a repo HINT; a leading bare number of at
+ *   most 5 digits after the level and the `--flags` (`/code-review high 237`).
+ *   The run reviews those PRs, in any session within the cross-session reach.
+ * - `clock`: anything else — empty, a level and flags, a branch, instructions.
+ *   It keeps origin/main's clock window to the session's next merge. Measured
+ *   on both machines: of the 19 typed/model-run credits and 9
+ *   reviewed→unreviewed flips a "free text names nothing → no merge" leg cost,
+ *   every one but claude-usage #237's credit was a run that reviewed the
+ *   merged PR. #237's (the `review-bench` branch runs) is the accepted
+ *   residual.
+ */
+export type CodeReviewArgsTarget = { kind: "prs"; prs: ReviewTargetPr[] } | { kind: "clock" };
+
+/** The level words and `--flags` (with their values) that lead `/code-review`'s arguments. */
+const CODE_REVIEW_ARGS_LEAD_RE =
+  /^(?:\s*(?:(?:low|medium|high|xhigh|max|ultra)|--(?:max-findings|effort)\s+\S+|--\S+)(?=\s|$))*/i;
+
+export function codeReviewArgsTarget(args: string): CodeReviewArgsTarget {
+  // Target lines lead the arguments once the level and flags are off.
+  const lines = reviewTargetLines(args.replace(CODE_REVIEW_ARGS_LEAD_RE, ""));
+  if (lines?.prs.length) return { kind: "prs", prs: lines.prs };
+  const refs = launchPrRefs(args);
+  const strong: ReviewTargetPr[] = refs.filter((r) => r.form !== "bare").map((r) => ({ pr: r.pr, repo: r.repo }));
+  if (strong.length) return { kind: "prs", prs: strong };
+  // The weak forms, in text order, one entry per number.
+  const weak: [number, ReviewTargetPr][] = [];
+  const hintOf = (word: string | null | undefined): string | null => {
+    const w = word?.replace(/(?:^| )PR$/, "") || null;
+    return w && !CODE_REVIEW_LEVEL_RE.test(w) ? w : null;
+  };
+  for (const r of refs) {
+    const at = args.search(new RegExp(String.raw`#${r.pr}\b`));
+    const repo = hintOf(r.repo);
+    weak.push([at, { pr: r.pr, repo, ...(repo ? { hint: true } : {}) }]);
+  }
+  for (const m of args.matchAll(CODE_REVIEW_PR_WORD_RE)) {
+    if (isOrdinalTail(Number(m[2]), m[3]!)) continue;
+    const repo = hintOf(m[1]);
+    weak.push([m.index, { pr: Number(m[2]), repo, ...(repo ? { hint: true } : {}) }]);
+  }
+  if (weak.length) {
+    const seen = new Set<number>();
+    const prs = weak
+      .sort((x, y) => x[0] - y[0])
+      .map(([, t]) => t)
+      .filter((t) => !seen.has(t.pr) && !!seen.add(t.pr))
+      .slice(0, LAUNCH_REFS_MAX);
+    return { kind: "prs", prs };
+  }
+  const words = args.trim().split(/\s+/).filter(Boolean);
+  let i = 0;
+  while (i < words.length) {
+    const w = words[i]!;
+    if (CODE_REVIEW_LEVEL_RE.test(w)) i++;
+    else if (CODE_REVIEW_VALUE_FLAG_RE.test(w)) i += 2;
+    else if (w.startsWith("--")) i++;
+    else break;
+  }
+  const lead = i < words.length ? CODE_REVIEW_BARE_NUMBER_RE.exec(words[i]!) : null;
+  return lead ? { kind: "prs", prs: [{ pr: Number(lead[1]), repo: null }] } : { kind: "clock" };
+}
+
 /**
  * THE MODEL-STARTED `/code-review` (`review-skill`), read off the `Skill`
  * tool_RESULT the CLI writes into a user entry. It joins the user-entry markers
@@ -2241,7 +2532,37 @@ const LAUNCH_URL_RE = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d{1,
 const LAUNCH_SLUG_RE = /(?<![\w./-])([A-Za-z0-9][\w-]*\/[\w.-]+)#(\d{1,6})\b/g;
 const FILE_NAME_TAIL_RE =
   /\.(?:ts|tsx|js|jsx|mjs|cjs|md|mdx|py|go|rs|kt|kts|java|json|ya?ml|sh|zsh|css|html?|sql|toml|txt|lock)$/i;
-const LAUNCH_BARE_RE = /(?:^|[^\w#&/.-])#(\d{1,6})\b/g;
+/** A bare `#N`, and the text after it for `isOrdinalTail`. */
+const LAUNCH_BARE_RE = /(?:^|[^\w#&/.-])#(\d{1,6})\b(?=([^\n]{0,24}))/g;
+/** What may follow `N` in an ordinal: `/ M`, `of M`, `av M`, or a dash and `M`. */
+const ORDINAL_TAIL_RE = /^[ \t]*(?:\/|(?:of|av)[ \t]|([\u2013\u2014-]))[ \t]*(\d{1,6})(?!\d)/i;
+/**
+ * Whether `N` followed by `after` is a position in a slate, not a GitHub
+ * number (v22): `#6/10`, `#6 / 10`, `#6 of 10`, `#6 av 10`, `#6–10`. The second
+ * number has to continue the same count — at least N, and past N after a dash —
+ * so `#632 - 3 findings fixed`, `#632 — 12 lines` and `#632-3` stay PRs (fix
+ * round 2).
+ */
+function isOrdinalTail(n: number, after: string): boolean {
+  const t = ORDINAL_TAIL_RE.exec(after);
+  if (!t) return false;
+  const m = Number(t[2]);
+  return t[1] ? m > n : m >= n;
+}
+
+/**
+ * The word before a bare `#N` that makes it an ITEM of the brief, not a PR
+ * (`finding #2`, `Check #1`, `step #3`): no repo is spelled that way.
+ */
+const LAUNCH_ITEM_WORD_RE =
+  /^(?:findings?|checks?|steps?|items?|points?|issues?|questions?|rounds?|phases?|slices?|tasks?|rules?|rows?|cases?|tests?|comments?|lines?|options?|funn|punkt|steg|sjekk|runde|fase|oppgave|regel)$/i;
+/**
+ * ...except an item word that is also a verb, before a number past 99 (fix
+ * round 2): `Review muninn #632, check #633` asks for PR #633, while a brief's
+ * own checks stay small. `line #120` and `issue #1234` stay items.
+ */
+const LAUNCH_ITEM_VERB_RE = /^(?:check|test|sjekk)$/i;
+const LAUNCH_ITEM_NUMBER_MAX = 99;
 /**
  * The word before a bare `#N` that MAY be its repo (`muninn #591`). Letters,
  * digits, `-` and `_` only: a token with `/` or `.` is a repo only as a whole
@@ -2250,6 +2571,11 @@ const LAUNCH_BARE_RE = /(?:^|[^\w#&/.-])#(\d{1,6})\b/g;
 const LAUNCH_REPO_TOKEN_RE = /(?:^|[\s(\[`'"*_])([A-Za-z][\w-]{0,60})[ \t]+$/;
 /** `PR #N`, `pull request #N`: the brief SAYS the number is a PR. */
 const LAUNCH_PR_MARK_RE = /(?:^|[^\w])(?:PR|pull[ \t]+request)[ \t]*$/i;
+function isLaunchItemWord(word: string, pr: number): boolean {
+  return LAUNCH_ITEM_WORD_RE.test(word) && !(pr > LAUNCH_ITEM_NUMBER_MAX && LAUNCH_ITEM_VERB_RE.test(word));
+}
+/** A numbered list item's number, `1. …` or `2) …` — see `launchPrRefs`. */
+const NUMBERED_ITEM_RE = /^[ \t]*(\d{1,2})[.)][ \t]+\S/gm;
 /** At most this many refs per launch — one `review-launch` event each. */
 export const LAUNCH_REFS_MAX = 8;
 /**
@@ -2311,10 +2637,19 @@ const LIST_BODY_LINE_RE = /^(?:[ \t]*$|[ \t]+\S|[ \t]*(?:[-*+]|\d{1,2}[.)])[ \t]
  * read only where no `#` word, `&`, `/`, `.` or `-` is glued to it
  * (`src/foo.ts#12`, `&#123;`). Empty when the launch names none — it still
  * counts as a review, it just does not claim a PR.
+ *
+ * A FINDING REFERENCE IS NOT A PR (v22, round-12 R12-4): a bare `#N` with no
+ * word and no `PR` mark before it, whose N numbers an item of a numbered list
+ * in the same brief, points at that item. Verify agent a3d1cda6 for muninn
+ * #632 listed its findings `1.`…`5.` and asked about "#1", "#2" and "#3"; read
+ * as PRs, they took the launch off #632. Nor is a `#N` whose word names an
+ * item (`finding #2`, `Check #1`, `LAUNCH_ITEM_WORD_RE`), or an ordinal
+ * (`PR #6 of 10`, fix round 1).
  */
 export function launchPrRefs(text: string): LaunchPrRef[] {
   const out: LaunchPrRef[] = [];
   const seen = new Set<string>();
+  const listItems = new Set([...text.matchAll(NUMBERED_ITEM_RE)].map((m) => Number(m[1])));
   // One form's matches, in text order: [start, end, pr, repo].
   const lineAt = (i: number) => {
     const from = text.lastIndexOf("\n", i - 1) + 1;
@@ -2358,7 +2693,9 @@ export function launchPrRefs(text: string): LaunchPrRef[] {
   );
   collect(
     "bare",
-    [...text.matchAll(LAUNCH_BARE_RE)].map((m) => {
+    [...text.matchAll(LAUNCH_BARE_RE)]
+      .filter((m) => !isOrdinalTail(Number(m[1]), m[2]!))
+      .map((m) => {
       const hash = m.index + m[0].indexOf("#");
       const before = text.slice(Math.max(0, hash - 80), hash);
       const marked = LAUNCH_PR_MARK_RE.test(before);
@@ -2366,8 +2703,17 @@ export function launchPrRefs(text: string): LaunchPrRef[] {
       const token = LAUNCH_REPO_TOKEN_RE.exec(head)?.[1] ?? null;
       // The list gap is measured up to the `#`, so the words before it (a
       // repo, a `PR` mark) sit inside the gap the list rule allows for.
-      return [hash, m.index + m[0].length, Number(m[1]), marked ? (token ? `${token} PR` : "PR") : token];
-    }),
+      return [hash, m.index + m[0].length, Number(m[1]), marked ? (token ? `${token} PR` : "PR") : token] as [
+        number,
+        number,
+        number,
+        string | null,
+      ];
+    })
+      .filter(
+        ([, , pr, repo]) =>
+          (repo !== null || !listItems.has(pr)) && !(repo && isLaunchItemWord(repo, pr)),
+      ),
   );
   return out;
 }
@@ -3866,6 +4212,35 @@ function gatesInLine(
 }
 
 /**
+ * The CLI's `<forked-skill-launch>{json}</forked-skill-launch>` record. Cut by
+ * index, with no length cap: the JSON carries the run's arguments, and a
+ * `/code-review` with a pasted brief runs past any fixed bound (fix round 2).
+ */
+const FORKED_SKILL_LAUNCH_OPEN = "<forked-skill-launch>";
+const FORKED_SKILL_LAUNCH_CLOSE = "</forked-skill-launch>";
+
+/**
+ * The fork a typed `/code-review` launched, off the system entry that records
+ * it (`Running in the background as @code-review` + `<forked-skill-launch>`),
+ * or null for any other skill or shape.
+ */
+export function forkedReviewLaunch(content: string): { agentId: string; description: string } | null {
+  const open = content.indexOf(FORKED_SKILL_LAUNCH_OPEN);
+  if (open < 0) return null;
+  const from = open + FORKED_SKILL_LAUNCH_OPEN.length;
+  const close = content.indexOf(FORKED_SKILL_LAUNCH_CLOSE, from);
+  if (close <= from) return null;
+  try {
+    const rec = JSON.parse(content.slice(from, close));
+    if (String(rec?.skillName ?? "").replace(/^\//, "") !== REVIEW_SKILL_NAME) return null;
+    if (typeof rec.agentId !== "string" || !/^[\w-]{1,64}$/.test(rec.agentId)) return null;
+    return { agentId: rec.agentId, description: typeof rec.description === "string" ? rec.description : "" };
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Every pipeline marker one transcript entry carries.
  *
  * TWO GATES run before any phrase is looked for, and both are noise defenses
@@ -3976,10 +4351,28 @@ export function pipelineEventsFromEntry(
   // plain STRING content on a real, non-meta, non-sidechain user turn. Injected
   // CLAUDE.md text, skill preambles and tool results are all block arrays or
   // meta entries, and those carry the phrases constantly.
+  // A typed `/code-review` that forked: see `review-fork`.
+  if (obj.type === "system" && !obj.isSidechain && typeof obj.content === "string") {
+    const fork = forkedReviewLaunch(obj.content);
+    if (fork) push("review-fork", 0, quote(fork.description), { toolUseId: fork.agentId });
+  }
+
   if (obj.type === "user" && obj.message?.role === "user" && !obj.isMeta && !obj.isSidechain) {
     const typed = typeof obj.message.content === "string" ? obj.message.content.trim() : "";
     if (typed && (REVIEW_TYPED_TAG_RE.test(typed) || REVIEW_TYPED_BARE_RE.test(typed))) {
-      push("review-typed", 0, quote(typed));
+      // Placed by its own arguments (v22, `codeReviewArgsTarget`): one event per
+      // PR named, the k-th at `k * LAUNCH_REF_SEQ_STRIDE`, each with a declared
+      // repo token; anything else is one event with no token, which the ledger
+      // places by the clock as before.
+      const target = codeReviewArgsTarget(typedReviewArgs(typed));
+      if (target.kind === "clock") push("review-typed", 0, quote(typed));
+      else
+        target.prs.forEach((t, k) =>
+          push("review-typed", k * LAUNCH_REF_SEQ_STRIDE, quote(typed), {
+            prNumber: t.pr,
+            repo: declaredRepoToken(t.repo, t.hint),
+          }),
+        );
     }
     if (typed && CAMPAIGN_SKILL_TYPED_RE.test(typed)) {
       push("campaign-skill", 0, quote(typed));
@@ -4068,6 +4461,24 @@ export function pipelineEventsFromEntry(
       continue;
     }
 
+    // The model-started `/code-review`'s ARGUMENTS (v22): see
+    // `review-skill-target`. Keyed on the call's id, which the `review-skill`
+    // event minted from its result carries too, so no state crosses a read.
+    if (block.name === "Skill" && String(block.input?.skill ?? "").replace(/^\//, "") === REVIEW_SKILL_NAME) {
+      const args = typeof block.input?.args === "string" ? block.input.args.slice(0, MAX_MARKER_TEXT_LEN) : "";
+      const target = codeReviewArgsTarget(args);
+      if (target.kind === "prs") {
+        target.prs.forEach((t, k) =>
+          push("review-skill-target", seq + k * LAUNCH_REF_SEQ_STRIDE, quote(args), {
+            toolUseId: id,
+            prNumber: t.pr,
+            repo: declaredRepoToken(t.repo, t.hint),
+          }),
+        );
+      }
+      continue;
+    }
+
     if (block.name === "Agent" || block.name === "Task") {
       const type = block.input?.subagent_type;
       if (typeof type !== "string" || !id) continue;
@@ -4085,17 +4496,23 @@ export function pipelineEventsFromEntry(
       // LAUNCH_REF_SEQ_STRIDE` so the event key stays unique; the ledger folds
       // them back into one launch by `tool_use_id`. A launch naming none is
       // one event with no PR, as before.
-      const refs = launchPrRefs(text);
+      //
+      // A brief with `Review target:` lines (v22) is stored by those lines
+      // ALONE, each repo token declared (`declaredRepoToken`), and none of the
+      // prose rules run on it; one declaring only a branch is one event with
+      // the branch's declared token and no PR, which credits no merge.
       const launchQuote = quote(text || type);
-      if (!refs.length) push("review-launch", seq, launchQuote, { toolUseId: id });
-      refs.forEach((ref, k) =>
-        push("review-launch", seq + k * LAUNCH_REF_SEQ_STRIDE, launchQuote, {
-          toolUseId: id,
-          prNumber: ref.pr,
-          // A joined ref is stored with a `+` in front (`+muninn`, `+` alone
+      const declared = reviewTargetLines(text);
+      const events: [number | null, string | null][] = declared
+        ? declared.prs.length
+          ? declared.prs.map((t) => [t.pr, declaredRepoToken(t.repo)])
+          : [[null, declaredRepoToken(declared.branches[0] ?? null)]]
+        : // A joined ref is stored with a `+` in front (`+muninn`, `+` alone
           // for no word): the column is the only place the list survives.
-          repo: ref.joined ? `+${ref.repo ?? ""}` : ref.repo,
-        }),
+          launchPrRefs(text).map((ref) => [ref.pr, ref.joined ? `+${ref.repo ?? ""}` : ref.repo]);
+      if (!events.length) push("review-launch", seq, launchQuote, { toolUseId: id });
+      events.forEach(([prNumber, repo], k) =>
+        push("review-launch", seq + k * LAUNCH_REF_SEQ_STRIDE, launchQuote, { toolUseId: id, prNumber, repo }),
       );
       // A reviewer brief that says the repo's CI is paused is the session
       // stating it, and 7 of 152 real briefs carry the line. This branch used to
@@ -4356,6 +4773,7 @@ export function reviewRunFromEntry(
   sourceFile: string,
   launchedAsReviewer = false,
   activity?: ReviewerActivity | (() => ReviewerActivity),
+  meta: SubagentMeta = NO_SUBAGENT_META,
 ): ReviewRun | null {
   const obj = entry as any;
   const type = obj?.attributionAgent;
@@ -4417,7 +4835,43 @@ export function reviewRunFromEntry(
     verdictQuote: quote(verdict.quote),
     source,
     markersVersion: PIPELINE_MARKERS_VERSION,
+    parentAgentId: meta.parentAgentId,
+    isFork: meta.isFork,
   };
+}
+
+/** What a subagent transcript's sibling `agent-<id>.meta.json` says about its launch. */
+export interface SubagentMeta {
+  /** The subagent that launched this one; null for the main loop's. */
+  parentAgentId: string | null;
+  /**
+   * `isFork: true` — see `ReviewRun.isFork`. Null when there is no readable
+   * meta file: a fork's meta can be born minutes after its transcript (three
+   * measured at 193–568 s), and a stored `false` would never be refilled.
+   */
+  isFork: boolean | null;
+}
+
+export const NO_SUBAGENT_META: SubagentMeta = { parentAgentId: null, isFork: null };
+
+/**
+ * A subagent transcript's `agent-<id>.meta.json` (v22): its `parentAgentId` and
+ * `isFork`, or `NO_SUBAGENT_META` (both unknown) for no meta file or an
+ * unreadable one. A readable file without `isFork` is a known `false`: the CLI
+ * writes the key only when it is true. Read once per FILE by both sinks, the
+ * scanner and the backfill.
+ */
+export function subagentMeta(transcript: string): SubagentMeta {
+  if (!transcript.endsWith(".jsonl")) return NO_SUBAGENT_META;
+  try {
+    const meta = JSON.parse(readFileSync(transcript.replace(/\.jsonl$/, ".meta.json"), "utf8"));
+    return {
+      parentAgentId: typeof meta?.parentAgentId === "string" && meta.parentAgentId ? meta.parentAgentId : null,
+      isFork: meta?.isFork === true,
+    };
+  } catch {
+    return NO_SUBAGENT_META;
+  }
 }
 
 /**

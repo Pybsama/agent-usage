@@ -162,3 +162,36 @@ describe("v16: the three review_run sinks agree", () => {
     expect([...mem.reviewRuns.values()].map((r) => r.empirical)).toEqual([true]);
   });
 });
+
+describe("fix round 2: a fork whose meta file arrives after its transcript", () => {
+  // Three real fork metas were born 193–568 s after their transcripts, each
+  // while the transcript was still being written.
+  test("is stored as unknown, then filled as a fork on the next read, on every sink", () => {
+    writeFileSync(file, PROMPT + HANDBACK);
+    const mem = new UsageScanner({ isProjectRoot: () => false });
+    mem.scan([{ dir: root, host: "h" }]);
+    const store = new SqliteStore(join(dir, "u.db"), { host: "h" });
+    const sqScanner = makeScanner(store, () => false);
+    sqScanner.scan([{ dir: root, host: "h" }]);
+    const fork = () => store.db.query("SELECT is_fork AS f, parent_agent_id AS p FROM review_run").all();
+    const backfill = () =>
+      markersFromFile({ file, mtimeMs: statSync(file).mtimeMs, host: "h", isProjectRoot: () => false, root }).runs.map(
+        (r) => r.isFork ?? null,
+      );
+    expect(fork()).toEqual([{ f: null, p: null }]);
+    expect([...mem.reviewRuns.values()].map((r) => r.isFork ?? null)).toEqual([null]);
+    expect(backfill()).toEqual([null]);
+
+    writeFileSync(
+      file.replace(/\.jsonl$/, ".meta.json"),
+      JSON.stringify({ agentType: "fork", isFork: true, parentAgentId: "a265ae7e8de8ecab9" }),
+    );
+    appendFileSync(file, CLOSER);
+    mem.scan([{ dir: root, host: "h" }]);
+    sqScanner.scan([{ dir: root, host: "h" }]);
+    expect(fork()).toEqual([{ f: 1, p: "a265ae7e8de8ecab9" }]);
+    expect([...mem.reviewRuns.values()].map((r) => r.isFork)).toEqual([true]);
+    expect(backfill()).toEqual([true, true]);
+    store.close();
+  });
+});

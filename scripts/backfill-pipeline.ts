@@ -93,6 +93,8 @@ import {
   type ReviewerActivity,
   pipelineEventsFromEntry,
   reviewRunFromEntry,
+  subagentMeta,
+  NO_SUBAGENT_META,
   type PipelineEvent,
   type ReviewRun,
 } from "../src/pipeline-markers";
@@ -201,6 +203,7 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   // `entries[0]` is the SECOND entry and the two sinks would disagree about
   // whether the transcript belongs to a reviewer.
   const launchedAsReviewer = subagent && isReviewerTranscriptHead(read.firstLine);
+  const agentMeta = subagent ? subagentMeta(f.file) : NO_SUBAGENT_META;
   // What the subagent DID, over the whole file — see `ReviewerActivity`. The
   // scanner reads the same fact off the same bytes.
   let activity: ReviewerActivity | undefined;
@@ -218,7 +221,7 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   const out: FileMarkers = { events: [], runs: [] };
   for (const entry of read.entries) {
     if (subagent) {
-      const run = reviewRunFromEntry(entry, read.ctx, f.file, launchedAsReviewer, activityOf);
+      const run = reviewRunFromEntry(entry, read.ctx, f.file, launchedAsReviewer, activityOf, agentMeta);
       if (run) out.runs.push(run);
     } else {
       out.events.push(...pipelineEventsFromEntry(entry, read.ctx, state));

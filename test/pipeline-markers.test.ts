@@ -60,6 +60,10 @@ import {
   reviewRunFromEntry,
   reviewRunSupersedes,
   subjectPrNumber,
+  reviewTargetLines,
+  codeReviewArgsTarget,
+  typedReviewArgs,
+  subagentMeta,
   type PipelineEvent,
   type PipelineEventKind,
 } from "../src/pipeline-markers";
@@ -1464,9 +1468,10 @@ describe("the phrase shapes themselves", () => {
  * line is a review-floor statement, and both facts are true of it.)
  */
 describe("the mandated statements still mint (markers v12)", () => {
-  const MANDATED = gateShapes.shapes.map(
-    (s) => [s.name, s.line, [...s.kinds].sort()] as [string, string, string[]],
-  );
+  // The prose-channel shapes; a `brief` shape (v22) is read in its own channel below.
+  const MANDATED = gateShapes.shapes
+    .filter((s) => s.channels.includes("prose"))
+    .map((s) => [s.name, s.line, [...s.kinds].sort()] as [string, string, string[]]);
 
   /**
    * THROUGH THE REAL EXTRACTOR, because a regex is not the pipeline.
@@ -1539,15 +1544,60 @@ describe("the mandated statements still mint (markers v12)", () => {
   const CHANNELED = gateShapes.shapes.flatMap((s) =>
     s.channels.map((c) => [s.name, c, s.line, [...s.kinds].sort()] as [string, string, string, string[]]),
   );
+  /**
+   * THE `brief` CHANNEL (v22): the mandated `Review target:` line as the first
+   * line of a reviewer launch prompt, followed by prose naming other PRs that
+   * must not count.
+   */
+  const briefEvents = (line: string, type = "code-reviewer") =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "shape-probe",
+        timestamp: "2026-09-05T00:00:00.000Z",
+        sessionId: "shape-probe",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "tu_brief",
+              name: "Agent",
+              input: {
+                subagent_type: type,
+                prompt: `${line}\nContext: muninn #5 and https://github.com/RuneLind/huginn/pull/9 are open.`,
+              },
+            },
+          ],
+        },
+      },
+      { sourceFile: "shapes", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
+      newPipelineScanState(),
+    );
   test.each(CHANNELED)("mandated %s mints its kinds in the %s channel", (_name, channel, line, kinds) => {
-    const minted = channel === "command" ? kindsMintedOnCommand(line) : kindsMintedFor(line).map(String).sort();
+    const minted =
+      channel === "command"
+        ? kindsMintedOnCommand(line)
+        : channel === "brief"
+          ? briefEvents(line).map((e) => String(e.kind)).sort()
+          : kindsMintedFor(line).map(String).sort();
     expect(minted).toEqual(kinds);
   });
+  test.each(gateShapes.shapes.filter((s) => s.channels.includes("brief")).map((s) => [s.name, s] as const))(
+    "mandated %s stores its declared ref and nothing else, for any agent type",
+    (_name, s) => {
+      const x = s as { line: string; pr?: number | null; repo?: string };
+      for (const type of ["code-reviewer", "general-purpose"]) {
+        expect(briefEvents(x.line, type).map((e) => [e.prNumber, e.repo])).toEqual([[x.pr ?? null, x.repo ?? null]]);
+      }
+    },
+  );
 
-  test("every fixture entry names its channels, and only the two that exist", () => {
+  test("every fixture entry names its channels, and only the three that exist", () => {
     for (const s of gateShapes.shapes) {
-      expect(s.channels).toContain("prose");
-      for (const c of s.channels) expect(["prose", "command"]).toContain(c);
+      // A `brief` shape is a launch line, never prose; every other is prose.
+      expect(s.channels.includes("prose") !== s.channels.includes("brief")).toBe(true);
+      for (const c of s.channels) expect(["prose", "command", "brief"]).toContain(c);
     }
   });
 
@@ -1664,7 +1714,9 @@ describe("the mandated statements still mint (markers v12)", () => {
    * phrase alone does not carry, so the probe mints one of the two kinds
    * `MANDATED` asserts for the full line above.
    */
-  test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.kinds as string[]] as const))(
+  test.each(
+    gateShapes.shapes.filter((s) => s.channels.includes("prose")).map((s) => [s.name, s.phrase, s.kinds as string[]] as const),
+  )(
     "fixture %s: its phrase is one the extractor reads",
     (_name, phrase, kinds) => {
       // `0 findings` and not `why`: since v12 a `verify pass (fix round N):`
@@ -1683,6 +1735,20 @@ describe("the mandated statements still mint (markers v12)", () => {
       const minted = kindsMintedFor(probe).map(String);
       expect(minted.filter((k) => !kinds.includes(k))).toEqual([]);
       expect(minted.length > 0).toBe(kinds.length > 0);
+    },
+  );
+
+  // ...and a `brief` entry's phrase is read in its channel: the label before a
+  // PR URL is a declared target, and the label before free text is no
+  // declaration, so the brief's prose refs are read as before v22.
+  test.each(gateShapes.shapes.filter((s) => s.channels.includes("brief")).map((s) => [s.name, s.phrase] as const))(
+    "fixture %s: its phrase is one the extractor reads in a brief",
+    (_name, phrase) => {
+      expect(briefEvents(`${phrase} https://github.com/o/r/pull/1`).map((e) => [e.prNumber, e.repo])).toEqual([[1, "=o/r"]]);
+      expect(briefEvents(`${phrase} the local branch`).map((e) => [e.prNumber, e.repo])).toEqual([
+        [9, "RuneLind/huginn"],
+        [5, "muninn"],
+      ]);
     },
   );
 
@@ -3896,7 +3962,8 @@ describe("v16: the launch names its PR by URL, and its repo", () => {
     // A bare word before `#N` is only a CANDIDATE repo; the ledger keeps it
     // when it resolves (`Code-review`, `then`, `round` do not).
     ["Code-review #5", [[5, "Code-review", "bare"]]],
-    ["Verify fix round #3 of muninn #5", [[3, "round", "bare"], [5, "muninn", "bare"]]],
+    // ...and an item word (`round`, fix round 1) makes no ref at all.
+    ["Verify fix round #3 of muninn #5", [[5, "muninn", "bare"]]],
   ])("%p", (prompt, want) => {
     expect(refs(prompt)).toEqual(want);
   });
@@ -4263,6 +4330,361 @@ describe("v18: the model-started /code-review (`review-skill`)", () => {
       newPipelineScanState(),
     );
     expect(evs.map((e) => e.kind)).toEqual(["review-typed"]);
+  });
+});
+
+describe("v22: the declared review target (round-12 R12-4)", () => {
+  const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  const launch = (prompt: string, type = "code-reviewer") =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-l",
+        sessionId: "s",
+        timestamp: "2026-10-02T10:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu-l", name: "Agent", input: { subagent_type: type, prompt } }],
+        },
+      },
+      ctx,
+      newPipelineScanState(),
+    ).filter((e) => e.kind === "review-launch");
+  const refsOf = (prompt: string, type?: string) => launch(prompt, type).map((e) => [e.prNumber, e.repo]);
+
+  test("a brief with no target line keeps the prose rules", () => {
+    expect(reviewTargetLines("Review muninn #5 for the reader.")).toBeNull();
+    expect(refsOf("Review muninn #5 for the reader.")).toEqual([[5, "muninn"]]);
+  });
+
+  test("the target line's ref is stored alone, declared, whatever else the brief names", () => {
+    const prompt =
+      "Review target: https://github.com/RuneLind/muninn/pull/632\n" +
+      "Context: huginn #139, https://github.com/RuneLind/claude-usage/pull/237 and RuneLind/mimir#4 are related.";
+    expect(refsOf(prompt)).toEqual([[632, "=RuneLind/muninn"]]);
+  });
+
+  test("one line per PR declares each; a slug counts; emphasis and repeats fold", () => {
+    const prompt =
+      "Review target: https://github.com/RuneLind/muninn/pull/5\nReview target: RuneLind/huginn#9\n" +
+      "**Review target:** `https://github.com/RuneLind/muninn/pull/5`\nbody";
+    expect(refsOf(prompt)).toEqual([
+      [5, "=RuneLind/muninn"],
+      [9, "=RuneLind/huginn"],
+    ]);
+  });
+
+  test("a branch target declares no PR; a line whose ref does not parse is no declaration", () => {
+    expect(reviewTargetLines("Review target: RuneLind/muninn@wiki-ref-links\n")).toEqual({
+      prs: [],
+      branches: ["RuneLind/muninn@wiki-ref-links"],
+    });
+    expect(refsOf("Review target: RuneLind/muninn@wiki-ref-links\nAlso see muninn #631.")).toEqual([
+      [null, "=RuneLind/muninn@wiki-ref-links"],
+    ]);
+    // The template's placeholder, or free text after the label, declares
+    // nothing, and the brief keeps the prose rules.
+    expect(reviewTargetLines("Review target: <PR URL>\n")).toBeNull();
+    expect(refsOf("Review target: the local branch\nReview muninn #5.")).toEqual([[5, "muninn"]]);
+  });
+
+  test("a target line or the verify template's opening makes any agent type a review launch", () => {
+    // The synthetic acceptance launch: a general-purpose brief that opens with
+    // the template, with no target line.
+    const verify = "Adversarial verify of fix round 1 on https://github.com/RuneLind/muninn/pull/632. Scope: ONLY …";
+    expect(isReviewLaunchPrompt(verify)).toBe(true);
+    expect(refsOf(verify, "general-purpose")).toEqual([[632, "RuneLind/muninn"]]);
+    expect(isReviewLaunchPrompt(`Review target: https://github.com/o/r/pull/3\n\n*"${verify}`)).toBe(true);
+    expect(refsOf("Review target: https://github.com/o/r/pull/3\nCheck the store.", "Explore")).toEqual([
+      [3, "=o/r"],
+    ]);
+    // Free-form openers are not added, and the placeholder line is no target.
+    expect(isReviewLaunchPrompt("You are a fresh verify reviewer for the store change.")).toBe(false);
+    expect(isReviewLaunchPrompt("Research/review task — compare the two parsers.")).toBe(false);
+    expect(isReviewLaunchPrompt("Write the brief. Its first line is\nReview target: <PR URL>\n")).toBe(false);
+    expect(refsOf("Implement the target parser for #12.", "general-purpose")).toEqual([]);
+  });
+
+  test("a numbered list's own item numbers are finding references, not PRs", () => {
+    const prompt =
+      "Findings:\n1. Store pairing\n2. Roll-up\n3. Chip\n\nCheck each (e.g. #1: ordering; #2: lost facts; #3: ages).";
+    expect(launchPrRefs(prompt)).toEqual([]);
+    // ...but a ref with a word, a PR mark, or a number no item has still counts.
+    expect(launchPrRefs(`${prompt} Then muninn #2. PR #3. (#7)`).map((r) => [r.pr, r.repo])).toEqual([
+      [2, "muninn"],
+      [3, "PR"],
+      [7, null],
+    ]);
+  });
+
+  test("an `#N/M` ordinal is not a PR", () => {
+    expect(launchPrRefs("Campaign PR #6/10 of the plan; see muninn #12.").map((r) => r.pr)).toEqual([12]);
+    expect(launchPrRefs("Campaign PR 6/10 of the plan.")).toEqual([]);
+  });
+
+  test.each<[string, string]>([
+    ["", "clock"],
+    ["medium", "clock"],
+    ["--fix", "clock"],
+    ["high --comment", "clock"],
+    ["high --max-findings 5", "clock"],
+    ["medium https://github.com/RuneLind/claude-usage/pull/237", "237 RuneLind/claude-usage"],
+    ["high 237", "237 -"],
+    ["--comment #12", "12 -"],
+    ["--max-findings all 41", "41 -"],
+    ["--effort high 218", "218 -"],
+    ["218 --effort high", "218 -"],
+    ["max RuneLind/muninn#5 focus on the store", "5 RuneLind/muninn"],
+    ["medium\nReview target: RuneLind/muninn#4\nalso RuneLind/muninn#5", "4 RuneLind/muninn"],
+    ["medium the local branch `review-bench` (one commit 7dc19295 on top of b23792b5), line 42", "clock"],
+    ["and fix what you recomend then /squash-pr-message", "clock"],
+    ["high RuneLind/muninn@wiki-ref-links", "clock"],
+    ["medium\nReview target: RuneLind/muninn@wiki-ref-links", "clock"],
+  ])("codeReviewArgsTarget(%p) → %s", (args, want) => {
+    const t = codeReviewArgsTarget(args);
+    expect(t.kind === "prs" ? t.prs.map((p) => `${p.pr} ${p.repo ?? "-"}`).join(", ") : t.kind).toBe(want);
+  });
+
+  test("typedReviewArgs reads both typed shapes", () => {
+    expect(typedReviewArgs("/code-review medium #3487")).toBe(" medium #3487");
+    expect(
+      typedReviewArgs(
+        "<command-message>code-review</command-message>\n<command-name>/code-review</command-name>\n<command-args>high 12</command-args>",
+      ),
+    ).toBe("high 12");
+    expect(typedReviewArgs("<command-name>/code-review</command-name>")).toBe("");
+  });
+
+  const typed = (content: string) =>
+    pipelineEventsFromEntry(
+      { type: "user", uuid: "u-t", sessionId: "s", timestamp: "2026-10-02T10:00:00.000Z", message: { role: "user", content } },
+      ctx,
+      newPipelineScanState(),
+    ).filter((e) => e.kind === "review-typed");
+
+  test("a typed /code-review stores what its arguments name: a PR, or nothing (the clock)", () => {
+    expect(typed("/code-review medium #3487").map((e) => [e.prNumber, e.repo, e.seq])).toEqual([[3487, "=", 0]]);
+    expect(typed("/code-review medium the bench branch").map((e) => [e.prNumber, e.repo])).toEqual([[null, null]]);
+    expect(typed("/code-review medium").map((e) => [e.prNumber, e.repo])).toEqual([[null, null]]);
+  });
+
+  const skillCall = (input: Record<string, unknown>) =>
+    pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-s",
+        sessionId: "s",
+        timestamp: "2026-10-02T10:00:00.000Z",
+        message: { role: "assistant", content: [{ type: "tool_use", id: "tu-s", name: "Skill", input }] },
+      },
+      ctx,
+      newPipelineScanState(),
+    ).map((e) => [e.kind, e.toolUseId, e.prNumber, e.repo]);
+
+  test("a model-started /code-review's call mints what its args name as review-skill-target", () => {
+    expect(skillCall({ skill: "code-review", args: "medium https://github.com/RuneLind/claude-usage/pull/237" })).toEqual([
+      ["review-skill-target", "tu-s", 237, "=RuneLind/claude-usage"],
+    ]);
+    // Args naming no PR mint nothing: the ledger keeps the clock.
+    expect(skillCall({ skill: "code-review", args: "medium the local branch `review-bench`" })).toEqual([]);
+    expect(skillCall({ skill: "code-review" })).toEqual([]);
+    expect(skillCall({ skill: "code-review", args: "high" })).toEqual([]);
+    expect(skillCall({ skill: "simplify", args: "medium 5" })).toEqual([]);
+  });
+
+  test("a subagent's parent and fork flag are read off its meta file; none, a bad file or no meta is empty", () => {
+    const dir = mkdtempSync(join(tmpdir(), "r12c-meta-"));
+    try {
+      writeFileSync(join(dir, "agent-a1.jsonl"), "");
+      writeFileSync(join(dir, "agent-a1.meta.json"), JSON.stringify({ agentType: "opus-finder", parentAgentId: "afork" }));
+      writeFileSync(join(dir, "agent-a2.jsonl"), "");
+      writeFileSync(join(dir, "agent-a2.meta.json"), JSON.stringify({ agentType: "code-reviewer" }));
+      writeFileSync(join(dir, "agent-a3.jsonl"), "");
+      writeFileSync(join(dir, "agent-a3.meta.json"), "{not json");
+      writeFileSync(join(dir, "agent-a5.jsonl"), "");
+      writeFileSync(
+        join(dir, "agent-a5.meta.json"),
+        JSON.stringify({ agentType: "fork", isFork: true, parentAgentId: "a265ae7e8de8ecab9" }),
+      );
+      expect(subagentMeta(join(dir, "agent-a1.jsonl"))).toEqual({ parentAgentId: "afork", isFork: false });
+      expect(subagentMeta(join(dir, "agent-a2.jsonl"))).toEqual({ parentAgentId: null, isFork: false });
+      // No readable meta: unknown, not "not a fork" — a later read fills it.
+      expect(subagentMeta(join(dir, "agent-a3.jsonl"))).toEqual({ parentAgentId: null, isFork: null });
+      expect(subagentMeta(join(dir, "agent-a4.jsonl"))).toEqual({ parentAgentId: null, isFork: null });
+      expect(subagentMeta(join(dir, "agent-a5.jsonl"))).toEqual({ parentAgentId: "a265ae7e8de8ecab9", isFork: true });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a review run carries the parent it is given", () => {
+    const entry = {
+      type: "assistant",
+      uuid: "u-r",
+      sessionId: "s",
+      isSidechain: true,
+      agentId: "a6b59e8532012fef2",
+      attributionAgent: "opus-finder",
+      timestamp: "2026-10-01T14:15:34.819Z",
+      message: { role: "assistant", content: [{ type: "text", text: "Verdict: 2 findings." }] },
+    };
+    expect(
+      reviewRunFromEntry(entry, ctx, "agent-a6b59e8532012fef2.jsonl", false, undefined, {
+        parentAgentId: "afork",
+        isFork: false,
+      })?.parentAgentId,
+    ).toBe("afork");
+    expect(reviewRunFromEntry(entry, ctx, "agent-a6b59e8532012fef2.jsonl")?.parentAgentId).toBeNull();
+  });
+});
+
+describe("round-12 C fix round 1 — the target line leads, the args name PRs, ordinals are not PRs", () => {
+  const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  const url = "https://github.com/RuneLind/muninn/pull/632";
+  // The implementer brief that pastes the verify template it will dispatch.
+  const fixerBrief =
+    `Fix round 1 for ${url} (wiki rail marks). Fix the two findings, add red tests.\n\n` +
+    `After you push, I dispatch this verify brief:\n\nReview target: ${url}\n` +
+    `Adversarial verify of fix round 1 for ${url}. Read only the fix diff.`;
+
+  test("a target line or template pasted after other text is no declaration (finding 1)", () => {
+    expect(reviewTargetLines(fixerBrief)).toBeNull();
+    expect(isReviewLaunchPrompt(fixerBrief)).toBe(false);
+    // A quoted earlier brief's line adds no second declared PR.
+    const quoted = `Review target: ${url}\n\n> Review target: https://github.com/RuneLind/muninn/pull/629\n> old brief`;
+    expect(reviewTargetLines(quoted)?.prs.map((p) => p.pr)).toEqual([632]);
+    expect(reviewTargetLines(`> Review target: ${url}\nReview it.`)).toBeNull();
+    expect(reviewTargetLines(`- Review target: ${url}`)).toBeNull();
+    expect(reviewTargetLines("```\nReview target: " + url + "\n```")).toBeNull();
+    // The opener only as this brief's own first line: a quoted one is not.
+    expect(isReviewLaunchPrompt("> Adversarial verify of fix round 2 for the store change.")).toBe(false);
+  });
+
+  test("the leading block still declares, with emphasis and blank lines (finding 1)", () => {
+    const brief = `\n**Review target:** ${url}\n\nReview target: RuneLind/muninn#633\nAdversarial verify of fix round 1 for both.`;
+    expect(reviewTargetLines(brief)?.prs.map((p) => p.pr)).toEqual([632, 633]);
+    expect(isReviewLaunchPrompt(brief)).toBe(true);
+    expect(isReviewLaunchPrompt(`Review target: <PR URL>\n\nAdversarial verify of fix round 3 for x`)).toBe(true);
+  });
+
+  test("an implementer brief quoting the template is stored by the prose rules, not as declared (finding 1)", () => {
+    const events = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-f",
+        sessionId: "s",
+        timestamp: "2026-10-02T10:00:00.000Z",
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_f", name: "Agent", input: { subagent_type: "general-purpose", prompt: fixerBrief } }],
+        },
+      },
+      ctx,
+      newPipelineScanState(),
+    ).filter((e) => e.kind === "review-launch");
+    expect(events).toEqual([]);
+  });
+
+  test.each<[string, string]>([
+    ["medium PR #237", "237 -"],
+    ["medium pr 237", "237 -"],
+    ["low the diff for #632", "632 for"],
+    ["medium review muninn #632", "632 muninn"],
+    ["high pull request 41 please", "41 -"],
+    ["medium #3206 og så /github-pr-review", "3206 -"],
+    ["123456", "clock"],
+    ["high 12345", "12345 -"],
+    ["medium PR #6 of 10", "clock"],
+    ["medium\nReview target: RuneLind/muninn#4\nalso RuneLind/muninn#5", "4 RuneLind/muninn"],
+  ])("codeReviewArgsTarget(%p) → %s (finding 6)", (args, want) => {
+    const t = codeReviewArgsTarget(args);
+    expect(t.kind === "prs" ? t.prs.map((p) => `${p.pr} ${p.repo ?? "-"}`).join(", ") : t.kind).toBe(want);
+  });
+
+  test("a typed /code-review's hint word is stored as a hint, a slug as declared (finding 6)", () => {
+    const typed = (content: string) =>
+      pipelineEventsFromEntry(
+        { type: "user", uuid: "u-t", sessionId: "s", timestamp: "2026-10-02T10:00:00.000Z", message: { role: "user", content } },
+        ctx,
+        newPipelineScanState(),
+      )
+        .filter((e) => e.kind === "review-typed")
+        .map((e) => [e.prNumber, e.repo]);
+    expect(typed("/code-review medium review muninn #632")).toEqual([[632, "=~muninn"]]);
+    expect(typed("/code-review medium RuneLind/muninn#632")).toEqual([[632, "=RuneLind/muninn"]]);
+    expect(typed("/code-review high and fix what you recomend")).toEqual([[null, null]]);
+  });
+
+  test.each<[string]>([["PR #6 of 10"], ["PR #6 / 10"], ["PR #6–10"], ["PR #6 av 10"], ["see finding #2"], ["Check #1 first"]])(
+    "%p names no PR (finding 10)",
+    (text) => {
+      expect(launchPrRefs(text)).toEqual([]);
+    },
+  );
+
+  test("a typed run's fork is minted from the CLI's forked-skill-launch entry (finding 2)", () => {
+    const entry = (content: string) => ({
+      type: "system",
+      subtype: "local_command",
+      uuid: "u-sys",
+      sessionId: "30e3ee02",
+      timestamp: "2026-09-30T07:36:50.643Z",
+      content,
+    });
+    const launch = (skill: string) =>
+      `<local-command-stdout>Running in the background as @${skill}</local-command-stdout>\n<forked-skill-launch>` +
+      JSON.stringify({ agentId: "ad40aab8afc58fd49", skillName: skill, description: `/${skill} medium #3206` }) +
+      "</forked-skill-launch>";
+    expect(
+      pipelineEventsFromEntry(entry(launch("code-review")), ctx, newPipelineScanState()).map((e) => [e.kind, e.toolUseId]),
+    ).toEqual([["review-fork", "ad40aab8afc58fd49"]]);
+    expect(pipelineEventsFromEntry(entry(launch("recall")), ctx, newPipelineScanState())).toEqual([]);
+    expect(pipelineEventsFromEntry(entry("<forked-skill-launch>{bad</forked-skill-launch>"), ctx, newPipelineScanState())).toEqual([]);
+  });
+});
+
+describe("round-12 C fix round 2 — a range continues its count; a long fork record still mints", () => {
+  const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" };
+  test.each<[string, number[]]>([
+    ["Review muninn PR #632 - 3 findings fixed", [632]],
+    ["Review #632 — 12 lines changed", [632]],
+    ["Review muninn #632-3 first", [632]],
+    ["Review #632 / 3 files", [632]],
+    ["Review muninn #632, check #633", [632, 633]],
+    // Still not PRs: ranges and slate positions that continue the count, and
+    // small item numbers after a verb-shaped item word.
+    ["PR #6 - 10 of the plan", []],
+    ["PR #6-7 then", []],
+    ["PR #6 of 6", []],
+    ["check #12 first", []],
+    ["see line #120 and issue #1234", []],
+  ])("launchPrRefs(%p) → %p (finding 2)", (text, want) => {
+    expect(launchPrRefs(text).map((r) => r.pr)).toEqual(want);
+  });
+
+  test.each<[string, string]>([
+    ["medium PR 632 - 3 findings", "632 -"],
+    ["medium PR 632 — 12 lines", "632 -"],
+    ["medium PR 6 - 10", "clock"],
+    ["medium PR 6 of 10", "clock"],
+  ])("codeReviewArgsTarget(%p) → %s (finding 2)", (args, want) => {
+    const t = codeReviewArgsTarget(args);
+    expect(t.kind === "prs" ? t.prs.map((p) => `${p.pr} ${p.repo ?? "-"}`).join(", ") : t.kind).toBe(want);
+  });
+
+  test("a typed run's fork record with ~5 KB of arguments still mints its review-fork (finding 5)", () => {
+    const description = `/code-review medium ${"Review the change to the ledger join. ".repeat(140)}`;
+    expect(description.length).toBeGreaterThan(4096);
+    const content =
+      `<local-command-stdout>Running in the background as @code-review</local-command-stdout>\n<forked-skill-launch>` +
+      JSON.stringify({ agentId: "ad40aab8afc58fd49", skillName: "code-review", description }) +
+      "</forked-skill-launch>";
+    const events = pipelineEventsFromEntry(
+      { type: "system", subtype: "local_command", uuid: "u-sys", sessionId: "s", timestamp: "2026-09-30T07:36:50.643Z", content },
+      ctx,
+      newPipelineScanState(),
+    );
+    expect(events.map((e) => [e.kind, e.toolUseId])).toEqual([["review-fork", "ad40aab8afc58fd49"]]);
   });
 });
 

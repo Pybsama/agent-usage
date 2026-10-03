@@ -44,6 +44,8 @@ import {
   reviewRunFromEntry,
   type PendingMergeCommand,
   reviewRunSupersedes,
+  subagentMeta,
+  NO_SUBAGENT_META,
   reviewerActivityOf,
   type ReviewerActivity,
   type PipelineEvent,
@@ -509,7 +511,9 @@ class MapPipelineEventStore implements PipelineEventStore {
  * FIELD FOR FIELD with `SqliteStore.upsertReviewRun`, including the comparison:
  * `>` and not `>=`, so re-offering the same entry (every rescan from 0 does) is
  * a no-op rather than a rewrite, and a tie resolves to the first observation on
- * both sides. The record is replaced WHOLE — unlike the link and agent-type
+ * both sides. The launch facts (`parentAgentId`, `isFork`) fill a missing value
+ * from either record, as the SQLite sink's fill statement does. The record is
+ * otherwise replaced WHOLE — unlike the link and agent-type
  * stores' per-field merges — because every field comes from the same prose
  * entry and a later verdict supersedes an earlier one as a unit.
  */
@@ -517,7 +521,14 @@ class MapReviewRunStore implements ReviewRunStore {
   constructor(private readonly map: Map<string, ReviewRun>) {}
   upsertReviewRun(run: ReviewRun) {
     const existing = this.map.get(run.agentId);
-    if (!existing || reviewRunSupersedes(existing, run)) this.map.set(run.agentId, run);
+    // The launch facts fill a gap either way, as the SQLite sink's do.
+    const meta = (base: ReviewRun, other: ReviewRun | undefined): ReviewRun => ({
+      ...base,
+      parentAgentId: base.parentAgentId ?? other?.parentAgentId ?? null,
+      ...(base.isFork !== undefined || other?.isFork !== undefined ? { isFork: base.isFork ?? other?.isFork } : {}),
+    });
+    if (!existing || reviewRunSupersedes(existing, run)) this.map.set(run.agentId, meta(run, existing));
+    else this.map.set(run.agentId, meta(existing, run));
   }
 }
 
@@ -744,6 +755,10 @@ export class UsageScanner {
     // costs one JSON.parse of one line per changed subagent transcript.
     const head = subagentFile ? headLineOf(buf) : "";
     const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(head);
+    // ...and who launched it, when that was another subagent (v22): the forked
+    // `/code-review` its finders belong to; and whether it is a fork (fix round
+    // 1). See `ReviewRun.parentAgentId` and `ReviewRun.isFork`.
+    const agentMeta = subagentFile ? subagentMeta(file) : NO_SUBAGENT_META;
     // ...and what the subagent DID (v16, fix round 1): its tool calls, and how
     // many ran code — the `empirical` bit. Over the WHOLE file for the same
     // reason, and only once a verdict needs it: a resumed read that lands on the
@@ -855,7 +870,7 @@ export class UsageScanner {
       // the extractors gate on entry type and block type before any phrase regex
       // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
       if (subagentFile) {
-        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer, activityOf);
+        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer, activityOf, agentMeta);
         if (run) this.reviewRunStore.upsertReviewRun(run);
       } else {
         for (const event of pipelineEventsFromEntry(entry, ctx, pipeline)) {

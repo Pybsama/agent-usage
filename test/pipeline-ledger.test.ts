@@ -1797,6 +1797,86 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     store.close();
   });
 
+  // v22: a `/code-review` run placed by its arguments, through the store.
+  const pipe = (store: SqliteStore, over: Partial<PipelineEvent> & { uuid: string; kind: PipelineEvent["kind"] }) =>
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_merge",
+      toolUseId: "",
+      seq: 0,
+      timestamp: at(-900),
+      project: "/repo",
+      prNumber: null,
+      repo: null,
+      quote: "q",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      ...over,
+    });
+
+  test("v22: a typed run naming a PR reaches it by number; one naming none keeps the clock", () => {
+    const store = seed();
+    pipe(store, { uuid: "rt", kind: "review-typed", timestamp: at(-7200), prNumber: 42, repo: "=", quote: "/code-review medium 42" });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    // -7200 s is outside the clock window: only the PR reached it.
+    expect(l.merges[0]!.review).toMatchObject({ typed: true, typedDeltaSec: -7200 });
+    store.close();
+    // A stale pre-fix-round "names none" row (`=`, no PR) reads as the clock.
+    const stale = seed();
+    pipe(stale, { uuid: "rt0", kind: "review-typed", timestamp: at(-60), repo: "=", quote: "/code-review medium the bench" });
+    expect(buildPipelineLedger(stale.pipelineLedgerInput(at(-3600))).merges[0]!.review).toMatchObject({
+      typed: true,
+      typedDeltaSec: -60,
+    });
+    stale.close();
+  });
+
+  test("v22: a model-run's call target joins by tool_use_id; one naming no PR keeps the clock", () => {
+    const store = seed();
+    pipe(store, { uuid: "rs", kind: "review-skill", toolUseId: "tu-skill", timestamp: at(-7200), quote: "Launching skill: code-review" });
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.modelRun).toBe(false);
+    pipe(store, { uuid: "rs-call", kind: "review-skill-target", toolUseId: "tu-skill", seq: 10_000, timestamp: at(-7201), prNumber: 42, repo: "=" });
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.modelRun).toBe(true);
+    store.close();
+  });
+
+  test("v22: a forked run's finder verdict takes the run's placement through parent_agent_id", () => {
+    const store = seed();
+    pipe(store, { uuid: "rs", kind: "review-skill", toolUseId: "tu-skill", timestamp: at(-7200), quote: "Skill \"code-review\" launched (forked" });
+    store.upsertLink({ toolUseId: "tu-skill", agentId: "afork" });
+    store.upsertReviewRun({
+      agentId: "afinder",
+      sessionId: "s_merge",
+      timestamp: at(-300),
+      findingsCount: 554,
+      empirical: true,
+      verdictQuote: "Verdict: 554 findings",
+      source: "handback",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      parentAgentId: "afork",
+    });
+    expect(store.db.query("SELECT parent_agent_id AS p FROM review_run").all()).toEqual([{ p: "afork" }]);
+    // The run named nothing and the clock gave it no row (-7200 s), so its
+    // finder is placed by the orphan clock FROM THE RUN'S LAUNCH: the merge.
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.verdicts).toBe(1);
+    // ...and had it named #42, the finder lands there by number.
+    pipe(store, { uuid: "rs-call", kind: "review-skill-target", toolUseId: "tu-skill", seq: 10_000, timestamp: at(-7201), prNumber: 42, repo: "=" });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.review).toMatchObject({ verdicts: 1, findings: 554, modelRun: true });
+    store.close();
+  });
+
+  test("v22: a /code-review run in ANOTHER session reaches the merge its arguments name", () => {
+    const store = seed();
+    pipe(store, { uuid: "x-rt", kind: "review-typed", sessionId: "s_other", timestamp: at(-86_400), prNumber: 42, repo: "=" });
+    pipe(store, { uuid: "x-rs", kind: "review-skill", sessionId: "s_other", toolUseId: "tu-x", timestamp: at(-86_300) });
+    pipe(store, { uuid: "x-call", kind: "review-skill-target", sessionId: "s_other", toolUseId: "tu-x", timestamp: at(-86_301), prNumber: 42, repo: "=/repo" });
+    // A clock run in the other session reaches nothing here.
+    pipe(store, { uuid: "x-rt0", kind: "review-typed", sessionId: "s_other", timestamp: at(-60) });
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.review).toMatchObject({ typed: true, typedDeltaSec: -86_400, modelRun: true });
+    store.close();
+  });
+
   test("merge_confirm upserts and the newest scrape wins", () => {
     const store = seed();
     store.upsertMergeConfirm({
@@ -7528,6 +7608,562 @@ describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirma
     expect(led("s_pair", PARENT).confirm).toBeNull();
     expect(api("s_pair", AKSJE).subject).toBe(SUBJECT);
     expect(led("s_pair", AKSJE).confirm?.sha).toBe("c0ffee");
+    store.close();
+  });
+});
+
+describe("v22: placement by the declared target (round-12 R12-4)", () => {
+  const review = (over: Partial<LedgerReview> = {}): LedgerReview => ({
+    toolUseId: "tu_r",
+    sessionId: "s1",
+    timestamp: at(-1500),
+    prNumber: null,
+    project: "/repo",
+    agentId: "ag1",
+    findingsCount: 3,
+    empirical: true,
+    verdictQuote: "Verdict: 3 findings",
+    hasVerdict: true,
+    ...over,
+  });
+  const typedAt = (sec: number, pr: number | null, repo: string | null) =>
+    ev("review-typed", sec, { prNumber: pr, repo, quote: "/code-review medium" });
+  const skillAt = (sec: number, id: string, agentId: string | null = null) =>
+    ev("review-skill", sec, { toolUseId: id, agentId, quote: "Launching skill: code-review" });
+  const skillTarget = (sec: number, id: string, pr: number | null, k = 0) =>
+    ev("review-skill-target", sec, { toolUseId: id, prNumber: pr, repo: "=", seq: k * 10_000 });
+
+  test("a typed run naming a PR is placed on that PR, not on the clock's merge", () => {
+    const l = ledger({ merges: [merged(0, 10), merged(20_000, 11)], reviewTyped: [typedAt(-900, 11, "=")] });
+    const byPr = new Map(l.merges.map((m) => [m.prNumber, m]));
+    expect(byPr.get(10)!.review.typed).toBe(false);
+    expect(byPr.get(10)!.silentUnreviewed).toBe(true);
+    expect(byPr.get(11)!.review).toMatchObject({ typed: true, typedDeltaSec: -20_900 });
+  });
+
+  test("a typed run naming no PR keeps the clock; a stale `=` row with no PR reads the same", () => {
+    const stale = ledger({ merges: [merged(0, 10)], reviewTyped: [typedAt(-60, null, "=")] });
+    expect(stale.merges[0]!.review).toMatchObject({ typed: true, typedDeltaSec: -60 });
+    const clock = ledger({ merges: [merged(0, 10)], reviewTyped: [typedAt(-60, null, null)] });
+    expect(clock.merges[0]!.review).toMatchObject({ typed: true, typedDeltaSec: -60 });
+  });
+
+  test("a model-run is placed by its call: a PR, or the clock", () => {
+    const named = ledger({
+      merges: [merged(0, 236), merged(600, 237)],
+      reviewSkill: [skillAt(-600, "tu_s")],
+      reviewSkillTargets: [skillTarget(-601, "tu_s", 237)],
+    });
+    expect(named.merges.slice().sort((a, b) => a.prNumber! - b.prNumber!).map((m) => [m.prNumber, m.review.modelRun])).toEqual([
+      [236, false],
+      [237, true],
+    ]);
+    // A stale "names none" call row (`=`, no PR) is the clock, as ruled FINAL.
+    const stale = ledger({
+      merges: [merged(0, 237)],
+      reviewSkill: [skillAt(-1200, "tu_b")],
+      reviewSkillTargets: [skillTarget(-1201, "tu_b", null)],
+    });
+    expect(stale.merges[0]!.review.modelRun).toBe(true);
+    // No call event at all: the pre-v22 clock.
+    const clock = ledger({ merges: [merged(0, 237)], reviewSkill: [skillAt(-1200, "tu_c")] });
+    expect(clock.merges[0]!.review.modelRun).toBe(true);
+    // ...and another run's target does not leak onto it.
+    const other = ledger({
+      merges: [merged(0, 237), merged(600, 238)],
+      reviewSkill: [skillAt(-1200, "tu_b")],
+      reviewSkillTargets: [skillTarget(-4000, "tu_a", 236), skillTarget(-1201, "tu_b", 238)],
+    });
+    expect(other.merges.slice().sort((a, b) => a.prNumber! - b.prNumber!).map((m) => [m.prNumber, m.review.modelRun])).toEqual([
+      [237, false],
+      [238, true],
+    ]);
+  });
+
+  test("a forked run's finders, and the run's own verdict, inherit its placement", () => {
+    // The orphan verdicts of a6b59e85 / a2f25d4d: launched inside the forked
+    // run, so no `review-launch`; their meta names the run's agent as parent.
+    const finder = review({ toolUseId: "", agentId: "afinder", parentAgentId: "afork", timestamp: at(-300) });
+    const own = review({ toolUseId: "", agentId: "afork", timestamp: at(-200) });
+    const named = ledger({
+      merges: [merged(0, 237), merged(600, 238)],
+      reviewSkill: [skillAt(-1200, "tu_s", "afork")],
+      reviewSkillTargets: [skillTarget(-1201, "tu_s", 238)],
+      reviews: [finder, own],
+    });
+    expect(named.merges.slice().sort((a, b) => a.prNumber! - b.prNumber!).map((m) => [m.prNumber, m.review.verdicts])).toEqual([
+      [237, 0],
+      [238, 2],
+    ]);
+    // A run placed by the clock hands its finders the row it took; an orphan
+    // whose parent is no /code-review run keeps the orphan clock rule.
+    const clock = ledger({ merges: [merged(0, 237)], reviewSkill: [skillAt(-1200, "tu_s", "afork")], reviews: [finder, own] });
+    expect(clock.merges[0]!.review).toMatchObject({ verdicts: 2, modelRun: true });
+    const plain = ledger({ merges: [merged(0, 237)], reviews: [review({ toolUseId: "", parentAgentId: "astranger" })] });
+    expect(plain.merges[0]!.review.verdicts).toBe(1);
+  });
+
+  test("a declared target credits that PR alone; context PRs in the brief credit nothing", () => {
+    // The acceptance's synthetic launch, through the real extractor: one
+    // `Review target:` line, three other PRs in prose, all four merged here.
+    const prompt =
+      "Review target: https://github.com/RuneLind/muninn/pull/12\n" +
+      "Context: muninn #10 landed, https://github.com/RuneLind/muninn/pull/11 is related, and see PR #13.";
+    const events = pipelineEventsFromEntry(
+      {
+        type: "assistant",
+        uuid: "u-l",
+        sessionId: "s1",
+        timestamp: at(-1500),
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu_l", name: "Agent", input: { subagent_type: "general-purpose", prompt } }],
+        },
+      },
+      { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" },
+      newPipelineScanState(),
+    ).filter((e) => e.kind === "review-launch");
+    const reviews = events.map((e) => review({ toolUseId: e.toolUseId, seq: e.seq, prNumber: e.prNumber, repo: e.repo }));
+    const merges = [10, 11, 12, 13].map((pr, k) =>
+      merged(k * 60, pr, { repo: "/Users/x/muninn", project: "/Users/x/muninn" }),
+    );
+    const repoUrls = { "/Users/x/muninn": "RuneLind/muninn" };
+    expect(ledger({ merges, reviews, repoUrls }).merges.filter((m) => m.reviewed).map((m) => m.prNumber)).toEqual([12]);
+    // Without the line, the prose rules take the URL #11 as the target.
+    const bare = ledger({ merges, repoUrls, reviews: [review({ toolUseId: "tu_p", prNumber: 11, repo: "RuneLind/muninn" })] });
+    expect(bare.merges.filter((m) => m.reviewed).map((m) => m.prNumber)).toEqual([11]);
+  });
+
+  test("a declaration naming no PR credits nothing — the clock does not run for it", () => {
+    const branch = ledger({
+      merges: [merged(0, 10)],
+      reviews: [review({ prNumber: null, repo: "=RuneLind/muninn@wiki-ref-links", timestamp: at(-60) })],
+    });
+    expect(branch.merges[0]!.reviewed).toBe(false);
+    const unknown = ledger({ merges: [merged(0, 10)], reviews: [review({ prNumber: 10, repo: "=acme/elsewhere" })] });
+    expect(unknown.merges[0]!.reviewed).toBe(false);
+    // A bare declared number is a PR of the repo the launch works in.
+    const own = ledger({ merges: [merged(0, 10)], reviews: [review({ prNumber: 10, repo: "=" })] });
+    expect(own.merges[0]!.reviewed).toBe(true);
+  });
+
+  test("a weak guess that reached no row falls back to the clock only onto a checkout the brief names", () => {
+    // meadow-e2e-tests #358: "console #271" was a meadow-console PR the
+    // reviewer was told about; the brief opened on the e2e checkout's path.
+    const repo = "/Users/rune/source/acme/meadow-e2e-tests";
+    const weak = (quote: string) => review({ prNumber: 271, repo: "console", quote, timestamp: at(-3000) });
+    const named = ledger({
+      merges: [merged(0, 358, { repo, project: repo })],
+      reviews: [weak(`Review commit 8c067bb on branch \`shard-matrise\` in ${repo} (diff: …)`)],
+    });
+    expect(named.merges[0]!.review.verdicts).toBe(1);
+    const silent = ledger({
+      merges: [merged(0, 358, { repo, project: repo })],
+      reviews: [weak("Review the console change in /Users/rune/source/acme/meadow-console; see console #271.")],
+    });
+    expect(silent.merges[0]!.review.verdicts).toBe(0);
+    // ...and a weak guess that DID reach a row stays there.
+    const reached = ledger({
+      merges: [merged(0, 358, { repo, project: repo }), merged(60, 271, { repo, project: repo })],
+      reviews: [weak(`Review it in ${repo}.`)],
+    });
+    expect(reached.merges.slice().sort((a, b) => a.prNumber! - b.prNumber!).map((m) => [m.prNumber, m.review.verdicts])).toEqual([
+      [271, 1],
+      [358, 0],
+    ]);
+  });
+});
+
+describe("round-12 C fix round 1 — forks, anchors, route independence, the path gate", () => {
+  const review = (over: Partial<LedgerReview> = {}): LedgerReview => ({
+    toolUseId: "",
+    sessionId: "s1",
+    timestamp: at(-1500),
+    prNumber: null,
+    project: null,
+    agentId: "ag1",
+    findingsCount: 3,
+    empirical: true,
+    verdictQuote: "Verdict: 3 findings",
+    hasVerdict: true,
+    ...over,
+  });
+  const verdictsByPr = (l: ReturnType<typeof ledger>) =>
+    l.merges
+      .slice()
+      .sort((a, b) => a.prNumber! - b.prNumber!)
+      .map((m) => [m.prNumber, m.review.verdicts]);
+
+  test("a forked TYPED /code-review hands its PR to its own verdict and its finders' (finding 2)", () => {
+    // meadow-web 30e3ee02: `/code-review medium #3206 …` ran as fork ad40aab8.
+    const typed = ev("review-typed", -60, { uuid: "u-typed", prNumber: 3206, repo: "=", quote: "/code-review medium #3206" });
+    const fork = ev("review-fork", -59.996, { toolUseId: "afork", quote: "/code-review medium #3206" });
+    const l = ledger({
+      merges: [merged(0, 3205), merged(7200, 3206)],
+      reviewTyped: [typed],
+      reviewForks: [fork],
+      reviews: [
+        review({ agentId: "afork", timestamp: at(-30) }),
+        review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(-20) }),
+      ],
+    } as Partial<LedgerInput>);
+    expect(verdictsByPr(l)).toEqual([
+      [3205, 0],
+      [3206, 2],
+    ]);
+  });
+
+  test("a forked typed run placed by the clock hands its finders the row it took (finding 2)", () => {
+    const typed = ev("review-typed", -60, { uuid: "u-typed", quote: "/code-review medium" });
+    const fork = ev("review-fork", -59.996, { toolUseId: "afork" });
+    const l = ledger({
+      merges: [merged(0, 10), merged(7200, 11)],
+      reviewTyped: [typed],
+      reviewForks: [fork],
+      // Reported after merge #10: the orphan clock alone would take #11.
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(100) })],
+    } as Partial<LedgerInput>);
+    expect(verdictsByPr(l)).toEqual([
+      [10, 1],
+      [11, 0],
+    ]);
+  });
+
+  test("a fork event follows only its own typed run, within the link window", () => {
+    const typed = ev("review-typed", -600, { uuid: "u-typed", prNumber: 11, repo: "=" });
+    const late = ev("review-fork", -300, { toolUseId: "afork" });
+    const l = ledger({
+      merges: [merged(0, 10), merged(7200, 11)],
+      reviewTyped: [typed],
+      reviewForks: [late],
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(-20) })],
+    } as Partial<LedgerInput>);
+    // 300 s after the command is no fork of it: the finder keeps the orphan clock.
+    expect(verdictsByPr(l)).toEqual([
+      [10, 1],
+      [11, 0],
+    ]);
+  });
+
+  test("inherited verdicts are anchored at the run's launch, not the finder's report (finding 4)", () => {
+    const skill = ev("review-skill", -600, { toolUseId: "tu_s", agentId: "afork" });
+    const target = ev("review-skill-target", -601, { toolUseId: "tu_s", prNumber: 42, repo: "=" });
+    const l = ledger({
+      merges: [merged(0, 42)],
+      reviewSkill: [skill],
+      reviewSkillTargets: [target],
+      // A background fork launched before the merge whose finder reported after it.
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(300) })],
+    });
+    expect(l.merges[0]!.review).toMatchObject({ verdicts: 1, modelRun: true });
+  });
+
+  test("a bare-number target reaches another session's merge for the run's finders too (finding 3)", () => {
+    // `/code-review high 42` in session s_run (project /repo); #42 merged in s1.
+    const skill = ev("review-skill", -86_400, { sessionId: "s_run", toolUseId: "tu_s", agentId: "afork" });
+    const target = ev("review-skill-target", -86_401, { sessionId: "s_run", toolUseId: "tu_s", prNumber: 42, repo: "=" });
+    const l = ledger({
+      merges: [merged(0, 42)],
+      reviewSkill: [skill],
+      reviewSkillTargets: [target],
+      reviews: [review({ sessionId: "s_run", agentId: "afinder", parentAgentId: "afork", timestamp: at(-86_000) })],
+    });
+    // The run's flag and its finder's verdict agree.
+    expect(l.merges[0]!.review).toMatchObject({ modelRun: true, verdicts: 1 });
+  });
+
+  test("a fork agent's orphan verdict credits nothing (finding 7)", () => {
+    // a718cf59 (isFork, parent a265ae7e, the #221 verify agent) — and a main-loop
+    // fork that inherited a target line from the session's first message.
+    const l = ledger({
+      merges: [merged(0, 221)],
+      reviews: [
+        review({ toolUseId: "tu_v", prNumber: 221, project: "/repo", agentId: "a265ae7e", timestamp: at(-900) }),
+        review({ agentId: "a718cf59", parentAgentId: "a265ae7e", isFork: true, timestamp: at(-600), findingsCount: 9 }),
+        review({ agentId: "amainfork", isFork: true, timestamp: at(-500), findingsCount: 4 }),
+      ],
+    } as Partial<LedgerInput>);
+    expect(l.merges[0]!.review).toMatchObject({ verdicts: 1, findings: 3 });
+  });
+
+  test("a model-run placed by the clock hands its finders the row it took (finding 2's model-started twin)", () => {
+    const skill = ev("review-skill", -60, { toolUseId: "tu_s", agentId: "afork" });
+    const l = ledger({
+      merges: [merged(0, 10), merged(7200, 11)],
+      reviewSkill: [skill],
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(100) })],
+    });
+    expect(verdictsByPr(l)).toEqual([
+      [10, 1],
+      [11, 0],
+    ]);
+  });
+
+  test("a run the clock gave no row places its finders by the orphan clock from its LAUNCH (finding 4)", () => {
+    // The run at -7200 is past the clock window of both merges; its finder
+    // reports at -300, so the finder's own time would pick #11.
+    const skill = ev("review-skill", -7200, { toolUseId: "tu_s", agentId: "afork" });
+    const l = ledger({
+      merges: [merged(-3000, 10), merged(0, 11)],
+      reviewSkill: [skill],
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(-300) })],
+    });
+    expect(verdictsByPr(l)).toEqual([
+      [10, 1],
+      [11, 0],
+    ]);
+  });
+
+  test("a hint word that resolves to no repo reads as no repo (finding 6)", () => {
+    // `/code-review low the diff for #632`: `for` is no repo.
+    const l = ledger({
+      merges: [merged(0, 631), merged(60, 632)],
+      reviewTyped: [ev("review-typed", -7200, { prNumber: 632, repo: "=~for" })],
+    });
+    expect(l.merges.find((m) => m.prNumber === 632)!.review.typed).toBe(true);
+    // ...while a hint that resolves picks its repo.
+    const other = "/Users/x/other";
+    const named = ledger({
+      merges: [merged(0, 632), merged(60, 632, { sessionId: "s2", repo: other, project: other })],
+      reviewTyped: [ev("review-typed", -7200, { prNumber: 632, repo: "=~other" })],
+    });
+    expect(Object.fromEntries(named.merges.map((m) => [m.repo, m.review.typed]))).toEqual({
+      "/repo": false,
+      [other]: true,
+    });
+  });
+
+  test("the weak-target path gate needs the checkout itself, not a segment spelling it (finding 5)", () => {
+    const repo = "/Users/rune/source/private/muninn";
+    const mimir = "/Users/rune/source/private/mimir";
+    const weak = (quote: string) =>
+      review({ toolUseId: "tu_w", prNumber: 271, repo: "console", project: repo, quote, timestamp: at(-3000) });
+    const base = { merges: [merged(0, 632, { repo, project: repo })], knownRepos: [repo, mimir] };
+    const spelled = ledger({ ...base, reviews: [weak(`Read ${mimir}/projects/muninn/wiki.md; see console #271.`)] });
+    expect(spelled.merges[0]!.review.verdicts).toBe(0);
+    const inside = ledger({ ...base, reviews: [weak(`Review ${repo}/src/wiki/x.ts; see console #271.`)] });
+    expect(inside.merges[0]!.review.verdicts).toBe(1);
+  });
+});
+
+describe("round-12 C fix round 2 — pins for rules round 1 left unguarded", () => {
+  const review = (over: Partial<LedgerReview> = {}): LedgerReview => ({
+    toolUseId: "",
+    sessionId: "s1",
+    timestamp: at(-1500),
+    prNumber: null,
+    project: null,
+    agentId: "ag1",
+    findingsCount: 3,
+    empirical: true,
+    verdictQuote: "Verdict: 3 findings",
+    hasVerdict: true,
+    ...over,
+  });
+  const verdictsByPr = (l: ReturnType<typeof ledger>) =>
+    l.merges
+      .slice()
+      .sort((a, b) => a.prNumber! - b.prNumber!)
+      .map((m) => [m.prNumber, m.review.verdicts]);
+
+  test("a fork pairs with the LATEST typed run before it, not the earliest (M18)", () => {
+    const first = ev("review-typed", -60, { uuid: "u-a", prNumber: 3205, repo: "=" });
+    const second = ev("review-typed", -50, { uuid: "u-b", prNumber: 3206, repo: "=" });
+    const fork = ev("review-fork", -49.996, { toolUseId: "afork" });
+    const l = ledger({
+      merges: [merged(0, 3205), merged(7200, 3206)],
+      reviewTyped: [first, second],
+      reviewForks: [fork],
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(-20) })],
+    } as Partial<LedgerInput>);
+    expect(verdictsByPr(l)).toEqual([
+      [3205, 0],
+      [3206, 1],
+    ]);
+  });
+
+  test("the path gate takes the LONGEST known checkout a path lies in (M23)", () => {
+    // huginn-jarvis is its own checkout inside the huginn checkout.
+    const huginn = "/Users/rune/source/private/huginn";
+    const jarvis = `${huginn}/huginn-jarvis`;
+    const weak = (quote: string) =>
+      review({ toolUseId: "tu_w", prNumber: 271, repo: "console", project: jarvis, quote, timestamp: at(-3000) });
+    const known = { knownRepos: [huginn, jarvis] };
+    const inJarvis = ledger({
+      ...known,
+      merges: [merged(0, 40, { repo: jarvis, project: jarvis })],
+      reviews: [weak(`Review ${jarvis}/src/x.py; see console #271.`)],
+    });
+    expect(inJarvis.merges[0]!.review.verdicts).toBe(1);
+    const inHuginn = ledger({
+      ...known,
+      merges: [merged(0, 40, { repo: huginn, project: huginn })],
+      reviews: [weak(`Review ${jarvis}/src/x.py; see console #271.`)],
+    });
+    expect(inHuginn.merges[0]!.review.verdicts).toBe(0);
+  });
+
+  test("a fork launched from a linked Agent call keeps its launch's credit; only an orphan fork folds (M29)", () => {
+    const l = ledger({
+      merges: [merged(0, 221)],
+      reviews: [review({ toolUseId: "tu_v", prNumber: 221, project: "/repo", agentId: "alinked", isFork: true, timestamp: at(-900) })],
+    } as Partial<LedgerInput>);
+    expect(l.merges[0]!.review.verdicts).toBe(1);
+  });
+
+  test("a clock-placed run's fork inherits ITS run's row, not another run's (M30)", () => {
+    // Two clock-placed typed runs in one session, each taking the merge after it.
+    const a = ev("review-typed", -60, { uuid: "u-a" });
+    const b = ev("review-typed", 7140, { uuid: "u-b" });
+    const fork = ev("review-fork", -59.996, { toolUseId: "afork" });
+    const l = ledger({
+      merges: [merged(0, 10), merged(7200, 11)],
+      reviewTyped: [a, b],
+      reviewForks: [fork],
+      reviews: [review({ agentId: "afinder", parentAgentId: "afork", timestamp: at(7150) })],
+    } as Partial<LedgerInput>);
+    expect(verdictsByPr(l)).toEqual([
+      [10, 1],
+      [11, 0],
+    ]);
+  });
+});
+
+describe("round-12 C fix round 1 — the store reads runs, forks and orphans route-independently", () => {
+  let dir: string;
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "claude-usage-c2f1-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  /** #42 merged in s_merge at 0; nothing else. */
+  function seed(): SqliteStore {
+    const store = new SqliteStore(join(dir, "t.db"), { host: "mini" });
+    const base = { host: "mini", seq: 0, project: "/repo", repo: "/repo", markersVersion: PIPELINE_MARKERS_VERSION };
+    store.upsertPipelineEvent({ ...base, sessionId: "s_merge", uuid: "m1", toolUseId: "tu1", timestamp: at(0), kind: "merge-cmd", prNumber: 42, quote: "gh pr merge 42" });
+    store.upsertPipelineEvent({ ...base, sessionId: "s_merge", uuid: "m2", toolUseId: "tu1", timestamp: at(5), kind: "merge-ok", prNumber: 42, quote: "c0ffee (#42)" });
+    return store;
+  }
+  const pipe = (store: SqliteStore, over: Partial<PipelineEvent> & { uuid: string; kind: PipelineEvent["kind"] }) =>
+    store.upsertPipelineEvent({
+      host: "mini",
+      sessionId: "s_run",
+      toolUseId: "",
+      seq: 0,
+      timestamp: at(-86_400),
+      project: "/repo",
+      prNumber: null,
+      repo: null,
+      quote: "q",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      ...over,
+    });
+  const run = (store: SqliteStore, agentId: string, sec: number, over: Record<string, unknown> = {}) =>
+    store.upsertReviewRun({
+      agentId,
+      sessionId: "s_run",
+      timestamp: at(sec),
+      findingsCount: 2,
+      empirical: true,
+      verdictQuote: "Verdict: 2 findings",
+      source: "handback",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      ...over,
+    } as Parameters<SqliteStore["upsertReviewRun"]>[0]);
+
+  test("a model-run's forked verdicts in a session the window did not load still reach the merge (finding 3)", () => {
+    const store = seed();
+    pipe(store, { uuid: "rs", kind: "review-skill", toolUseId: "tu-x" });
+    pipe(store, { uuid: "rs-call", kind: "review-skill-target", toolUseId: "tu-x", timestamp: at(-86_401), prNumber: 42, repo: "=" });
+    store.upsertLink({ toolUseId: "tu-x", agentId: "afork" });
+    run(store, "afork", -86_000);
+    run(store, "afinder", -86_100, { parentAgentId: "afork" });
+    // The window loads s_merge alone (s_run merged nothing)...
+    const windowed = buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review;
+    // ...and an explicit read of both sessions answers the same.
+    const both = buildPipelineLedger(store.ledgerInputForSessions(["s_merge", "s_run"])).merges.find((m) => m.prNumber === 42)!
+      .review;
+    expect(windowed).toMatchObject({ modelRun: true, verdicts: 2 });
+    expect(both).toMatchObject({ modelRun: true, verdicts: 2 });
+    store.close();
+  });
+
+  test("a forked typed run in another session brings its fork's verdict to the PR it named (findings 2, 3)", () => {
+    const store = seed();
+    pipe(store, { uuid: "rt", kind: "review-typed", prNumber: 42, repo: "=", quote: "/code-review medium 42" });
+    pipe(store, { uuid: "rf", kind: "review-fork", toolUseId: "afork2", timestamp: new Date(Date.parse(at(-86_400)) + 4).toISOString() });
+    run(store, "afork2", -86_000);
+    const l = buildPipelineLedger(store.pipelineLedgerInput(at(-3600)));
+    expect(l.merges[0]!.review).toMatchObject({ typed: true, verdicts: 1 });
+    store.close();
+  });
+
+  test("another session's clock-placed run's fork does not pair with a declared run before it (fix round 2, finding 4)", () => {
+    const store = seed();
+    const t0 = Date.parse(at(-86_400));
+    const ms = (d: number) => new Date(t0 + d).toISOString();
+    // `/code-review medium 42`, then a bare `/code-review` 10 s later that forked.
+    pipe(store, { uuid: "rt", kind: "review-typed", prNumber: 42, repo: "=" });
+    pipe(store, { uuid: "rt2", kind: "review-typed", timestamp: ms(10_000), quote: "/code-review medium" });
+    pipe(store, { uuid: "rf2", kind: "review-fork", toolUseId: "afork9", timestamp: ms(10_004) });
+    run(store, "afork9", -86_000);
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review).toMatchObject({
+      typed: true,
+      verdicts: 0,
+    });
+    // ...while the declared run's own fork still reaches #42.
+    pipe(store, { uuid: "rf", kind: "review-fork", toolUseId: "afork8", timestamp: ms(4) });
+    run(store, "afork8", -86_100);
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.verdicts).toBe(1);
+    store.close();
+  });
+
+  test("a forked typed run in the merge's own session is read too (finding 2)", () => {
+    const store = seed();
+    pipe(store, { uuid: "rt", kind: "review-typed", sessionId: "s_merge", timestamp: at(-60), prNumber: 42, repo: "=" });
+    pipe(store, { uuid: "rf", kind: "review-fork", sessionId: "s_merge", toolUseId: "afork3", timestamp: at(-59) });
+    // Reported long after the merge, past the orphan clock's reach back.
+    run(store, "afork3", 5000, { sessionId: "s_merge" });
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.verdicts).toBe(1);
+    store.close();
+  });
+
+  test("a fork agent's orphan verdict credits nothing, read through the store (finding 7)", () => {
+    const store = seed();
+    store.upsertReviewRun({
+      agentId: "a718cf59",
+      sessionId: "s_merge",
+      timestamp: at(-600),
+      findingsCount: 9,
+      empirical: true,
+      verdictQuote: "Verdict: 9 findings",
+      source: "handback",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      parentAgentId: "a265ae7e",
+      isFork: true,
+    } as Parameters<SqliteStore["upsertReviewRun"]>[0]);
+    expect(buildPipelineLedger(store.pipelineLedgerInput(at(-3600))).merges[0]!.review.verdicts).toBe(0);
+    store.close();
+  });
+
+  test("a run first written without its meta gets parent and fork flag on a later read (finding 8)", () => {
+    const store = seed();
+    const verdict = {
+      agentId: "afinder",
+      sessionId: "s_run",
+      timestamp: at(-100),
+      findingsCount: 2,
+      empirical: true,
+      verdictQuote: "Verdict: 2 findings",
+      source: "handback" as const,
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    };
+    store.upsertReviewRun(verdict);
+    // The same entry re-offered once the meta file is there: no newer verdict.
+    store.upsertReviewRun({ ...verdict, parentAgentId: "afork", isFork: false } as typeof verdict);
+    expect(store.db.query("SELECT parent_agent_id AS p FROM review_run").all()).toEqual([{ p: "afork" }]);
     store.close();
   });
 });
