@@ -549,6 +549,8 @@ describe("pipeline marker events", () => {
       "1b9c27f9-b7d9-4578-864c-0714995763ac:triviality",
       "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:ci-paused",
       "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:merge-cmd",
+      // A bare merge on its PR branch mints no head: transcripts name none
+      // for certain (v26 fix round 2).
       "d5170d72-232e-40d1-8c26-01cb2fb8e375:merge-ok",
     ]);
   });
@@ -1744,14 +1746,18 @@ describe("the mandated statements still mint (markers v12)", () => {
 
   // ...and a `brief` entry's phrase is read in its channel: the label before a
   // PR URL is a declared target, and the label before free text is no
-  // declaration, so the brief's prose refs are read as before v22.
+  // declaration, so the brief's prose refs are read as before v22 — and since
+  // v26 the unreadable line is stated as `review-target-malformed`.
   test.each(gateShapes.shapes.filter((s) => s.channels.includes("brief")).map((s) => [s.name, s.phrase] as const))(
     "fixture %s: its phrase is one the extractor reads in a brief",
     (_name, phrase) => {
-      expect(briefEvents(`${phrase} https://github.com/o/r/pull/1`).map((e) => [e.prNumber, e.repo])).toEqual([[1, "=o/r"]]);
-      expect(briefEvents(`${phrase} the local branch`).map((e) => [e.prNumber, e.repo])).toEqual([
-        [9, "RuneLind/huginn"],
-        [5, "muninn"],
+      expect(briefEvents(`${phrase} https://github.com/o/r/pull/1`).map((e) => [e.kind, e.prNumber, e.repo])).toEqual([
+        ["review-launch", 1, "=o/r"],
+      ]);
+      expect(briefEvents(`${phrase} the local branch`).map((e) => [e.kind, e.prNumber, e.repo])).toEqual([
+        ["review-launch", 9, "RuneLind/huginn"],
+        ["review-launch", 5, "muninn"],
+        ["review-target-malformed", null, null],
       ]);
     },
   );

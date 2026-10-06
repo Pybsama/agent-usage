@@ -574,6 +574,12 @@ export interface LedgerInput {
    * inherit the typed run's placement.
    */
   reviewForks?: LedgerEvent[];
+  /**
+   * The head branch of merged PRs (v26): what a branch target (`Review
+   * target: owner/repo@branch`) is credited through. See `branchTargetPr`
+   * and `PrHeadRef` for the source contract.
+   */
+  prHeads?: PrHeadRef[];
   reviews: LedgerReview[];
   confirms: LedgerConfirm[];
   /** Sessions with a fable-orchestrate skill span — the campaign fallback. */
@@ -3107,13 +3113,14 @@ export const VERIFY_GRAMMAR = {
 const REVIEW_TARGET_LINE_RE = /^[ \t]*[*_]*Review[ \t]+target[*_]*:[*_]*[ \t]*(\S*)/i;
 
 /**
- * The brief's leading `Review target:` block: each line's raw ref, and the
- * text from the first line after the block. Moved here from the extractor in
- * v24; both ends read it.
+ * The brief's leading `Review target:` block: each line's raw ref, the line
+ * itself (v26, for `review-target-malformed`), and the text from the first
+ * line after the block. Moved here from the extractor in v24; both ends read it.
  */
-export function leadingTargetBlock(text: string): { refs: string[]; rest: string } {
+export function leadingTargetBlock(text: string): { refs: string[]; lines: string[]; rest: string } {
   const lines = text.split("\n");
   const refs: string[] = [];
+  const block: string[] = [];
   let i = 0;
   for (; i < lines.length; i++) {
     const line = lines[i]!;
@@ -3121,8 +3128,9 @@ export function leadingTargetBlock(text: string): { refs: string[]; rest: string
     const m = REVIEW_TARGET_LINE_RE.exec(line);
     if (!m) break;
     refs.push(m[1]!);
+    block.push(line);
   }
-  return { refs, rest: lines.slice(i).join("\n") };
+  return { refs, lines: block, rest: lines.slice(i).join("\n") };
 }
 
 /**
@@ -3131,7 +3139,8 @@ export function leadingTargetBlock(text: string): { refs: string[]; rest: string
  * opening this way is a review whatever agent type it went to. A quote mark
  * (`>`, `"`) before it is a QUOTED template, not this brief's opening. Fix
  * round 1 adds the two openers sessions write for a scoped or closing verify
- * (`SCOPED VERIFY PASS for …`, 34e229d1).
+ * (`SCOPED VERIFY PASS for …`, 34e229d1; de590bea's three verify briefs). The
+ * extractor's review-launch detection reads this same regex (v26).
  */
 export const VERIFY_TEMPLATE_OPEN_RE = /^[ \t*_]*(?:Adversarial verify of fix round|Scoped verify pass|Closing verify pass)\b/i;
 
@@ -3983,8 +3992,10 @@ export type InheritedPlacement =
  * A DECLARED TARGET (v22, round-12 R12-4) replaces all of the above: a launch
  * whose brief opens with `Review target:` lines, and a `/code-review` run whose
  * arguments named a PR (`codeReviewArgsTarget`). Each declared PR is placed
- * like a named ref; a declaration with no PR (a branch) places nothing, and no
- * clock runs for it. The finders a forked `/code-review` launched, and the
+ * like a named ref. A BRANCH target (`owner/repo@branch`, v26, ruling C3) is
+ * placed as the PR whose head that branch was (`branchPr`), and places
+ * nothing when no merged PR, or more than one, had that head; no clock runs
+ * for a declaration either way. A brief with no target line keeps the clock. The finders a forked `/code-review` launched, and the
  * forked run's own verdict, are orphans: they take the run's placement through
  * `inherited`, keyed by the run's agent id — its PRs from its launch time, the
  * clock row it took, or the orphan clock from its launch. A FORK agent's
@@ -4004,6 +4015,7 @@ function associateReviews(
   landed: (row: MergeRow) => boolean,
   inherited: Map<string, InheritedPlacement> = new Map(),
   checkoutOf: (path: string) => string | undefined = () => undefined,
+  branchPr: (target: string, at: number) => { prNumber: number; repo: string } | undefined = () => undefined,
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
   const placed = new Set<string>();
@@ -4148,7 +4160,14 @@ function associateReviews(
     if (tokens.some((t) => t.declared)) {
       if (Number.isNaN(at)) continue;
       for (const t of tokens) {
-        if (!t.declared || t.r.prNumber === null) continue;
+        if (!t.declared) continue;
+        if (t.r.prNumber === null) {
+          // A BRANCH target (v26, ruling C3): the PR whose head that branch
+          // was, else nothing.
+          const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
+          if (hit) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group);
+          continue;
+        }
         let named = t.word === null ? undefined : resolveRepo(t.word);
         // A declared repo the corpus does not know reaches nothing; a HINT
         // word that resolves to none is no repo at all (`the diff for #632`).
@@ -4205,6 +4224,51 @@ function associateReviews(
     if (!strong && !reached) placeByClock(first, at, group, (row) => briefNamesRepo(first.quote ?? "", row.repo, checkoutOf));
   }
   return out;
+}
+
+/**
+ * One merged PR's head branch: `(repo, prNumber) → headRef`, merged at
+ * `mergedAt` (v26). The credit logic reads only this, so a source is any
+ * producer that KNOWS the head — GitHub's `headRefName`, not a transcript,
+ * which names none for certain (fix round 2). No source feeds it yet
+ * (`SqliteStore.prHeadRefs`). `repo` is a repo key the ledger canonicalises.
+ */
+export interface PrHeadRef {
+  repo: string;
+  prNumber: number;
+  headRef: string;
+  mergedAt: string;
+}
+
+/**
+ * The PR a branch target names (v26, ruling C3): `owner/repo@branch` → the
+ * one PR of that repo whose head was that branch (`PrHeadRef`), merged inside
+ * `[launch, launch + PIPELINE_REVIEW_CROSS_SESSION_DAYS]`. Undefined when the
+ * repo does not resolve, when no merged PR had that head, or when several did
+ * (a reused branch name): guessing among them would credit a PR nobody
+ * reviewed.
+ */
+export function branchTargetPr(
+  heads: PrHeadRef[],
+  resolveRepo: (token: string) => string | undefined,
+  canon: (repo: string) => string,
+): (target: string, at: number) => { prNumber: number; repo: string } | undefined {
+  const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
+  return (target, at) => {
+    const cut = target.indexOf("@");
+    const repo = resolveRepo(target.slice(0, cut));
+    const branch = target.slice(cut + 1);
+    if (repo === undefined || !branch) return undefined;
+    const prs = new Set<number>();
+    for (const h of heads) {
+      if (h.headRef !== branch || !h.repo) continue;
+      const head = canon(h.repo);
+      if (head !== repo && repoLeaf(head) !== repoLeaf(repo)) continue;
+      const ms = msOf(h.mergedAt);
+      if (ms >= at && ms - at <= reachMs) prs.add(h.prNumber);
+    }
+    return prs.size === 1 ? { prNumber: [...prs][0]!, repo } : undefined;
+  };
 }
 
 /** An absolute path in a brief: `/Users/…` or `/home/…`. */
@@ -4613,8 +4677,9 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     );
   }
   const checkoutOf = (path: string) => checkoutOfPath(path, canon, knownRepos);
+  const branchPr = branchTargetPr(input.prHeads ?? [], resolveLaunchRepo, canon);
   const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>) =>
-    associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf);
+    associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf, branchPr);
   const reviewsBySession = associate(reviews, inherited);
   const typedBySession = associate(typedRuns);
   const skillBySession = associate(skillRuns);

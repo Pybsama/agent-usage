@@ -34,6 +34,7 @@ import {
   type PendingMergeCommand,
   type PipelineEvent,
   type ReviewRun,
+  type SubagentMeta,
 } from "./pipeline-markers";
 import { DEFAULT_PROVIDER, PROVIDERS } from "./providers";
 import {
@@ -44,6 +45,7 @@ import {
   type LedgerReview,
   type LedgerFixLoopEvent,
   type LedgerVerifyEvent,
+  type PrHeadRef,
   PIPELINE_ASSOC_WINDOW_SEC,
   PIPELINE_REVIEW_CROSS_SESSION_DAYS,
   buildConfirmIndex,
@@ -4890,20 +4892,42 @@ export class SqliteStore
 
   // --- ReviewRunStore ---------------------------------------------------------
 
-  upsertReviewRun(run: ReviewRun): void {
-    const isFork = run.isFork == null ? null : run.isFork ? 1 : 0;
-    // The launch facts are not part of the "which verdict wins" race below: a
-    // row first written without them (no meta file yet, or a pre-v22 row) gets
-    // them on the next read that has them, whichever text row won (fix round
-    // 1). Run FIRST, so `changes()` after this method is still the verdict
-    // upsert's own, which the backfill counts.
-    if (run.parentAgentId || isFork !== null) {
+  /** See `ReviewRunStore.agentsAwaitingMeta`. */
+  agentsAwaitingMeta(): Set<string> {
+    return new Set(
+      (this.db.query("SELECT agent_id AS a FROM review_run WHERE is_fork IS NULL").all() as { a: string }[]).map(
+        (r) => r.a,
+      ),
+    );
+  }
+
+  /** See `ReviewRunStore.fillReviewRunMeta`: the same fill a verdict runs. */
+  fillReviewRunMeta(agentId: string, meta: SubagentMeta): void {
+    this.fillMeta(agentId, meta.parentAgentId, meta.isFork == null ? null : meta.isFork ? 1 : 0);
+  }
+
+  /**
+   * The launch facts are not part of the "which verdict wins" race: a row first
+   * written without them (no meta file yet, or a pre-v22 row) gets them on the
+   * next read that has them, whichever text row won (fix round 1) — a verdict
+   * read, or the meta file arriving on its own (v26). Either fact alone fills:
+   * a main-loop fork's meta has `isFork` and no `parentAgentId`.
+   */
+  private fillMeta(agentId: string, parentAgentId: string | null | undefined, isFork: number | null): void {
+    if (parentAgentId || isFork !== null) {
       this.fillReviewRunMetaStmt.run({
-        $agent_id: run.agentId,
-        $parent_agent_id: run.parentAgentId ?? null,
+        $agent_id: agentId,
+        $parent_agent_id: parentAgentId ?? null,
         $is_fork: isFork,
       });
     }
+  }
+
+  upsertReviewRun(run: ReviewRun): void {
+    const isFork = run.isFork == null ? null : run.isFork ? 1 : 0;
+    // Run FIRST, so `changes()` after this method is still the verdict
+    // upsert's own, which the backfill counts.
+    this.fillMeta(run.agentId, run.parentAgentId, isFork);
     this.upsertReviewRunStmt.run({
       $agent_id: run.agentId,
       $host: run.host ?? this.host,
@@ -5527,6 +5551,16 @@ export class SqliteStore
   }
 
   /**
+   * The `(repo, PR) → head branch` source the ledger credits branch targets
+   * through (`PrHeadRef`), for the named branches. EMPTY until a GitHub head
+   * source lands (fix round 2 of v26): transcripts name no head for certain,
+   * and `merge-head` rows an earlier v26 build stored are never read.
+   */
+  prHeadRefs(_branches: string[]): PrHeadRef[] {
+    return [];
+  }
+
+  /**
    * Everything `buildPipelineLedger` needs for one time window, in one place.
    *
    * The SQL here is the half of the ledger that IS expressible: the two views
@@ -5789,6 +5823,16 @@ export class SqliteStore
           .all(...([reachFrom, ...sessionIds, ...sessionIds] as never[])) as LaunchRow[]),
       );
     }
+    // ...and the PR heads every loaded branch target names: the ledger credits
+    // a branch only when ONE merged PR had it.
+    const branchTargets = [
+      ...new Set(
+        launches
+          .filter((l) => l.prNumber === null && !!l.repo?.startsWith("=") && l.repo.includes("@"))
+          .map((l) => l.repo!.slice(l.repo!.indexOf("@") + 1)),
+      ),
+    ];
+    const prHeads = this.prHeadRefs(branchTargets);
     // ...and the `/code-review` runs of OTHER sessions whose arguments named a
     // PR these sessions merged (v22): the same reach, for a run placed by its
     // arguments. A model-started run is its `review-skill` event plus its
@@ -5878,6 +5922,13 @@ export class SqliteStore
       ...launches,
       ...reviewTyped.filter((e) => e.repo?.startsWith("=")),
       ...reviewSkillTargets,
+      // A branch target's candidate PRs, from the launch's time (v26).
+      ...prHeads.flatMap((h) => {
+        const at = launches
+          .filter((l) => l.prNumber === null && l.repo?.endsWith(`@${h.headRef}`))
+          .reduce<string | null>((t, l) => (t === null || l.timestamp < t ? l.timestamp : t), null);
+        return at ? [{ prNumber: h.prNumber, timestamp: at }] : [];
+      }),
     ].filter((l) => l.prNumber !== null);
     const namedPrs = [...new Set(named.map((l) => l.prNumber!))];
     let reachMerges: LedgerEvent[] = [];
@@ -6023,6 +6074,7 @@ export class SqliteStore
       reviewSkill,
       reviewSkillTargets,
       reviewForks,
+      prHeads,
       reviews,
       confirms,
       campaignSessions: new Set([

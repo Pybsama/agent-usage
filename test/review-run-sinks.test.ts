@@ -164,7 +164,7 @@ describe("v16: the three review_run sinks agree", () => {
 });
 
 describe("fix round 2: a fork whose meta file arrives after its transcript", () => {
-  // Three real fork metas were born 193–568 s after their transcripts, each
+  // Three real fork metas were born 192.3–568 s after their transcripts, each
   // while the transcript was still being written.
   test("is stored as unknown, then filled as a fork on the next read, on every sink", () => {
     writeFileSync(file, PROMPT + HANDBACK);

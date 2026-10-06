@@ -22,6 +22,7 @@ import {
   agentCompletionFromEntry,
   agentLinksFromEntry,
   agentTypeFromEntry,
+  agentIdFromPath,
   firstUserTextFromEntry,
   isSubagentTranscript,
   isUserTurnBoundary,
@@ -50,6 +51,7 @@ import {
   type ReviewerActivity,
   type PipelineEvent,
   type ReviewRun,
+  type SubagentMeta,
 } from "./pipeline-markers";
 import { remoteProjectRoot, stripWorktree, type IsProjectRoot } from "./project";
 import {
@@ -261,6 +263,14 @@ export interface PipelineEventStore {
  */
 export interface ReviewRunStore {
   upsertReviewRun(run: ReviewRun): void;
+  /**
+   * The runs whose `isFork` is still unknown (v26): a fork's meta file can be
+   * born after its last verdict, and nothing in the transcript changes then.
+   * Optional, so a sink that predates it refills only on a verdict, as before.
+   */
+  agentsAwaitingMeta?(): Set<string>;
+  /** Fill a stored run's missing launch facts from its meta file (v26). */
+  fillReviewRunMeta?(agentId: string, meta: SubagentMeta): void;
 }
 
 export interface ScannerOptions {
@@ -520,6 +530,18 @@ class MapPipelineEventStore implements PipelineEventStore {
  */
 class MapReviewRunStore implements ReviewRunStore {
   constructor(private readonly map: Map<string, ReviewRun>) {}
+  agentsAwaitingMeta(): Set<string> {
+    return new Set([...this.map.values()].filter((r) => r.isFork == null).map((r) => r.agentId));
+  }
+  fillReviewRunMeta(agentId: string, meta: SubagentMeta) {
+    const run = this.map.get(agentId);
+    if (!run) return;
+    this.map.set(agentId, {
+      ...run,
+      parentAgentId: run.parentAgentId ?? meta.parentAgentId,
+      ...(run.isFork != null || meta.isFork !== null ? { isFork: run.isFork ?? meta.isFork ?? undefined } : {}),
+    });
+  }
   upsertReviewRun(run: ReviewRun) {
     const existing = this.map.get(run.agentId);
     // The launch facts fill a gap either way, as the SQLite sink's do.
@@ -629,9 +651,12 @@ export class UsageScanner {
    */
   scan(roots: Array<string | RootConfig>): void {
     const ledgerKeys = this.pipelineEventStore.knownRepoKeys?.() ?? [];
+    // Runs still waiting for their meta file (v26) — see `refillReviewRunMeta`.
+    const awaitingMeta = this.reviewRunStore.agentsAwaitingMeta?.() ?? new Set<string>();
     for (const r of roots) {
       const cfg: RootConfig = typeof r === "string" ? { dir: r } : r;
       const files = [...walkJsonl(cfg.dir)];
+      this.refillReviewRunMeta(files, awaitingMeta);
       let isProjectRoot = this.isProjectRoot;
       if (cfg.remote) {
         // COLD the cwd pre-pass reads every file in the tree (~10 s on the
@@ -664,6 +689,27 @@ export class UsageScanner {
       for (const file of files) {
         this.scanFile(file, cfg.dir, isProjectRoot, cfg.host, isKnownRepo);
       }
+    }
+  }
+
+  /**
+   * `is_fork` REFILLS WHEN THE META FILE ARRIVES, whatever the verdict order
+   * (v26, ruling C1 on #245). A fork's `agent-<id>.meta.json` can be born after
+   * the transcript's last verdict — measured, one 192.3 s late — and then the
+   * transcript never changes again, so the read that would fill the row never
+   * comes. Before the cursor gate, then: every stored run whose `isFork` is
+   * unknown re-reads its meta file on each scan until one is there. The set is
+   * the NULL rows only (0 in the corpus at rest), not every subagent file.
+   */
+  private refillReviewRunMeta(files: string[], awaiting: Set<string>): void {
+    if (!awaiting.size || !this.reviewRunStore.fillReviewRunMeta) return;
+    for (const file of files) {
+      const id = agentIdFromPath(file);
+      if (!id || !awaiting.has(id)) continue;
+      const meta = subagentMeta(file);
+      if (meta.isFork === null) continue;
+      this.reviewRunStore.fillReviewRunMeta(id, meta);
+      awaiting.delete(id);
     }
   }
 

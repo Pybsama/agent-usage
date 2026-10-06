@@ -1071,6 +1071,7 @@ gates on one line, and `kind` is what keeps them apart.
 | `review-skill` | the MODEL started `/code-review` — the `Skill` tool_**result** in a **user** entry (markers v18), non-meta, non-sidechain, not `is_error`, with `toolUseResult.commandName === "code-review"` and exactly one tool_result block (the field is per entry; a Bash result printing the same line has no `commandName`) | the result text. Two CLI shapes: `Launching skill: code-review` as the whole content (90 corpus results, inline era 2026-05 → 07) and `Skill "code-review" launched (forked execution, …` (5, 2026-10-01). Read from the result so no tool_use pairing is needed across a read boundary. Only `code-review` counts: not the plugin `code-review:code-review`, not `review` (every corpus result predates its 2.1.223 alias), not `simplify`. Associated with a merge like `review-typed` (`ReviewState.modelRun`), through its `review-skill-target` events |
 | `review-skill-target` | the `Skill` **tool_use** of a model-started `/code-review` (markers v22), keyed on the call's id | its `args`. One event per PR they name; args naming no PR mint none and the run keeps the clock window. Minted from the call because the result carries no arguments; the ledger joins it to `review-skill` by `tool_use_id`. A forked run's finders (`review_run.parent_agent_id`, read off `agent-<id>.meta.json`) and the run's own verdict take the run's placement — its PRs from the run's launch time, or the clock row the run took |
 | `review-fork` | the `<forked-skill-launch>` **system** entry the CLI writes after a typed `/code-review` that ran forked (fix round 1) | the launch's description; `tool_use_id` holds the FORK's agent id. The ledger ties it to the `review-typed` it follows (within `REVIEW_FORK_LINK_SEC`), so the fork's verdict and its finders' take that typed run's placement. A fork agent's own orphan verdict (`review_run.is_fork`, `isFork` in its meta; NULL until a meta file is read) credits nothing |
+| `review-target-malformed` | a `Review target:` line in a review launch's leading block whose ref does not parse (markers v26) — `Review target: claude-skills branch r12-hook, uncommitted…` | the line; `tool_use_id` is the launch's. A compliance fact queried off `pipeline_event`, never associated: the launch itself is read as before |
 
 Two columns to read carefully:
 
@@ -1706,6 +1707,49 @@ therefore the Claude ones, unchanged.
 backfill reads it before anything else, so `--rebuild` can clear that
 database's host label too, and refuses, deleting nothing, when the database is
 configured but missing or unreadable.
+
+#### Review parsing (markers v26)
+
+Round-13 R13-4 and the class fix for #245 (rulings C1 and C3, 2026-10-06):
+
+- **Running code.** A `bash|sh|zsh -c` string the outer shell builds (a
+  substitution, or a script whose first word is an expansion: `"$CMD
+  --verbose"`) runs a script the read cannot see; `eval` runs whatever it is
+  handed; and `actionlint` and `shellcheck` check a workflow or script as
+  `tsc` checks TypeScript. All four count toward `empirical`.
+  meadow-e2e-tests #365's reviewer ran the gate's snippet as `bash -c "$(cat
+  val.sh)"` and read non-empirical. A `$` or backtick inside single quotes, or
+  escaped, builds nothing, and neither does an expansion after the script's
+  first word: `sh -c 'git show "$1"' _ f` and `bash -c "cat ${FILE}"` are read
+  for the command they carry.
+- **Bold severity paragraphs.** With no findings section, `parseVerdict`
+  counts top-level `**HIGH: …**` / `**MED — …**` / `**High** src/a.ts:84 …`
+  paragraphs outside a method section, after every list shape and before a
+  bare clean statement. A paragraph whose body is empty, `none`, `—`, `n/a`
+  or a tally (`**Critical:** 0`, `**High: 0, Medium: 0, Low: 0**`) counts
+  nothing, and neither does one inside a fenced code block (CommonMark fence
+  matching). 2 of muninn #644's 7 finders had no verdict. Two shapes still
+  count, with no corpus instance: a severity legend (`**High:** blocks
+  merge`) above a clean statement, and `**Info**` / `**Nit**` lines.
+- **Target lines.** An unreadable leading `Review target:` line mints
+  `review-target-malformed`; a brief whose first line after the target block
+  is `Scoped verify pass` is a review launch for any agent type.
+- **Branch targets.** Every declared `owner/repo@branch` is stored, and the
+  ledger credits it to the one PR of that repo whose head the branch was
+  (`PrHeadRef`). **Nothing feeds `PrHeadRef` yet**, so a branch target credits
+  no PR: a transcript does not name a merge's head for certain, so none is
+  minted from one (it fired on 0 of 19 branch-target launches anyway). GitHub's
+  `headRefName` is the planned source. `merge-head` rows an earlier v26 build
+  stored are never read. A brief with no target line keeps the clock
+  placement, which is how the three uncommitted #635 reviews still reach
+  #635.
+- **Ordinals.** A dash tail (`#N–M`) is a slate position only when N < 100:
+  `#240 — 350 lines changed` and the PR range `#354-356` keep their PR.
+- **Late fork meta.** Each scan re-reads the meta file of every stored run
+  whose `is_fork` is NULL, before the cursor gate, so a meta file born after
+  the transcript's last verdict still fills the row.
+
+Needs `make backup && make backfill-pipeline ARGS="--force --rebuild"`.
 
 #### Backfilling them
 

@@ -543,8 +543,30 @@ import { readFileSync } from "node:fs";
  * (`gh pr merge --squash "<url>"` named no PR before). A PR URL argument
  * outranks `-R`: the row keys the URL's repo, as gh merges it.
  * Needs `--rebuild`.
+ *
+ * 26 — REVIEW PARSING (round-13 R13-4, mimir
+ * `blogs/2026-10-06-shipping-pipeline-review-13.mdx` finding 1; the class fix
+ * for claude-usage #245, rulings C1 and C3 of 2026-10-06).
+ *
+ * (a) A `bash|sh|zsh -c` string the outer shell builds (a substitution, or a
+ * script whose first word is an expansion), `eval`, `actionlint` and
+ * `shellcheck` run code (`bashExecutes`); meadow-e2e-tests #365's reviewer
+ * read non-empirical.
+ * (b) `parseVerdict` counts bold severity paragraphs (`**HIGH: …**`) under no
+ * findings heading; 2 of muninn #644's 7 finders had no verdict.
+ * (c) A `Review target:` line that does not parse mints
+ * `review-target-malformed` (de590bea). Review-launch detection reads the
+ * ledger's one `VERIFY_TEMPLATE_OPEN_RE`, so a `Scoped verify pass` or
+ * `Closing verify pass` opener after the target block is a review launch.
+ * (d) Every declared branch target is stored; the ledger credits it to the
+ * PR whose head it was (`PrHeadRef`) once a GitHub head source feeds one.
+ * Transcripts mint no head (fix round 2).
+ * (e) A dash tail is an ordinal only when N < 100 (`isOrdinalTail`), and a
+ * fork's `is_fork` refills when its meta file arrives (`scan.ts`).
+ *
+ * Needs `--force --rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 25;
+export const PIPELINE_MARKERS_VERSION = 26;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -974,7 +996,16 @@ export type PipelineEventKind =
    * ties it to the `review-typed` event it follows, so the fork's own verdict
    * and its finders' inherit that run's placement as a model-started fork's do.
    */
-  | "review-fork";
+  | "review-fork"
+  /**
+   * A `Review target:` line in a review launch's leading block whose ref does
+   * not parse (v26) — `Review target: claude-skills branch r12-hook,
+   * uncommitted…` (de590bea). One event per such line, keyed on the launch's
+   * `tool_use_id`, quoting the line. A compliance fact queried straight off
+   * `pipeline_event`, like `gate-verify`: the launch itself is read as before,
+   * by its parseable target lines or, with none, by the prose rules.
+   */
+  | "review-target-malformed";
 
 /**
  * What a reviewer subagent said about its own review, keyed on the agent id.
@@ -1289,6 +1320,15 @@ export function reviewTargetLines(text: string): ReviewTargets | null {
     out.prs.push(t);
   }
   return out;
+}
+
+/**
+ * The leading block's `Review target:` lines whose ref does not parse (v26):
+ * what `reviewTargetLines` skips. Each is a `review-target-malformed` event.
+ */
+export function malformedTargetLines(text: string): string[] {
+  const { refs, lines } = leadingTargetBlock(text);
+  return lines.filter((_, k) => !parseTargetRef(refs[k]!));
 }
 
 /**
@@ -2568,12 +2608,17 @@ const ORDINAL_TAIL_RE = /^[ \t]*(?:\/|(?:of|av)[ \t]|([\u2013\u2014-]))[ \t]*(\d
  * number has to continue the same count — at least N, and past N after a dash —
  * so `#632 - 3 findings fixed`, `#632 — 12 lines` and `#632-3` stay PRs (fix
  * round 2).
+ *
+ * A dash tail is an ordinal only when N < 100 (v26, ruling C1 on #245): no
+ * slate in either corpus numbers past 99, while `#240 — 350 lines changed`,
+ * `#632 — 2026-10-02 merge` and the 14 PR ranges (`#354-356`) all do.
  */
+const DASH_ORDINAL_MAX = 99;
 function isOrdinalTail(n: number, after: string): boolean {
   const t = ORDINAL_TAIL_RE.exec(after);
   if (!t) return false;
   const m = Number(t[2]);
-  return t[1] ? m > n : m >= n;
+  return t[1] ? n <= DASH_ORDINAL_MAX && m > n : m >= n;
 }
 
 /**
@@ -2954,13 +2999,16 @@ export interface ReviewerActivity {
  * a capture pipeline's review probes it through (`ffmpeg`). Matched on the
  * basename of a segment's first word, after wrappers. Not `sqlite3` (fix
  * round 2): a reviewer reads data with it, which runs none of the changed code.
+ * `actionlint` and `shellcheck` are in (v26): they check a workflow or a script
+ * the way `tsc` checks TypeScript, and meadow-e2e-tests #365's reviewer ran
+ * `actionlint` as its check.
  */
 const EXECUTING_PROGRAMS = new Set(
   (
     "bun bunx npm npx pnpm pnpx yarn node deno tsx ts-node tsc vitest jest playwright playwright-cli " +
     "python python3 pytest uv uvx pip pip3 poetry ruby rake java javac mvn mvnw gradle gradlew kotlin kotlinc " +
     "go cargo rustc make swift dotnet curl wget http docker docker-compose podman psql mysql redis-cli " +
-    "pwsh powershell k6 hyperfine ffmpeg ffprobe yt-dlp"
+    "pwsh powershell k6 hyperfine ffmpeg ffprobe yt-dlp actionlint shellcheck"
   ).split(" "),
 );
 /**
@@ -2974,7 +3022,7 @@ const NON_EXECUTING_PROGRAMS = new Set(
     "echo printf pwd cd pushd popd mkdir rmdir rm cp mv ln touch chmod chown stat file du df which type command " +
     "git gh jq yq tee test [ true false sleep date basename dirname realpath readlink env export set unset " +
     "source . wait kill pkill ps pgrep lsof open pbcopy pbpaste tar zip unzip gzip gunzip md5 md5sum shasum " +
-    "base64 xxd od hexdump column nl paste join tree rsync scp shellcheck plutil launchctl defaults mktemp " +
+    "base64 xxd od hexdump column nl paste join tree rsync scp plutil launchctl defaults mktemp " +
     "trash say osascript code history alias exit return read let local declare sqlite3"
   ).split(" "),
 );
@@ -3093,12 +3141,41 @@ function shellSegments(command: string, out: string[] = [], depth = 0): string[]
 }
 
 /**
+ * Whether the OUTER shell builds a `-c` string (v26): a `$(…)` or backtick in
+ * its first word, or a script whose first word starts with a `$var` / `${…}`
+ * expansion (`"$SNIPPET"`, `"$CMD --verbose"`, fix round 2). Never inside
+ * single quotes, never escaped; a variable after literal script text (`'D='"$D"'; for
+ * …'`, a77939c1; `"cat ${FILE}"`) leaves the script readable, so it is read
+ * for what it carries.
+ */
+function buildsCommandString(arg: string): boolean {
+  let quote: string | null = null;
+  let literal = "";
+  for (let i = 0; i < arg.length; i++) {
+    const c = arg[i]!;
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else literal += c;
+    } else if (c === "\\") literal += arg[++i] ?? "";
+    else if (c === '"') quote = quote ? null : '"';
+    else if (c === "'" && !quote) quote = "'";
+    else if (c === "`" || (c === "$" && arg[i + 1] === "(")) return true;
+    else if (c === "$" && /[{\w@*]/.test(arg[i + 1] ?? "") && !/\S/.test(literal)) return true;
+    else if (!quote && /\s/.test(c)) break;
+    else literal += c;
+  }
+  return false;
+}
+
+/**
  * Does this Bash command EXECUTE code? Split by `shellSegments`; a segment
  * executes when its first word (after variable assignments and wrappers like
  * `timeout`, `env`, `xargs`) is in `EXECUTING_PROGRAMS`, or is a path whose
  * basename is not a known read-only tool (`./scripts/probe.sh`). `bash|sh|zsh
  * <file>` executes the file (`-n` is a syntax check and does not); `bash -c
- * '…'` and `ssh host '…'` are read for the command they carry.
+ * '…'` and `ssh host '…'` are read for the command they carry, and a `-c`
+ * string the outer shell builds (`buildsCommandString`) or an `eval` executes
+ * (v26).
  */
 export function bashExecutes(command: string, depth = 0): boolean {
   if (depth > 2) return false;
@@ -3117,10 +3194,17 @@ export function bashExecutes(command: string, depth = 0): boolean {
     const base = word.slice(word.lastIndexOf("/") + 1);
     const rest = seg.slice(first.length).trim();
     const unquote = (t: string) => t.trim().replace(/^(["'])([\s\S]*)\1$/, "$2");
+    // `eval` runs whatever it is handed (fix round 2).
+    if (base === "eval") return true;
     if (base === "bash" || base === "sh" || base === "zsh") {
+      // `-c` with a BUILT string runs a script this read cannot see (v26):
+      // #365's reviewer ran the gate's validation snippet as `bash -c "$(cat
+      // val.sh)"`, whose carried command reads as a `cat`. A literal string is
+      // read for the command it carries, so `xargs -I{} sh -c 'git show {} |
+      // grep …'` stays a read (2 of the 5 reviews this flipped, measured).
       const c = /^(?:-\w*[ \t]+)*?-c[ \t]+([\s\S]+)$/.exec(rest);
       if (c) {
-        if (bashExecutes(unquote(c[1]!), depth + 1)) return true;
+        if (buildsCommandString(c[1]!) || bashExecutes(unquote(c[1]!), depth + 1)) return true;
         continue;
       }
       if (/(?:^|\s)-n\b/.test(rest)) continue;
@@ -4340,16 +4424,21 @@ export function forkedReviewLaunch(content: string): { agentId: string; descript
   const open = content.indexOf(FORKED_SKILL_LAUNCH_OPEN);
   if (open < 0) return null;
   const from = open + FORKED_SKILL_LAUNCH_OPEN.length;
-  const close = content.indexOf(FORKED_SKILL_LAUNCH_CLOSE, from);
-  if (close <= from) return null;
-  try {
-    const rec = JSON.parse(content.slice(from, close));
+  // The record ends at the first close tag after which the JSON parses: JSON
+  // does not escape `<`, so arguments quoting the tag hold an early one (v26).
+  for (let close = content.indexOf(FORKED_SKILL_LAUNCH_CLOSE, from); close > from; ) {
+    let rec: any;
+    try {
+      rec = JSON.parse(content.slice(from, close));
+    } catch {
+      close = content.indexOf(FORKED_SKILL_LAUNCH_CLOSE, close + 1);
+      continue;
+    }
     if (String(rec?.skillName ?? "").replace(/^\//, "") !== REVIEW_SKILL_NAME) return null;
     if (typeof rec.agentId !== "string" || !/^[\w-]{1,64}$/.test(rec.agentId)) return null;
     return { agentId: rec.agentId, description: typeof rec.description === "string" ? rec.description : "" };
-  } catch {
-    return null;
   }
+  return null;
 }
 
 /**
@@ -4611,14 +4700,17 @@ export function pipelineEventsFromEntry(
       //
       // A brief with `Review target:` lines (v22) is stored by those lines
       // ALONE, each repo token declared (`declaredRepoToken`), and none of the
-      // prose rules run on it; one declaring only a branch is one event with
-      // the branch's declared token and no PR, which credits no merge.
+      // prose rules run on it; one declaring only branches is one event per
+      // branch with its declared token and no PR, which the ledger credits to
+      // the PR whose head that branch was (v26, `PrHeadRef`).
       const launchQuote = quote(text || type);
       const declared = reviewTargetLines(text);
       const events: [number | null, string | null][] = declared
         ? declared.prs.length
           ? declared.prs.map((t) => [t.pr, declaredRepoToken(t.repo)])
-          : [[null, declaredRepoToken(declared.branches[0] ?? null)]]
+          : declared.branches.length
+            ? declared.branches.map((b) => [null, declaredRepoToken(b)])
+            : [[null, declaredRepoToken(null)]]
         : // A joined ref is stored with a `+` in front (`+muninn`, `+` alone
           // for no word): the column is the only place the list survives.
           launchPrRefs(text).map((ref) => [ref.pr, ref.joined ? `+${ref.repo ?? ""}` : ref.repo]);
@@ -4633,6 +4725,10 @@ export function pipelineEventsFromEntry(
       // quote from byte 0 showed the assignment and not the claim.
       const ciBrief = CI_PAUSED_RE.exec(text);
       if (ciBrief) push("ci-paused", seq, quoteAround(text, ciBrief.index), { toolUseId: id });
+      // A target line it could not read is stated, not dropped (v26).
+      malformedTargetLines(text).forEach((line, k) =>
+        push("review-target-malformed", seq + k * LAUNCH_REF_SEQ_STRIDE, quote(line.trim()), { toolUseId: id }),
+      );
       continue;
     }
 
@@ -4964,7 +5060,7 @@ export interface SubagentMeta {
   /**
    * `isFork: true` — see `ReviewRun.isFork`. Null when there is no readable
    * meta file: a fork's meta can be born minutes after its transcript (three
-   * measured at 193–568 s), and a stored `false` would never be refilled.
+   * measured at 192.3–568 s), and a stored `false` would never be refilled.
    */
   isFork: boolean | null;
 }
@@ -5024,6 +5120,31 @@ function sectionKind(title: string): SectionKind {
 const BOLD_SEVERITY_RE =
   /^[ \t]{0,3}(?:[-*+][ \t]+)?\*\*(?:critical|blocker|high|major|medium|med|low|minor|info|nit)\b/i;
 /**
+ * ...and the same severity as a top-level bold PARAGRAPH anywhere outside a
+ * method section, read when the report has no findings section (v26):
+ * `**HIGH: src/auth/origin.ts:84 …**`, `**MED — …**`. Two of muninn #644's
+ * seven finders wrote their findings this way under no heading at all, one of
+ * them a HIGH, and read as no verdict. The severity word must end at `:`, a
+ * dash, `(` or the closing `**`, so `**High-level summary**` is no finding.
+ */
+const BOLD_SEVERITY_PARAGRAPH_RE =
+  /^[ \t]{0,3}\*\*(?:critical|blocker|high|major|medium|med|low|minor|info|nit)[ \t]*(?::|[\u2013\u2014]|-[ \t]|\(|\*\*)/i;
+/**
+ * A bold severity paragraph whose body says nothing is no finding (fix round
+ * 2): empty, `none`, `—`/`-`, `n/a`, `0`, or a tally (`**Critical:** 0`,
+ * `**High: 0, Medium: 0, Low: 0**`, `**High:** 0 findings`).
+ */
+const EMPTY_SEVERITY_BODY_RE =
+  /^(?:none|n\/a|findings?|issues?|critical|blocker|high|major|medium|med|low|minor|info|nit|[\d\s,;:.()|\/\u2013\u2014-])*$/i;
+const emptySeverityBody = (line: string): boolean =>
+  EMPTY_SEVERITY_BODY_RE.test(line.replace(BOLD_SEVERITY_PARAGRAPH_RE, "").replace(/[*_`]/g, ""));
+/**
+ * A CommonMark code fence line (fix round 2): its character, length and info
+ * string. A fence closes only on the same character, at least as long, with
+ * no info string; a backtick fence's info string holds no backtick.
+ */
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+/**
  * A top-level BOLD bullet — `- **setup.sh:38**: the password …` — the last
  * item shape a findings section is read in. Not a bare label (`- **Not
  * tested:**` with nothing after it), which heads a sub-list.
@@ -5066,7 +5187,7 @@ const TOP_LEVEL_ITEM_RE = /^[ \t]?(?:[-*+][ \t]+)?[*_]{0,3}\d{1,3}[.)][ \t]+\S/;
  * 4. The counting fallback: heading-numbered findings if the report has any (the
  *    report's own structure), else bold `**F1 …**` paragraphs when they are at
  *    least as many as the item counts (v16), else numbered items, else
- *    severity headers.
+ *    severity headers, else bold severity paragraphs (`**HIGH: …**`, v26).
  * 5. A BARE clean statement — after the fallback, never before it, because
  *    "## Nothing found on aria" is also how a report with six findings titles
  *    its one clean section.
@@ -5095,6 +5216,11 @@ export function parseVerdict(
     firstBullet: "",
   };
   let methodLine = "";
+  // Bold severity paragraphs outside a method section (v26).
+  let boldSeverityParagraphs = 0;
+  let firstBoldSeverityParagraph = "";
+  // ...and never inside a fenced code block (fix round 2).
+  let fence: { ch: string; len: number } | null = null;
   const bold0 = (line: string) => BOLD_FINDING_RE.test(line);
   let lastCount: { n: number; line: string } | null = null;
   let lastVerdictCount: { n: number; line: string } | null = null;
@@ -5118,6 +5244,15 @@ export function parseVerdict(
         const kind = sectionKind(m[2]);
         if (kind !== "other") section = kind;
       }
+    }
+    const fenceLine = FENCE_RE.exec(line);
+    const fenced = fence !== null;
+    if (fence) {
+      if (fenceLine && fenceLine[1]![0] === fence.ch && fenceLine[1]!.length >= fence.len && !fenceLine[2]!.trim()) {
+        fence = null;
+      }
+    } else if (fenceLine && !(fenceLine[1]![0] === "`" && fenceLine[2]!.includes("`"))) {
+      fence = { ch: fenceLine[1]![0]!, len: fenceLine[1]!.length };
     }
     const explicit = FINDINGS_COUNT_RE.exec(line);
     if (explicit) {
@@ -5155,6 +5290,17 @@ export function parseVerdict(
     if (section === "findings" && !bold0(line) && BOLD_SEVERITY_RE.test(line) && !emptyLabelItem(line)) {
       inFindings.boldSeverity++;
       if (!inFindings.first) inFindings.first = line;
+    }
+    if (
+      section !== "method" &&
+      !fenced &&
+      !bold0(line) &&
+      BOLD_SEVERITY_PARAGRAPH_RE.test(line) &&
+      !emptyLabelItem(line) &&
+      !emptySeverityBody(line)
+    ) {
+      boldSeverityParagraphs++;
+      if (!firstBoldSeverityParagraph) firstBoldSeverityParagraph = line;
     }
     if (section === "findings" && isBoldBulletItem(line)) {
       inFindings.boldBullets++;
@@ -5195,6 +5341,10 @@ export function parseVerdict(
     return { findingsCount: boldFindings.size, quote: firstBoldLine };
   }
   if (counted > 0) return { findingsCount: counted, quote: firstFindingLine };
+  // Findings as bold severity paragraphs under no findings heading (v26) —
+  // after every list shape, before a bare clean statement, the same standing
+  // as the other counting fallbacks.
+  if (boldSeverityParagraphs > 0) return { findingsCount: boldSeverityParagraphs, quote: firstBoldSeverityParagraph };
   const bare = BARE_CLEAN_RE.exec(prose);
   if (bare) return { findingsCount: 0, quote: bare[0] };
   // A report whose only lists are its METHOD ("## What I executed\n1. …") is
