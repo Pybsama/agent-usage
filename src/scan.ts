@@ -503,13 +503,29 @@ class MapPipelineEventStore implements PipelineEventStore {
     if (!this.map.has(key)) this.map.set(key, event);
   }
   pendingMergeCommands(sessionId: string): PendingMergeCommand[] {
+    // The SQLite statement's rule: a background merge stays pending for good.
     const ok = new Set<string>();
-    for (const e of this.map.values()) if (e.kind === "merge-ok") ok.add(e.toolUseId);
+    const bg = new Map<string, string>();
+    const flags = new Map<string, string>();
+    for (const e of this.map.values()) {
+      if (e.kind === "merge-ok" || e.kind === "merge-queued") ok.add(e.toolUseId);
+      if (e.kind === "merge-bg" && !bg.has(e.toolUseId)) bg.set(e.toolUseId, e.quote);
+      if (e.kind === "verb-flags" && !flags.has(e.toolUseId)) flags.set(e.toolUseId, e.quote);
+    }
     const out: PendingMergeCommand[] = [];
     for (const e of this.map.values()) {
-      if (e.kind !== "merge-cmd" || e.sessionId !== sessionId) continue;
-      if (!e.toolUseId || ok.has(e.toolUseId)) continue;
-      out.push({ toolUseId: e.toolUseId, prNumber: e.prNumber, repo: e.repo, quote: e.quote });
+      if (e.kind !== "merge-cmd" || e.sessionId !== sessionId || !e.toolUseId) continue;
+      const bgQuote = bg.get(e.toolUseId) ?? null;
+      if (bgQuote === null && ok.has(e.toolUseId)) continue;
+      out.push({
+        toolUseId: e.toolUseId,
+        prNumber: e.prNumber,
+        repo: e.repo,
+        quote: e.quote,
+        bgQuote,
+        flags: flags.get(e.toolUseId) ?? null,
+        markersVersion: e.markersVersion,
+      });
     }
     return out;
   }

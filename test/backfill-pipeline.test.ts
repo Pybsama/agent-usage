@@ -153,6 +153,8 @@ describe("attribution: the ROOT's host, and the project fallback for a cwd-less 
       store.db.query("SELECT uuid, host, project FROM pipeline_event ORDER BY uuid").all(),
     ).toEqual([
       { uuid: "no-cwd", host: "macpro", project: PROJECT_DIR },
+      { uuid: "no-cwd", host: "macpro", project: PROJECT_DIR },
+      { uuid: "with-cwd", host: "macpro", project: CWD },
       { uuid: "with-cwd", host: "macpro", project: CWD },
     ]);
     store.close();

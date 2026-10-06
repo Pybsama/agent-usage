@@ -69,7 +69,9 @@ describe("exportPaths: trailing slashes and self-aliases (M2c, M2d, M2b)", () =>
 
 describe("segmentSlug: a URL argument for another PR does not key the merge (M14b)", () => {
   const ctx = { sourceFile: "probe", isProjectRoot: (p: string) => p === "/src/mine", fallbackProject: "/src/mine", host: "h" };
-  test("--x=<url for #7> before a URL for #9 keys #7's repo", () => {
+  // v27: the PR is the first POSITIONAL argument (`mergeVerbs`), so a URL
+  // inside a flag word (`--x=<url for #7>`) is no PR; the positional #9 is.
+  test("--x=<url for #7> before a URL for #9 keys #9 and its repo", () => {
     const entry = {
       type: "assistant",
       uuid: "u-m14b",
@@ -88,6 +90,6 @@ describe("segmentSlug: a URL argument for another PR does not key the merge (M14
       },
     };
     const m = pipelineEventsFromEntry(entry, ctx, newPipelineScanState()).find((e: PipelineEvent) => e.kind === "merge-cmd");
-    expect([m?.prNumber, m?.repo]).toEqual([7, "a/b"]);
+    expect([m?.prNumber, m?.repo]).toEqual([9, "c/d"]);
   });
 });

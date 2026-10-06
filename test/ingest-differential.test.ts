@@ -181,6 +181,7 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
       "u-merge:gate-review-floor:0",
       "u-merge:gate-split-check:1",
       "u-merge:merge-cmd:2",
+      "u-merge:verb-flags:2",
       "u-mergeok:merge-ok:0",
     ]);
     const ev = (uuid: string, kind: string) =>

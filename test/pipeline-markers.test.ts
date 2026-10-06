@@ -40,7 +40,7 @@ import { SqliteStore } from "../src/store";
 import {
   CAMPAIGN_SKILL_TYPED_RE,
   CI_PAUSED_RE,
-  GH_PR_MERGE_RE,
+  mergeVerbsOf,
   isCampaignSkill,
   PIPELINE_MARKERS_VERSION,
   PROSE_GATE_MARKERS,
@@ -98,9 +98,11 @@ describe("pipeline marker events", () => {
     expect(keysOf(ship)).toEqual([
             "s-block:merge-cmd",
       "s-block:squash-composed",
+      "s-block:verb-flags",
       "s-blockok:merge-ok",
       "s-body:ci-paused",
       "s-cd:merge-cmd",
+      "s-cd:verb-flags",
       "s-close:gate-closing",
       "s-close:triviality",
       "s-closingdash:gate-closing",
@@ -118,6 +120,7 @@ describe("pipeline marker events", () => {
       "s-enum:gate-closing",
       "s-enum:gate-review-floor",
       "s-fail:merge-cmd",
+      "s-fail:verb-flags",
       "s-floordash:gate-review-floor",
       "s-floordash:gate-verify",
       "s-gate:ceremony-check",
@@ -126,24 +129,35 @@ describe("pipeline marker events", () => {
       "s-gplaunch:review-launch",
       "s-launch:review-launch",
       "s-maskgate:merge-cmd",
+      "s-maskgate:verb-flags",
       "s-maskverb:merge-cmd",
+      "s-maskverb:verb-flags",
       "s-merge:merge-cmd",
+      "s-merge:verb-flags",
       "s-mergeok:merge-ok",
       "s-possessive:gate-review-floor",
       "s-possessive:triviality",
       "s-semi:merge-cmd",
+      "s-semi:verb-flags",
       "s-skill:campaign-skill",
       "s-skilltyped:campaign-skill",
       "s-squash:squash-composed",
       "s-tilde:merge-cmd",
+      "s-tilde:verb-flags",
       "s-tildebare:merge-cmd",
+      "s-tildebare:verb-flags",
       "s-tildequoted:merge-cmd",
+      "s-tildequoted:verb-flags",
       "s-tildequotedafter:merge-cmd",
+      "s-tildequotedafter:verb-flags",
       "s-tildequotedrest:merge-cmd",
+      "s-tildequotedrest:verb-flags",
       "s-tildeuser:merge-cmd",
+      "s-tildeuser:verb-flags",
       "s-typed:review-typed",
       "s-typedtag:review-typed",
       "s-verbwins:merge-cmd",
+      "s-verbwins:verb-flags",
       "s-verifydash:gate-campaign",
       "s-verifydash:gate-split-check",
       "s-verifydash:gate-verify",
@@ -330,7 +344,7 @@ describe("pipeline marker events", () => {
     // fallback yielded no home and the misattribution v10 exists to fix
     // stayed unfixed.
     const shallow = inSession("p_shallow");
-    expect(keysOf(shallow)).toEqual(["s-shallowhome:merge-cmd"]);
+    expect(keysOf(shallow)).toEqual(["s-shallowhome:merge-cmd", "s-shallowhome:verb-flags"]);
     expect(shallow[0]!).toMatchObject({
       prNumber: 10,
       repo: MIMIR,
@@ -341,7 +355,7 @@ describe("pipeline marker events", () => {
     // `cd` before it (the shell really did leave that directory), landing the
     // row on the fallback rather than on a repo the merge never ran in.
     const optwork = inSession("p_optwork");
-    expect(keysOf(optwork)).toEqual(["s-noclearhome:merge-cmd"]);
+    expect(keysOf(optwork)).toEqual(["s-noclearhome:merge-cmd", "s-noclearhome:verb-flags"]);
     expect(optwork[0]!).toMatchObject({
       prNumber: 5,
       repo: "/opt/work/repo",
@@ -551,6 +565,7 @@ describe("pipeline marker events", () => {
       "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:merge-cmd",
       // A bare merge on its PR branch mints no head: transcripts name none
       // for certain (v26 fix round 2).
+      "7f15bc68-0cd0-4e42-9848-e5e83b62baa1:verb-flags",
       "d5170d72-232e-40d1-8c26-01cb2fb8e375:merge-ok",
     ]);
   });
@@ -711,7 +726,7 @@ describe("pipeline marker events", () => {
     // The command row stands — it happened. What is absent is the confirmation:
     // merges run piped, so the exit status is the pipeline's and `is_error`
     // stays false while the text says "GraphQL: … not mergeable".
-    expect(failed.map((e) => e.kind)).toEqual(["merge-cmd"]);
+    expect(failed.map((e) => e.kind)).toEqual(["merge-cmd", "verb-flags"]);
     expect(failed[0]).toMatchObject({ prNumber: 62 });
   });
 
@@ -848,24 +863,17 @@ describe("the phrase shapes themselves", () => {
   });
 
   test("the PR number must follow the merge verb, at command position", () => {
-    expect(GH_PR_MERGE_RE.exec('gh pr merge 113 --squash --subject "x (#999)"')?.[1]).toBe(
-      "113",
-    );
+    const pr = (cmd: string) => mergeVerbsOf(cmd)[0]?.pr;
+    expect(pr('gh pr merge 113 --squash --subject "x (#999)"')).toBe(113);
     // The number in a `--subject` is NOT the argument: a bare merge stays null
     // rather than picking up whatever digits the command carries.
-    expect(GH_PR_MERGE_RE.exec('gh pr merge --squash --subject "x (#999)"')?.[1]).toBe(
-      undefined,
-    );
-    expect(
-      GH_PR_MERGE_RE.exec("gh pr merge https://github.com/o/r/pull/416 --squash")?.[2],
-    ).toBe("416");
-    expect(GH_PR_MERGE_RE.test("gh pr view 113")).toBe(false);
+    expect(pr('gh pr merge --squash --subject "x (#999)"')).toBe(null);
+    expect(pr("gh pr merge https://github.com/o/r/pull/416 --squash")).toBe(416);
+    expect(mergeVerbsOf("gh pr view 113")).toEqual([]);
     // Command position: after `&&`, `;`, a pipe or a subshell — never inside a
     // quoted argument, which is how this repo composes its own PR bodies.
-    expect(GH_PR_MERGE_RE.exec("cd /repo && gh pr merge 73 --squash")?.[1]).toBe("73");
-    expect(GH_PR_MERGE_RE.test('gh pr create --body "Land with: gh pr merge 999"')).toBe(
-      false,
-    );
+    expect(pr("cd /repo && gh pr merge 73 --squash")).toBe(73);
+    expect(mergeVerbsOf('gh pr create --body "Land with: gh pr merge 999"')).toEqual([]);
   });
 
   test("...and when it does not, a create&&merge compound reads its own --subject", () => {
@@ -1540,7 +1548,8 @@ describe("the mandated statements still mint (markers v12)", () => {
       { sourceFile: "shapes", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
       newPipelineScanState(),
     )
-      .filter((e) => e.kind !== "merge-cmd")
+      // The merge's own rows, `verb-flags` its sidecar (v27 fix round 2).
+      .filter((e) => e.kind !== "merge-cmd" && e.kind !== "verb-flags")
       .map((e) => String(e.kind))
       .sort();
   const CHANNELED = gateShapes.shapes.flatMap((s) =>
@@ -2757,7 +2766,7 @@ describe("the merge command's leading `# gate:` comment (v13)", () => {
       },
       { sourceFile: "probe", isProjectRoot: (p: string) => p === "/repo", fallbackProject: "/repo", host: "h" },
       newPipelineScanState(),
-    );
+    ).filter((e) => e.kind !== "verb-flags");
 
   // THE MEASURED SHAPE, rebuilt with invented prose (muninn #550, replayed
   // 2026-09-18): the comment's apostrophe opens a span that CLOSES on the
@@ -2969,7 +2978,7 @@ describe("fix round 1 — the command channel", () => {
         host: "h",
       },
       newPipelineScanState(),
-    );
+    ).filter((e) => e.kind !== "verb-flags");
 
   /**
    * A MERGE INSIDE `if …; then … fi` IS A MERGE (finding D).
@@ -3000,11 +3009,9 @@ describe("fix round 1 — the command channel", () => {
     ).toBe(9);
   });
 
-  test("...and GH_PR_MERGE_RE itself carries the widened anchor", () => {
-    // The contract regex, read directly: the ledger's confirm side mirrors this
-    // class and a widening applied to one spelling only is the drift the two
-    // comments promise not to have.
-    expect(GH_PR_MERGE_RE.exec("if x; then gh pr merge 551 --squash; fi")?.[1]).toBe("551");
+  test("...and the verb reader itself carries the widened anchor", () => {
+    // Read directly (v27: `mergeVerbs`, which replaced the contract regex).
+    expect(mergeVerbsOf("if x; then gh pr merge 551 --squash; fi")[0]?.pr).toBe(551);
   });
 
   /**
@@ -4778,7 +4785,7 @@ describe("v21: slice-scoped verify lines, class checks and rebuild checks", () =
       { sourceFile: "v21", isProjectRoot: () => false, fallbackProject: "p", host: "h" },
       newPipelineScanState(),
     ).map((e) => String(e.kind));
-    expect(evs).toEqual(["merge-cmd"]);
+    expect(evs).toEqual(["merge-cmd", "verb-flags"]);
   });
 });
 

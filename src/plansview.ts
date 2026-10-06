@@ -763,7 +763,7 @@ export function planFacetGroups(rows: readonly PlanRollupRow[]): PlanFacetGroup[
   fixed("activity", "activity", [
     { key: "activity:landed", label: "has landed PRs", test: (r) => r.landed > 0 },
     { key: "activity:backlog", label: "never started", test: (r) => r.backlog },
-    { key: "activity:unconfirmed", label: "merge unconfirmed", test: (r) => r.mergeUnconfirmed > 0 },
+    { key: "activity:unconfirmed", label: "merge unconfirmed or queued", test: (r) => r.mergeUnconfirmed > 0 },
     { key: "activity:slate", label: "has a slate", test: (r) => r.slate.length > 0 },
   ]);
 
@@ -1014,6 +1014,7 @@ export type PlanTerm =
   | "parallel"
   | "slate"
   | "unconfirmed"
+  | "queued"
   | "merges"
   | "lastRun"
   | "campaign"
@@ -1189,6 +1190,10 @@ export function planGlossary(
     unconfirmed:
       "The ledger saw the merge command but never a confirmation that it landed. Counted " +
       "apart from the landed merges rather than assumed either way.",
+    queued:
+      "The merge command's own result said the PR was put in a merge queue (or set to " +
+      "auto-merge), not merged. It lands only when the repo's git history or the export " +
+      "confirms it; a queue run can still fail or be removed.",
     merges:
       "Every merge the ledger attributes to this plan, landed or not — the landed ones, " +
       "and the ones whose confirmation never arrived.",
@@ -1631,7 +1636,7 @@ function prsTable(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
     }
     if (pr.empirical) flags.push(definedPill("empirical", "pl-ok", g.empirical));
     if (pr.state !== "merged") {
-      flags.push(definedPill(pr.state, "", g.unconfirmed));
+      flags.push(definedPill(pr.state, "", pr.state === "queued" ? g.queued : g.unconfirmed));
     }
     body.append(
       el(
@@ -1786,10 +1791,10 @@ function slateNode(row: PlanRollupRow, g: Record<PlanTerm, string>): HTMLElement
         {},
         `Plan slate — ${row.slate.length} step${row.slate.length === 1 ? "" : "s"}, ` +
           `${row.landed} landed` +
-          (row.mergeUnconfirmed ? `, ${row.mergeUnconfirmed} unconfirmed` : "") +
+          (row.mergeUnconfirmed ? `, ${row.mergeUnconfirmed} unconfirmed or queued` : "") +
           (extra > 0 ? `, ${extra} beyond the slate` : ""),
       ),
-      `${g.slate}\n\n${g.landed}${row.mergeUnconfirmed ? `\n\n${g.unconfirmed}` : ""}`,
+      `${g.slate}\n\n${g.landed}${row.mergeUnconfirmed ? `\n\n${g.unconfirmed}\n\n${g.queued}` : ""}`,
     ),
     steps,
   );

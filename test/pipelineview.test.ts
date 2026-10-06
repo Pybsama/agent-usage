@@ -153,6 +153,7 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       landed: 4,
       merged: 4,
       mergeUnconfirmed: 0,
+      mergeQueued: 0,
       composedUnconfirmed: 0,
       reviewFloorStated: 3,
       reviewFloorSkipped: 0,

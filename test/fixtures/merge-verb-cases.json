@@ -1,0 +1,1304 @@
+[
+  {
+    "command": "gh pr merge 5 --squash --body --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "C4: a value flag swallows --help as its value"
+  },
+  {
+    "command": "gh pr merge 5 --help=true --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "C4: last --help wins"
+  },
+  {
+    "command": "gh pr merge --help=true --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: last --help wins, current branch"
+  },
+  {
+    "command": "gh pr merge 5 --help -d=t --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "C4: -d=t, then a later --help=false"
+  },
+  {
+    "command": "gh pr merge 5 --help &>o.txt --squash --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "C4: &> hides the later words from a naive tail check"
+  },
+  {
+    "command": "gh pr merge --help &>/dev/null --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: &> after a bare --help"
+  },
+  {
+    "command": "echo --help=false | xargs gh pr merge 5 --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "C4: xargs appends stdin words"
+  },
+  {
+    "command": "echo 5 --help=false | xargs gh pr merge --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: xargs makes a bare --help a merge"
+  },
+  {
+    "command": "gh pr merge --help $FLAGS",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: an expansion after --help"
+  },
+  {
+    "command": "gh pr merge --help${X}",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: an expansion glued to --help"
+  },
+  {
+    "command": "gh pr merge -h \"$@\"",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: an expansion after -h"
+  },
+  {
+    "command": "gh() { command gh \"$@\" --help=false; }; gh pr merge --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: a gh function after which --help merges"
+  },
+  {
+    "command": "function gh { command gh \"$@\" 5 --help=false; }\ngh pr merge -h",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "C4: a gh function, ksh spelling"
+  },
+  {
+    "command": "gh pr merge --help \\\n  5 --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "a backslash continuation after --help"
+  },
+  {
+    "command": "gh pr merge \"--help\"",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "a quoted --help is not the bare probe"
+  },
+  {
+    "command": "gh pr merge --help --help=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "last wins"
+  },
+  {
+    "command": "gh pr merge --help",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C4: the bare probe"
+  },
+  {
+    "command": "gh pr merge -h",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C4: the bare probe, short"
+  },
+  {
+    "command": "cd /Users/rune/source/private/claude-usage && gh pr merge --help",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "the bare probe after cd"
+  },
+  {
+    "command": "gh pr merge --help | head -40",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "the bare probe piped"
+  },
+  {
+    "command": "gh help pr merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "the usage without a merge verb"
+  },
+  {
+    "command": "for r in meadow-api meadow-web meadow-skjema-web meadow-skjema-api meadow-gizmo billing-component meadow-contribution-beregning; do echo \"$r $(gh api repos/example-org/$r --jq '\"\\(.squash_merge_commit_title) \\(.squash_merge_commit_message)\"')\"; done; gh pr merge --help 2>&1 | grep -i -A2 \"queue\" | head -20",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "round-13 replay: 10-03 subagent in 4976a38f, denied by the hook (help message), no merge"
+  },
+  {
+    "command": "S=/private/tmp/claude-501/-Users-rune-source-private-muninn/aad4e93d-21b0-4a0b-8645-661d836a1a33/scratchpad/r12hook; cd $S; python3 replay.py 'grep:gh pr merge.{0,90})/' mini-agent-ad56371318b5b2251.jsonl v; python3 replay.py 'grep:mergeSubjectArg(`gh pr merge' mini-agent-a5abb8ba50bf255bb.jsonl v; python3 replay.py 'grep:mergeSubjectArg(`gh pr merge' mini-agent-aa03b4e05029a5f46.jsonl v",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "round-13 replay 10-02: merge strings inside a script argument"
+  },
+  {
+    "command": "cd /Users/rune/source/private/claude-skills-wt-r12 && wc -l squash-pr-message/SKILL.md && grep -n -i 'gate\\|pbcopy\\|gh pr merge\\|auto' squash-pr-message/SKILL.md | head -80",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "round-13 replay 10-02: a grep pattern"
+  },
+  {
+    "command": "cd /Users/rune/source/private/claude-skills-wt-r12 && sed -i '' '2s/.*/# PreToolUse:Bash — deny `gh pr merge`, and a `pbcopy`\\/`clip.sh` compose of a squash/' hooks/merge-gate-deny.sh && sed -n 1,3p hooks/merge-gate-deny.sh && git diff 16b2888 -- global/CLAUDE.md | grep '^[-+]' | cut -c1-300",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "round-13 replay 10-02: a sed expression"
+  },
+  {
+    "command": "PRID=$(gh pr view 365 -R example-org/meadow-e2e-tests --json id --jq .id); OID=$(gh pr view 365 -R example-org/meadow-e2e-tests --json headRefOid --jq .headRefOid); gh api graphql -f query='mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { mergeQueueEntry { position state } } }' -f id=\"$PRID\" -f oid=\"$OID\"",
+    "isMerge": true,
+    "repo": "example-org/meadow-e2e-tests",
+    "pr": 365,
+    "note": "round-13 replay: meadow-e2e-tests #365 enqueued through GraphQL (1ed32ecd)"
+  },
+  {
+    "command": "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"PR_kwDOabc\"}) { pullRequest { number } } }'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "GraphQL merge by node ID only: repo from cd/project, PR left for confirmation"
+  },
+  {
+    "command": "gh api graphql -F owner=acme -F name=widget -F number=7 -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { state } } }' -f id=PR_x",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 7,
+    "note": "GraphQL enqueue naming owner, name and number as variables"
+  },
+  {
+    "command": "Q='mutation($id: ID!) { mergePullRequest(input: {pullRequestId: $id}) { pullRequest { number } } }'; gh api graphql -f query=\"$Q\" -f id=PR_x",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: GraphQL merge whose query is a variable of the same command"
+  },
+  {
+    "command": "gh api -X PUT repos/acme/widget/pulls/5/merge -f merge_method=squash",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "REST merge, -X PUT"
+  },
+  {
+    "command": "gh api --method PUT /repos/acme/widget/pulls/6/merge",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 6,
+    "note": "REST merge, --method PUT, leading slash"
+  },
+  {
+    "command": "gh api --method=PUT 'repos/acme/widget/pulls/7/merge'",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 7,
+    "note": "REST merge, --method=PUT, quoted path"
+  },
+  {
+    "command": "gh api repos/{owner}/{repo}/pulls/8/merge -X PUT",
+    "isMerge": true,
+    "repo": null,
+    "pr": 8,
+    "note": "REST merge with gh placeholders: repo from cd/project"
+  },
+  {
+    "command": "gh api repos/acme/widget/pulls/5/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "REST GET: asks whether it is merged"
+  },
+  {
+    "command": "gh api -X PUT repos/acme/widget/pulls/5/requested_reviewers -f reviewers[]=x",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "REST PUT to another endpoint"
+  },
+  {
+    "command": "gh api graphql -f query='mutation { dequeuePullRequest(input: {id: \"PR_x\"}) { mergeQueueEntry { state } } }'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "GraphQL dequeue"
+  },
+  {
+    "command": "gh api graphql -f query='{repository(owner:\"example-org\",name:\"meadow-api\"){pullRequest(number:3543){isInMergeQueue}}}'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "GraphQL read query"
+  },
+  {
+    "command": "grep -rn enqueuePullRequest .github/scripts/",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "the mutation name as a grep pattern"
+  },
+  {
+    "command": "echo 'gh api graphql -f query=\"mutation { mergePullRequest }\"'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "a GraphQL merge inside a quoted string"
+  },
+  {
+    "command": "gh pr --help=false merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "a flag between pr and merge"
+  },
+  {
+    "command": "gh --help=false pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "a flag between gh and pr"
+  },
+  {
+    "command": "gh pr -R acme/widget --help=false merge 5",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "-R and another flag between pr and merge"
+  },
+  {
+    "command": "gh -R acme/widget pr merge 5",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "-R before pr"
+  },
+  {
+    "command": "gh pr merge \"https://github.com/acme/widget/pull/5\" --squash",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "quoted positional URL"
+  },
+  {
+    "command": "gh pr merge --squash \"https://github.com/acme/widget/pull/5\"",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "flag-first quoted URL"
+  },
+  {
+    "command": "gh pr merge --squash https://github.com/acme/widget/pull/5",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "flag-first unquoted URL"
+  },
+  {
+    "command": "gh pr merge --squash --subject \"Fix x (#5)\" https://github.com/acme/widget/pull/5",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 5,
+    "note": "a value flag before the URL"
+  },
+  {
+    "command": "gh pr merge -t \"x\" 9",
+    "isMerge": true,
+    "repo": null,
+    "pr": 9,
+    "note": "a short value flag before the number"
+  },
+  {
+    "command": "if gh pr merge 5; then :; fi",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "if opens a command"
+  },
+  {
+    "command": "echo 5 | xargs gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "xargs prefix"
+  },
+  {
+    "command": "env GH_REPO=o/r gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "env prefix"
+  },
+  {
+    "command": "command gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "command prefix"
+  },
+  {
+    "command": "/opt/homebrew/bin/gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "gh by path"
+  },
+  {
+    "command": "X=\"a b\" gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "an assignment prefix"
+  },
+  {
+    "command": "echo then gh pr merge 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "then as an argument is a word"
+  },
+  {
+    "command": "gh pr create --title x --body \"Land with: gh pr merge 999 --squash\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "a merge string in a PR body"
+  },
+  {
+    "command": "cat <<'EOF'\ngh pr merge 5\nEOF",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "a merge string in a heredoc body"
+  },
+  {
+    "command": "gh pr merge 5 --auto --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr1 item 1: --auto read from the command (gh prints its notice only to a terminal)"
+  },
+  {
+    "command": "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input:{pullRequestId:\"PR_x\"}) { clientMutationId } }'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 1: enablePullRequestAutoMerge is a merge verb"
+  },
+  {
+    "command": "gh pr merge 3543 -R example-org/meadow-api",
+    "isMerge": true,
+    "repo": "example-org/meadow-api",
+    "pr": 3543,
+    "note": "fr1 item 1: no strategy flag on a queue repo (empty output)"
+  },
+  {
+    "command": "ID=$(gh api repos/example-org/meadow-e2e-tests/pulls/335 --jq .node_id); gh api graphql -f query='mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}' -f id=$ID --jq .data",
+    "isMerge": true,
+    "repo": "example-org/meadow-e2e-tests",
+    "pr": 335,
+    "note": "fr1 item 5: node-ID fill from gh api (meadow-e2e-tests #335, 8cab364a)"
+  },
+  {
+    "command": "sleep 5; ID=$(gh api repos/example-org/meadow-e2e-tests/pulls/334 --jq .node_id); gh api graphql -f query='mutation($id:ID!){enqueuePullRequest(input:{pullRequestId:$id}){mergeQueueEntry{position state}}}' -f id=$ID --jq .data",
+    "isMerge": true,
+    "repo": "example-org/meadow-e2e-tests",
+    "pr": 334,
+    "note": "fr1 item 5: node-ID fill from gh api (meadow-e2e-tests #334, 8cab364a)"
+  },
+  {
+    "command": "PRID=$(gh pr view https://github.com/acme/widget/pull/7 --json id -q .id); gh api graphql -f query='mutation($id:ID!){mergePullRequest(input:{pullRequestId:$id}){pullRequest{number}}}' -f id=\"$PRID\"",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 7,
+    "note": "fr1 item 5: gh pr view <URL> in a variable fill"
+  },
+  {
+    "command": "gh api graphql --field number=8 --raw-field owner=acme --raw-field name=widget -f query='mutation{enqueuePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": "acme/widget",
+    "pr": 8,
+    "note": "fr1 item 5: --field / --raw-field"
+  },
+  {
+    "command": "ID=$(gh pr view 365 -R example-org/meadow-e2e-tests --json id,headRefOid --jq '.id+\" \"+.headRefOid'); set -- $ID; gh api graphql -f query='mutation($id: ID!, $oid: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $oid}) { mergeQueueEntry { position state } } }' -f id=$1 -f oid=$2",
+    "isMerge": true,
+    "repo": "example-org/meadow-e2e-tests",
+    "pr": 365,
+    "note": "1ed32ecd 13:05:00, the failed set -- $ID attempt: the one PR every fill names"
+  },
+  {
+    "command": "gh pr merge 5 --squash && gh pr view 6 --json merged",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr1 item 6: a gh pr merge row, a later view printing merged false"
+  },
+  {
+    "command": "(gh pr merge --help)",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 7: --help in a subshell is not the bare probe"
+  },
+  {
+    "command": "gh pr merge --help 2>/dev/null",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 7: --help with a stderr redirect"
+  },
+  {
+    "command": "gh pr merge --help # c",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 7: --help with a trailing comment"
+  },
+  {
+    "command": "time gh pr merge --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 7: --help behind time"
+  },
+  {
+    "command": "gh api graphql -F n=5 -f query='query($n:Int!){repository(owner:\"o\",name:\"r\"){pullRequest(number:$n){title}}}' | grep -c mergePullRequest",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 8: a GraphQL $n beside -F n=5, piped to grep"
+  },
+  {
+    "command": "gh api graphql -F n=5 -f query='query($n:Int!){repository(owner:\"o\",name:\"r\"){pullRequest(number:$n){title}}}'; rg mergePullRequest src/",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 8: a GraphQL $n beside -F n=5, then rg"
+  },
+  {
+    "command": "O=o; gh api graphql -F owner=$O -f query='query($owner:String!){repository(owner:$owner,name:\"r\"){name}}'  # see mergePullRequest docs",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 8: a shell var whose value names no mutation, a comment that does"
+  },
+  {
+    "command": "gh api graphql -f query='query{viewer{login}}' # mergePullRequest later",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 8: the mutation name in a trailing comment"
+  },
+  {
+    "command": "gh api graphql -f query='\nmutation {\n  enqueuePullRequest(input: {pullRequestId: \"PR_x\"}) {\n    mergeQueueEntry { state }\n  }\n}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 9: a multi-line quoted query"
+  },
+  {
+    "command": "for n in 5 6; do gh api -X PUT repos/o/r/pulls/$n/merge; done",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: REST PR number from a loop variable"
+  },
+  {
+    "command": "PR=5; gh api -X PUT \"repos/o/r/pulls/${PR}/merge\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: REST PR number from ${PR}, quoted path"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/$(gh pr view --json number -q .number)/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: REST PR number from a substitution"
+  },
+  {
+    "command": "gh api -X PUT https://api.github.com/repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr1 item 10: REST full URL"
+  },
+  {
+    "command": "gh api -X=PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr1 item 10: -X=PUT"
+  },
+  {
+    "command": "gh api --method=PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr1 item 10: --method=PUT"
+  },
+  {
+    "command": "gh api \"graphql\" -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 10: gh api \"graphql\", quoted"
+  },
+  {
+    "command": "gh api /graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 10: gh api /graphql"
+  },
+  {
+    "command": "gh api https://api.github.com/graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 10: gh api with the full GraphQL URL"
+  },
+  {
+    "command": "Q='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'; echo \"$Q\" > q.txt; gh api graphql -f query='query($Q:String){viewer{login}}'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr1 item 8: a $Q inside the single-quoted query is GraphQL's, though the shell assigns Q a mutation"
+  },
+  {
+    "command": "echo Q=mutation{mergePullRequest} > notes.txt; gh api graphql -f query=\"$Q\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a $Q query with no assignment in the command is not literal, so merge-shaped (was fr1 item 8)"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/merge?x=1",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr2 R1: a trailing ?query on the merge endpoint"
+  },
+  {
+    "command": "gh api -X PUT 'repos/o/r/pulls/5/merge#x'",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr2 R1: a trailing #fragment on the merge endpoint"
+  },
+  {
+    "command": "gh api -X PUT $(echo repos/o/r/pulls/5/merge)",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: an endpoint from $(…) is not literal"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/${N:-5}/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: ${N:-5} in the endpoint"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/${prs[0]}/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: ${prs[0]} in the endpoint"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/`cat n`/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a backtick span in the endpoint"
+  },
+  {
+    "command": "gh api -X PUT \"repos/o/r/pulls/$(\n  gh pr view --json number -q .number\n)/merge\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a multi-line $(…) in the endpoint"
+  },
+  {
+    "command": "gh api -X PUT \"repos/$REPO/pulls/5/merge\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: repos/$REPO/… is not literal"
+  },
+  {
+    "command": "gh api -X $M repos/o/r/pulls/5/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a method that is not literal"
+  },
+  {
+    "command": "gh api -X PU\\T repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr2 R1: an escaped method still spells PUT"
+  },
+  {
+    "command": "echo '{\"query\":\"mutation{mergePullRequest(input:{pullRequestId:\\\"X\\\"}){clientMutationId}}\"}' | gh api graphql --input -",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a query piped in through --input - (echo)"
+  },
+  {
+    "command": "jq -n '{query:\"mutation{enqueuePullRequest(input:{pullRequestId:\\\"X\\\"}){clientMutationId}}\"}' | gh api graphql --input -",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a query piped in through --input - (jq)"
+  },
+  {
+    "command": "gh api graphql -F query=@mutation.graphql",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a query read from a file"
+  },
+  {
+    "command": "gh api graphql -f query=\"$(cat q.graphql)\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a query from $(…) is not literal"
+  },
+  {
+    "command": "EP=graphql; gh api $EP -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: an endpoint that is not literal, with a merge query"
+  },
+  {
+    "command": "gh api repos/o/r/pulls/$N",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a GET whose endpoint is not literal"
+  },
+  {
+    "command": "gh api -X GET repos/o/r/pulls/5/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a literal GET of the merge endpoint"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/update-branch",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a PUT to update-branch"
+  },
+  {
+    "command": "gh api -X POST repos/o/r/merges -f base=main -f head=f",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a POST to repos/o/r/merges (no PR)"
+  },
+  {
+    "command": "Q='query{viewer{login}}'; gh api graphql -f query=\"$Q\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a $Q query whose assignment is a literal read query"
+  },
+  {
+    "command": "gh api graphql -f query='query{viewer{login}}' -f note='enablePullRequestAutoMerge'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a mutation name in another field is no query"
+  },
+  {
+    "command": "gh api repos/$R/issues/5/comments -f body=x",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: an endpoint that is not literal, with no query field"
+  },
+  {
+    "command": "nice -n 5 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr2 R2: nice prefix"
+  },
+  {
+    "command": "env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a env -a gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr2 R2: 30 env -a prefix pairs"
+  },
+  {
+    "command": "xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 xargs -n 1 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr2 R2: 30 xargs -n 1 prefix triples"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/{merge,files}",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a brace expansion in the endpoint is not literal"
+  },
+  {
+    "command": "Q=$(cat q.graphql); gh api graphql -f query=\"$Q\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a $Q query whose assignment is not literal"
+  },
+  {
+    "command": "gh api -X GET --method PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr2 R1: the last method wins (PUT)"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/merge --method GET",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: the last method wins (GET)"
+  },
+  {
+    "command": "gh api -X PUT 2>/dev/null repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fr2 R1: a redirect before the endpoint"
+  },
+  {
+    "command": "gh api graphql -f query='mutation($id:ID!){mergePullRequest(input:{pullRequestId:$id}){pullRequest{number}}}' -f id=$(gh pr view 12 --json id -q .id)",
+    "isMerge": true,
+    "repo": null,
+    "pr": 12,
+    "note": "fr2 L4: an inline field fill names the PR"
+  },
+  {
+    "command": "gh pr view 1 -R acme/x; gh pr view 2 -R acme/y; gh api graphql -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 M21: two -R values that disagree name no repo"
+  },
+  {
+    "command": "env -u GH_TOKEN gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr2 R2: an env option with a value"
+  },
+  {
+    "command": "timeout 30 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fr2 R2: timeout and its duration"
+  },
+  {
+    "command": "gh api -X POST repos/example-org/meadow-api/pulls/3542/comments/$cid/replies -f body=\"$tekst\" --jq .html_url",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: an endpoint that is not literal but cannot end in /merge (1ed32ecd, a review-comment reply)"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/$N/merge/",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a literal tail that ends the merge path"
+  },
+  {
+    "command": "EP=x; gh api $EP/replies -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fr2 R1: a non-literal endpoint that cannot end in graphql"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/$(printf me)rge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a literal tail that is a suffix of merge"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/$N/merge?merge_method=squash",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope, not literal: a query after a non-literal segment"
+  },
+  {
+    "command": "gh api -X POST repos/example-org/meadow-api/pulls/3542/comments/$cid/replies -f body=\"$tekst\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 negative, real (1ed32ecd 13:55): a POST reply to a review comment"
+  },
+  {
+    "command": "gh api -X PATCH repos/RuneLind/claude-usage/pulls/206 --input - 2>&1 | head -5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 negative, real: a PATCH of a PR's body"
+  },
+  {
+    "command": "gh api repos/o/r/pulls/5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 negative: a literal GET of a PR"
+  },
+  {
+    "command": "gh api --input q.json graphql",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope: a query read from a file through --input"
+  },
+  {
+    "command": "gh api -X POST repos/o/r/pulls/5/merge",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 negative: POST is not GitHub's merge verb (PUT is)"
+  },
+  {
+    "command": "gh api repos/o/r/pulls/5/merge -f merge_method=squash",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 negative: fields imply POST, not PUT"
+  },
+  {
+    "command": "gh api graphql -f query=\"mutation { mergePullRequest(input:{pullRequestId:\\\"$ID\\\"}) { clientMutationId } }\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope: a double-quoted query with an expansion is not literal"
+  },
+  {
+    "command": "gh api --input - -X PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "literal PUT and endpoint, body on stdin: a merge"
+  },
+  {
+    "command": "gh api -XPUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "literal REST: -XPUT attached"
+  },
+  {
+    "command": "command gh pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "prefix: command"
+  },
+  {
+    "command": "timeout 60 gh pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "prefix: timeout with a duration"
+  },
+  {
+    "command": "gh api graphql -f 'query=mutation{enqueuePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "literal GraphQL: the whole field quoted"
+  },
+  {
+    "command": "gh api graphql -F query=@-  <<'EOF'\nmutation { enqueuePullRequest(input:{pullRequestId:\"X\"}) { clientMutationId } }\nEOF",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "C6 out of scope: a query read on stdin"
+  },
+  {
+    "command": "\\gh pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9a: an escaped command word is gh"
+  },
+  {
+    "command": "'gh' pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9a: a single-quoted command word is gh"
+  },
+  {
+    "command": "\"gh\" pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9a: a double-quoted command word is gh"
+  },
+  {
+    "command": "g\\h pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9a: an escape inside the command word"
+  },
+  {
+    "command": "\"echo\" gh pr merge 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 9a: a quoted echo is the command; gh is its argument"
+  },
+  {
+    "command": "gh pr list | xargs -n1 echo gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: xargs -n1 (attached) runs echo"
+  },
+  {
+    "command": "env -i echo gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: env -i takes no value; echo is the command"
+  },
+  {
+    "command": "xargs -I{} echo gh pr merge {}",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: xargs -I{} (attached) runs echo"
+  },
+  {
+    "command": "time -p echo gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: time -p takes no value"
+  },
+  {
+    "command": "nohup -- echo gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: -- ends nohup's options"
+  },
+  {
+    "command": "command -v gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: accepted false positive (C6), options walked both ways: command -v runs nothing"
+  },
+  {
+    "command": "env -u FOO gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9b: env -u takes a value; gh is the command"
+  },
+  {
+    "command": "xargs -n 1 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 9b: xargs -n takes a value"
+  },
+  {
+    "command": "timeout -s KILL 60 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9b: timeout -s value, then the duration"
+  },
+  {
+    "command": "nice -n 10 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9b: nice -n takes a value"
+  },
+  {
+    "command": "nohup -- gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9b: -- then gh"
+  },
+  {
+    "command": "time -p gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9b: time -p then gh"
+  },
+  {
+    "command": "gh pr merge --disable-auto 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 B: --disable-auto is a merge verb (C4: no exemptions)"
+  },
+  {
+    "command": "gh pr merge 5 --disable-auto",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 B: --disable-auto is a merge verb (C4: no exemptions)"
+  },
+  {
+    "command": "gh pr merge 5 --body --disable-auto",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 10: a value flag swallows --disable-auto"
+  },
+  {
+    "command": "gh pr merge\\\n  5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 11: word-final backslash-newline after merge"
+  },
+  {
+    "command": "gh pr\\\n merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 11: word-final backslash-newline after pr"
+  },
+  {
+    "command": "gh api -X PUT\\\n repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix1 11: backslash-newline after the method"
+  },
+  {
+    "command": "gh api --method\\\n PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix1 11: backslash-newline after --method"
+  },
+  {
+    "command": "gh api -X \"PU\\\nT\" repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix1 11: backslash-newline inside double quotes vanishes"
+  },
+  {
+    "command": "gh api -X PUT repos/o/r/pulls/5/merge\\\n --silent",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix1 11: endpoint ending in backslash-newline (Python $ vs JS $)"
+  },
+  {
+    "command": "gh api graphql\\\n -f query='mutation { mergePullRequest(input:{}){ x } }'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 11: graphql endpoint ending in backslash-newline"
+  },
+  {
+    "command": "gh api graphql -f query='mutation { mergePullRequest(input:{pullRequestId:\"X\"}) { clientMutationId } }' --jq '.data | {number: 99}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 14b: a --jq filter names no PR"
+  },
+  {
+    "command": "A=$(gh pr view 5 --json id -q .id); B=$(gh pr view 6 --json id -q .id); gh api graphql -f query='mutation{enqueuePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}'",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 17: two fills naming different PRs name none"
+  },
+  {
+    "command": "gh api -X\\\n PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix1 11: backslash-newline right after -X"
+  },
+  {
+    "command": "gh api -X PUT \"repos/o/r/pulls/5/merge\n\"",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 11: a quoted endpoint ending in a newline (Python $ vs \\Z)"
+  },
+  {
+    "command": "'env' FOO=1 gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix1 9a: a quoted prefix word is still the prefix"
+  },
+  {
+    "command": "echo \"notes:\ngh pr merge 5\" && ls",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix1 9: no command starts after a quoted newline"
+  },
+  {
+    "command": "env - gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "env -iu X gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "env -S gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "xargs --max-args 1 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "xargs --max-procs 2 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "xargs -S 255 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "echo 5 | xargs -tn 1 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "xargs -0n 1 gh pr merge",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 A: an option the per-prefix table misread; the walk restored"
+  },
+  {
+    "command": "gh pr merge 5 --disable-auto --disable-auto=false",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 B: last --disable-auto wins (pflag), so this merges"
+  },
+  {
+    "command": "gh pr merge --disable-auto --help",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 B: --help beside --disable-auto is no bare probe (C4)"
+  },
+  {
+    "command": "git commit -m 'x'\ngh pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "fix2 F M28: a closed single quote ends the quoted span"
+  },
+  {
+    "command": "FOO=1 if gh pr merge 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 F M27: a reserved word after an assignment opens nothing"
+  },
+  {
+    "command": "env then gh pr merge 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 F M27: a reserved word after a prefix opens nothing"
+  },
+  {
+    "command": "gh api \"graphql\n\" -f query='mutation{mergePullRequest(input:{pullRequestId:\"X\"}){clientMutationId}}'",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "fix2 F: a quoted GraphQL endpoint ending in a newline (Python $ vs \\Z)"
+  },
+  {
+    "command": "gh api -X\\\n\\\n PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "fix2 F: two line continuations right after -X"
+  }
+]

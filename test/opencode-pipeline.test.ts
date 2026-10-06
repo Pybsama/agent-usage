@@ -154,7 +154,7 @@ describe("readOpencodePipeline: merges", () => {
   test("a gated merge mints merge-cmd, its command gates and merge-ok, as opencode", () => {
     const id = bash("ses_root", T0, GATED_MERGE, { output: "✓ Squashed and merged" });
     const { events } = read();
-    expect(kinds(events)).toEqual(["gate-review-floor", "gate-split-check", "merge-cmd", "merge-ok"]);
+    expect(kinds(events)).toEqual(["gate-review-floor", "gate-split-check", "merge-cmd", "merge-ok", "verb-flags"]);
     for (const e of events) {
       expect(e.provider).toBe("opencode");
       expect(e.sessionId).toBe("ses_root");
@@ -298,13 +298,13 @@ describe("readOpencodePipeline: merges", () => {
   test("a gate comment the hook would refuse is no gate, here as on the Claude side", () => {
     // `review-floor` is not one of the hook's four phrases.
     bash("ses_root", T0, "# gate: review-floor: reviewed by 2 finders\ngh pr merge 9 --squash");
-    expect(kinds(read().events)).toEqual(["merge-cmd", "merge-ok"]);
+    expect(kinds(read().events)).toEqual(["merge-cmd", "merge-ok", "verb-flags"]);
   });
 
   test("the watermark windows the read, with the shared overlap", () => {
     bash("ses_root", T0, "gh pr merge 1 --squash");
     // Message time_updated is T0 + 1000: inside the hour's overlap, then past it.
-    expect(readOpencodePipeline(ocPath, { host: "macpro", sinceTimeUpdated: T0 + 1000 }).events.length).toBe(2);
+    expect(readOpencodePipeline(ocPath, { host: "macpro", sinceTimeUpdated: T0 + 1000 }).events.length).toBe(3);
     expect(
       readOpencodePipeline(ocPath, { host: "macpro", sinceTimeUpdated: T0 + 1000 + 3_600_000 }).events,
     ).toEqual([]);
@@ -362,7 +362,7 @@ describe("readOpencodePipeline: forks", () => {
     session("ses_fork", null, "/repo/app", FORK_AT);
     forkCopy(id, "ses_fork", FORK_AT);
     const { events } = read();
-    expect(kinds(events)).toEqual(["gate-review-floor", "gate-split-check", "merge-cmd", "merge-ok"]);
+    expect(kinds(events)).toEqual(["gate-review-floor", "gate-split-check", "merge-cmd", "merge-ok", "verb-flags"]);
     expect([...new Set(events.map((e) => `${e.sessionId} ${e.toolUseId}`))]).toEqual([`ses_root ${id}`]);
   });
 
@@ -383,6 +383,7 @@ describe("readOpencodePipeline: forks", () => {
     bash("ses_fork", FORK_AT + 10, "gh pr merge 12 --squash", { output: "merged" });
     expect(read().events.map((e) => [e.kind, e.sessionId])).toEqual([
       ["merge-cmd", "ses_fork"],
+      ["verb-flags", "ses_fork"],
       ["merge-ok", "ses_fork"],
     ]);
   });
@@ -406,7 +407,7 @@ describe("the store, the tick and the backfill", () => {
     try {
       const first = ingestOpencode(s, ocPath, { host: "macpro", isProjectRoot: ROOTS });
       expect(first.skipped).toBeNull();
-      expect(first.pipeline).toBe(4 + 1 + 1 + 1); // 4 merge events + launch, link, run
+      expect(first.pipeline).toBe(5 + 1 + 1 + 1); // 5 merge events (verb-flags among them) + launch, link, run
       // A caught-up tick re-offers the overlap and writes nothing new.
       const count = () => (s.db.query("SELECT COUNT(*) AS n FROM pipeline_event").get() as { n: number }).n;
       const before = count();
@@ -471,7 +472,7 @@ describe("the store, the tick and the backfill", () => {
       // A whole-database backfill (a --rebuild's re-derivation) lands the same rows.
       backfillOpencode(fresh, readOpencodeBackfill({ path: ocPath, host: "macpro" }, ROOTS));
       expect(snapshot(fresh)).toEqual(beforeFork);
-      expect(beforeFork.events.length).toBe(5);
+      expect(beforeFork.events.length).toBe(6);
     } finally {
       tick.close();
       fresh.close();
@@ -482,7 +483,7 @@ describe("the store, the tick and the backfill", () => {
     bash("ses_root", T0, GATED_MERGE, { output: "merged" });
     const s = store();
     try {
-      expect(runIngest(s, { roots: [], opencodeDbPath: ocPath, opencodeHost: "macpro" }).opencodePipeline).toBe(4);
+      expect(runIngest(s, { roots: [], opencodeDbPath: ocPath, opencodeHost: "macpro" }).opencodePipeline).toBe(5);
     } finally {
       s.close();
     }
@@ -512,10 +513,10 @@ describe("the store, the tick and the backfill", () => {
       const rows = () =>
         s.db.query("SELECT * FROM pipeline_event ORDER BY uuid, kind").all();
       const src = { path: ocPath, host: "macpro" };
-      expect(backfillOpencode(s, readOpencodeBackfill(src))).toEqual({ events: 4, inserted: 4, runs: 0 });
+      expect(backfillOpencode(s, readOpencodeBackfill(src))).toEqual({ events: 5, inserted: 5, runs: 0 });
       const first = rows();
-      expect(clearPipelineMarkers(s, ["macpro"]).events).toBe(4);
-      expect(backfillOpencode(s, readOpencodeBackfill(src))!.inserted).toBe(4);
+      expect(clearPipelineMarkers(s, ["macpro"]).events).toBe(5);
+      expect(backfillOpencode(s, readOpencodeBackfill(src))!.inserted).toBe(5);
       expect(rows()).toEqual(first);
       const absent = readOpencodeBackfill({ path: join(dir, "absent.db"), host: "macpro" });
       expect(absent).toMatchObject({ skipped: expect.stringContaining("no opencode database") });
@@ -578,7 +579,7 @@ describe("--rebuild and an opencode database it cannot read", () => {
 
   test("a configured database that is absent refuses the rebuild before the delete", () => {
     const r = rebuildAgainst(join(dir, "gone.db"));
-    expect(r.before).toBe(4);
+    expect(r.before).toBe(5);
     expect(r.proc.exitCode).toBe(1);
     expect(r.proc.stderr.toString()).toMatch(/--rebuild refused.*no opencode database/s);
     expect(r.after).toBe(r.before);

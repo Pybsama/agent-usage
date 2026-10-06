@@ -1055,8 +1055,12 @@ gates on one line, and `kind` is what keeps them apart.
 
 | `kind` | Source | Carries |
 |---|---|---|
-| `merge-cmd` | a `gh pr merge` **Bash** `tool_use`, at command position — read with the command's **leading `#` comment lines blanked** (markers **v13**, below) | `pr_number` — from the verb's own argument, else (in the create&&merge shape only) from the merge's `--subject` (below); `repo` (below) |
-| `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
+| `merge-cmd` | a merge verb in a **Bash** `tool_use`, at command position — read with the command's **leading `#` comment lines blanked** (markers **v13**, below). Since **markers v27** the verbs are literal ones only (`mergeVerbs`, below) | `pr_number` — from the verb's own argument, else (in the create&&merge shape only) from the merge's `--subject` (below); `repo` (below) |
+| `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text; for a background merge (v27), the harness's task notification with exit 0 or a read of the task's output that ends `[exited with code 0]` | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
+| `merge-queued` | (v27) the result says the PR was ENQUEUED: gh's `! The merge strategy … is set by the merge queue` line, `--auto`, or an `enqueuePullRequest`/`enablePullRequestAutoMerge` mutation | the merge's `tool_use_id` |
+| `merge-bg` | (v27) the result `Command running in background with ID: <task>` | the merge's `tool_use_id`; the quote names the task, which the increment seed reads |
+| `verb-flags` | (v27 fix round 1) the merge command itself — every merge command since fix round 2 | the merge's `tool_use_id`; the quote is `api`, `enqueue`, `api enqueue`, or `plain` for a `gh pr merge` without `--auto` — the flags the increment seed reads instead of re-deriving them off the 512-byte quote window, which can start inside a quoted span or lose a late `--auto` |
+| `merge-failed` | (v27) a read of a background merge's output that shows a failure | the merge's `tool_use_id` |
 | `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
 | `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose**, or (markers **v13**) a merge command's leading `# gate:` comment — see below | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index. Since **markers v11** the phrase may reach its colon across one balanced PARENTHETICAL of at most 80 characters — `**Closing gate (jira-chat-first, all landed PRs + review mechanism):**` — which is a separate allowance from the 40-character free-text budget because a parenthetical is already delimited by its brackets; the class is quote-, bracket- **and colon-free, with no whitespace between the `)` and the `:`**. An emphasis run may also lead a single `GATE_LABEL_WORD` (`**Campaign closing gate:**`) |
 | `triviality` | a "review skipped: …" statement, including one written *inside* a review-floor line | the matched line |
@@ -1191,7 +1195,12 @@ Two columns to read carefully:
   since `bash -c "echo don't && echo RAN"` runs nothing and prints only the
   error (v15 fix round 2; round 1 read `don't` as a literal and minted merges
   that never ran). A seeded 512-byte window is the one exception: its open
-  quote is the cap's cut, so the seed reads it without the cut. Raw text is the
+  quote is the cap's cut, so the seed reads it without the cut; a window whose
+  64-byte lead starts inside a quoted span is re-read from just past each quote
+  character until a verb is found (v27 fix round 1) — only for a row extracted
+  before v27, with no `verb-flags` sidecar (fix round 2: on a v27 row the
+  re-read found a verb inside a `--body` text). A row with the sidecar takes its
+  flags from there. Raw text is the
   phantom class — `echo "\ngh pr merge 999 --squash"`, and a hook-test payload
   that minted a "skills #551" merge (v15).
   **Three populations, re-measured whole 2026-08-13** over the local corpus,
@@ -1708,6 +1717,27 @@ backfill reads it before anything else, so `--rebuild` can clear that
 database's host label too, and refuses, deleting nothing, when the database is
 configured but missing or unreadable.
 
+#### Merge state and verbs (markers v27)
+
+A merge is LITERAL evidence of one (rulings C4 and C6, round-13 R13-1): `gh pr
+merge` behind prefixes walked as words (`env`, `command`, `timeout`, `xargs`,
+assignments; an option followed by a word is walked both ways, since which
+option takes a value is not known, so `env -i echo gh pr merge 5` is an
+accepted false positive), the command word read as the shell reads it (`\gh`,
+`'gh'`), and with any flag between `gh`, `pr` and `merge` (`--disable-auto`
+included: gh's `Auto-merge disabled` output lands nothing); `gh api` with a
+literal `PUT` on a literal `repos/<o>/<r>/pulls/<n>/merge`; `gh api graphql`
+whose literal `query` names `enqueuePullRequest`, `mergePullRequest` or
+`enablePullRequestAutoMerge`. A variable, file or stdin form is no merge. Only
+the bare `gh pr merge --help|-h` is no merge. The deny hook reads the same rule,
+pinned by one case table, `test/fixtures/merge-verb-cases.json`.
+
+A background merge stays pending for the whole session: every later read of its
+output and the harness's notification records evidence on the merge's
+`tool_use_id`, and `pipeline_merge_event` resolves it order-free — a failure
+outranks a queue, a queue outranks an ok. So a rebuild and an incremental scan
+agree wherever an increment falls. Needs `--force --rebuild`.
+
 #### Review parsing (markers v26)
 
 Round-13 R13-4 and the class fix for #245 (rulings C1 and C3, 2026-10-06):
@@ -1883,9 +1913,10 @@ What the events MEAN together is derived, not stored — see
 `src/pipeline-ledger.ts` for the rules and every measurement behind them, and
 `docs/api.md` for `GET /api/pipeline`. Three pieces live in the database:
 
-- **`pipeline_merge_event`** (view) — every merge-shaped event with the one fact
-  that is a join and not an association: whether the merge command's own
-  `tool_use_id` ever got a `merge-ok`.
+- **`pipeline_merge_event`** (view) — every merge-shaped event with the facts
+  that are a join and not an association: `merge_ok` (the merge command's own
+  `tool_use_id` got a `merge-ok` and no `merge-queued` or `merge-failed`) and
+  `merge_queued` (a `merge-queued` and no `merge-failed`), since markers v27.
 - **`pipeline_gate_event`** (view) — the gate events, restricted to sessions that
   also merged something. This is **noise defense 1**: a free-floating "review
   floor" line in a session that shipped nothing is a sentence, not a compliance

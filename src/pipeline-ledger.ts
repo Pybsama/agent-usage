@@ -426,6 +426,8 @@ export interface LedgerEvent {
   provider?: string;
   /** `pipeline_merge_event.merge_ok` — 0/1 as SQLite stores it. */
   mergeOk?: number;
+  /** `pipeline_merge_event.merge_queued` (markers v27) — 0/1. */
+  mergeQueued?: number;
   /**
    * The agent a `review-skill` event's call launched, through `agent_links`
    * (v22): a forked `/code-review`'s own agent id, which its finders name as
@@ -704,7 +706,7 @@ export const NUMBERLESS_MERGE_REACH_AFTER_MS = 60_000;
  */
 export function landedUnledgeredRows(
   exported: readonly LedgerExportedMerge[],
-  ledgered: Iterable<{ repo: string; prNumber: number | null; timestamp?: string }>,
+  ledgered: Iterable<{ repo: string; prNumber: number | null; timestamp?: string; state?: string }>,
   canon: (repo: string) => string,
   opts: { sinceIso?: string; repoUrls?: Record<string, string>; repoAliases?: Map<string, string> } = {},
 ): PipelineMerge[] {
@@ -717,6 +719,10 @@ export function landedUnledgeredRows(
       have.add(keyOf(r.repo, r.prNumber));
       continue;
     }
+    // A numberless QUEUED row holds nothing (fix round 1): an enqueue by node
+    // id (opencode ses_f189…, 2026-09-28) hid meadow-e2e-tests #348, and an
+    // enqueue is not the merge the export reports.
+    if (r.state === "queued") continue;
     const ms = r.timestamp ? Date.parse(r.timestamp) : NaN;
     if (Number.isNaN(ms)) continue;
     const k = canon(r.repo).toLowerCase();
@@ -820,6 +826,10 @@ export interface LedgerVerifyEvent {
  *
  * `merged` — a `gh pr merge` whose own tool_use_id got a non-error result, or a
  *   composition whose subject is in the repo's git history.
+ * `queued` — the merge's own result said the PR was ENQUEUED (a merge-queue
+ *   notice, `--auto`, an enqueue or auto-merge mutation; markers v27) and no
+ *   confirmation that does not predate the enqueue says it landed. A queue run
+ *   can still fail: meadow-api #3543–#3545 were enqueued and closed unmerged.
  * `merge-unconfirmed` — the command ran, no result was paired with it and git
  *   confirms nothing: the merge failed or was refused, or its result was lost
  *   where the v15 increment seed cannot reach (rows written before v15, a
@@ -833,7 +843,7 @@ export interface LedgerVerifyEvent {
  *   compose, a merge script, a merge nobody stated (round-13 R13-3). Counted on
  *   its own (`PipelineCompliance.landedUnledgered`) and in no other number.
  */
-export type MergeState = "merged" | "merge-unconfirmed" | "composed-unconfirmed" | "landed-unledgered";
+export type MergeState = "merged" | "queued" | "merge-unconfirmed" | "composed-unconfirmed" | "landed-unledgered";
 
 /** An associated gate, with the signed distance that won it. */
 export interface AssociatedGate {
@@ -1240,6 +1250,8 @@ export interface PipelineCompliance {
   /** Same as `landed`; kept because callers and tests already read this name. */
   merged: number;
   mergeUnconfirmed: number;
+  /** Merges whose own result said ENQUEUED and nothing has confirmed yet (v27). */
+  mergeQueued: number;
   composedUnconfirmed: number;
   /**
    * PRs the confirm export says the user merged in the window that no session
@@ -1441,19 +1453,22 @@ const CAMPAIGN_TOTAL_RE = /\bPR\s*\d+\s*(?:\/|\s+of\s+)\s*(\d+)\b/i;
  * locator regexes derived from it (where the scan below starts) and as the span
  * the scan skips before it looks at anything.
  *
- * Deliberately NOT the contract regex: that one is `GH_PR_MERGE_RE` in
- * `pipeline-markers.ts`, which also captures the number, and which cannot live
- * here (this module is the one the markers module imports, not the other way
- * round). What IS mirrored is its COMMAND-POSITION anchor, because the ledger
- * needs the same rule for the same reason — see `MERGE_VERB_AT_CMD_RE`.
+ * Deliberately NOT the extractor's verb reader: that one is `mergeVerbs` in
+ * `pipeline-markers.ts` (markers v27), which also reads the number, and which
+ * cannot live here (this module is the one the markers module imports, not the
+ * other way round). What IS mirrored is a COMMAND-POSITION anchor, because the
+ * ledger needs the same rule for the same reason — see `MERGE_VERB_AT_CMD_RE`.
  */
 const MERGE_VERB = ["gh", "pr", "merge"] as const;
 /** The verb starting exactly at the offset a caller handed in. */
 const MERGE_VERB_HERE_RE = new RegExp(`^${MERGE_VERB.join("\\s+")}`);
 /**
  * The verb at COMMAND POSITION — line start, after `;` `&&` `||` `|` `(`
- * `` ` `` `{`, or after a `then`/`do`/`else` keyword — the same anchor
- * `GH_PR_MERGE_RE` spells, mirrored rather than imported.
+ * `` ` `` `{`, or after a `then`/`do`/`else` keyword — the anchor the
+ * extractor's verb regex spelled through markers v26, mirrored rather than
+ * imported. Since v27 a stored `merge-cmd` may be a `gh api` call or have a
+ * flag between the words; this anchor finds no verb there, so no `--subject`
+ * is read off such a row (a `gh api` merge takes none).
  *
  * Used only when no `verbAt` was handed in, i.e. by the ledger's own confirm
  * side over a stored 512-byte quote. Taking the FIRST literal `gh pr merge` in
@@ -1670,7 +1685,7 @@ export function mergeSubjectArg(text: string, verbAt?: number): string | null {
     const m = MERGE_VERB_AT_CMD_RE.exec(text);
     if (!m) return null;
     // The offset of the VERB, not of the match: the anchor CONSUMES the
-    // separator it hangs off, the same way `GH_PR_MERGE_RE`'s caller unpicks it.
+    // separator it hangs off, so the offset of `gh` is unpicked from the match.
     at = m.index + m[0].indexOf("gh");
   }
   // The verb itself, skipped by LENGTH rather than by counting three tokens —
@@ -1743,6 +1758,11 @@ function endsTheStage(text: string, from: number, to: number): boolean {
  * then renders as `NaN s` in the report.
  */
 const msOf = (iso: string) => Date.parse(iso);
+/** The earliest of some ms values, ignoring nulls (and NaN), or null. */
+const minMs = (xs: readonly (number | null)[]): number | null => {
+  const ok = xs.filter((x): x is number => x !== null && !Number.isNaN(x));
+  return ok.length ? Math.min(...ok) : null;
+};
 
 /** Two ISO instants, in order, both parseable. */
 const bothTimed = (a: number, b: number) => !Number.isNaN(a) && !Number.isNaN(b);
@@ -2060,8 +2080,14 @@ interface MergeRow {
   repo: string;
   prNumber: number | null;
   mergeOk: boolean;
+  /** An attempt of the row was ENQUEUED (markers v27, `merge-queued`). */
+  mergeQueued: boolean;
+  /** The earliest queued attempt, ms: a confirmation filed before it is not this enqueue landing. */
+  queuedMs: number | null;
   /** The composed or announced subject, when the events carry one. */
   subject: string | null;
+  /** Every subject the row's events carry — the composition and the `--subject` (v27). */
+  subjects: string[];
   via: "merge-cmd" | "squash-composed";
   /**
    * Whether the repo was read out of the COMMAND (a `-R` flag or a `cd`) rather
@@ -2217,6 +2243,9 @@ function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): 
       landMs: foldLandMs(sorted),
       key: `${winner.repo}\x1f${keep.prNumber}`,
       mergeOk: sorted.some((r) => r.mergeOk),
+      mergeQueued: sorted.some((r) => r.mergeQueued),
+      queuedMs: minMs(sorted.map((r) => r.queuedMs)),
+      subjects: [...new Set(sorted.flatMap((r) => r.subjects))],
       subject: sorted.map((r) => r.subject).find((s) => s) ?? null,
     });
     for (const r of sorted) if (r !== keep) dropped.add(r);
@@ -2273,6 +2302,7 @@ function dedupeMerges(
     // is left to find the verb itself — see its header for what the two callers
     // do and do not share.
     const subjectArg = cmd ? mergeSubjectArg(cmd.quote) : null;
+    const queuedAt = list.filter((e) => !!e.mergeQueued).map((e) => msOf(e.timestamp));
     const row: MergeRow = {
       key: `${repo}\x1f${prNumber ?? bk}`,
       ev,
@@ -2284,7 +2314,10 @@ function dedupeMerges(
       repo,
       prNumber,
       mergeOk: list.some((e) => !!e.mergeOk),
+      mergeQueued: queuedAt.length > 0,
+      queuedMs: minMs(queuedAt),
       subject: comp?.quote ?? subjectArg ?? null,
+      subjects: [comp?.quote, subjectArg].filter((s): s is string => !!s),
       via: cmd ? "merge-cmd" : "squash-composed",
       repoExplicit: block.explicit,
       // One block is one tool call, so its events share one timestamp.
@@ -2304,7 +2337,10 @@ function dedupeMerges(
     byKey.set(row.key, {
       ...winner,
       mergeOk: prev.mergeOk || row.mergeOk,
+      mergeQueued: prev.mergeQueued || row.mergeQueued,
+      queuedMs: minMs([prev.queuedMs, row.queuedMs]),
       subject: prev.subject ?? row.subject,
+      subjects: [...new Set([...prev.subjects, ...row.subjects])],
       // The ids UNION like every other fact here: a retried merge states its
       // gate on whichever attempt the author wrote it on.
       toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
@@ -4733,9 +4769,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     const absorber = new Map<string, { session: string; row: MergeRow }>();
     for (const [session, rows] of rowsBySession) {
       for (const r of rows) {
-        if (r.via !== "merge-cmd" || !r.mergeOk || r.prNumber === null) continue;
+        // A QUEUED merge absorbs like a landed one (fix round 1): the hook
+        // demanded its gate, and the composition is the same PR's message.
+        // A merge-ok row outranks a queued one (fix round 2: an ejected
+        // enqueue days earlier took another session's merge's composition).
+        if (r.via !== "merge-cmd" || !(r.mergeOk || r.mergeQueued) || r.prNumber === null) continue;
         const k = `${r.repo}\x1f${r.prNumber}`;
-        if (!absorber.has(k)) absorber.set(k, { session, row: r });
+        const was = absorber.get(k);
+        if (!was || (r.mergeOk && !was.row.mergeOk)) absorber.set(k, { session, row: r });
       }
     }
     for (const [key, rows] of [...rowsBySession]) {
@@ -4927,16 +4968,19 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       }
     });
     /**
-     * The merge commands whose OWN invocation reported `merge-ok` — the blocks
-     * that LANDED, keyed by the `tool_use_id` a `# gate:` comment rides on.
+     * The merge commands whose OWN invocation reported `merge-ok` or, since
+     * v27, `merge-queued` — the blocks that LANDED or were enqueued, keyed by the `tool_use_id` a `# gate:` comment rides on.
      *
      * Read off the raw events rather than off `MergeRow.mergeOk`, which is the
      * OR across a retried merge's attempts and so cannot tell them apart. An id
      * that ran no merge command never reaches this question: it is not in
      * `rowByMergeCmd`.
      */
+    // A QUEUED attempt (markers v27) counts as a landing attempt (fix round
+    // 1): through v26 it read `merge-ok`, and the closing gate on a queued
+    // last merge command covers the slate's earlier merges as it did then.
     const landedCmdIds = new Set<string>();
-    for (const e of b.merges) if (e.toolUseId && e.mergeOk) landedCmdIds.add(e.toolUseId);
+    for (const e of b.merges) if (e.toolUseId && (e.mergeOk || e.mergeQueued)) landedCmdIds.add(e.toolUseId);
     /** Per row: the kinds its OWN merge commands stated, and with which event. */
     const commandGateEvents = rows.map(() => new Map<AssociableGateKind, LedgerEvent>());
     const isAssociable = (kind: string): kind is AssociableGateKind =>
@@ -5345,11 +5389,16 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       const row = rows[i]!;
       const e = row.ev;
       const confirm = confirmOf(row);
+      // `queued` (v27): the merge's own result said ENQUEUED. Only a
+      // confirmation lands it, or another attempt of the same PR that merged
+      // outright.
       const state: MergeState =
         row.via === "merge-cmd"
           ? row.mergeOk || confirm
             ? "merged"
-            : "merge-unconfirmed"
+            : row.mergeQueued
+              ? "queued"
+              : "merge-unconfirmed"
           : confirm
             ? "merged"
             : "composed-unconfirmed";
@@ -5434,7 +5483,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // structural half above is what keeps a merge-cmd row from reaching a
       // compose comment: `composeToolUseIds` is mapped only for composed rows.
       const commandGateCounts =
-        (row.via === "merge-cmd" || row.via === "squash-composed") && state === "merged";
+        (row.via === "merge-cmd" || row.via === "squash-composed") && (state === "merged" || state === "queued");
       /**
        * The channels of one association this row may be CREDITED with.
        *
@@ -5695,11 +5744,36 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
  */
 export function confirmFor(
   index: ConfirmIndex,
-  row: { repo: string; prNumber: number | null; subject: string | null },
+  row: {
+    repo: string;
+    prNumber: number | null;
+    subject: string | null;
+    mergeOk?: boolean;
+    mergeQueued?: boolean;
+    queuedMs?: number | null;
+    subjects?: string[];
+  },
   soleRepo: boolean,
 ): LedgerConfirm | null {
   if (row.prNumber === null) return null;
   const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
+  // A QUEUED row (v27) confirms on its own key only, with two guards: its
+  // `confirmedAt` is no earlier than the enqueue — the stamp of the refresh
+  // that last WROTE the row, not the merge time: the upsert rewrites it
+  // whenever sha, subject or source changes (an identical re-read keeps it),
+  // and a `remote-gh` row stamps the export's `listedAt` — so a confirmation
+  // stamped before the command ran is another PR's (a number is reused
+  // forever) — and it agrees
+  // LOOSELY (`subjectsAgreeLoosely`) with a subject the row carries — a queue
+  // lands the PR title, which a composition or `--subject` usually echoes. A
+  // row with no subject is held by the date alone, and so is one whose only
+  // subjects are not literal (`--subject "$(head -1 msg)"`, fix round 1).
+  if (row.mergeQueued && !row.mergeOk) {
+    if (!own) return null;
+    if (row.queuedMs != null && Date.parse(own.confirmedAt) < row.queuedMs) return null;
+    const subjects = (row.subjects ?? (row.subject ? [row.subject] : [])).filter((s) => !/[$`]/.test(s));
+    return !subjects.length || subjects.some((s) => subjectsAgreeLoosely(own.subject, s)) ? own : null;
+  }
   if (own) {
     // A `gh` confirmation answered for exactly one (repo, PR), and its subject
     // is the PR title, which a hand-edited squash subject need not match (v19).
@@ -6025,6 +6099,7 @@ function complianceOf(
     landed: landedRows.length,
     merged: landedRows.length,
     mergeUnconfirmed: merges.filter((m) => m.state === "merge-unconfirmed").length,
+    mergeQueued: merges.filter((m) => m.state === "queued").length,
     composedUnconfirmed: merges.filter((m) => m.state === "composed-unconfirmed").length,
     landedUnledgered: merges.filter((m) => m.state === "landed-unledgered").length,
     // The floor STATED, in each of the forms that states a mechanism rather than
@@ -6721,6 +6796,7 @@ export function renderPipelineMarkdown(
   out.push(`| Merges in window | ${c.merges} | | |`);
   row("...landed (merge-ok or git-confirmed)", c.landed, c.merges);
   row("...merged, result unconfirmed", c.mergeUnconfirmed, c.merges);
+  row("...queued, not yet landed", c.mergeQueued, c.merges);
   row("...composed, unconfirmed", c.composedUnconfirmed, c.merges);
   // BESIDE the total, not a share of it: these rows are not in `merges` (fix
   // round 1). Absent from an older payload; such a ledger reads none.

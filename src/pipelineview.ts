@@ -212,7 +212,9 @@ function renderTiles(p: PipelinePayload): HTMLElement {
         // R13-3, BESIDE the total and not in it (fix round 1); absent from an
         // older server's payload.
         (c.landedUnledgered ? ` + ${c.landedUnledgered} landed without a row` : "") +
-        ` · ${c.mergeUnconfirmed} unconfirmed · ${c.composedUnconfirmed} composed only`,
+        ` · ${c.mergeUnconfirmed} unconfirmed · ` +
+        (c.mergeQueued ? `${c.mergeQueued} queued · ` : "") +
+        `${c.composedUnconfirmed} composed only`,
     ),
     // Each coverage tile names the gate kind its numerator is counted over and
     // `coverageBig` checks it against `PRECISION_BEARING_GATE_KINDS`, whose header

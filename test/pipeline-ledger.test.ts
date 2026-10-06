@@ -6695,6 +6695,8 @@ describe("the pending-merge seed (v15 fix round 1)", () => {
     ev({ toolUseId: "tu2", prNumber: 2 }),
     ev({ kind: "merge-ok", toolUseId: "tu2", prNumber: 2 }),
     ev({ sessionId: "s2", toolUseId: "tu3", prNumber: 3 }),
+    // A non-null flags row both sinks must hand the seed (#255 fix round 2, mutant M7).
+    ev({ kind: "verb-flags", toolUseId: "tu1", prNumber: 1, quote: "api enqueue" }),
   ];
 
   test("in SQLite", () => {
@@ -6702,7 +6704,9 @@ describe("the pending-merge seed (v15 fix round 1)", () => {
     const store = new SqliteStore(join(dir, "s.db"), { host: "h" });
     try {
       for (const r of rows) store.upsertPipelineEvent(r);
-      expect(store.pendingMergeCommands("s1")).toEqual([{ toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q" }]);
+      expect(store.pendingMergeCommands("s1")).toEqual([
+        { toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q", bgQuote: null, flags: "api enqueue", markersVersion: PIPELINE_MARKERS_VERSION },
+      ]);
     } finally {
       store.close();
       rmSync(dir, { recursive: true, force: true });
@@ -6714,7 +6718,9 @@ describe("the pending-merge seed (v15 fix round 1)", () => {
     const scanner = new UsageScanner({ isProjectRoot: () => false });
     const sink = (scanner as unknown as { pipelineEventStore: PipelineEventStore }).pipelineEventStore;
     for (const r of rows) sink.upsertPipelineEvent(r);
-    expect(sink.pendingMergeCommands!("s1")).toEqual([{ toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q" }]);
+    expect(sink.pendingMergeCommands!("s1")).toEqual([
+      { toolUseId: "tu1", prNumber: 1, repo: "/repo", quote: "q", bgQuote: null, flags: "api enqueue", markersVersion: PIPELINE_MARKERS_VERSION },
+    ]);
   });
 });
 

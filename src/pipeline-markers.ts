@@ -565,8 +565,22 @@ import { readFileSync } from "node:fs";
  * fork's `is_fork` refills when its meta file arrives (`scan.ts`).
  *
  * Needs `--force --rebuild`.
+ *
+ * 27 — MERGE STATE AND VERBS (round-13 R13-1, rulings C4 and C6, 2026-10-06).
+ * (a) LITERAL verbs only (`mergeVerbs`): `gh pr merge` behind prefixes walked
+ * as tokens and with flags between `gh`, `pr` and `merge`; `gh api -X PUT
+ * repos/<o>/<r>/pulls/<n>/merge`; `gh api graphql` whose literal query names
+ * `enqueuePullRequest`, `mergePullRequest` or `enablePullRequestAutoMerge`.
+ * Variable, file and stdin forms are no merge. Only the bare `gh pr merge
+ * --help|-h` is no merge. `then`/`do`/`else` count only at command position.
+ * (b) `merge-queued`: the queue notice, `--auto`, the enqueue/auto-merge
+ * mutations. meadow-api #3543–#3545 read `merged` through v26.
+ * (c) Background merges: `merge-bg` off the background result, then evidence
+ * from reads of the task's output and the harness's notification
+ * (`merge-ok`/`merge-queued`/`merge-failed`), resolved order-free by the view.
+ * Needs `--force --rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 26;
+export const PIPELINE_MARKERS_VERSION = 27;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -884,6 +898,23 @@ export type PipelineEventKind =
    * inspection; the ABSENCE of this row is what "unconfirmed merge" means.
    */
   | "merge-ok"
+  /**
+   * A merge's result said it was ENQUEUED, not merged (v27): gh's merge-queue
+   * notice, `--auto`, or an enqueue/auto-merge mutation. See `MERGE_QUEUE_RE`.
+   */
+  | "merge-queued"
+  /** A merge command ran in the BACKGROUND (v27); the quote names its task. */
+  | "merge-bg"
+  /**
+   * A merge command's non-default verb flags (`api`, `enqueue`), space-joined
+   * in the quote (fix round 1): what the increment seed reads them from.
+   */
+  | "verb-flags"
+  /**
+   * A read of a background merge's output showed a failure (v27). It outranks
+   * every other row of that merge in `pipeline_merge_event`.
+   */
+  | "merge-failed"
   /** A squash SUBJECT line inside a heredoc body, in a command that pbcopies. */
   | "squash-composed"
   | "gate-review-floor"
@@ -2374,37 +2405,514 @@ export const SQUASH_SUBJECT_RE = /^\S.{0,90}\(#(\d+)\)$/;
 const HEREDOC_OPEN_RE = /<<[-~]?[ \t]*(?:\\([A-Za-z_]\w*)|(['"]?)([A-Za-z_]\w*)\2)/y;
 
 /**
- * `gh pr merge`, at COMMAND POSITION, with the PR number only when it
- * IMMEDIATELY follows the verb.
+ * THE MERGE VERBS, v27 (round-13 R13-1, rulings C4 and C6, 2026-10-06). A
+ * merge is LITERAL evidence of one, and nothing else (C6: the gate guards
+ * against accidents, not adversaries; the deny hook reads the same rule off
+ * the same case table, `test/fixtures/merge-verb-cases.json`):
  *
- * Two deliberate narrowings, each closing a real false positive:
+ * - `gh pr merge` at a command start (`commandStarts`: a command position,
+ *   then the prefixes walked as tokens), any flag between `gh`, `pr` and
+ *   `merge`. Only the bare `gh pr merge --help|-h` is no merge (C4).
+ * - `gh api` with a literal method `PUT` (`-X`/`--method`, any spelling, the
+ *   last one winning) and a literal endpoint `repos/<o>/<r>/pulls/<n>/merge`
+ *   (any `?`/`#` suffix, a full URL).
+ * - `gh api graphql` whose literal `query` field names `enqueuePullRequest`,
+ *   `mergePullRequest` or `enablePullRequestAutoMerge`.
  *
- * - COMMAND POSITION (line start, after `;` `&&` `||` `|` `(` `` ` `` `{`, or
- *   after a `then`/`do`/`else` keyword). Without it, `gh pr create --body "Land
- *   with: gh pr merge 999 --squash"` records a merge of #999 that never
- *   happened. This repo's own PR bodies are composed exactly that way.
- *
- *   THE KEYWORDS AND `{` ARE FIX ROUND 1, and they are the deny hook's own
- *   class (`~/.claude/skills/hooks/merge-gate-deny.sh`, which gained them in
- *   the same sitting). muninn #551 landed from `if gh pr checks …; then gh pr
- *   merge … ; fi` and minted no row at all — an invisible merge takes its gate
- *   story with it AND edits the denominator every coverage share is read
- *   against, which is how a "40 of 40" headline can rest on a population one
- *   regex class was quietly shrinking.
- * - the number must FOLLOW THE VERB, not be "the first number anywhere": the
- *   standard form is `gh pr merge 113 --squash --subject "… (#113)"`, and a
- *   looser rule would pull digits out of a `--body`'s prose or a `--repo`
- *   argument. A bare `gh pr merge` (current branch) names no number HERE; the
- *   one other place the command may state it is its own `--subject`, which
- *   `subjectPrNumber` reads — in ONE scoped shape, and nothing else reads it at
- *   all.
- *
- * Callers must strip heredoc BODIES first (`withoutHeredocBodies`): a plan
- * document written with `cat > plan.md <<'EOF' … gh pr merge 113 … EOF` is a
- * successful file write, and its body is at command position by construction.
+ * A word with an expansion (`$X`, `$(…)`, a backtick, `$'…'`, a brace
+ * expansion) is NOT literal, so a variable endpoint, method or query, a query
+ * read from a file (`@q.graphql`) or stdin (`--input`) is no merge, in the hook
+ * and the ledger alike. #249 counted those as merge-shaped and minted phantom
+ * rows off `gh api -X POST …/comments/$cid/replies` (1ed32ecd 13:55).
  */
-export const GH_PR_MERGE_RE =
-  /(?:^|[\n;&|(`{]|\b(?:then|do|else)[ \t])[ \t]*gh\s+pr\s+merge(?:\s+(?:#?(\d+)\b|\S*?\/pull\/(\d+)\b))?/;
+const CMD_SEP_RE = /[\n;&|(`{]|^/g;
+/** The reserved words that open a command only at a command position. */
+const RESERVED_OPENERS = new Set(["then", "do", "else", "if", "elif", "while", "until", "!"]);
+/** The prefixes that still run a later word — see `commandStarts`. */
+const PREFIX_WORDS = new Set(["command", "exec", "nohup", "!", "time", "nice", "env", "timeout", "xargs"]);
+const ASSIGN_WORD_RE = /^[A-Za-z_]\w*\+?=/;
+const WORD_STOP = new Set([" ", "\t", "\n", ";", "&", "|", "(", ")", "<", ">"]);
+
+function skipBlanks(s: string, p: number): number {
+  while (p < s.length && (s[p] === " " || s[p] === "\t")) p++;
+  return p;
+}
+
+/** The end of the shell word at `s[i]`: quotes, `$(…)`, `${…}` and backticks balanced. */
+function scanWordEnd(s: string, i: number): number {
+  const n = s.length;
+  const dquote = (j: number): number => {
+    while (j < n && s[j] !== '"') {
+      if (s[j] === "\\") j += 2;
+      else if (s.startsWith("$(", j)) j = paren(j + 2);
+      else j++;
+    }
+    return Math.min(j + 1, n);
+  };
+  const paren = (j: number): number => {
+    let depth = 1;
+    while (j < n) {
+      const c = s[j]!;
+      if (c === "\\") j += 2;
+      else if (c === "'") {
+        const k = s.indexOf("'", j + 1);
+        j = k < 0 ? n : k + 1;
+      } else if (c === '"') j = dquote(j + 1);
+      else {
+        if (c === "(") depth++;
+        else if (c === ")" && --depth === 0) return j + 1;
+        j++;
+      }
+    }
+    return n;
+  };
+  while (i < n && !WORD_STOP.has(s[i]!)) {
+    const c = s[i]!;
+    if (c === "\\") i += 2;
+    else if (c === "'") {
+      const k = s.indexOf("'", i + 1);
+      i = k < 0 ? n : k + 1;
+    } else if (c === '"') i = dquote(i + 1);
+    else if (s.startsWith("$(", i)) i = paren(i + 2);
+    else if (s.startsWith("${", i)) {
+      const k = s.indexOf("}", i + 2);
+      i = k < 0 ? n : k + 1;
+    } else if (c === "`") {
+      const k = s.indexOf("`", i + 1);
+      i = k < 0 ? n : k + 1;
+    } else i++;
+  }
+  return Math.min(i, n);
+}
+
+/**
+ * Every offset where a COMMAND WORD starts: a separator on `view` (so it is
+ * unquoted; a newline inside a quote is none), the reserved openers, then the
+ * prefixes walked as WORDS on `code`, each read through `literalWord` (`\gh`,
+ * `'gh'` and `"echo"` are read as the shell reads them) — an assignment, and
+ * `env`/`xargs`/`timeout`/`nice`/`time`/`command`/`exec`/`nohup`/`!` with
+ * their options. Which option takes a value is not known, so an option
+ * followed by a word not starting with `-` is walked both ways (fix round 2:
+ * a per-prefix option table dropped `env -S gh pr merge 5`); a visited
+ * (offset, mode) pair is never walked again, across separators too, so the
+ * walk is linear in the words. The deny hook's `command_starts` is the same walk.
+ */
+function commandStarts(view: string, code: string, quotedNl: Set<number>): number[] {
+  const starts = new Set<number>();
+  const seen = new Set<string>();
+  const lit = (p: number, q: number) => literalWord(code.slice(p, q)) ?? code.slice(p, q);
+  for (const m of view.matchAll(CMD_SEP_RE)) {
+    if (quotedNl.has(m.index!)) continue;
+    let p = skipBlanks(code, m.index! + m[0].length);
+    for (let q = scanWordEnd(code, p); RESERVED_OPENERS.has(code.slice(p, q)); q = scanWordEnd(code, p)) p = skipBlanks(code, q);
+    const todo: [number, boolean][] = [[p, false]];
+    while (todo.length) {
+      let [p, opts] = todo.pop()!;
+      p = skipBlanks(code, p);
+      const key = `${p}:${opts ? 1 : 0}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const q = scanWordEnd(code, p);
+      if (q === p) continue;
+      const w = code.slice(p, q);
+      const lw = lit(p, q);
+      if (opts) {
+        // A prefix's options, or the command after them.
+        todo.push([p, false]);
+        if (lw.startsWith("-")) {
+          todo.push([q, true]);
+          const r = skipBlanks(code, q);
+          const s = scanWordEnd(code, r);
+          if (s > r && !lit(r, s).startsWith("-")) todo.push([s, true]);
+        } else if (/^\d/.test(lw)) todo.push([q, true]); // timeout's duration, nice's adjustment
+        continue;
+      }
+      starts.add(p);
+      if (ASSIGN_WORD_RE.test(w)) todo.push([q, false]);
+      else if (PREFIX_WORDS.has(lw)) todo.push([q, true]);
+    }
+  }
+  return [...starts].sort((x, y) => x - y);
+}
+
+const REDIRECT_OP_RE = /<<<|<<-?|<>|>>|>\||[<>]&?/y;
+
+/**
+ * The RAW shell words of the simple command from `p` on `code` (comments
+ * blanked, quotes kept): quotes, `$(…)` and backticks balanced across lines,
+ * a redirect and its target skipped; it stops at the command's end.
+ */
+function codeWords(code: string, p: number): string[] {
+  const out: string[] = [];
+  const n = code.length;
+  for (;;) {
+    while (p < n && (code[p] === " " || code[p] === "\t" || code.startsWith("\\\n", p))) {
+      p += code[p] === "\\" ? 2 : 1;
+    }
+    if (p >= n || "\n;&|()".includes(code[p]!)) return out;
+    REDIRECT_OP_RE.lastIndex = p;
+    const m = REDIRECT_OP_RE.exec(code);
+    if (m) {
+      p = skipBlanks(code, p + m[0].length);
+      if (p < n && !"\n;&|()<>".includes(code[p]!)) p = scanWordEnd(code, p);
+      continue;
+    }
+    const q = scanWordEnd(code, p);
+    if (q === p) return out;
+    if (q < n && (code[q] === "<" || code[q] === ">") && /^\d+$/.test(code.slice(p, q))) {
+      p = q; // the `2` of `2>&1`
+      continue;
+    }
+    out.push(code.slice(p, q));
+    p = q;
+  }
+}
+
+/**
+ * The string a raw shell word expands to when that is FIXED, else null: any
+ * `$` (an expansion, `$'…'` included) or backtick outside single quotes, or a
+ * brace expansion, makes a word not literal. Quotes and backslashes are
+ * removed as the shell removes them, so `-X PU\T` is literally `PUT`.
+ */
+export function literalWord(w: string): string | null {
+  const out: string[] = [];
+  const n = w.length;
+  let i = 0;
+  while (i < n) {
+    const c = w[i]!;
+    if (c === "'") {
+      const j = w.indexOf("'", i + 1);
+      if (j < 0) return null;
+      out.push(w.slice(i + 1, j));
+      i = j + 1;
+    } else if (c === '"') {
+      i++;
+      while (i < n && w[i] !== '"') {
+        if (w[i] === "\\" && i + 1 < n && '$`"\\\n'.includes(w[i + 1]!)) {
+          if (w[i + 1] !== "\n") out.push(w[i + 1]!);
+          i += 2;
+        } else if (w[i] === "$" || w[i] === "`") return null;
+        else out.push(w[i++]!);
+      }
+      if (i >= n) return null;
+      i++;
+    } else if (c === "\\") {
+      // A line continuation (`\<newline>`) is removed whole, as bash removes it.
+      if (w[i + 1] !== "\n") out.push(w.slice(i + 1, i + 2));
+      i += 2;
+    } else if (c === "$" || c === "`") return null;
+    else if (c === "{" && /^\{[^{}\s]*(?:,|\.\.)[^{}\s]*\}/.test(w.slice(i))) return null;
+    else out.push(w[i++]!);
+  }
+  return out.join("");
+}
+
+/** The index of the first non-flag word from `i`: `-R`/`--repo` take the next word. */
+function ghPositional(words: string[], i: number): number | null {
+  while (i < words.length) {
+    const w = literalWord(words[i]!) ?? words[i]!;
+    if (w === "-R" || w === "--repo") i += 2;
+    else if (w.startsWith("-") && w.length > 1) i++;
+    else return i;
+  }
+  return null;
+}
+
+/**
+ * The `gh pr merge` or `gh api` the command word at `p` runs: the verb, the
+ * index of the first word after `merge`/`api`, and the command's raw words.
+ * Read on `code`, so a flag between the words counts (`gh pr --help=false
+ * merge 5` merges), and the command word through `literalWord` (`\gh`).
+ */
+function ghCall(code: string, p: number): { verb: "merge" | "api"; i: number; words: string[] } | null {
+  const q = scanWordEnd(code, p);
+  if ((literalWord(code.slice(p, q)) ?? "").split("/").pop() !== "gh") return null;
+  const words = codeWords(code, q);
+  const i = ghPositional(words, 0);
+  if (i === null) return null;
+  const sub = literalWord(words[i]!);
+  if (sub === "api") return { verb: "api", i: i + 1, words };
+  if (sub !== "pr") return null;
+  const j = ghPositional(words, i + 1);
+  return j !== null && literalWord(words[j]!) === "merge" ? { verb: "merge", i: j + 1, words } : null;
+}
+
+/** A command position and nothing else before the offset — no prefix, no assignment. */
+const BARE_POSITION_RE = /(?:^|[\n;&|(`{])[ \t]*(?:(?:then|do|else|if|elif|while|until|!)[ \t]+)*$/;
+
+/**
+ * The ONLY `gh pr merge` that is a help probe (ruling C4): exactly `gh pr
+ * merge --help` or `-h` on the RAW text, a trailing `2>&1` and a pipe allowed
+ * (the 10-03 probe was `gh pr merge --help 2>&1 | grep …`). Any other word can
+ * make it a merge: a value flag (`--body --help`), last-wins (`--help=true
+ * --help=false`), `-d=t`, an `&>` hiding later words, `xargs` appending stdin,
+ * an expansion. No `-R`, no prefix word.
+ */
+const BARE_HELP_RE = /^gh[ \t]+pr[ \t]+merge[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?[ \t]*(?:$|\n|;|&&|\|\|?|&(?!>))/;
+
+/** A shell function or alias named `gh`: then no `gh pr merge` spelling is a probe. */
+const GH_FUNCTION_RE = /(?:^|[\s;&|({])(?:function[ \t]+gh\b|gh[ \t]*\([ \t]*\)|alias[ \t]+gh=)/;
+
+function isBareHelpProbe(view: string, raw: string, ghAt: number): boolean {
+  return BARE_HELP_RE.test(raw.slice(ghAt)) && BARE_POSITION_RE.test(view.slice(0, ghAt)) && !GH_FUNCTION_RE.test(view);
+}
+
+/** The GraphQL mutations that merge, enqueue or set auto-merge on a pull request. */
+const GQL_MERGE_RE = /\b(enqueuePullRequest|mergePullRequest|enablePullRequestAutoMerge)\b/;
+/** `gh api`'s flags that take a separate value — the endpoint is the first word past them. */
+const API_VALUE_FLAGS = new Set([
+  "-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field",
+  "-q", "--jq", "-t", "--template", "--input", "--hostname", "-p", "--preview", "--cache",
+]);
+const API_FIELD_FLAGS = new Set(["-f", "--raw-field", "-F", "--field"]);
+/** A literal endpoint as a path (`apiPath`): graphql, any trailing `/`, `?…`, `#…`. */
+const GQL_PATH_RE = /^graphql\/?(?:[?#][\s\S]*)?$/i;
+/** The REST merge endpoint as a path (`apiPath`), any trailing `/`, `?…`, `#…`. */
+const REST_MERGE_PATH_RE = /^repos\/([^/]+)\/([^/]+)\/pulls\/([^/?#]+)\/merge\/?(?:[?#][\s\S]*)?$/i;
+
+/** A literal endpoint as a path: host and `api/`/`api/v3/` cut, slashes collapsed. */
+function apiPath(endpoint: string): string {
+  return endpoint
+    .replace(/^https?:\/\/[^/]*/, "")
+    .replace(/\/+/g, "/")
+    .replace(/^\//, "")
+    .replace(/^api\/(?:v3\/)?/i, "");
+}
+
+/**
+ * One `gh api` call's arguments: the endpoint (the first positional word,
+ * raw), the method (`-X`/`--method` in any spelling, the last one winning;
+ * null when it is not literal, `GET` when unset) and each field value raw.
+ */
+function apiArgs(words: string[], i: number): { endpoint: string | null; method: string | null; fields: string[] } {
+  let endpoint: string | null = null;
+  let method: string | null = "GET";
+  const fields: string[] = [];
+  while (i < words.length) {
+    const w = words[i++]!;
+    const lw = literalWord(w);
+    let name: string;
+    let inline: string | null;
+    if (w.startsWith("-") && w.length > 1) {
+      if (w.startsWith("--")) {
+        const eq = w.indexOf("=");
+        name = eq < 0 ? w : w.slice(0, eq);
+        inline = eq < 0 ? null : w.slice(eq + 1);
+      } else {
+        name = w.slice(0, 2);
+        inline = w.length > 2 ? w.slice(2) : null;
+        if (name === "-X" && inline?.startsWith("=")) inline = inline.slice(1);
+      }
+      // A word-final line continuation is no part of the flag (fix round 1).
+      name = literalWord(name) ?? name;
+      if (inline !== null && /^(?:\\\n)+$/.test(inline)) inline = null;
+    } else if (lw !== null && lw.startsWith("-") && lw.length > 1) {
+      name = lw;
+      inline = null;
+    } else {
+      endpoint ??= w;
+      continue;
+    }
+    if (inline === null && API_VALUE_FLAGS.has(name)) inline = words[i++] ?? "";
+    if (name === "-X" || name === "--method") {
+      const v = literalWord(inline ?? "");
+      method = v === null ? null : v.toUpperCase();
+    } else if (API_FIELD_FLAGS.has(name)) fields.push(inline ?? "");
+  }
+  return { endpoint, method, fields };
+}
+
+/**
+ * A `gh api` call that merges, by the literal rule (C6): a REST `PUT` on
+ * `repos/<o>/<r>/pulls/<n>/merge`, or a graphql call whose literal `query`
+ * field names a merge mutation. Anything not literal is no merge.
+ */
+function apiMerge(
+  words: string[],
+  i: number,
+):
+  | { kind: "rest"; pr: number | null; slug: string | null }
+  | { kind: "graphql"; mutation: string; query: string; fields: string[] }
+  | null {
+  const a = apiArgs(words, i);
+  const ep = a.endpoint === null ? null : literalWord(a.endpoint);
+  if (ep === null) return null;
+  const path = apiPath(ep);
+  const rest = REST_MERGE_PATH_RE.exec(path);
+  if (rest) {
+    if (a.method !== "PUT") return null;
+    // gh fills `{owner}`/`{repo}` and `:owner`/`:repo` from the checkout: no slug here.
+    const slug = /[{}]|^:/.test(rest[1]!) || /[{}]|^:/.test(rest[2]!) ? null : `${rest[1]}/${rest[2]}`;
+    return { kind: "rest", pr: /^\d+$/.test(rest[3]!) ? Number(rest[3]) : null, slug };
+  }
+  if (!GQL_PATH_RE.test(path)) return null;
+  for (const f of a.fields) {
+    const lf = literalWord(f);
+    if (lf === null || !lf.startsWith("query=")) continue;
+    const m = GQL_MERGE_RE.exec(lf.slice("query=".length));
+    if (m) return { kind: "graphql", mutation: m[1]!, query: lf.slice("query=".length), fields: a.fields };
+  }
+  return null;
+}
+
+/** One merge a Bash command performs (v27). */
+export interface MergeVerb {
+  kind: "pr-merge" | "graphql" | "rest";
+  /** Offset of the `gh` command word, in the lexer's view. */
+  verbAt: number;
+  pr: number | null;
+  /** The `owner/repo` the merge's own arguments name, or null. */
+  slug: string | null;
+  /** A merge-queue entry or an auto-merge (`--auto`, the enqueue/auto-merge mutations), not a merge. */
+  enqueue: boolean;
+}
+
+/** One raw word as a PR reference: an UNQUOTED number, or a PR URL quoted or not. */
+function positionalRef(w: string | undefined): { pr: number | null; slug: string | null } | null {
+  if (!w) return null;
+  const n = /^#?(\d+)$/.exec(w);
+  if (n) return { pr: Number(n[1]), slug: null };
+  const u = /^(['"]?)https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)(?:[/?#][^'"\s]*)?\1$/.exec(w);
+  return u ? { pr: Number(u[3]), slug: u[2]! } : null;
+}
+
+/** `gh pr merge`'s first positional argument (flags and their values skipped) and `--auto`. */
+function mergeArgs(words: string[], i: number): { ref: { pr: number | null; slug: string | null } | null; auto: boolean } {
+  let ref: { pr: number | null; slug: string | null } | null = null;
+  let positional = false;
+  let auto = false;
+  for (; i < words.length; i++) {
+    const w = words[i]!;
+    const lw = literalWord(w) ?? w;
+    if (lw === "--") {
+      if (!positional) ref = positionalRef(words[i + 1]);
+      break;
+    }
+    if (lw.startsWith("-") && lw.length > 1) {
+      if (MERGE_VALUE_FLAGS.has(lw)) i++;
+      else if (lw === "--auto" || lw === "--auto=true") auto = true;
+      continue;
+    }
+    if (!positional) ref = positionalRef(w);
+    positional = true;
+  }
+  return { ref, auto };
+}
+
+/**
+ * The PR and repo a `$(…)` fill names: `gh api repos/o/r/pulls/N …`
+ * (meadow-e2e-tests #334/#335) or `gh pr view <N|URL> [-R o/r] …` (#365).
+ */
+function prFromFill(value: string): { pr: number; slug: string | null } | null {
+  const api = /\bgh\s+api\s+(?:\S+\s+)*?['"]?(?:https?:\/\/[^/\s]+\/)?\/?repos\/([\w.-]+)\/([\w.-]+)\/pulls\/(\d+)\b/.exec(value);
+  if (api) return { pr: Number(api[3]), slug: `${api[1]}/${api[2]}` };
+  const view =
+    /\bgh\s+pr\s+view\s+(?:(?:-R|--repo)(?:\s+|=)\S+\s+)?(?:#?(\d+)\b|['"]?https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+))([^)]*)/.exec(
+      value,
+    );
+  if (!view) return null;
+  const flag = /(?:^|\s)(?:-R|--repo)(?:\s+|=)['"]?([\w.-]+\/[\w.-]+)/.exec(view[0]);
+  return { pr: Number(view[1] ?? view[3]), slug: view[2] ?? flag?.[1] ?? null };
+}
+
+/** The text inside each `$(…)` of `s`, nested ones included. */
+function substitutionsIn(s: string): string[] {
+  const out: string[] = [];
+  for (let k = s.indexOf("$("); k >= 0; k = s.indexOf("$(", k + 2)) {
+    let depth = 1;
+    let j = k + 2;
+    for (; j < s.length && depth; j++) {
+      if (s[j] === "(") depth++;
+      else if (s[j] === ")") depth--;
+    }
+    out.push(s.slice(k + 2, depth ? j : j - 1));
+  }
+  return out;
+}
+
+/**
+ * The PR and repo a GraphQL merge names. The mutation takes a node id, so the
+ * call itself rarely says: inline in the QUERY (`number: 5`,
+ * `repository(owner:"o", name:"r")`), as field VALUES (`-F number=5`, `-F
+ * owner=o -F name=r`), or else the one PR every `$(gh pr view …)`/`$(gh api
+ * …/pulls/N)` fill in the WHOLE command names (#365 filled `PRID` and `OID`
+ * from `gh pr view 365 -R example-org/meadow-e2e-tests`). Two fills naming
+ * different PRs name none. No other word of the call is read (fix round 1: a
+ * `--jq '{number: 99}'` named #99).
+ */
+function graphqlTarget(code: string, query: string, rawFields: string[]): { pr: number | null; slug: string | null } {
+  let pr: number | null = null;
+  let slug: string | null = null;
+  const fields = new Map<string, string>();
+  for (const f of rawFields) {
+    const lf = literalWord(f);
+    const eq = lf?.indexOf("=") ?? -1;
+    if (lf && eq > 0 && !fields.has(lf.slice(0, eq))) fields.set(lf.slice(0, eq), lf.slice(eq + 1));
+  }
+  const field = (names: string[], value: RegExp) => {
+    for (const k of names) {
+      const v = fields.get(k);
+      const m = v === undefined ? null : value.exec(v);
+      if (m) return m[1]!;
+    }
+    return null;
+  };
+  const inlineNum = /\bnumber:\s*(\d+)/.exec(query);
+  if (inlineNum) pr = Number(inlineNum[1]);
+  if (pr === null) {
+    const bound = /\bnumber:\s*\$(\w+)/.exec(query);
+    const v = field(bound ? [bound[1]!] : ["number", "pr", "prNumber", "pullNumber", "pull_number"], /^(\d+)\b/);
+    if (v) pr = Number(v);
+  }
+  const owner = field(["owner"], /^([\w.-]+)/);
+  const repo = field(["name", "repo"], /^([\w.-]+)/);
+  if (owner && repo) slug = `${owner}/${repo}`;
+  const inlineRepo = /repository\(\s*owner:\s*\\?"([\w.-]+)\\?"\s*,\s*name:\s*\\?"([\w.-]+)\\?"/.exec(query);
+  if (!slug && inlineRepo) slug = `${inlineRepo[1]}/${inlineRepo[2]}`;
+  if (pr === null || slug === null) {
+    const fills = substitutionsIn(code)
+      .map(prFromFill)
+      .filter((f): f is { pr: number; slug: string | null } => f !== null);
+    const prs = new Set(fills.map((f) => f.pr));
+    const slugs = new Set(fills.map((f) => f.slug).filter((s): s is string => s !== null));
+    if (pr === null && prs.size === 1) pr = [...prs][0]!;
+    if (slug === null && slugs.size === 1 && (pr === null || prs.has(pr))) slug = [...slugs][0]!;
+  }
+  return { pr, slug };
+}
+
+/** `mergeVerbs` of a raw Bash command, read as the extractor reads it — what the case table pins. */
+export function mergeVerbsOf(command: string): MergeVerb[] {
+  return mergeVerbs(lexCommand(maskLeadingComments(command).text));
+}
+
+/**
+ * The merge verbs of one lexed command, in offset order — what the extractor
+ * mints from and the case table pins (v27).
+ */
+export function mergeVerbs(reading: Pick<ShellReading, "view" | "code" | "outside" | "quotedNl">): MergeVerb[] {
+  const out: MergeVerb[] = [];
+  const { view, outside, code, quotedNl } = reading;
+  for (const p of commandStarts(view, code, quotedNl)) {
+    const call = ghCall(code, p);
+    if (!call) continue;
+    if (call.verb === "merge") {
+      if (isBareHelpProbe(view, outside, p)) continue;
+      const { ref, auto } = mergeArgs(call.words, call.i);
+      out.push({ kind: "pr-merge", verbAt: p, pr: ref?.pr ?? null, slug: ref?.slug ?? null, enqueue: auto });
+      continue;
+    }
+    const api = apiMerge(call.words, call.i);
+    if (!api) continue;
+    if (api.kind === "rest") {
+      out.push({ kind: "rest", verbAt: p, pr: api.pr, slug: api.slug, enqueue: false });
+      continue;
+    }
+    const enqueue = api.mutation !== "mergePullRequest";
+    out.push({ kind: "graphql", verbAt: p, ...graphqlTarget(code, api.query, api.fields), enqueue });
+  }
+  return out;
+}
 
 /**
  * `gh pr create`, at COMMAND POSITION — the same anchor the merge verb uses, for
@@ -2528,9 +3036,101 @@ export function subjectPrNumber(
  * and are vetoed above, before this text is read: an is_error result is not
  * evidence either way, and what confirms those merges is the serve-side
  * `merge_confirm` refresh against the repo's git history (fix round 2).
+ * `Auto-merge disabled for pull request …` is gh's line for `--disable-auto`,
+ * which merges nothing (#255 fix round 2): read as a failure, it mints no row.
  */
 const MERGE_FAILURE_RE =
-  /\bGraphQL:(?![ \t]*Projects \(classic\) is being deprecated)|\bnot mergeable\b|\bwas already merged\b/i;
+  /\bGraphQL:(?![ \t]*Projects \(classic\) is being deprecated)|\bnot mergeable\b|\bwas already merged\b|\bAuto-merge disabled for pull request\b/i;
+
+/**
+ * The API verbs' failures a pipe swallows (v27): a GraphQL `errors` array that
+ * is not empty, a REST `"merged": false`, an `(HTTP 4xx/5xx)`. Read only on a
+ * row minted from an API verb: `gh pr merge 5 && gh pr view 6 --json merged`
+ * printing `"merged": false` for #6 is #5 landing.
+ */
+const API_FAILURE_RE = /"errors"\s*:\s*\[(?!\s*\])|"merged"\s*:\s*false\b|\(HTTP [45]\d\d\)/i;
+
+/**
+ * A merge that was QUEUED, not merged (v27, round-13 R13-1). On a repo with a
+ * merge queue `gh pr merge` prints `! The merge strategy for <branch> is set by
+ * the merge queue` and exits 0 having only enqueued the PR: meadow-api #3543,
+ * #3544 and #3545 were closed unmerged and read `merged` through v26. `--auto`
+ * and the enqueue/auto-merge mutations are the same class. The TTY lines must
+ * open their line: `gh pr merge --help` says "the pull request will be added
+ * to the merge queue" mid-line. Not `/i`, for the same reason. A Read of the
+ * task's output file prefixes each line with `<n>\t` (fix round 1).
+ */
+const MERGE_QUEUE_RE =
+  /^[ \t]*(?:\d+\t[ \t]*)?(?:! The merge strategy for \S+ is set by the merge queue\b|(?:\S+[ \t]+)?Pull request \S+ will be (?:added to the merge queue|automatically merged)\b)|"(?:enqueuePullRequest|enablePullRequestAutoMerge)"\s*:\s*\{/m;
+
+/** gh's usage text for `gh pr merge`: a help form that printed it merged nothing. */
+const GH_MERGE_USAGE_RE = /^(?:USAGE[ \t]*\n[ \t]+|Usage:[ \t]+)gh pr merge\b/m;
+
+/**
+ * The whole tool_result of a Bash call run in the background (v27). It says
+ * nothing about the merge (#3545 minted `merge-ok` off it through v26); the
+ * outcome is in `tasks/<id>.output`.
+ */
+const BACKGROUND_RESULT_RE = /^Command running in background with ID: ([\w-]+)/;
+
+/** A finished background task that exited 0: its output file's trailer, or TaskOutput's status. */
+const BACKGROUND_EXIT_0_RE = /\[exited with code 0\]|<status>completed<\/status>[\s\S]*?<exit_code>0<\/exit_code>/;
+
+/**
+ * The harness's note that a background task ended: meadow-e2e-tests #281
+ * (4a3b884d) merged in the background, and only this says how it ended.
+ */
+const TASK_NOTIFICATION_RE =
+  /<task-notification>[\s\S]*?<task-id>([\w-]+)<\/task-id>[\s\S]*?<status>(\w+)<\/status>[\s\S]*?<\/task-notification>/g;
+
+/**
+ * What one merge result RECORDS (v27) — evidence, not a verdict; the view
+ * resolves each merge from all of its rows (a failure outranks a queue, a
+ * queue outranks an ok). `merge-failed`, `merge-queued`, `merge-ok`, or null
+ * when a BACKGROUND task's output does not show it finished with exit 0.
+ * A merge's own landed commit outvotes a failure line or a queue notice (v15).
+ * A background read records only what its TEXT shows (fix round 1): an
+ * enqueue verb's read that shows no exit 0 is null like any other, so every
+ * non-null background outcome is one `bearsMergeEvidence` sees, and a read
+ * whose tool_use sits in an earlier increment records the same row.
+ */
+function mergeOutcome(
+  text: string,
+  p: PendingMerge,
+  background: boolean,
+): "merge-failed" | "merge-queued" | "merge-ok" | null {
+  const landed = landedIn(text, p.landed, p.prNumber);
+  if (!landed && (MERGE_FAILURE_RE.test(text) || GH_MERGE_USAGE_RE.test(text) || (p.api && API_FAILURE_RE.test(text)))) {
+    return "merge-failed";
+  }
+  if (!landed && MERGE_QUEUE_RE.test(text)) return "merge-queued";
+  if (background && !BACKGROUND_EXIT_0_RE.test(text)) return null;
+  return !landed && p.enqueue ? "merge-queued" : "merge-ok";
+}
+
+/**
+ * The harness's own task-notification text in an entry, or "": an `attachment`
+ * whose `commandMode` is `task-notification`, or a user entry whose
+ * `promptSource` is `system`. A typed message quoting one is no evidence, and
+ * `queue-operation` entries duplicate the delivered one.
+ */
+function harnessNotification(obj: any): string {
+  if (obj?.type === "attachment" && obj.attachment?.commandMode === "task-notification") {
+    return typeof obj.attachment.prompt === "string" ? obj.attachment.prompt : "";
+  }
+  if (obj?.type === "user" && obj.promptSource === "system" && typeof obj.message?.content === "string") {
+    return obj.message.content;
+  }
+  return "";
+}
+
+/** A result that bears merge evidence — what makes an unpaired result worth a head read. */
+const bearsMergeEvidence = (text: string) =>
+  MERGE_QUEUE_RE.test(text) ||
+  MERGE_FAILURE_RE.test(text) ||
+  API_FAILURE_RE.test(text) ||
+  BACKGROUND_EXIT_0_RE.test(text) ||
+  GH_MERGE_USAGE_RE.test(text);
 
 /**
  * What a merge's result must print to count as its OWN landed commit (v15,
@@ -3306,10 +3906,25 @@ function reviewRanCode(report: string, activity: ReviewerActivity | undefined): 
  */
 export interface PipelineScanState {
   /** tool_use_id -> the merge command's PR number, repo and landed evidence. */
-  pendingMerges: Map<
-    string,
-    { prNumber: number | null; repo: string | null; landed: LandedExpectation | null }
-  >;
+  pendingMerges: Map<string, PendingMerge>;
+  /**
+   * A merge command that ran in the BACKGROUND (v27), by task id: its
+   * tool_result is only `Command running in background with ID: <task>`. Its
+   * outcome comes from later reads of `tasks/<task>.output` and from the
+   * harness's `<task-notification>`. It stays here for the whole session, and
+   * every read records evidence: the view resolves the outcome order-free
+   * (`pipeline_merge_event`), so no read has to be the last one.
+   */
+  backgroundMerges: Map<string, PendingMerge & { toolUseId: string }>;
+  /** tool_use_id of a call that reads a background merge's output -> its task id. */
+  outputReads: Map<string, string>;
+  /**
+   * Seeds `outputReads` from the file's head, once, on an append-resume read
+   * with background merges: called only when a result this read cannot pair
+   * bears merge evidence, so an output read whose tool_use an earlier
+   * increment held still pairs.
+   */
+  seedOutputReads?: () => void;
   /**
    * What the session said earlier about WHICH repo a PR number lives in (v19,
    * round-12 R12-1) — read by a `squash-composed` row whose own command names
@@ -3365,6 +3980,23 @@ export interface PendingMergeCommand {
   repo: string | null;
   /** The stored command window — the seed re-derives `landedExpectation` from it. */
   quote?: string;
+  /** The `merge-bg` row's quote when the merge ran in the background (v27): it names the task. */
+  bgQuote?: string | null;
+  /** The `verb-flags` row's quote (fix round 1): the verb's flags, persisted at command time. */
+  flags?: string | null;
+  /** The merge-cmd row's `markers_version`: below 27 (or absent), the quote re-read applies. */
+  markersVersion?: number | null;
+}
+
+/** One merge command awaiting its result — see `PipelineScanState.pendingMerges`. */
+export interface PendingMerge {
+  prNumber: number | null;
+  repo: string | null;
+  landed: LandedExpectation | null;
+  /** `--auto` or an enqueue/auto-merge mutation: success is `merge-queued` (v27). */
+  enqueue?: boolean;
+  /** A `gh api` verb: `API_FAILURE_RE` applies (v27). */
+  api?: boolean;
 }
 
 /**
@@ -3376,14 +4008,10 @@ export interface PendingMergeCommand {
  * round 2): the cut backs off to a character boundary, so a window cut through
  * `æ` is 511 bytes, and `>= 512` read it as whole.
  */
-function landedFromQuote(q: string): LandedExpectation | null {
-  // A cut window ends wherever the cap fell, often inside a `--body "…`: that
-  // open quote is the cut's, not a line the shell rejected, so it is read
-  // without `lexCommand`'s cut and the verb before it stays visible.
-  const r = quoteMayBeTruncated(q) ? lexShell(q, false) : lexCommand(q, false);
-  const m = GH_PR_MERGE_RE.exec(r.view);
-  if (!m) return null;
-  const landed = landedExpectation(r.outside, m.index + m[0].indexOf("gh"), r.view);
+function landedFromQuote(q: string, legacy: boolean): LandedExpectation | null {
+  const { r, v } = seedReading(q, legacy);
+  if (!v || v.kind !== "pr-merge") return null;
+  const landed = landedExpectation(r.outside, v.verbAt, r.view);
   if (landed && quoteMayBeTruncated(q)) {
     return landed.subject ? { subject: landed.subject, logLast: false } : null;
   }
@@ -3399,14 +4027,111 @@ export function newPipelineScanState(
   priorText?: () => string,
 ): PipelineScanState {
   const pendingMerges: PipelineScanState["pendingMerges"] = new Map();
+  const backgroundMerges: PipelineScanState["backgroundMerges"] = new Map();
   for (const m of seed) {
-    pendingMerges.set(m.toolUseId, {
+    // A row extracted before v27 has no flags row; only it takes the re-read.
+    const legacy = !m.flags && (m.markersVersion ?? 0) < 27;
+    const pending: PendingMerge = {
       prNumber: m.prNumber,
       repo: m.repo,
-      landed: m.quote ? landedFromQuote(m.quote) : null,
-    });
+      landed: m.quote ? landedFromQuote(m.quote, legacy) : null,
+      // The persisted flags (fix round 1) when the row has them: a 512-byte
+      // window can lose `--auto` past a long `--body`, or start inside a quote.
+      ...(m.flags
+        ? { enqueue: /\benqueue\b/.test(m.flags), api: /\bapi\b/.test(m.flags) }
+        : m.quote
+          ? verbFlagsFromQuote(m.quote, legacy)
+          : {}),
+    };
+    const task = m.bgQuote ? BACKGROUND_RESULT_RE.exec(m.bgQuote)?.[1] : undefined;
+    if (task) backgroundMerges.set(task, { ...pending, toolUseId: m.toolUseId });
+    else pendingMerges.set(m.toolUseId, pending);
   }
-  return { pendingMerges, repoHints: [], ...(priorText ? { priorText } : {}) };
+  // The head is read at most once, by whichever consumer asks first.
+  let head: string | undefined;
+  const prior = priorText ? () => (head ??= priorText()) : undefined;
+  const outputReads = new Map<string, string>();
+  const state: PipelineScanState = {
+    pendingMerges,
+    backgroundMerges,
+    outputReads,
+    repoHints: [],
+    ...(prior ? { priorText: prior } : {}),
+  };
+  if (prior && backgroundMerges.size) {
+    state.seedOutputReads = () => seedOutputReads(prior(), [...backgroundMerges.keys()], outputReads);
+  }
+  return state;
+}
+
+/**
+ * The verb facts a seed re-derives off a STORED merge-cmd quote, as `landed`
+ * is. A window the lexer cannot follow falls back to the mutation name, which
+ * sits inside the quoted query the window centres on.
+ */
+function verbFlagsFromQuote(q: string, legacy: boolean): Pick<PendingMerge, "enqueue" | "api"> {
+  const { v } = seedReading(q, legacy);
+  if (!v) return { enqueue: /\b(?:enqueuePullRequest|enablePullRequestAutoMerge)\b/.test(q) };
+  return { enqueue: v.enqueue, api: v.kind !== "pr-merge" };
+}
+
+/**
+ * The `verb-flags` quote for a verb: its non-default flags, space-joined, or
+ * `plain` (fix round 2: every v27 merge-cmd has the row, so the seed never
+ * re-reads a v27 quote, whose re-read found a `--body` text's verb).
+ */
+function verbFlagsQuote(v: MergeVerb): string {
+  const flags = [v.kind !== "pr-merge" ? "api" : "", v.enqueue ? "enqueue" : ""].filter(Boolean);
+  return flags.length ? flags.join(" ") : "plain";
+}
+
+/**
+ * A stored merge-cmd quote, lexed for the seed, and its first verb. A cut
+ * window ends wherever the cap fell, often inside a `--body "…`: that open
+ * quote is the cut's, not a line the shell rejected, so it is read without
+ * `lexCommand`'s cut. A window whose 64-byte lead STARTS inside a quoted span
+ * (example-org/meadow-e2e-tests #245's opens with `EOF'`) blanks the verb; then
+ * (fix round 1), for a `legacy` row only (extracted before v27, no flags
+ * row), the window is re-read from just past each quote character in turn,
+ * and the first read that finds a verb is the one. A v27 row is not re-read
+ * (fix round 2): the re-read finds a verb in a `--body` text.
+ */
+function seedReading(q: string, legacy: boolean): { r: ShellReading; v: MergeVerb | undefined } {
+  const read = (t: string) => (quoteMayBeTruncated(q) ? lexShell(t, false) : lexCommand(t, false));
+  const r = read(q);
+  const v = mergeVerbs(r)[0];
+  if (v || !legacy) return { r, v };
+  for (let k = 0; k < q.length; k++) {
+    if (q[k] !== "'" && q[k] !== '"') continue;
+    const r2 = read(q.slice(k + 1));
+    const v2 = mergeVerbs(r2)[0];
+    if (v2) return { r: r2, v: v2 };
+  }
+  return { r, v };
+}
+
+/** Whether a tool call's input names background task `task` — its output file or its id. */
+const readsTask = (input: string, task: string) => input.includes(`${task}.output`) || input.includes(`"${task}"`);
+
+/** `outputReads` for the tool calls in `text` (a transcript head) that read one of `tasks`. */
+function seedOutputReads(text: string, tasks: string[], out: Map<string, string>): void {
+  for (const line of text.split("\n")) {
+    if (!line.includes('"tool_use"') || !tasks.some((t) => line.includes(t))) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const content = obj?.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block?.type !== "tool_use" || typeof block.id !== "string") continue;
+      const input = JSON.stringify(block.input ?? {});
+      const task = tasks.find((t) => readsTask(input, t));
+      if (task) out.set(block.id, task);
+    }
+  }
 }
 
 /** A trimmed quote, cut the same way the searchable-text sink cuts its corpus. */
@@ -3487,6 +4212,8 @@ interface ShellReading {
   code: string;
   /** `tabs`: the opener was `<<-`, so bash strips each body line's leading tabs. */
   bodies: { opener: string; body: string[]; tabs: boolean }[];
+  /** Offsets (in `outside`) of the newlines inside a quote: no command starts after one. */
+  quotedNl: Set<number>;
 }
 
 /**
@@ -3529,6 +4256,10 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
   const view: string[] = [];
   const code: string[] = [];
   const bodies: ShellReading["bodies"] = [];
+  const quotedNl = new Set<number>();
+  // Quote entries on the stack (not `(`), so a line's end asks in O(1).
+  let quotes = 0;
+  let pos = 0;
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
@@ -3550,7 +4281,10 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
       if (top === "'" || top === "$'") {
         if (top === "$'" && c === "\\") take(2, true);
         else {
-          if (c === "'") stack.pop();
+          if (c === "'") {
+            stack.pop();
+            quotes--;
+          }
           take(1, true);
         }
         continue;
@@ -3559,6 +4293,7 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
         if (c === "\\") take(2, true);
         else if (c === '"') {
           stack.pop();
+          quotes--;
           take(1, true);
         } else if (c === "$" && line[k + 1] === "(") {
           stack.push({ kind: "(", line: at });
@@ -3573,6 +4308,7 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
         take(2, true);
       } else if (c === "'" || c === '"') {
         stack.push({ kind: c === "'" && line[k - 1] === "$" ? "$'" : c, line: at });
+        quotes++;
         take(1, true);
       } else if (c === "(") {
         stack.push({ kind: "(", line: at });
@@ -3599,6 +4335,8 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
     outside.push(line);
     view.push(v);
     code.push(c2);
+    if (quotes > 0) quotedNl.add(pos + line.length);
+    pos += line.length + 1;
     i++;
     // The body lines of every delimiter this line opened, in the order bash
     // consumes them; the terminator line is neither body nor command. The
@@ -3616,7 +4354,7 @@ function lexShell(command: string, heredocs: boolean): ShellReading & { openLine
   }
   // The OUTERMOST quote left open: the shell rejects the command from its line.
   const openLine = stack.find((s) => s.kind !== "(")?.line ?? null;
-  return { outside: outside.join("\n"), view: view.join("\n"), code: code.join("\n"), bodies, openLine };
+  return { outside: outside.join("\n"), view: view.join("\n"), code: code.join("\n"), bodies, quotedNl, openLine };
 }
 
 /**
@@ -3761,8 +4499,7 @@ function shellWords(text: string): string[] {
 }
 
 /**
- * `gh pr <verb> …` at command position — the anchor `GH_PR_MERGE_RE` uses, for
- * every verb. Global: read with `matchAll` over a lexer VIEW.
+ * `gh pr <verb> …` at command position, for every verb. Global: read with `matchAll` over a lexer VIEW.
  */
 const GH_PR_VERB_RE = /(?:^|[\n;&|(`{]|\b(?:then|do|else)[ \t])[ \t]*gh\s+pr\s+([a-z-]+)/g;
 
@@ -4520,28 +5257,68 @@ export function pipelineEventsFromEntry(
   // or failed merge must leave its command unconfirmed, which is exactly what
   // the absence of this row means.
   const content = obj?.message?.content;
-  if (Array.isArray(content) && state.pendingMerges.size) {
+  if (Array.isArray(content) && (state.pendingMerges.size || state.backgroundMerges.size)) {
     let seq = -1;
     for (const block of content) {
       seq++;
       if (block?.type !== "tool_result") continue;
       const id = block.tool_use_id;
-      if (typeof id !== "string" || !state.pendingMerges.has(id)) continue;
+      if (typeof id !== "string") continue;
+      if (!state.outputReads.has(id) && !state.pendingMerges.has(id) && !state.seedOutputReads) continue;
       if (block.is_error === true) continue;
       const tur = obj.toolUseResult;
       if (typeof tur === "string" && /^Error\b/i.test(tur)) continue;
       if (tur && typeof tur === "object" && tur.interrupted === true) continue;
       const text = messageContentText(block.content, false) ?? "";
-      const pending = state.pendingMerges.get(id)!;
-      // A failure line does not veto the merge's OWN landed commit (v15): a
-      // compound command reports a later PR's `GraphQL:` refusal in the same
-      // result that printed this one's `<sha> <subject> (#N)` off `git log`.
-      if (MERGE_FAILURE_RE.test(text) && !landedIn(text, pending.landed, pending.prNumber)) continue;
-      push("merge-ok", seq, quote(text || "(no output)"), {
-        toolUseId: id,
-        prNumber: pending.prNumber,
-        repo: pending.repo,
-      });
+      // A result this read cannot pair, bearing merge evidence, on a resumed
+      // read with background merges: its tool_use may be in the head.
+      if (!state.outputReads.has(id) && !state.pendingMerges.has(id)) {
+        if (!bearsMergeEvidence(text)) continue;
+        state.seedOutputReads!();
+        delete state.seedOutputReads;
+      }
+      const readOf = state.outputReads.get(id);
+      const bgMerge = readOf ? state.backgroundMerges.get(readOf) : undefined;
+      if (bgMerge) {
+        // A read of a BACKGROUND merge's output (v27): evidence filed on the
+        // MERGE's tool_use_id, a failure included, since the view lets it
+        // outrank the notification's exit 0.
+        const kind = mergeOutcome(text, bgMerge, true);
+        const where = { toolUseId: bgMerge.toolUseId, prNumber: bgMerge.prNumber, repo: bgMerge.repo };
+        if (kind) push(kind, seq, quote(text || "(no output)"), where);
+        continue;
+      }
+      const pending = state.pendingMerges.get(id);
+      if (!pending) continue;
+      const where = { toolUseId: id, prNumber: pending.prNumber, repo: pending.repo };
+      const bg = BACKGROUND_RESULT_RE.exec(text.trimStart());
+      if (bg) {
+        // Started, not finished: remembered by its task id, and recorded so a
+        // later increment's seed knows the task too.
+        state.backgroundMerges.set(bg[1]!, { ...pending, toolUseId: id });
+        push("merge-bg", seq, quote(text), where);
+        continue;
+      }
+      // A failure mints nothing (its absence is what "unconfirmed" means); a
+      // queue notice or an enqueue verb mints `merge-queued`, else `merge-ok`.
+      const kind = mergeOutcome(text, pending, false);
+      if (kind === "merge-failed" || kind === null) continue;
+      push(kind, seq, quote(text || "(no output)"), where);
+    }
+  }
+
+  // A background task's end, as the HARNESS notes it (v27): a completed task
+  // with exit 0 records `merge-ok`, or `merge-queued` for an enqueue verb
+  // (`--auto`, an enqueue mutation; fix round 1). A read of the output that
+  // showed a queue notice or a failure outranks it in the view, whichever came
+  // first (#3545's notification came before the read that showed the notice).
+  if (state.backgroundMerges.size) {
+    const note = harnessNotification(obj);
+    for (const m of note.includes("<task-notification>") ? note.matchAll(TASK_NOTIFICATION_RE) : []) {
+      const bg = state.backgroundMerges.get(m[1]!);
+      if (!bg || m[2] !== "completed" || !/\(exit code 0\)/.test(m[0])) continue;
+      const kind = bg.enqueue ? "merge-queued" : "merge-ok";
+      push(kind, 0, quote(m[0]), { toolUseId: bg.toolUseId, prNumber: bg.prNumber, repo: bg.repo });
     }
   }
 
@@ -4653,6 +5430,17 @@ export function pipelineEventsFromEntry(
     // `RepoHint`. Before the block is read, which costs nothing: a block that
     // names its own PR's repo is step 1 of `composedRepo` anyway.
     noteRepoHints(obj, ctx, state, project, block);
+    // A call that reads a background merge's output (v27): a `cat`/`tail` or
+    // Read of `tasks/<id>.output`, or a task-output tool naming the id.
+    if (id && state.backgroundMerges.size) {
+      const input = JSON.stringify(block.input ?? {});
+      for (const task of state.backgroundMerges.keys()) {
+        if (readsTask(input, task)) {
+          state.outputReads.set(id, task);
+          break;
+        }
+      }
+    }
 
     // The campaign declaring itself, tool-side. `campaign-skill`'s comment has
     // the arithmetic; the short version is that the skill TAG survives for
@@ -4756,45 +5544,41 @@ export function pipelineEventsFromEntry(
     // shell reads it (fix round 2): nothing from the line that opened the
     // quote runs, so `echo don't && gh pr merge --squash` is no merge. A
     // re-read of raw text is the phantom class (`echo "\ngh pr merge 999"`, 499cc4fe).
-    const merge = GH_PR_MERGE_RE.exec(reading.view);
+    //
+    // v27: the FIRST merge verb `mergeVerbs` finds, by the literal rule (C6).
+    const merge = mergeVerbs(reading)[0] ?? null;
     if (merge) {
-      // ...and the number comes off that same match, so a number that is itself
-      // inside quotes (`gh pr merge "113"`) is no number: 0 of the corpus's 751
-      // stored merge commands have that shape, and the honest NULL is the same
-      // failure direction as the rest of this rule.
-      const pr = merge[1] ?? merge[2];
-      // The offset of the VERB, not of the match. `GH_PR_MERGE_RE` opens by
-      // CONSUMING the separator it hangs off, so `merge.index` on
-      // `cd /repo && gh pr merge 3` points at the SECOND `&` — and the `before`
-      // slice `mergeRepo` then searches ends in a half `&&`, which
-      // `LEADING_CD_RE`'s terminator lookahead rejects. The `cd` was therefore
-      // invisible and the row fell back to the session's own project: 24 of the
-      // 25 stored merges with that command shape recorded the wrong repo, which
-      // then split one merge into two ledger rows.
-      const verbAt = merge.index + merge[0].indexOf("gh");
-      // ...and the number, from the verb when it has one and otherwise from the
-      // merge's own `--subject` — see `subjectPrNumber` for why the paired
-      // result's `/pull/N` is NOT the third source it looks like.
-      // A quoted or flag-first PR URL (v25, #244) is the PR argument itself,
-      // which the verb match above cannot see.
-      const prNumber = pr
-        ? Number(pr)
-        : positionalPrUrl(reading.code.slice(verbAt, ghPrSegmentEnd(reading, verbAt)))?.pr ??
-          subjectPrNumber(outside, verbAt, reading.view);
-      const repo = mergeRepo(reading, verbAt, prNumber, ctx, project());
+      // `verbAt` is the offset of `gh`. The number comes off the verb's own
+      // arguments (an unquoted number or a PR URL; `gh pr merge "113"` names
+      // none), else, for `gh pr merge`, off its own `--subject` — see
+      // `subjectPrNumber` for why the result's `/pull/N` is not a third source.
+      const verbAt = merge.verbAt;
+      const prNumber =
+        merge.pr ?? (merge.kind === "pr-merge" ? subjectPrNumber(outside, verbAt, reading.view) : null);
+      const repo =
+        merge.slug ??
+        (merge.kind === "pr-merge"
+          ? mergeRepo(reading, verbAt, prNumber, ctx, project())
+          : (cdRepo(reading.code, verbAt, ctx, project()) ?? project()));
       // Remembered for the result half — see `PipelineScanState`.
       if (id) {
         state.pendingMerges.set(id, {
           prNumber,
           repo,
-          landed: landedExpectation(outside, verbAt, reading.view),
+          landed: merge.kind === "pr-merge" ? landedExpectation(outside, verbAt, reading.view) : null,
+          enqueue: merge.enqueue,
+          api: merge.kind !== "pr-merge",
         });
       }
-      push("merge-cmd", seq, quoteAround(outside, merge.index), {
+      push("merge-cmd", seq, quoteAround(outside, verbAt), {
         toolUseId: id,
         prNumber,
         repo,
       });
+      // The verb's flags, PERSISTED (fix round 1) for the increment seed, which
+      // otherwise re-derives them off the 512-byte quote window above; on
+      // every merge-cmd since fix round 2, `plain` included.
+      if (id) push("verb-flags", seq, verbFlagsQuote(merge), { toolUseId: id, prNumber, repo });
       // THE GATE ON THE COMMAND (round-10 R10-1). The comment is the channel
       // the R9-1 deny hook reads, and the practice uses it (the round-10 audit
       // measured 43 of 43 merge invocations carrying it across both hosts). It

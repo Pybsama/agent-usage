@@ -873,9 +873,14 @@ ${SESSION_FILES_SQL}
 -- src/pipeline-ledger.ts. See that module for the calibrated window and the
 -- measurements behind it.
 --
--- pipeline_merge_event: every merge-shaped event with the ONE fact that is a
--- join rather than an association -- whether the merge command's own
--- tool_use_id ever got a merge-ok result. Deduplication across the two kinds
+-- pipeline_merge_event: every merge-shaped event with the facts that are a
+-- join rather than an association -- what the merge command's own
+-- tool_use_id recorded as its outcome, ORDER-FREE (markers v27: a background
+-- merge's evidence may arrive in any increment, in any order):
+--   merge_queued  a merge-queued row and no merge-failed row;
+--   merge_ok      a merge-ok row and neither a merge-queued nor a merge-failed
+--                 row (a failure outranks a queue, a queue outranks an ok).
+-- Deduplication across the two kinds
 -- (a normal flow fires BOTH squash-composed and merge-cmd for one PR)
 -- is per (repo, pr_number) per session and is done by the module, because its
 -- precedence rule has to survive a NULL pr_number without collapsing two bare
@@ -886,7 +891,19 @@ CREATE VIEW IF NOT EXISTS pipeline_merge_event AS
          EXISTS (SELECT 1 FROM pipeline_event ok
                   WHERE ok.kind = 'merge-ok'
                     AND ok.tool_use_id = p.tool_use_id
-                    AND p.tool_use_id <> '') AS merge_ok
+                    AND p.tool_use_id <> '')
+         AND NOT EXISTS (SELECT 1 FROM pipeline_event x
+                          WHERE x.kind IN ('merge-queued', 'merge-failed')
+                            AND x.tool_use_id = p.tool_use_id
+                            AND p.tool_use_id <> '') AS merge_ok,
+         EXISTS (SELECT 1 FROM pipeline_event q
+                  WHERE q.kind = 'merge-queued'
+                    AND q.tool_use_id = p.tool_use_id
+                    AND p.tool_use_id <> '')
+         AND NOT EXISTS (SELECT 1 FROM pipeline_event f
+                          WHERE f.kind = 'merge-failed'
+                            AND f.tool_use_id = p.tool_use_id
+                            AND p.tool_use_id <> '') AS merge_queued
     FROM pipeline_event p
    WHERE p.kind IN ('merge-cmd', 'squash-composed');
 
@@ -1231,6 +1248,12 @@ export interface SessionMergeRow {
   subject: string | null;
   /** The merge command's own tool_result said it merged. */
   mergeOk: boolean;
+  /**
+   * The merge command's own result said it was ENQUEUED (markers v27), and no
+   * attempt of the group merged outright. Not a landing: `subject` (a
+   * confirmation) is what says it landed.
+   */
+  queued: boolean;
   /**
    * WHICH MARKER KIND this folded row was built from, `PipelineMerge.via`'s
    * precedence: `merge-cmd` when any event of the group is one, and
@@ -2369,13 +2392,22 @@ export class SqliteStore
     // The unpaired merge commands an append-resume read seeds its pairing with
     // (v15, `PipelineScanState`). Both halves are indexed: the session index
     // finds the commands and the tool_use_id index answers the NOT EXISTS.
+    // A BACKGROUND merge (a `merge-bg` row, v27) stays pending for good: every
+    // later read of its output records evidence, and the view resolves it.
     this.pendingMergeCommandsStmt = this.own(this.db.query(
-      `SELECT p.tool_use_id AS toolUseId, p.pr_number AS prNumber, p.repo AS repo,
-              p.quote AS quote
+      `SELECT * FROM (
+       SELECT p.tool_use_id AS toolUseId, p.pr_number AS prNumber, p.repo AS repo,
+              p.quote AS quote, p.markers_version AS markersVersion,
+              (SELECT bg.quote FROM pipeline_event bg
+                WHERE bg.kind = 'merge-bg' AND bg.tool_use_id = p.tool_use_id LIMIT 1) AS bgQuote,
+              (SELECT f.quote FROM pipeline_event f
+                WHERE f.kind = 'verb-flags' AND f.tool_use_id = p.tool_use_id LIMIT 1) AS flags
          FROM pipeline_event p
-        WHERE p.session_id = ?1 AND p.kind = 'merge-cmd' AND p.tool_use_id <> ''
-          AND NOT EXISTS (SELECT 1 FROM pipeline_event ok
-                           WHERE ok.kind = 'merge-ok' AND ok.tool_use_id = p.tool_use_id)`,
+        WHERE p.session_id = ?1 AND p.kind = 'merge-cmd' AND p.tool_use_id <> '') c
+        WHERE c.bgQuote IS NOT NULL
+           OR NOT EXISTS (SELECT 1 FROM pipeline_event ok
+                          WHERE ok.kind IN ('merge-ok', 'merge-queued')
+                            AND ok.tool_use_id = c.toolUseId)`,
     ));
     // Handback-over-text, then latest-timestamp-wins for the whole record (see
     // the review_run schema comment and `reviewRunSupersedes`, which the Map
@@ -4617,8 +4649,8 @@ export class SqliteStore
         `SELECT e.session_id AS sessionId, e.repo AS repo, e.project AS project,
                 e.pr_number AS prNumber,
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
-                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk, e.kind AS kind,
-                e.quote AS quote
+                e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk,
+                e.merge_queued AS mergeQueued, e.kind AS kind, e.quote AS quote
            FROM pipeline_merge_event e
           WHERE e.session_id IN (${holes})
           ORDER BY e.timestamp`,
@@ -4633,6 +4665,7 @@ export class SqliteStore
       seq: number;
       toolUseId: string | null;
       mergeOk: number;
+      mergeQueued: number;
       kind: string;
       quote: string;
     }>;
@@ -4684,6 +4717,8 @@ export class SqliteStore
     // blocks, the first block that has one.
     const blockSubjects = new Map<string, Map<string, { comp: string | null; arg: string | null }>>();
     const byKey = new Map<string, SessionMergeRow>();
+    // The earliest QUEUED attempt per group: the ledger's `queuedMs` (fix round 1).
+    const queuedMs = new Map<string, number>();
     for (const r of rows) {
       const repo = canon(r.repo);
       // The BLOCK key `dedupeMerges` falls back to when a merge carries no PR
@@ -4699,6 +4734,11 @@ export class SqliteStore
       if (!block) blocks.set(blockKey, (block = { comp: null, arg: null }));
       if (r.kind === "squash-composed") block.comp ??= r.quote;
       else if (r.kind === "merge-cmd" && block.arg === null) block.arg = mergeSubjectArg(r.quote);
+      if (r.mergeQueued) {
+        const ms = Date.parse(r.mergedAt);
+        const was = queuedMs.get(key);
+        if (!Number.isNaN(ms) && (was === undefined || ms < was)) queuedMs.set(key, ms);
+      }
       const prev = byKey.get(key);
       if (!prev) {
         byKey.set(key, {
@@ -4709,6 +4749,7 @@ export class SqliteStore
           // Set below, once every block of the group is in.
           subject: null,
           mergeOk: !!r.mergeOk,
+          queued: !!r.mergeQueued,
           via: r.kind === "merge-cmd" ? "merge-cmd" : "squash-composed",
         });
         continue;
@@ -4720,17 +4761,33 @@ export class SqliteStore
       // timestamp is kept (the rows arrive ordered), so a PR's `mergedAt` is
       // when the session started merging it.
       prev.mergeOk = prev.mergeOk || !!r.mergeOk;
+      prev.queued = prev.queued || !!r.mergeQueued;
       // `via` takes `dedupeMerges`' precedence, for the same reason: the command
       // that RAN outranks the message that was composed, whichever arrived
       // first — see `SessionMergeRow.via`.
       if (r.kind === "merge-cmd") prev.via = "merge-cmd";
     }
     for (const [key, row] of byKey) {
+      // An outright merge of the same PR outranks a queue (the ledger's rule).
+      if (row.mergeOk) row.queued = false;
       if (row.prNumber === null) continue;
       let subject: string | null = null;
       for (const b of blockSubjects.get(key)!.values()) {
         subject = b.comp ?? b.arg;
         if (subject) break;
+      }
+      // A QUEUED row is `confirmFor`'s own queued branch (fix round 1): the
+      // ledger's guards, the earliest queued attempt, every subject of the
+      // group, and no fallback.
+      if (row.queued) {
+        const subjects = [...blockSubjects.get(key)!.values()].flatMap((b) => [b.comp, b.arg]).filter((s): s is string => !!s);
+        row.subject =
+          confirmFor(
+            index,
+            { repo: row.repo, prNumber: row.prNumber, subject, mergeQueued: true, queuedMs: queuedMs.get(key) ?? null, subjects },
+            false,
+          )?.subject ?? null;
+        continue;
       }
       // The own-key answer: by PR number, a `gh` title held to the ledger's
       // one loose subject check (`prTitleAgrees`, #247 fix round 1). A title
@@ -5774,7 +5831,7 @@ export class SqliteStore
         : [];
 
     const merges = bySession<LedgerEvent>(
-      `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
+      `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued FROM pipeline_merge_event
         WHERE session_id IN (${holes}) ORDER BY timestamp`,
     );
     const gates = bySession<LedgerEvent>(
@@ -6008,7 +6065,7 @@ export class SqliteStore
       const firstLaunch = named.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), named[0]!.timestamp);
       reachMerges = this.db
         .query(
-          `SELECT ${evCols}, merge_ok AS mergeOk FROM pipeline_merge_event
+          `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued FROM pipeline_merge_event
             WHERE timestamp >= ? AND session_id IS NOT NULL
               AND pr_number IN (${namedPrs.map(() => "?").join(", ")})
             ORDER BY timestamp`,

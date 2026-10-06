@@ -1078,6 +1078,7 @@ describe("the four provenance routes", () => {
       // which is when the refresher last scraped the repo.
       mergedAt: "2026-09-15T10:10:00.000Z",
       mergeOk: false,
+      queued: false,
       // The ledger claims the row and reports no gate line for it; the merge is
       // after the standardization date, so the "no gate data" caveat does not
       // apply. See `test/provenance-facts.test.ts` for the gate union's cases.
@@ -1654,6 +1655,7 @@ describe("fix round 1 — /api/merges keys a merge the way the ledger keys it", 
       subject: "Land the e2e suite",
       mergedAt: "2026-07-31T12:21:41.959Z",
       mergeOk: true,
+      queued: false,
       // The gate half (see `test/provenance-facts.test.ts` for its own cases):
       // this session stated no gate line, so the ledger's row for the merge is
       // matched and ungated. 2026-07-31 is two days AFTER the gate phrases were

@@ -1961,6 +1961,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     subject: m.subject,
     mergedAt: m.mergedAt,
     mergeOk: m.mergeOk,
+    queued: m.queued,
     gate:
       m.prNumber === null
         ? null

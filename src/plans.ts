@@ -1692,7 +1692,8 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
       totalTokens: legs.reduce((a, l) => a + l.totalTokens, 0),
       merges: prs.length,
       landed: prs.filter((p) => p.state === "merged").length,
-      mergeUnconfirmed: prs.filter((p) => p.state === "merge-unconfirmed").length,
+      // A queued merge (markers v27) has not landed either.
+      mergeUnconfirmed: prs.filter((p) => p.state === "merge-unconfirmed" || p.state === "queued").length,
       handovers: legs.filter((l) => l.handover).length,
       concurrentLegs: legs.filter((l) => l.concurrent).length,
       otherPlanLegs: legs.filter((l) => l.otherPlans.length > 0).length,
