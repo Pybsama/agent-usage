@@ -1094,7 +1094,7 @@ Two columns to read carefully:
   round-10 R10-4 — a HAND-MADE SIBLING worktree, `<checkout>-wt-<name>` beside
   the checkout, which is what the practice's own worktree convention produces
   (`claude-usage-wt-facts`, `muninn-wt-stamp`). It folds only onto a base this
-  ledger already knows — a configured `repoPaths` checkout, or the project of a
+  ledger already knows — a `repoPaths` checkout (configured or derived), or the project of a
   session in the window — so `foo-wt-bar` with no known `foo` keeps its key. Two
   claude-usage merges in the round-10 window (#207, #208) were keyed to muninn
   for want of it; on a rebuilt copy of the production database the window's four
@@ -1115,8 +1115,9 @@ Two columns to read carefully:
   Both are read on the lexer's view, so a URL inside a quoted `--subject` or
   `--body` is never the repo, and a URL counts only when it names the merged
   PR; the one quoted URL that counts is the segment's first argument (`gh pr
-  merge "<url>"`, `gh pr view '<url>'`). A backslash-continued line stays in
-  the segment.
+  merge "<url>"`, `gh pr view '<url>'`). A PR URL argument outranks `-R`, as
+  it does for `gh` (#247): `gh pr merge -R other/repo <url>` keys the URL's
+  repo. A backslash-continued line stays in the segment.
   `cd <parent>/<X>-worktrees/<name>` keys to `<parent>/<X>` when `<X>` is a
   project root on the reading host (the extractor) or a repo the ledger
   already knows (`canonRepoKey`), never by shape alone. A `cd` into a strict
@@ -1901,7 +1902,7 @@ subject, and keeps its key.** `cd …/aksje-trader-burnin && gh pr merge 92
 that key. When nothing confirms a row under its own key, `confirmFor` accepts a
 `merge_confirm` row filed under another repo only if all of these hold: the row
 carries a subject; its key is not a repository (an `owner/repo` coordinate, a key
-some confirmation is filed under, a configured `repoPaths` checkout, or a
+some confirmation is filed under, a `repoPaths` checkout (configured or derived), or a
 `project` any merge event was recorded in — the last covers macpro's checkouts
 and repos whose merges left the refresh window); its session recorded that PR
 number under one repo key, so a failed attempt beside a landed retry stays
@@ -1945,14 +1946,16 @@ path), each of its unconfirmed PRs is asked with `gh pr view <N> -R
 <owner/repo> --json state,mergedAt,mergeCommit,title`, spawned as an argv
 array with a 15 s timeout. A `MERGED` answer is written to `merge_confirm`
 with the merge commit's sha, the PR title in squash-subject shape and
-`source = 'gh'`. What decides whether the ledger accepts it is where the
-row's KEY came from, not the key's shape: a key the command or session named
-(differs from the entry's project — a `-R`, a URL, Skill args, a `cd`, a view
-hint) takes the answer whatever subject the row carried; a key equal to the
-project may be the fallback, and needs the PR title and the row's subject to
-share at least half their words (Dice ≥ 0.5; the EMPLOYER titles that differ from
-their composition score 0.52–0.95, another repo's same-numbered PR at most
-0.23). The refresh
+`source = 'gh'`. The ledger accepts it on the canonical (repo, PR) and one
+LOOSE subject check, whatever the key's provenance (v25, #244): the PR title
+and the row's subject must reach a Dice coefficient of 0.37 over their words,
+the trailing `(#N)` dropped. Measured 2026-10-06: a EMPLOYER composition against its
+own PR's title scores 0.522–0.952 (8 of 9 reworded; skattehendelser #100 scores
+0.222 because its merge kept the PR title), and against the same number's
+squash subject in another EMPLOYER repo at most 0.286. A row with no subject takes
+the answer as is. Through v24 a key the command named (`-R`, a URL, a `cd`, a
+view hint) skipped the check, which accepted a wrong explicit key with another
+PR's sha. The refresh
 asks at most 10 PRs per run (`MERGE_CONFIRM_GH_MAX_CALLS`), newest first
 across every repo, reports the PRs it did not reach as `N PRs deferred
 (budget)`, and waits an hour before asking again about a PR `gh` reported not
@@ -1969,8 +1972,8 @@ composed row with no merge command once that row reads `merged`; a row that ran
 composed-only row whose merge ran in another loaded session under the same
 canonical repo and PR, and landed (its own `merge-ok`), is dropped in favour of
 that merge's row, before or after it, when it is the same PR: its subject
-equals the merge row's own subject (the merging session's composition, else its `--subject`) or its confirmed commit subject, or loosely
-matches its `gh` title, and the two are at most 14 days apart (the corpus's
+loosely matches (the Dice check above) the merge row's own subject (the merging session's composition, else its `--subject`) or its
+confirmation's subject, git or `gh`, and the two are at most 14 days apart (the corpus's
 three real cases span 20.6 h after to 11.0 days before). The dropped composition's gate events
 move with it and are credited to that row in the `command` channel, per kind,
 only where its own merge command stated none of that kind. A merge command that

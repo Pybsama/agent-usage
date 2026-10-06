@@ -50,6 +50,7 @@ import {
   canonRepoKey,
   confirmFor,
   mergeSubjectArg,
+  prTitleAgrees,
   repoAliasMap,
   repoFoldRoots,
   solePrKey,
@@ -4722,16 +4723,18 @@ export class SqliteStore
     }
     for (const [key, row] of byKey) {
       if (row.prNumber === null) continue;
-      // Main's own-key answer: by PR number, subject unchecked.
-      const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
-      if (own) {
-        row.subject = own.subject;
-        continue;
-      }
       let subject: string | null = null;
       for (const b of blockSubjects.get(key)!.values()) {
         subject = b.comp ?? b.arg;
         if (subject) break;
+      }
+      // The own-key answer: by PR number, a `gh` title held to the ledger's
+      // one loose subject check (`prTitleAgrees`, #247 fix round 1). A title
+      // that disagrees confirms nothing, as `confirmFor` returns for it.
+      const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
+      if (own) {
+        if (prTitleAgrees(own, subject)) row.subject = own.subject;
+        continue;
       }
       if (!subject) continue;
       const sole = soleRepo.has(solePrKey(row.sessionId, row.prNumber));

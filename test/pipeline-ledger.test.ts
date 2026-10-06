@@ -8762,24 +8762,24 @@ describe("v19: keys, the composed fold, and the gh confirmation", () => {
     expect(ledger({ merges: [comp, other] }).merges).toHaveLength(2);
   });
 
-  test("a gh confirmation confirms whatever subject the composition carries", () => {
-    const comp = ev("squash-composed", 0, {
-      prNumber: 3523,
-      toolUseId: "tu-c",
-      repo: "example-org/meadow-api",
-      quote: "8307 Hand-edited squash subject (#3523)",
-    });
+  test("a gh confirmation confirms a reworded subject loosely, on an explicit key too (v25, #244)", () => {
+    const comp = (quote: string) =>
+      ev("squash-composed", 0, { prNumber: 3523, toolUseId: "tu-c", repo: "example-org/meadow-api", quote });
     const confirm = (source?: "gh") => ({
       project: "example-org/meadow-api",
       prNumber: 3523,
       sha: "de3fc61",
-      subject: "8307 PR title (#3523)",
+      subject: "8307 Avvist vedtaksfatting (#3523)",
       confirmedAt: at(100),
       ...(source ? { source } : {}),
     });
-    expect(ledger({ merges: [comp], confirms: [confirm("gh")] }).merges[0]!.state).toBe("merged");
-    // A git row is still held to its subject: a reused number in history.
-    expect(ledger({ merges: [comp], confirms: [confirm()] }).merges[0]!.state).toBe("composed-unconfirmed");
+    const reworded = comp("8307 Avvist vedtaksfatting i saken (#3523)");
+    expect(ledger({ merges: [reworded], confirms: [confirm("gh")] }).merges[0]!.state).toBe("merged");
+    // The `-R` key is no pass: an unrelated subject is another PR.
+    const unrelated = comp("8307 Hand-edited squash subject (#3523)");
+    expect(ledger({ merges: [unrelated], confirms: [confirm("gh")] }).merges[0]!.state).toBe("composed-unconfirmed");
+    // A git row is still held to its subject exactly: a reused number in history.
+    expect(ledger({ merges: [reworded], confirms: [confirm()] }).merges[0]!.state).toBe("composed-unconfirmed");
   });
 });
 
@@ -9099,7 +9099,7 @@ describe("v19 fix round 1: one canonical (repo, PR) is one merge", () => {
     expect(one(-14.1 * 86400)).toBe(2);
   });
 
-  test("a merge with no subject of its own absorbs on its confirmation: git exactly, gh loosely", () => {
+  test("a merge with no subject of its own absorbs on its confirmation loosely, git or gh (v25, #244)", () => {
     const bare = merged(0, 256, { sessionId: "merger", repo: "/src/muninn", project: "/src/muninn" });
     const conf = (subject: string, source?: "gh") => ({
       project: "/src/muninn",
@@ -9113,8 +9113,9 @@ describe("v19 fix round 1: one canonical (repo, PR) is one merge", () => {
       ledger({ merges: [bare, composedA(600, "Ship the console grid (#256)")], confirms: c }).merges.length;
     expect(rows([])).toBe(2);
     expect(rows([conf("Ship the console grid (#256)")])).toBe(1);
-    expect(rows([conf("Ship the console grid fix (#256)")])).toBe(2);
+    expect(rows([conf("Ship the console grid fix (#256)")])).toBe(1);
     expect(rows([conf("Ship the console grid fix (#256)", "gh")])).toBe(1);
+    expect(rows([conf("Unrelated title (#256)")])).toBe(2);
     expect(rows([conf("Unrelated title (#256)", "gh")])).toBe(2);
   });
 
@@ -9148,18 +9149,22 @@ describe("v19 fix round 1: one canonical (repo, PR) is one merge", () => {
     expect(row.state).toBe("merged");
   });
 
-  test("gh confirms an EVIDENCE-keyed composition whatever its subject (meadow-docker-compose #156)", () => {
+  test("gh holds an EVIDENCE-keyed composition to the loose check too (meadow-docker-compose #156, v25)", () => {
     // Session 12e8440b stood in meadow-e2e-tests and named docker-compose.
     const c = ev("squash-composed", 0, {
       prNumber: 156,
       toolUseId: "tu-c",
       repo: "/acme/meadow-docker-compose",
       project: "/acme/meadow-e2e-tests",
-      quote: "NOJIRA Fjern Kotlin-default (#156)",
+      quote: "NOJIRA Fjern Kotlin-default på tilordnetRessurs i oppgave-søk (#156)",
     });
-    const conf = gh("/acme/meadow-docker-compose", 156, "Something else entirely");
-    const row = ledger({ merges: [c], confirms: [conf], repoAliases: navAliases }).merges[0]!;
-    expect(row.state).toBe("merged");
+    const state = (title: string) =>
+      ledger({ merges: [c], confirms: [gh("/acme/meadow-docker-compose", 156, title)], repoAliases: navAliases })
+        .merges[0]!.state;
+    // The real title scores 0.947 against the composition.
+    expect(state("NOJIRA Fjern Kotlin-default på tilordnetRessurs i mockens oppgave-søk")).toBe("merged");
+    // A wrong explicit key (a stray `cd`, a view hint) is checked, not taken with another PR's sha.
+    expect(state("Something else entirely")).toBe("composed-unconfirmed");
   });
 
   test("gh does NOT confirm a fallback-keyed composition with another repo's same-numbered PR", () => {

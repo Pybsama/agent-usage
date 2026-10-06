@@ -497,8 +497,8 @@ export interface LedgerConfirm {
 
 /**
  * A confirmation whose subject is a PR TITLE rather than a commit subject —
- * `gh` and `remote-gh` — and is therefore held to `confirmFor`'s provenance
- * rule (a loose subject match on a fallback-keyed row) instead of an exact one.
+ * `gh` and `remote-gh` — and is therefore held to `confirmFor`'s loose subject
+ * match (`subjectsAgreeLoosely`) instead of an exact one.
  */
 export function confirmIsPrTitle(c: Pick<LedgerConfirm, "source">): boolean {
   return c.source === "gh" || c.source === "remote-gh";
@@ -783,7 +783,7 @@ export interface PipelineMerge {
    * parent of a dozen checkouts. Where the SESSION'S OWN PROJECT sits under that
    * directory the extractor already resolves it (`mergeRepo`, markers v12) and
    * this is false; what reaches here is the rest — a key that is a strict parent
-   * of a configured `repoPaths` checkout from a session working somewhere else,
+   * of a `repoPaths` checkout from a session working somewhere else,
    * and every stored row extracted before v12, which keeps its old key until
    * `make backfill-pipeline ARGS="--force --rebuild"`.
    *
@@ -4459,22 +4459,22 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   // were lost from the row and, once the row was gone, sat in the composing
   // session's prose pool.
   //
-  // ONLY THE SAME PR, ON EVIDENCE (fix round 2). The key match alone moved a
-  // gate stated days later onto another PR that shared the key: a composition
-  // is absorbed only when its subject is the merge row's own subject (its
-  // session's composition, else its `--subject`) or its
-  // confirmed commit subject (exactly, as `normalizeSubject` reads them) or
-  // its `gh` title (loosely, `subjectsAgreeLoosely`), and only within
-  // `ABSORB_MAX_GAP_MS` of the merge, either side.
+  // ONLY THE SAME PR, ON EVIDENCE (fix round 2; loosened in v25, #244). The
+  // key match alone moved a gate stated days later onto another PR that shared
+  // a mis-keyed key, so a composition is absorbed only when its subject agrees
+  // LOOSELY (`subjectsAgreeLoosely`) with the merge row's own subject or with
+  // its confirmation's subject, whatever the confirmation's source, and only
+  // within `ABSORB_MAX_GAP_MS` of the merge, either side. The exact match it
+  // replaces stranded a composition whose merge ran with GitHub's default or
+  // an edited subject: git confirmed that subject, and the reworded
+  // composition stayed a separate `composed-unconfirmed` row.
   const absorbedGateIds = new Map<MergeRow, Set<string>>();
   const sameMergeAs = (comp: MergeRow, merge: MergeRow): boolean => {
     const gap = Math.abs(msOf(merge.ev.timestamp) - msOf(comp.ev.timestamp));
     if (!comp.subject || !(gap <= ABSORB_MAX_GAP_MS)) return false;
-    const want = normalizeSubject(comp.subject);
-    if (merge.subject && normalizeSubject(merge.subject) === want) return true;
+    if (merge.subject && subjectsAgreeLoosely(merge.subject, comp.subject)) return true;
     const c = confirmOf(merge);
-    if (!c) return false;
-    return confirmIsPrTitle(c) ? subjectsAgreeLoosely(c.subject, comp.subject) : normalizeSubject(c.subject) === want;
+    return c !== null && subjectsAgreeLoosely(c.subject, comp.subject);
   };
   {
     const absorber = new Map<string, { session: string; row: MergeRow }>();
@@ -5427,7 +5427,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
  */
 export function confirmFor(
   index: ConfirmIndex,
-  row: { repo: string; prNumber: number | null; subject: string | null; repoExplicit?: boolean },
+  row: { repo: string; prNumber: number | null; subject: string | null },
   soleRepo: boolean,
 ): LedgerConfirm | null {
   if (row.prNumber === null) return null;
@@ -5435,18 +5435,12 @@ export function confirmFor(
   if (own) {
     // A `gh` confirmation answered for exactly one (repo, PR), and its subject
     // is the PR title, which a hand-edited squash subject need not match (v19).
-    // What can be wrong is the row's KEY, so the rule turns on where the key
-    // came from (fix round 2): a key the command or the session named
-    // (`repoExplicit` — a `-R`, a URL, Skill args, a `cd`, a view hint) takes
-    // the answer as is; a key equal to the session's project may be the
-    // fallback, and is held to a LOOSE subject match (`subjectsAgreeLoosely`).
-    // Keying on slug-vs-path instead (fix round 1) held every EMPLOYER row to the
-    // exact subject once `repoPaths` made its key a path.
-    if (confirmIsPrTitle(own)) {
-      return row.repoExplicit || !row.subject || subjectsAgreeLoosely(own.subject, row.subject)
-        ? own
-        : null;
-    }
+    // What can be wrong is the row's KEY — a fallback, a stray `cd`, a view
+    // hint — so EVERY row with a subject is held to a LOOSE match
+    // (`subjectsAgreeLoosely`), keyed on the canonical (repo, PR) alone (v25,
+    // #244). Fix round 2 waved through a key the command named
+    // (`repoExplicit`), which accepted a wrong explicit key with another PR's sha.
+    if (confirmIsPrTitle(own)) return prTitleAgrees(own, row.subject) ? own : null;
     if (row.subject && normalizeSubject(own.subject) !== normalizeSubject(row.subject)) {
       return null;
     }
@@ -5459,25 +5453,47 @@ export function confirmFor(
 }
 
 /**
- * Two subjects that share at least half their words (Dice coefficient over
- * lower-cased letter/digit words, `(#N)` dropped) — `confirmFor`'s test for a
- * `gh` title against a row whose key may be the fallback.
- *
- * Measured 2026-10-03 on the 47 EMPLOYER compositions of the last 60 days against
- * their PR titles: the 9 that differ score 0.52–0.95 (meadow-api #3508
- * "…fra skattehendelser" vs "…fra meadow-skattehendelser", 0.93); the same
- * number's PR in the other EMPLOYER repos scores at most 0.23 (169 titles; a 170th,
- * meadow-e2e-tests #317, is the composition's own PR under a wrong key).
+ * THE loose subject check on a `gh` row (#244 ruling C1): a confirmation whose
+ * subject is a PR title answers a row with no subject, or one whose subject
+ * agrees loosely with it. `confirmFor` and the session drill-down
+ * (`mergesForSessions`) both read it. True for a git confirmation, which is
+ * not a PR title and is not this check's to judge.
  */
-function subjectsAgreeLoosely(a: string, b: string): boolean {
+export function prTitleAgrees(own: Pick<LedgerConfirm, "source" | "subject">, subject: string | null): boolean {
+  return !confirmIsPrTitle(own) || !subject || subjectsAgreeLoosely(own.subject, subject);
+}
+
+/**
+ * The Dice coefficient `subjectsAgreeLoosely` accepts at or above. Measured
+ * 2026-10-06 (#244) on the EMPLOYER compositions since 2026-08-07: a composition
+ * against its own PR's title scores 0.522–0.952 (8 of the 9 reworded ones;
+ * skattehendelser #100 scores 0.222 because its merge kept the PR title, not
+ * the `--subject`), and against the same number's squash subject in another
+ * EMPLOYER repo at most 0.286 (105 pairs, mis-keyed compositions excluded). 0.37 is
+ * the ruled midpoint of that gap.
+ */
+export const SUBJECT_DICE_MIN = 0.37;
+
+/**
+ * Two subjects that share enough of their words (Dice coefficient over
+ * lower-cased letter/digit words, a trailing `(#N)` dropped, at least
+ * `SUBJECT_DICE_MIN`) — the one subject test for a `gh` title and for a
+ * cross-session absorb.
+ */
+export function subjectsAgreeLoosely(a: string, b: string): boolean {
+  return subjectDice(a, b) >= SUBJECT_DICE_MIN;
+}
+
+/** `subjectsAgreeLoosely`'s score. The `(#N)` both subjects end in is dropped: it is the key, not the subject. */
+export function subjectDice(a: string, b: string): number {
   const words = (s: string) =>
     new Set(s.replace(/\s*\(#\d+\)\s*$/, "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
   const x = words(a);
   const y = words(b);
-  if (!x.size || !y.size) return false;
+  if (!x.size || !y.size) return 0;
   let shared = 0;
   for (const w of x) if (y.has(w)) shared++;
-  return (2 * shared) / (x.size + y.size) >= 0.5;
+  return (2 * shared) / (x.size + y.size);
 }
 
 /** What `confirmFor` reads — see `buildConfirmIndex`. */
@@ -5496,7 +5512,7 @@ export interface ConfirmIndex {
  *
  *   - an `owner/repo` coordinate (`confirmFor` tests this itself: not a path);
  *   - a key a confirmation is filed under: the refresher resolved it;
- *   - a configured `repoPaths` checkout (`aliases`' path values);
+ *   - a `repoPaths` checkout, configured or derived (`aliases`' path values);
  *   - a `project` a merge event was recorded in (`projects`). Project
  *     attribution resolved it at ingest — to the nearest `.git` ancestor on the
  *     machine that ran the session, to a session's start directory for a remote

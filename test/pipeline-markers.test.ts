@@ -5153,13 +5153,13 @@ describe("v19: repo key from the command", () => {
       ctx((p) => p === "/src/mine"),
     );
     expect(repoOf(body, "merge-cmd")).toBe("/src/mine");
-    // A positional URL names ITS PR: a merge numbered otherwise (here from
-    // `--subject`, in a create&&merge) is not keyed by it.
+    // A positional URL IS the PR merged (v25, #244): its number beats a
+    // `(#N)` in the merge's own `--subject`, and its repo keys the row.
     const other = run(
       [entry(0, bash("tu5", `cd /src/mine && gh pr create --fill && ${V} "https://github.com/acme/other/pull/2" --squash --subject "Ship it (#12)"`))],
       ctx((p) => p === "/src/mine"),
     );
-    expect(other.filter((e) => e.kind === "merge-cmd").map((e) => [e.prNumber, e.repo])).toEqual([[12, "/src/mine"]]);
+    expect(other.filter((e) => e.kind === "merge-cmd").map((e) => [e.prNumber, e.repo])).toEqual([[2, "acme/other"]]);
   });
 
   test("a backslash-continued -R stays in the merge's segment (fix round 1)", () => {

@@ -536,8 +536,15 @@ import { readFileSync } from "node:fs";
  * one normalized text and mint on the line; D is the number before
  * `decisions`. Two silence flags: `verify-unstated`, `rebuild-check-missing`.
  * Needs `--rebuild`.
+ *
+ * 25 — THE PR URL ARGUMENT (round-13 R13-2, issue #244, ruling C1). For
+ * `gh pr merge`, `positionalPrUrl` reads the first POSITIONAL argument after
+ * any flags, quoted or not, and the merge row takes its PR number from it
+ * (`gh pr merge --squash "<url>"` named no PR before). A PR URL argument
+ * outranks `-R`: the row keys the URL's repo, as gh merges it.
+ * Needs `--rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 24;
+export const PIPELINE_MARKERS_VERSION = 25;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -3605,28 +3612,68 @@ function segmentSlug(
 ): string | null {
   const end = ghPrSegmentEnd(reading, at);
   const view = reading.view.slice(at, end);
+  // A PR URL argument outranks `-R` (#247 fix round 1): gh merges the PR the
+  // URL names, in the URL's repo, whatever `-R` says.
+  const arg = positionalPrUrl(reading.code.slice(at, end));
+  if (arg && (pr === null || arg.pr === pr)) return arg.slug;
   const flag = GH_REPO_FLAG_WORD_RE.exec(view);
   if (flag) {
     const value = GH_REPO_FLAG_RE.exec(reading.code.slice(at + flag.index, end));
     if (value) return value[1]!;
   }
   if (pr !== null) for (const m of view.matchAll(GH_PR_URL_RE)) if (Number(m[2]) === pr) return m[1]!;
-  const arg = positionalPrUrl(reading.code.slice(at, end));
-  return arg && (pr === null || arg.pr === pr) ? arg.slug : null;
+  return null;
 }
 
 /**
- * The PR URL that IS a `gh pr <verb>` segment's first argument, quoted or not
+ * The PR URL that IS a `gh pr <verb>` segment's PR argument, quoted or not
  * (fix round 2): `gh pr merge "https://github.com/acme/widget/pull/5"`. Read
- * on the CODE, because the view blanks the quotes; only the argument right
- * after the verb counts, so a URL inside a later `--subject`/`--body` value
+ * on the CODE, because the view blanks the quotes. For every verb it is the
+ * argument right after the verb; for `merge` it is the first POSITIONAL
+ * argument, after any flags (v25, #244): `gh pr merge --squash "<url>"` and
+ * its unquoted form named neither repo nor PR. A flag's VALUE is never the
+ * argument (`MERGE_VALUE_FLAGS`), so a URL inside a `--subject`/`--body`
  * still names nothing.
  */
 function positionalPrUrl(segment: string): { slug: string; pr: number } | null {
-  const m = /^gh\s+pr\s+[a-z-]+\s+(['"]?)https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)\b/.exec(
-    segment,
-  );
-  return m ? { slug: m[2]!, pr: Number(m[3]) } : null;
+  const head = /^gh\s+pr\s+([a-z-]+)/.exec(segment);
+  if (!head) return null;
+  const flagsFirst = head[1] === "merge";
+  const words = shellWords(segment.slice(head[0].length));
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i]!;
+    if (flagsFirst && w.length > 1 && w.startsWith("-")) {
+      if (MERGE_VALUE_FLAGS.has(w)) i++;
+      continue;
+    }
+    const m = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d+)(?:[/?#]\S*)?$/.exec(w);
+    return m ? { slug: m[1]!, pr: Number(m[2]) } : null;
+  }
+  return null;
+}
+
+/** The `gh pr merge` flags that take the next word as their value. `--flag=value` is one word. */
+const MERGE_VALUE_FLAGS = new Set([
+  "-t", "--subject", "-b", "--body", "-F", "--body-file", "-R", "--repo",
+  "--match-head-commit", "-A", "--author-email",
+]);
+
+/**
+ * A command segment's words, quotes removed — enough of the shell's word
+ * splitting for `positionalPrUrl`: single and double quotes, backslash
+ * escapes, and line continuations. Expansions stay literal text.
+ */
+function shellWords(text: string): string[] {
+  const out: string[] = [];
+  const re = /(?:"(?:[^"\\]|\\[\s\S])*"?|'[^']*'?|\\[\s\S]|[^\s"'\\])+/g;
+  for (const m of text.replace(/\\\r?\n/g, " ").matchAll(re)) {
+    out.push(
+      m[0].replace(/"((?:[^"\\]|\\[\s\S])*)"?|'([^']*)'?|\\([\s\S])/g, (_, dq, sq, esc) =>
+        dq !== undefined ? dq.replace(/\\(["\\$`])/g, "$1") : sq !== undefined ? sq : esc,
+      ),
+    );
+  }
+  return out;
 }
 
 /**
@@ -3845,7 +3892,7 @@ function pathRepo(path: string, ctx: ParseContext, fallback: string): string {
   //
   // A KNOWN REPOSITORY IS ONE AT ANY DEPTH (fix round 2): `~/dotfiles` and
   // `~/private/youtube-transcripts` are checkouts within two segments of home.
-  // `ctx.isKnownRepo` (a configured `repoPaths` checkout, a key a
+  // `ctx.isKnownRepo` (a `repoPaths` checkout, configured or derived, a key a
   // confirmation is filed under, a `.git` on a local root) answers first; the
   // depth rule decides only what nothing knows.
   const repo = ctx.isKnownRepo?.(key) || (ctx.isProjectRoot(key) && !isHomeContainer(key));
@@ -4632,7 +4679,12 @@ export function pipelineEventsFromEntry(
       // ...and the number, from the verb when it has one and otherwise from the
       // merge's own `--subject` — see `subjectPrNumber` for why the paired
       // result's `/pull/N` is NOT the third source it looks like.
-      const prNumber = pr ? Number(pr) : subjectPrNumber(outside, verbAt, reading.view);
+      // A quoted or flag-first PR URL (v25, #244) is the PR argument itself,
+      // which the verb match above cannot see.
+      const prNumber = pr
+        ? Number(pr)
+        : positionalPrUrl(reading.code.slice(verbAt, ghPrSegmentEnd(reading, verbAt)))?.pr ??
+          subjectPrNumber(outside, verbAt, reading.view);
       const repo = mergeRepo(reading, verbAt, prNumber, ctx, project());
       // Remembered for the result half — see `PipelineScanState`.
       if (id) {

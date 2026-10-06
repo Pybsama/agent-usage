@@ -129,6 +129,24 @@ cp claude-usage.example.json claude-usage.json
   wrong here, which is the cross-machine case this file is about. A key that is
   already an absolute path holding a `.git` resolves to itself.
 
+  Since round-13 R13-2 the map is mostly DERIVED, and `repoPaths` is an
+  override that wins on any conflict (`src/repo-derive.ts`). Each `serve`,
+  `ingest`, `sync`, `report` and `confirm-export` run, and both backfill
+  scripts (`backfill-search`, `backfill-pipeline`), reads the first `cwd` of one
+  transcript per project directory in the local transcript tree, folds it to
+  its checkout, and asks that checkout `git remote get-url origin`; a GitHub
+  origin gives a `slug → checkout` pair, and every other checkout of the same
+  repo (a `-claude` clone) becomes a path alias of the canonical one. The
+  canonical checkout is, in order: not under `/tmp`, `/private/tmp`,
+  `/var/folders` or a `scratchpad` directory and not a worktree (`-wt-`,
+  `-worktrees/`, `/worktrees/`); named after the repo; the shortest path. A
+  pushed confirm export carries every checkout the other host knows of each
+  repo as `{slug, path}` pairs: for a slug this host has no checkout of, they
+  fold onto one canonical; for a slug it has, onto this host's checkout. A
+  configured entry wins, and a derived checkout of a configured repo folds onto
+  the configured checkout. A repo first seen after `serve` started is derived at
+  its next start. Configure an entry only to override what the remote says.
+
   ```json
   "repoPaths": { "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e" }
   ```
@@ -681,14 +699,17 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    ```
    Two `gh pr list` calls per repo: a reachability probe without `--search`, then
    `gh pr list -R <slug> --state merged --search "merged:>=<since> author:@me"`,
-   for every `repoPaths` key or `repoUrls` value whose owner is in
+   for every `repoPaths` key (configured or derived from a checkout's remote,
+   see `repoPaths` above) or `repoUrls` value whose owner is in
    `confirmExportOwners` (default `example-org`), plus every `confirmExportRepos`
    slug, since the ledger's 90-day horizon (`--since` overrides). **Only your
    own PRs** (`author:@me`, ruled 2026-10-03), so colleagues' merge titles never
    leave the laptop; a PR you merged but did not author is not confirmed from
    the export. The file is
-   `{generatedAt, host, owners, repos: {<slug>: [{pr, sha, subject, mergedAt}]}, listedAt: {<slug>: <iso>}}`,
-   written atomically. A successful call replaces that repo's list with the
+   `{generatedAt, host, owners, repos: {<slug>: [{pr, sha, subject, mergedAt}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`,
+   written atomically. `paths` lists the laptop's checkout of every repo it
+   knows one of, at any owner, so the mini learns slug ↔ path pairs without a
+   `repoPaths` entry; a file without it (an older build) reads as no pairs. A successful call replaces that repo's list with the
    window; a repo whose call fails keeps the previous file's list **and its
    `listedAt`**, so the mini can tell how old that list is; when every repo
    fails nothing is written. Each run logs one summary line with the per-repo
@@ -697,9 +718,9 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    (no `--search`): search answers `[]` with exit 0 for a repo the token cannot
    read — a nonexistent slug, or a example-org repo once SSO lapses — while the
    probe fails, so the repo counts as failed and keeps its previous list.
-   **The laptop config must name every
-   example-org repo the mini's ledger holds**, in `repoPaths`, `repoUrls` or
-   `confirmExportRepos`; the mini's refresh names a gap as `not in any export`.
+   A example-org repo the laptop has a checkout of, and has run a session in, is
+   listed without config; one it has none of must be named in `repoUrls` or
+   `confirmExportRepos`. The mini's refresh names a gap as `not in any export`.
 2. **Transport** — the file sits inside `~/.claude/projects/`, the tree the
    existing push job already rsyncs, so it lands at
    `data/remote/<host>/.claude-usage-confirm-export.json` on the next push tick.

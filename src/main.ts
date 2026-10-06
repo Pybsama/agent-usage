@@ -54,6 +54,7 @@ import {
   staleExportLine,
   type RemoteConfirmIndex,
 } from "./confirm-export";
+import { withDerivedRepoPaths } from "./repo-derive";
 import {
   buildPipelineLedger,
   parsePipelineSince,
@@ -582,7 +583,7 @@ function ingest(argv: string[]): void {
   // ONE load, so the roots, the host allow-list and the migration base all come
   // from the same file — two loads could not disagree today, but the base is the
   // sort of thing that must be provably the same one.
-  const cfg = configForWrites(config, noConfig);
+  const cfg = withDerivedRepoPaths(configForWrites(config, noConfig));
   // Before `openStore`, like the two root guards below it — see
   // `assertOpencodeSource`.
   assertOpencodeSource(cfg);
@@ -926,7 +927,7 @@ async function confirmExport(argv: string[]): Promise<void> {
   if (!out) throw new Error("confirm-export: --out <file> is required");
   const nowMs = Date.now();
   const sinceIso = since === undefined ? defaultExportSince(nowMs) : new Date(since).toISOString();
-  const cfg = configForReads(config, false);
+  const cfg = withDerivedRepoPaths(configForReads(config, false));
   const owners = cfg?.confirmExportOwners ?? [...CONFIRM_EXPORT_DEFAULT_OWNERS];
   const slugs = exportSlugs(owners, cfg?.repoPaths, cfg?.repoUrls, cfg?.confirmExportRepos);
   const host = cfg?.localHost ?? shortHostname();
@@ -937,7 +938,7 @@ async function confirmExport(argv: string[]): Promise<void> {
     );
     process.exit(1);
   }
-  const result = await runConfirmExport({ out, slugs, owners, host, sinceIso });
+  const result = await runConfirmExport({ out, slugs, owners, host, sinceIso, repoPaths: cfg?.repoPaths });
   // One summary line per run (and one per failing repo): a launchd job every
   // 10 minutes into a log nothing rotates.
   for (const line of formatExportLog(result, out, sinceIso, new Date().toISOString())) console.log(line);
@@ -949,7 +950,7 @@ async function report(argv: string[]): Promise<void> {
   // A named config is required; an unnamed one falls back to the default path if
   // it exists — see `defaultConfigIfPresent` for the ledger this silently broke.
   // `--no-config` is honoured here too: see `configForReads`.
-  const cfg = configForReads(config, noConfig);
+  const cfg = withDerivedRepoPaths(configForReads(config, noConfig));
   const dbPath = resolveDb(db, cfg, dbExplicit);
   // NO ROOTS: `report` scans nothing, so the containment half of the path guard
   // has nothing to be measured against. STDERR for the store's open line, and
@@ -1234,7 +1235,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
   // `host = shortHostname()`, and ten rows in the deployed database are the
   // receipt. `--no-config` is now the way to say it on purpose. See
   // `configForWrites` for the absent-vs-invalid split.
-  const cfg = configForWrites(config, noConfig);
+  const cfg = withDerivedRepoPaths(configForWrites(config, noConfig));
   // Before `openStore` — see `assertOpencodeSource`. This is the verb whose
   // failure mode the placement is about: a KeepAlive loop under launchd.
   assertOpencodeSource(cfg, exit);
@@ -1387,7 +1388,7 @@ function sync(argv: string[]): void {
     );
     process.exit(1);
   }
-  const cfg = requireConfig(config ?? defaultConfigPath());
+  const cfg = withDerivedRepoPaths(requireConfig(config ?? defaultConfigPath()));
   // Before the rsync too, for the same reason the root guard below is: this verb
   // pulls gigabytes before it opens anything, and a config it was never going to
   // accept should cost nothing. See `assertOpencodeSource`.

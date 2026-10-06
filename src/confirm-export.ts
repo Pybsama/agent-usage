@@ -88,6 +88,13 @@ export interface ConfirmExportFile {
    * and kept its previous list. A file without it reads as `generatedAt`.
    */
   listedAt: Record<string, string>;
+  /**
+   * The checkout of every repo the exporting host knows one of, from that
+   * checkout's `origin` or its config (round-13 R13-2) — how the dashboard host learns a
+   * slug ↔ path pair for a repo it has no checkout of (`repo-derive.ts`). A
+   * file without it (an older build) reads as none.
+   */
+  paths?: { slug: string; path: string }[];
 }
 
 /**
@@ -240,6 +247,8 @@ export async function runConfirmExport(opts: {
   owners: string[];
   host: string;
   sinceIso: string;
+  /** Slug → this host's checkout of it, for the file's `paths` (`exportPaths`). */
+  repoPaths?: Record<string, string>;
   runGh?: GhListRunner;
   now?: () => number;
   limit?: number;
@@ -291,9 +300,38 @@ export async function runConfirmExport(opts: {
     owners: [...opts.owners],
     repos,
     listedAt,
+    paths: exportPaths(opts.repoPaths),
   };
   writeJsonAtomic(opts.out, file);
   return { written: file, repos: results };
+}
+
+/**
+ * Every `{slug, path}` this host knows: per slug key of `repoPaths` with an
+ * absolute checkout (case-insensitively, first spelling wins), that checkout
+ * first, then every path key that aliases onto it (#247 fix round 1) — so the
+ * dashboard host folds a second checkout (`meadow-api-claude`) too, at any
+ * owner, listed or not. A reader from before #247 fix round 1 (7ddca3e)
+ * takes a slug's pairs only when it has no checkout of that slug, folding
+ * them onto one canonical; for a slug it has a checkout of it drops them, and
+ * the laptop's paths stay separate keys there.
+ */
+export function exportPaths(repoPaths: Record<string, string> | undefined): { slug: string; path: string }[] {
+  const trim = (v: string) => v.replace(/\/+$/, "");
+  const bySlug = new Map<string, { slug: string; path: string }>();
+  for (const [k, v] of Object.entries(repoPaths ?? {})) {
+    if (SLUG_RE.test(k) && v.startsWith("/") && !bySlug.has(k.toLowerCase())) bySlug.set(k.toLowerCase(), { slug: k, path: trim(v) });
+  }
+  const out: { slug: string; path: string }[] = [];
+  for (const { slug, path } of [...bySlug.values()].sort((a, b) => a.slug.localeCompare(b.slug))) {
+    out.push({ slug, path });
+    const aliases = Object.entries(repoPaths ?? {})
+      .filter(([k, v]) => k.startsWith("/") && trim(k) !== path && trim(v) === path)
+      .map(([k]) => trim(k))
+      .sort();
+    for (const a of new Set(aliases)) out.push({ slug, path: a });
+  }
+  return out;
 }
 
 /**
@@ -351,7 +389,13 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
     const at = rawListed[slug];
     listedAt[slug] = typeof at === "string" && !Number.isNaN(Date.parse(at)) ? at : o.generatedAt;
   }
-  return { generatedAt: o.generatedAt, host: typeof o.host === "string" ? o.host : "", owners, repos, listedAt };
+  const paths = Array.isArray(o.paths)
+    ? (o.paths as any[]).filter(
+        (p): p is { slug: string; path: string } =>
+          typeof p?.slug === "string" && SLUG_RE.test(p.slug) && typeof p.path === "string" && p.path.startsWith("/"),
+      ).map((p) => ({ slug: p.slug, path: p.path }))
+    : [];
+  return { generatedAt: o.generatedAt, host: typeof o.host === "string" ? o.host : "", owners, repos, listedAt, paths };
 }
 
 /** One remote export, as the dashboard host reads it. */
@@ -382,6 +426,8 @@ export interface RemoteConfirmIndex {
   exports: RemoteExportFile[];
   /** Exports that exist and could not be read, for the report. */
   errors: string[];
+  /** Every export's `{slug, path}` pairs, in read order — `repo-derive.ts`'s second source. */
+  paths?: { slug: string; path: string }[];
 }
 
 /** An export's age at `nowMs`, past `CONFIRM_EXPORT_COVERAGE_MAX_MS`. */
@@ -422,7 +468,7 @@ export function staleExportLine(e: RemoteExportFile, nowMs: number): string {
  * one repo: the more recently LISTED one wins for that repo.
  */
 export function readRemoteConfirmExports(remotes: { host: string; dir: string }[]): RemoteConfirmIndex {
-  const index: RemoteConfirmIndex = { bySlug: new Map(), exports: [], errors: [] };
+  const index: RemoteConfirmIndex = { bySlug: new Map(), exports: [], errors: [], paths: [] };
   for (const r of remotes) {
     const path = join(r.dir, CONFIRM_EXPORT_FILE);
     if (!existsSync(path)) continue;
@@ -438,6 +484,7 @@ export function readRemoteConfirmExports(remotes: { host: string; dir: string }[
       continue;
     }
     index.exports.push({ host: r.host, generatedAt: file.generatedAt, owners: file.owners.map((o) => o.toLowerCase()) });
+    index.paths!.push(...(file.paths ?? []));
     for (const [slug, list] of Object.entries(file.repos)) {
       const key = slug.toLowerCase();
       const listedAt = file.listedAt[slug] ?? file.generatedAt;

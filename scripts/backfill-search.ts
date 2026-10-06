@@ -79,6 +79,7 @@ import { collectStartCwds, knownRepoTest, projectDirName, walkJsonl, type RootCo
 import { remoteProjectRoot, type IsProjectRoot } from "../src/project";
 import { gitProjectRoot } from "../src/projectroot";
 import { loadConfig, type SyncConfig } from "../src/config";
+import { withDerivedRepoPaths } from "../src/repo-derive";
 import { openStore, resolveDb, resolveRoots } from "../src/main";
 import { SqliteStore } from "../src/store";
 import { Database } from "bun:sqlite";
@@ -672,8 +673,12 @@ export interface PreparedBackfill {
  */
 export function prepareBackfill(argv: string[]): PreparedBackfill {
   const args = parseArgs(argv);
-  const cfg = args.config ? loadConfig(args.config) : null;
-  if (args.config && !cfg) throw new Error(`config not found: ${args.config}`);
+  const loaded = args.config ? loadConfig(args.config) : null;
+  if (args.config && !loaded) throw new Error(`config not found: ${args.config}`);
+  // The derived repo keys, as `ingest` reads them (#247 fix round 1): the
+  // roots' `knownRepos` come from `repoPaths`, so a `--force --rebuild` with
+  // the configured map alone re-keyed history the live scanner keys right.
+  const cfg = withDerivedRepoPaths(loaded);
   const dbPath = resolveDb(args.db, cfg, args.dbExplicit);
 
   // BEFORE the store is constructed — see `snapshotCursors`.

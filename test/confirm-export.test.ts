@@ -110,6 +110,8 @@ describe("confirm-export: the laptop half", () => {
           "example-org/meadow-api": "2026-10-03T12:00:00.000Z",
           "example-org/meadow-e2e-tests": "2026-10-03T12:00:00.000Z",
         },
+        // No `repoPaths` handed in: no checkout pairs (round-13 R13-2).
+        paths: [],
       });
       expect(res.written).toEqual(file);
       // Temp + rename: nothing but the file itself is left behind.
@@ -249,7 +251,7 @@ describe("confirm-export: the mini half", () => {
         markersVersion: PIPELINE_MARKERS_VERSION,
         ...over,
       });
-      store.upsertPipelineEvent(pe({ toolUseId: "t1", prNumber: 3523, repo: "/acme/meadow-api", quote: "8307 Hand-edited (#3523)" }));
+      store.upsertPipelineEvent(pe({ toolUseId: "t1", prNumber: 3523, repo: "/acme/meadow-api", quote: "8307 Avvist vedtaksfatting i saken (#3523)" }));
       store.upsertPipelineEvent(pe({ toolUseId: "t2", prNumber: 358, repo: "example-org/meadow-e2e-tests", quote: "Test (#358)" }));
       store.upsertPipelineEvent(pe({ toolUseId: "t3", prNumber: 77, repo: "example-org/meadow-web", quote: "Web (#77)" }));
       store.upsertPipelineEvent(pe({ toolUseId: "t4", prNumber: 9, repo: "RuneLind/muninn", quote: "Nine (#9)" }));
@@ -303,7 +305,7 @@ describe("confirm-export: the mini half", () => {
         { project: "/acme/meadow-e2e-tests", pr_number: 358, sha: "b7c8602816", source: "remote-gh", confirmed_at: "2026-10-03T10:00:00Z" },
         { project: "/acme/meadow-api", pr_number: 3523, sha: "de3fc6153d", source: "remote-gh", confirmed_at: "2026-10-03T10:00:00Z" },
       ]);
-      // A hand-edited composed subject on an explicit key still reads merged (PR #240's rule).
+      // A reworded composed subject reads merged through the loose subject check (v25, #244).
       const ledger = buildPipelineLedger(store.pipelineLedgerInput(since, { repoPaths }));
       expect(ledger.merges.find((m) => m.prNumber === 3523)!.state).toBe("merged");
       expect(ledger.merges.find((m) => m.prNumber === 358)!.state).toBe("merged");
@@ -396,7 +398,7 @@ describe("confirm-export: the mini half", () => {
     expect(report.repos.find((r) => r.repo === "acme/x")).toMatchObject({ skipped: "gh-not-allowed" });
   });
 
-  test("a remote-gh confirmation follows the gh provenance rule in confirmFor", () => {
+  test("a remote-gh confirmation is held to the loose subject check on every key (v25, #244)", () => {
     const c: LedgerConfirm = {
       project: "/acme/meadow-api",
       prNumber: 3523,
@@ -407,11 +409,11 @@ describe("confirm-export: the mini half", () => {
     };
     const index = buildConfirmIndex([c], (r) => r, []);
     const row = (subject: string, repoExplicit: boolean) => ({ repo: "/acme/meadow-api", prNumber: 3523, subject, repoExplicit });
-    // Explicit key: any subject.
-    expect(confirmFor(index, row("Something else entirely (#3523)", true), true)).toBe(c);
-    // Fallback key: a loose subject match, and nothing looser.
-    expect(confirmFor(index, row("8307 Avvist vedtaksfatting i saken (#3523)", false), true)).toBe(c);
-    expect(confirmFor(index, row("Something else entirely (#3523)", false), true)).toBeNull();
+    // Explicit key or fallback: a loose subject match, and nothing looser.
+    for (const explicit of [true, false]) {
+      expect(confirmFor(index, row("8307 Avvist vedtaksfatting i saken (#3523)", explicit), true)).toBe(c);
+      expect(confirmFor(index, row("Something else entirely (#3523)", explicit), true)).toBeNull();
+    }
   });
 });
 
@@ -439,7 +441,8 @@ describe("confirm-export fix round 1", () => {
     );
     chmodSync(join(bin, "gh"), 0o755);
     const cfgPath = join(dir, "cfg.json");
-    writeFileSync(cfgPath, JSON.stringify(config));
+    // A transcript root of its own, so `repo-derive.ts` reads no real checkout.
+    writeFileSync(cfgPath, JSON.stringify({ localRoot: join(dir, "projects"), ...config }));
     const out = join(dir, "projects", CONFIRM_EXPORT_FILE);
     const proc = Bun.spawnSync({
       cmd: [process.execPath, "run", join(import.meta.dir, "..", "src", "main.ts"), "confirm-export", "--config", cfgPath, "--out", out],
@@ -463,6 +466,11 @@ describe("confirm-export fix round 1", () => {
       expect(lists).toHaveLength(2);
       expect(r.ghCalls).toHaveLength(4);
       for (const call of lists) expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} author:@me /);
+      // ...and the file carries this host's checkout of each repo (round-13 R13-2).
+      expect((JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile).paths).toEqual([
+        { slug: "example-org/meadow-api", path: "/nowhere/a" },
+        { slug: "example-org/meadow-web", path: "/nowhere/b" },
+      ]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -663,7 +671,8 @@ describe("confirm-export fix round 2", () => {
     );
     chmodSync(join(bin, "gh"), 0o755);
     const cfgPath = join(dir, "cfg.json");
-    writeFileSync(cfgPath, JSON.stringify(config));
+    // A transcript root of its own, so `repo-derive.ts` reads no real checkout.
+    writeFileSync(cfgPath, JSON.stringify({ localRoot: join(dir, "projects"), ...config }));
     mkdirSync(join(dir, "projects"), { recursive: true });
     const out = join(dir, "projects", CONFIRM_EXPORT_FILE);
     writeFileSync(out, JSON.stringify(previous));

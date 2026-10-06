@@ -43,7 +43,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
-import { PIPELINE_MAX_DAYS, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
+import { PIPELINE_MAX_DAYS, canonRepoKey, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
 import {
   exportCoversOwner,
   exportIsStale,
@@ -162,7 +162,11 @@ export interface RepoConfirmResult {
    * null. Absent for the git path.
    */
   via?: "gh" | "remote";
-  /** The `owner/repo` the `gh` path asked under, or the remote export covered. */
+  /**
+   * The `owner/repo` the `gh` path asked under, or the remote export covered —
+   * or, on an `unresolved`/`not-a-checkout` skip, the slug it resolved to with
+   * no unconfirmed PR to ask.
+   */
   slug?: string;
   /**
    * `via: "remote"`: the remote that pushed the export, when the file was
@@ -189,8 +193,13 @@ export function formatConfirmLine(r: RepoConfirmResult): string {
   const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
   const deferred = r.deferred ? `${plural(r.deferred, "PR")} deferred (budget)` : "";
   if (r.skipped) {
+    // A slug with nothing to ask RESOLVED: `unresolved` here only means no
+    // checkout path, so the line says that and names the slug.
+    const nothing = r.slug && (r.skipped === "unresolved" || r.skipped === "not-a-checkout");
+    const reason = nothing && r.skipped === "unresolved" ? "no checkout here" : r.skipped;
     return (
-      `\`${r.repo}\` — ${r.skipped}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}` +
+      `\`${r.repo}\` — ${reason}${r.path ? ` (${r.path})` : ""}${r.error ? `: ${r.error}` : ""}` +
+      (nothing ? `; resolves to ${r.slug}, no unconfirmed PR to ask` : "") +
       (deferred ? `; ${deferred}` : "")
     );
   }
@@ -273,20 +282,32 @@ const SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
 
 /**
  * The `owner/repo` a ledger repo key lives under, for the `gh` path — or null.
- * A slug key is its own answer; a path key is looked up in `repoUrls` (key →
- * slug), then BACKWARDS in `repoPaths` (a slug key whose value is this path),
- * which is how `"example-org/meadow-muninn": "/Users/rune/source/acme/muninn-cloud"`
- * answers for a checkout this host does not have. Never `git remote`: the repo
- * this is asked about is exactly the one with no checkout to ask.
+ *
+ * BOTH DIRECTIONS THROUGH THE ALIAS MAP (round-13 R13-2). The key is folded
+ * through `repoAliasMap(repoPaths)` first, so a path, a second checkout's path
+ * and a slug in any casing all land on one canonical checkout; the answer is
+ * then `repoUrls` for the key or that checkout, else a slug key of `repoPaths`
+ * that folds onto the same checkout — which is how
+ * `"example-org/meadow-muninn": "/Users/rune/source/acme/muninn-cloud"` answers for a
+ * checkout this host does not have. A slug that folds onto nothing is its own
+ * answer. Never `git remote` here: the repo this is asked about is exactly the
+ * one with no checkout to ask (`repo-derive.ts` asked the checkouts there are,
+ * and its pairs arrive in `repoPaths`).
  */
 export function ghSlugFor(repo: string, repoPaths: RepoPaths, repoUrls: RepoUrls): string | null {
-  if (!repo.startsWith("/")) return SLUG_RE.test(repo) ? repo : null;
-  const url = repoUrls ? (Object.hasOwn(repoUrls, repo) ? repoUrls[repo] : undefined) : undefined;
-  if (typeof url === "string" && SLUG_RE.test(url)) return url;
-  for (const [key, path] of Object.entries(repoPaths ?? {})) {
-    if (path.replace(/\/+$/, "") === repo && SLUG_RE.test(key)) return key;
+  const aliases = repoAliasMap(repoPaths);
+  const target = canonRepoKey(repo, aliases);
+  const urlOf = (k: string) => (repoUrls && Object.hasOwn(repoUrls, k) ? repoUrls[k] : undefined);
+  for (const k of [repo, target]) {
+    const url = urlOf(k);
+    if (typeof url === "string" && SLUG_RE.test(url)) return url;
   }
-  return null;
+  if (target.startsWith("/")) {
+    for (const key of Object.keys(repoPaths ?? {})) {
+      if (SLUG_RE.test(key) && canonRepoKey(key, aliases) === target) return key;
+    }
+  }
+  return !repo.startsWith("/") && SLUG_RE.test(repo) ? repo : null;
 }
 
 /**
@@ -693,7 +714,9 @@ export class MergeConfirmRefresher {
       }
       const hasPrs = (opts.unconfirmed ?? []).some((u) => u.repo === repo);
       if (!slug || !hasPrs) {
-        repos.push({ repo, path, skipped, scanned: 0, confirmed: 0, changed: 0 });
+        // A slug with nothing to ask still RESOLVED (round-13 R13-2): the line
+        // names it, where muninn-cloud used to read as plain "unresolved".
+        repos.push({ repo, path, skipped, scanned: 0, confirmed: 0, changed: 0, ...(slug ? { slug } : {}) });
         return;
       }
       const notAllowed = ghNotAllowedReason(slug, opts.remoteExports, opts.ghOwners, nowMs);

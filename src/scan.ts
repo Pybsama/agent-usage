@@ -84,8 +84,9 @@ export interface RootConfig {
    */
   remote?: boolean;
   /**
-   * Directories known to be repositories on any host — the configured
-   * `repoPaths` checkouts (`rootsFromConfig`). See `knownRepoTest`.
+   * Directories known to be repositories on any host — the `repoPaths`
+   * checkouts, configured or derived (`rootsFromConfig` after
+   * `withDerivedRepoPaths`). See `knownRepoTest`.
    */
   knownRepos?: ReadonlySet<string>;
 }
