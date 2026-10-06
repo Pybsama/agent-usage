@@ -396,21 +396,21 @@
     },
     {
       "name": "verify pass (stated)",
-      "phrase": "verify pass (fix round N):",
+      "phrase": "verify pass (<scope> fix round N, K items):",
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "Its result is stated in assistant prose as *\"verify pass (fix round N): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"* (D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I; append \"(Z existence)\" to the tally when any red was existence-only)."
+          "text": "Its result is stated in assistant prose as *\"verify pass (<scope> fix round N, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `plan-card` or `P3`, and K is the number of findings the round set out to fix (D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I; append \"(Z existence)\" to the tally when any red was existence-only)."
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (fix round N): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"* (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
+          "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (<scope> fix round N, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `plan-card` or `P3`, and K is the number of findings the round set out to fix (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
         }
       ],
       "expectCount": 3,
       "kinds": ["gate-verify"],
       "channels": ["prose"],
-      "line": "verify pass (fix round 2): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
+      "line": "verify pass (claude-usage #250 fix round 2, 3 items): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
     },
     {
       "name": "verify pass (skipped)",
@@ -452,8 +452,8 @@
       "name": "review target line (PR URL)",
       "phrase": "Review target:",
       "anchors": [
-        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." },
-        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." }
+        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted work declares that branch form, naming the branch the work will be committed on, and the ledger credits a branch target to the PR whose head is that branch." },
+        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted work declares that branch form, naming the branch the work will be committed on, and the ledger credits a branch target to the PR whose head is that branch." }
       ],
       "expectCount": 9,
       "kinds": ["review-launch"],
@@ -466,8 +466,8 @@
       "name": "review target line (branch, before a PR exists)",
       "phrase": "Review target:",
       "anchors": [
-        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." },
-        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted changes carries no target line and associates with no PR." }
+        { "file": "global/CLAUDE.md", "text": "- **Review target line:** every review and verify brief opens with one line: `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted work declares that branch form, naming the branch the work will be committed on, and the ledger credits a branch target to the PR whose head is that branch." },
+        { "file": "review-floor/SKILL.md", "text": "- **Review target line, every review and verify brief:** the brief's first line is `Review target: <PR URL>` (the full `https://github.com/<owner>/<repo>/pull/<n>` URL, one line per PR when a brief covers several), or `Review target: <owner>/<repo>@<branch>` before a PR exists; a review of uncommitted work declares that branch form, naming the branch the work will be committed on, and the ledger credits a branch target to the PR whose head is that branch." }
       ],
       "expectCount": 9,
       "kinds": ["review-launch"],
@@ -521,6 +521,13 @@
       "kinds": ["rebuild-check"],
       "channels": ["prose"],
       "line": "rebuild check: PR 6 — 3 decisions, 1 slice-changing — rebuilding because the slice asked for the opposite."
+    }
+  ],
+  "clauses": [
+    {
+      "name": "verify-brief verdict (one D and one I; an inert or partial remedy counts in I)",
+      "file": "review-floor/SKILL.md",
+      "text": "one-line verdict: count; D, the number of those that are a production defect, an inert fix or a partial remedy; I, how many of those D this fix round itself introduced, where an inert or partial remedy counts in I, including one for an older defect; ONE number for D and ONE for I, never a conditional alternative (\"if you count it as …, it becomes …\"); the tallies as YOU re-derived them; and what you executed."
     }
   ]
 }

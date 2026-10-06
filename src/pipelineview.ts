@@ -45,6 +45,7 @@ import {
   PIPELINE_MAX_DAYS,
   type AssociableGateKind,
   type PipelineCompliance,
+  type SilenceFlag,
   type PipelineMerge,
 } from "./pipeline-ledger";
 import type { CampaignCardData } from "./plans";
@@ -97,6 +98,8 @@ export interface PipelinePayload {
   compliance: PipelineCompliance;
   campaigns: PipelineCampaign[];
   merges: PipelineMerge[];
+  /** The ledger's silence flags (markers v24); absent from an older server. */
+  silences?: SilenceFlag[];
 }
 
 /**

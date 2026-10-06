@@ -255,16 +255,20 @@ describe("GET /api/usage", () => {
     for (const d of body.days as any[]) expect(d.date).toBe(mid);
   });
 
+  // The route caps `hours` at 90 days and the fixture rows are dated
+  // 2026-07-03, so a trailing window ages out of them; `from` pins it to the
+  // fixture instead of the clock.
+  const HOUR_WINDOW = "from=2026-07-01T00:00:00Z";
   const hourMsgs = async (model?: string) => {
     const url =
-      "/api/usage?bucket=hour&hours=8760" +
+      `/api/usage?bucket=hour&${HOUR_WINDOW}` +
       (model === undefined ? "" : `&model=${encodeURIComponent(model)}`);
     const rows = (await get(url)).body.hours as any[];
     return rows.reduce((n, r) => n + r.messages, 0);
   };
 
   test("bucket=hour returns hour+project rows with cost folded", async () => {
-    const rows = (await get("/api/usage?bucket=hour&hours=8760")).body
+    const rows = (await get(`/api/usage?bucket=hour&${HOUR_WINDOW}`)).body
       .hours as any[];
     expect(rows.length).toBeGreaterThan(0);
     for (const r of rows) {

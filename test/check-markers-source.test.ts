@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import gateShapes from "./fixtures/gate-shapes.json";
+import * as checker from "../scripts/check-markers-source";
 import { MANDATE_FILES, checkShapes, readElsewhere, type GateShape } from "../scripts/check-markers-source";
 import { PIPELINE_MARKERS_SOURCE } from "../src/pipeline-markers";
 
@@ -272,5 +273,31 @@ describe("check-markers-source CLI", () => {
       expect(r.code).toBe(1);
       expect(r.out).toContain("MOVED out of the mandate, to ship-pr/SKILL.md");
     });
+  });
+});
+
+/**
+ * v24 fix round 1: the verify brief's verdict clause (one D, one I, an inert or
+ * partial remedy counted in I) is checked verbatim, so deleting or flipping it
+ * fails the check.
+ */
+describe("check-markers-source: the verify-brief verdict clause", () => {
+  const clauses = (gateShapes as { clauses?: { name: string; file: string; text: string }[] }).clauses ?? [];
+  const verdict = clauses.find((c) => c.name.startsWith("verify-brief verdict"));
+  const run = (text: string) => checker.checkClauses({ [verdict!.file]: text }, [verdict!])[0]!.why;
+
+  test("the fixture pins the clause: one D, one I, a partial remedy in I", () => {
+    expect(verdict?.file).toBe("review-floor/SKILL.md");
+    expect(verdict?.text).toContain("ONE number for D and ONE for I");
+    expect(verdict?.text).toContain("an inert or partial remedy counts in I");
+  });
+  test("present: passes", () => {
+    expect(run(`intro ${verdict!.text} outro`)).toBeNull();
+  });
+  test("deleted or flipped: fails", () => {
+    expect(run("intro outro")).toContain("anchor not found verbatim");
+    expect(run(verdict!.text.replace("ONE number for D and ONE for I", "a range for D and for I"))).toContain(
+      "anchor not found verbatim",
+    );
   });
 });

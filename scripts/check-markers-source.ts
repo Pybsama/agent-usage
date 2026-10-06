@@ -232,6 +232,28 @@ export const checkShapes = (
 };
 
 /**
+ * A CLAUSE the mandate states that is not a gate phrase (markers v24 fix round
+ * 1): the verify brief's verdict asks for one D and one I, with an inert or
+ * partial remedy counted in I. Its numbers feed the verify line the ledger
+ * parses, so deleting or flipping it changes what `D` and `I` mean. Checked
+ * verbatim, like an anchor; it has no phrase to count.
+ */
+export type Clause = { name: string; file: string; text: string };
+
+export const checkClauses = (
+  rawMandate: Files,
+  clauses: readonly Clause[],
+  rawElsewhere: Files = {},
+): { name: string; why: string | null }[] => {
+  const mandate = normalizeFiles(rawMandate);
+  const elsewhere = normalizeFiles(rawElsewhere);
+  return clauses.map((c) => ({
+    name: c.name,
+    why: anchorProblem({ file: c.file, text: normalizeWhitespace(c.text) }, new Set(), mandate, elsewhere),
+  }));
+};
+
+/**
  * Every `.md` in the checkout outside `MANDATE_FILES`, read only to say where a
  * missing anchor went. Where the checkout is a git repo: tracked files AND
  * untracked ones git does not ignore, because a sentence moved into a new file
@@ -288,18 +310,22 @@ if (import.meta.main) {
         (r.why === null ? "" : `\n          ${r.why}`),
     );
   }
+  const clauses = checkClauses(mandate, gateShapes.clauses, readElsewhere(root));
+  for (const c of clauses)
+    console.log(`  ${c.why === null ? "ok  " : "FAIL"}  clause — ${c.name}` + (c.why === null ? "" : `\n          ${c.why}`));
 
-  const problems = results.filter((r) => r.why !== null);
+  const problems = [...results, ...clauses].filter((r) => r.why !== null);
   const phrases = new Set(gateShapes.shapes.map((s) => s.phrase));
   if (problems.length === 0) {
     console.log(
-      `\n${gateShapes.shapes.length} mandated shapes over ${phrases.size} distinct phrases: every` +
-        ` anchor present in its file, every count as pinned. Contract is current.`,
+      `\n${gateShapes.shapes.length} mandated shapes over ${phrases.size} distinct phrases and` +
+        ` ${clauses.length} clause(s): every anchor present in its file, every count as pinned.` +
+        ` Contract is current.`,
     );
     process.exit(0);
   }
   console.error(
-    `\n${problems.length} mandated shape(s) no longer match the mandate:\n` +
+    `\n${problems.length} mandated shape(s) or clause(s) no longer match the mandate:\n` +
       problems.map((r) => `  - ${r.name}: ${r.why}\n`).join("") +
       `\nA moved COUNT is the ordinary one — read 2026-09-06 over the 13 transitions between\n` +
       `the mandate's 14 revisions, 7 moved at least one count against 3 that reworded a\n` +

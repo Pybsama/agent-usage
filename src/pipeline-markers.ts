@@ -56,8 +56,13 @@ import {
   WORKTREES_DIR_RE,
   VERIFY_NOT_PROMISED,
   VERIFY_ROUND_SCOPE,
+  VERIFY_ROUND_PHRASE,
   VERIFY_TERMINATED_BY_COUNT,
   parseFixLoopStatement,
+  normalizeFixLoopText,
+  leadingTargetBlock,
+  VERIFY_TEMPLATE_OPEN_RE,
+  type FixLoopStatement,
 } from "./pipeline-ledger";
 import { normalizeProject, stripWorktree } from "./project";
 import { readFileSync } from "node:fs";
@@ -521,8 +526,18 @@ import { readFileSync } from "node:fs";
  * session id. Reviewer dispatches are readable there (the `task` part holds the
  * child session and its report), so they associate like Claude launches.
  * Needs `--force --rebuild` with an `opencodeDb` in the config to reach history.
+ *
+ * 24 — THE FIX LOOP, SCOPED (round-13 R13-5, issue #243; rulings C1-C2,
+ * 2026-10-06). The verify line states its scope and items: `verify pass
+ * (<scope> fix round N, K items): …`, scope `<repo> #N` or a slice name. A
+ * named slice (`plan-card`) and `<name> class-check sweep` (round 3) mint and
+ * parse; the v23 shape still does. A scoped round dedups on (session, scope,
+ * round); the recap round-order rule is gone. Class and rebuild checks parse
+ * one normalized text and mint on the line; D is the number before
+ * `decisions`. Two silence flags: `verify-unstated`, `rebuild-check-missing`.
+ * Needs `--rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 23;
+export const PIPELINE_MARKERS_VERSION = 24;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -642,9 +657,20 @@ export const PIPELINE_MARKERS_VERSION = 23;
  *
  * 037117a → 293a496: the skills merge that lands the round-12 phrase text on
  * skills `main`; its three mandate files are byte-identical to 9ac09b8.
+ *
+ * 293a496 → ba4ba90 (v24, branch `r13-phrases`): the verify line gains its
+ * `<scope>` and `K items`, the verify brief asks for one D and one I, and an
+ * uncommitted review declares a branch target (parsed later).
+ *
+ * ba4ba90 → 43781c4 (v24 fix round 1): `<scope>` is defined as the PR or one
+ * slice token, the PR placeholder is `#<n>`, and the Review target bullet
+ * states the branch form once.
+ *
+ * 43781c4 → 311819f (v24 fix round 2): `<scope>` names the branch form too,
+ * and the I clause carries no nested parenthetical.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 293a496";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 311819f";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1194,28 +1220,12 @@ function briefSubject(head: string): string {
  * the verify template it will dispatch ("After you push, I dispatch this
  * verify brief:\n\nReview target: …") is an implementer brief, not a review.
  */
-const REVIEW_TARGET_LINE_RE = /^[ \t]*[*_]*Review[ \t]+target[*_]*:[*_]*[ \t]*(\S*)/i;
 const TARGET_URL_RE = /^https?:\/\/github\.com\/([\w.-]+\/[\w.-]+?)\/pull\/(\d{1,6})(?![\w])/;
 const TARGET_SLUG_RE = /^([A-Za-z0-9][\w-]*\/[\w.-]+?)#(\d{1,6})(?![\w])/;
 const TARGET_BRANCH_RE = /^([A-Za-z0-9][\w-]*\/[\w.-]+?)@([\w./-]*[\w-])/;
 
-/**
- * The brief's leading `Review target:` block: each line's raw ref, and the
- * text from the first line after the block.
- */
-function leadingTargetBlock(text: string): { refs: string[]; rest: string } {
-  const lines = text.split("\n");
-  const refs: string[] = [];
-  let i = 0;
-  for (; i < lines.length; i++) {
-    const line = lines[i]!;
-    if (!line.trim()) continue;
-    const m = REVIEW_TARGET_LINE_RE.exec(line);
-    if (!m) break;
-    refs.push(m[1]!);
-  }
-  return { refs, rest: lines.slice(i).join("\n") };
-}
+// `REVIEW_TARGET_LINE_RE` and `leadingTargetBlock` live in the ledger since
+// v24, which reads a verify brief's opening for the `verify-unstated` flag.
 
 /** One PR a `Review target:` line or a `/code-review` argument names. */
 export interface ReviewTargetPr {
@@ -1285,14 +1295,6 @@ export function reviewTargetLines(text: string): ReviewTargets | null {
 export function declaredRepoToken(repo: string | null, hint = false): string {
   return repo !== null && hint ? `=~${repo}` : `=${repo ?? ""}`;
 }
-
-/**
- * The verify-brief template's opening (skills `review-floor/SKILL.md`): the
- * brief's first line after its leading target block, emphasis allowed. A brief
- * opening this way is a review whatever agent type it went to. A quote mark
- * (`>`, `"`) before it is a QUOTED template, not this brief's opening.
- */
-const VERIFY_TEMPLATE_OPEN_RE = /^[ \t*_]*Adversarial verify of fix round\b/i;
 
 /** The brief from its first line after the leading `Review target:` block. */
 function afterTargetLines(prompt: string): string {
@@ -1878,7 +1880,7 @@ const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
 
 const VERIFY_PASS_PHRASE =
   String.raw`verify\s+pass\s+(?:` +
-  String.raw`\(${VERIFY_ROUND_SCOPE}fix\s+round\b${VERIFY_TERMINATED_BY_COUNT}` +
+  String.raw`\(${VERIFY_ROUND_SCOPE}${VERIFY_ROUND_PHRASE}${VERIFY_TERMINATED_BY_COUNT}` +
   String.raw`|skipped\b${VERIFY_NOT_PROMISED})`;
 
 /**
@@ -4170,6 +4172,49 @@ const COMMAND_GATE_KINDS: ReadonlySet<PipelineEventKind> = new Set<PipelineEvent
 ]);
 
 /**
+ * A fix-loop decision's DOOR in `gatesInLine` (v24): the phrase at a line or
+ * sentence opening, with no `PHRASE_TAIL`, which refuses a backtick before the
+ * colon and dropped `Class check, round 3 on \`shell_words\`/stdin:` before the
+ * parser saw it. `parseFixLoopStatement` is the gate. Norwegian `klassesjekk`
+ * joins here. `PROSE_GATE_MARKERS` keeps `gateRe`, which the marker sweep reads.
+ */
+const FIX_LOOP_DOORS: ReadonlyMap<PipelineEventKind, RegExp> = new Map<PipelineEventKind, RegExp>([
+  ["class-check", new RegExp(LINE_OPEN + String.raw`(?:class\s+check|klassesjekk(?:en)?)\b`, "i")],
+  ["rebuild-check", new RegExp(LINE_OPEN + String.raw`(?:rebuild\s+check)\b`, "i")],
+]);
+
+const sameFixLoop = (a: FixLoopStatement | null, b: FixLoopStatement): boolean =>
+  !!a && JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * THE STORED QUOTE RE-READS AS THE LINE'S OWN STATEMENT, or no row is minted
+ * (fix round 1). The raw quote first, then the normalized text, then that text
+ * with clauses cut from its middle, longest first, each cut kept only while the
+ * statement still reads the same, until it fits the 512 bytes. A row whose quote
+ * the ledger would read differently is never stored.
+ */
+function fixLoopQuote(kind: FixLoopStatement["kind"], stmt: string, st: FixLoopStatement): string | null {
+  const fits = (q: string) => sameFixLoop(parseFixLoopStatement(kind, q), st);
+  const raw = quote(stmt);
+  if (fits(raw)) return raw;
+  const text = normalizeFixLoopText(stmt);
+  if (fits(quote(text))) return quote(text);
+  const pieces = text.trim().split(/(?<=[,;.:—–])[ \t]+/);
+  const size = () => Buffer.byteLength(pieces.join(" "), "utf8");
+  while (size() > PIPELINE_QUOTE_MAX_BYTES) {
+    const order = pieces
+      .map((p, i) => ({ i, len: p.length }))
+      .filter(({ i }) => i > 0)
+      .sort((a, b) => b.len - a.len);
+    const cut = order.find(({ i }) => fits(pieces.filter((_, j) => j !== i).join(" ")));
+    if (!cut) break;
+    pieces.splice(cut.i, 1);
+  }
+  const q = quote(pieces.join(" "));
+  return fits(q) ? q : null;
+}
+
+/**
  * The gates one LINE states, with the campaign index when it states one.
  *
  * Lifted out of the prose loop in v13 so the merge command's `# gate:` comment
@@ -4184,18 +4229,21 @@ function gatesInLine(
 ): { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] {
   const out: { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] = [];
   for (const marker of PROSE_GATE_MARKERS) {
-    const hit = marker.re.exec(line);
+    const hit = (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
     if (!hit || insideCode(hit.index)) continue;
     if (marker.kind === "class-check" || marker.kind === "rebuild-check") {
-      // A fix-loop decision is QUOTED FROM ITS MATCH, and the row is minted
-      // only when that same quote parses (fix round 2): the ledger keys its
-      // count on the round, surface, D and S it re-reads from the quote, so
-      // the two ends read one text. The phrase is outside a code span here, so
-      // every backtick after it pairs as it does in the line; a quote cut 64
-      // bytes BEFORE the match could start inside a span (dd351879), and its
-      // orphan backtick blanked the decision when the ledger re-read it.
-      const q = quote(line.slice(hit.index));
-      if (!parseFixLoopStatement(marker.kind, q)) continue;
+      // The door has no `PHRASE_TAIL`, so it asks the tail's quotation
+      // question itself (fix round 1): a phrase inside an open quote is pasted.
+      if (quoteOpenBefore(line, hit.index + hit[0].length)) continue;
+      // MINTED ON THE LINE, QUOTED FROM ITS MATCH (v24, issue #243). The
+      // 512-byte quote could cut the verb of a long statement and drop the row;
+      // when the raw quote does not re-read as the line's statement, the
+      // normalized text is stored instead, which the ledger re-reads alike.
+      const stmt = line.slice(hit.index);
+      const st = parseFixLoopStatement(marker.kind, stmt);
+      if (!st) continue;
+      const q = fixLoopQuote(marker.kind, stmt, st);
+      if (q === null) continue;
       out.push({ kind: marker.kind, prNumber: null, at: hit.index, quote: q });
       continue;
     }

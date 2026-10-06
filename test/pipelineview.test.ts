@@ -117,6 +117,7 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
     reviewed: true,
     unreviewed: false,
     silentUnreviewed: false,
+    rebuildCheckMissing: false,
     indexInSession: 1,
     ...over,
   };
@@ -176,6 +177,10 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       verifyInjectedRounds: 0,
       classChecks: 0,
       rebuildChecks: 0,
+      verifyScoped: 0,
+      verifyWithItems: 0,
+      verifyUnstated: 0,
+      rebuildCheckMissing: 0,
     },
     campaigns: [campaign()],
     merges: [

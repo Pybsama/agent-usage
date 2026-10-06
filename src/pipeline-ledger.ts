@@ -989,6 +989,12 @@ export interface PipelineMerge {
    */
   silentUnreviewed: boolean;
   /**
+   * The `rebuild-check-missing` silence flag (v24): a merge carrying a campaign
+   * gate with no rebuild-check row for its PR earlier in its session. See
+   * `silenceFlags`.
+   */
+  rebuildCheckMissing: boolean;
+  /**
    * 1-based position of this merge within its session's WHOLE merge history, by
    * time — not within the report's window. "The session's 2nd PR" is what the
    * split check is triggered by, and a window-relative index made the same merge
@@ -1226,6 +1232,15 @@ export interface PipelineCompliance {
    */
   classChecks: number;
   rebuildChecks: number;
+  /**
+   * v24 (ruling C2): rounds stating a scope (`<repo> #N` or a slice), and
+   * rounds stating `K items`, over the deduplicated rounds and skips.
+   */
+  verifyScoped: number;
+  verifyWithItems: number;
+  /** The two silence flags (v24), counted — see `silenceFlags`. */
+  verifyUnstated: number;
+  rebuildCheckMissing: number;
 }
 
 export interface PipelineLedger {
@@ -1236,6 +1251,18 @@ export interface PipelineLedger {
   afterPenalty: number;
   /** Null only when the caller did not measure it — see `MarkersVersionSpread`. */
   markersVersion: MarkersVersionSpread | null;
+  /** What a fix loop left unsaid (v24) — see `silenceFlags`. */
+  silences: SilenceFlag[];
+}
+
+/** One stated-nothing fact (v24): a verify brief or a campaign merge with no line. */
+export interface SilenceFlag {
+  kind: "verify-unstated" | "rebuild-check-missing";
+  sessionId: string | null;
+  /** The verify launch's, or the merge's. */
+  timestamp: string;
+  /** The verify brief's `Review target:` refs, or the merge's `#N`. */
+  target: string;
 }
 
 /**
@@ -2795,7 +2822,10 @@ export const PR_URL = String.raw`https?://github\.com/[\w.-]+/[\w.-]+/pull/\d{1,
  * or `PR 626` (v21): a number after `PR` is the PR, and keys as `#626`.
  */
 export const VERIFY_ROUND_TARGET =
-  String.raw`(?:${PR_URL}|(?:[A-Za-z][\w./-]{0,30}[ \t]{0,2})?#\d{1,6}|PR[ \t]\d{1,6}\b)`;
+  String.raw`(?:${PR_URL}|(?:[A-Za-z][\w./-]{0,30}[ \t]{0,2})?#\d{1,6}|(?:[A-Za-z][\w./-]{0,30}[ \t]{1,2})?PR[ \t]\d{1,6}\b)`;
+
+/** `<owner>/<repo>@<branch>`, the target before a PR exists (fix round 1). */
+export const VERIFY_BRANCH_TARGET = String.raw`[A-Za-z0-9][\w-]*/[\w.-]+@[\w./-]*[\w-]`;
 
 /**
  * A CAMPAIGN SLICE as the scope (markers v21, round-12 R12-5): `P8`, `PR D`,
@@ -2809,8 +2839,39 @@ export const VERIFY_SLICE_TARGET =
   String.raw`(?:(?-i:P\d{1,3}[a-z]?|PR[ \t][A-Z])|slice[ \t][A-Za-z0-9]{1,4})\b`;
 
 /**
+ * The round a verify line closes: `fix round N`, or a class check's closing
+ * `class-check sweep`, which is round 3 (markers v24).
+ */
+export const VERIFY_ROUND_PHRASE = String.raw`(?:fix[ \t]+round|class[- ]check[ \t]+sweep)\b`;
+
+/**
+ * `, K items` after the round (markers v24, ruling C2): the number of findings
+ * the round set out to fix. No capture group: it composes into the scope.
+ */
+export const VERIFY_ITEMS = String.raw`[ \t]*,[ \t]*\d{1,4}[ \t]+items?\b`;
+
+/**
+ * A NAMED SLICE as the scope (markers v24): ONE token of letters, digits and
+ * hyphens, any case — `plan-card`, `P3`, `s1`, `v24` (fix round 1). A token
+ * with neither a hyphen nor a digit scopes the round only when the bracket
+ * states the C2 `, K items` after it.
+ *
+ * ONLY A NEGATION IS REFUSED (fix round 2): `no`, `not`, `never`, `skipped`
+ * and their hyphenated forms (`no-op`, `not-run`, `never-ran`), a closed
+ * grammatical class, so `(skipped fix round 2)` cannot mint the round it
+ * denies. Every other word mints, and a token with no digit is a WEAK scope
+ * that keys like no scope at all (`strongVerifyScope`): the round-1 stoplist
+ * was a sample of an open class (`second`, `closing`, `follow-up` all minted).
+ */
+const VERIFY_SLICE_REFUSED =
+  String.raw`(?!(?:no|not|never|skipped)(?![A-Za-z0-9-])|(?:no|not|non|never|skipped)-)`;
+export const VERIFY_NAMED_SLICE =
+  String.raw`${VERIFY_SLICE_REFUSED}(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+){1,5}|[A-Za-z]+\d[A-Za-z0-9]*` +
+  String.raw`|[A-Za-z]+(?=[ \t]+(?:fix[ \t]+round[ \t]*\d{1,4}|class[- ]check[ \t]+sweep)${VERIFY_ITEMS}))`;
+
+/**
  * One or two of them, comma-joined, then whitespace — or nothing at all. Or a
- * slice, optionally followed by one target (`P8 #629`).
+ * slice, optionally followed by one target (`P8 #629`), or a named slice.
  *
  * SPELLED HERE AND NOT BESIDE THE EXTRACTOR (fix round 1), which is where it
  * lived when v13 shipped. The extractor's `VERIFY_PASS_PHRASE` decides what
@@ -2823,7 +2884,9 @@ export const VERIFY_SLICE_TARGET =
  */
 export const VERIFY_ROUND_SCOPE =
   String.raw`(?:(?:${VERIFY_SLICE_TARGET}(?:[ \t]{0,2},?[ \t]{0,2}${VERIFY_ROUND_TARGET})?` +
-  String.raw`|${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?)[ \t]{0,2},?[ \t]+)?`;
+  String.raw`|${VERIFY_BRANCH_TARGET}` +
+  String.raw`|${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?` +
+  String.raw`|${VERIFY_NAMED_SLICE})[ \t]{0,2},?[ \t]+)?`;
 
 /**
  * EVERY punctuation or space that can join a value to its reason.
@@ -3029,6 +3092,49 @@ export const VERIFY_GRAMMAR = {
   notPromised: VERIFY_NOT_PROMISED,
 } as const;
 
+/**
+ * `Review target: <ref>`, the line skills `037117a` puts FIRST in every review
+ * and verify brief: `<ref>` a PR URL, one line per PR, or `<owner>/<repo>@<branch>`
+ * before a PR exists. `<owner>/<repo>#<n>` is accepted as a PR too.
+ *
+ * Read ONLY in the brief's leading block (fix round 1): the first non-empty
+ * lines, consecutive target lines with blank lines between them allowed.
+ * Emphasis around the label does not hide it; a `>` quote mark, a bullet, a
+ * code fence or any other line before it does. A fix-round brief that pastes
+ * the verify template it will dispatch ("After you push, I dispatch this
+ * verify brief:\n\nReview target: …") is an implementer brief, not a review.
+ */
+const REVIEW_TARGET_LINE_RE = /^[ \t]*[*_]*Review[ \t]+target[*_]*:[*_]*[ \t]*(\S*)/i;
+
+/**
+ * The brief's leading `Review target:` block: each line's raw ref, and the
+ * text from the first line after the block. Moved here from the extractor in
+ * v24; both ends read it.
+ */
+export function leadingTargetBlock(text: string): { refs: string[]; rest: string } {
+  const lines = text.split("\n");
+  const refs: string[] = [];
+  let i = 0;
+  for (; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (!line.trim()) continue;
+    const m = REVIEW_TARGET_LINE_RE.exec(line);
+    if (!m) break;
+    refs.push(m[1]!);
+  }
+  return { refs, rest: lines.slice(i).join("\n") };
+}
+
+/**
+ * The verify-brief template's opening (skills `review-floor/SKILL.md`): the
+ * brief's first line after its leading target block, emphasis allowed. A brief
+ * opening this way is a review whatever agent type it went to. A quote mark
+ * (`>`, `"`) before it is a QUOTED template, not this brief's opening. Fix
+ * round 1 adds the two openers sessions write for a scoped or closing verify
+ * (`SCOPED VERIFY PASS for …`, 34e229d1).
+ */
+export const VERIFY_TEMPLATE_OPEN_RE = /^[ \t*_]*(?:Adversarial verify of fix round|Scoped verify pass|Closing verify pass)\b/i;
+
 /** One VERIFY STATEMENT read out of a stored `gate-verify` quote. */
 export interface VerifyStatement {
   /** `verify pass skipped: …` rather than a tally line. */
@@ -3037,6 +3143,8 @@ export interface VerifyStatement {
   round: number | null;
   /** The bracket's scope prefix (`#481`, `muninn #470`, `PR #16, `), lowercased. */
   scope: string | null;
+  /** `K items` (v24, ruling C2): the findings the round set out to fix. Null when unstated. */
+  items: number | null;
   /** `X findings` / `X funn` — null only on a skip. */
   findings: number | null;
   /**
@@ -3112,7 +3220,8 @@ const VERIFY_STATEMENT_RE = new RegExp(
     // not a free-text bracket with a width of its own. It carries no capture
     // group, so the numbering below is unchanged, and it is optional, so `m[1]`
     // is `undefined` for an unscoped round where it used to be `""`.
-    String.raw`\((${VERIFY_ROUND_SCOPE})fix[ \t]+round[ \t]*(\d{1,4})?(` +
+    // Groups: 1 scope, 2 round, 3 `class-check sweep` (v24), 4 run, 5 skip.
+    String.raw`\((${VERIFY_ROUND_SCOPE})(?:fix[ \t]+round[ \t]*(\d{1,4})?|(class[- ]check[ \t]+sweep)\b)(` +
     VERIFY_RUN +
     `)${VERIFY_TERMINATOR}` +
     String.raw`|(skipped)\b` +
@@ -3122,6 +3231,16 @@ const VERIFY_STATEMENT_RE = new RegExp(
   "gi",
 );
 const VERIFY_FINDINGS_FIRST_RE = new RegExp(`^${VERIFY_COUNT_FIRST}`, "i");
+/** `, K items` opening the run after the round (v24). */
+const VERIFY_ITEMS_RE = /^[ \t]*,[ \t]*(\d{1,4})[ \t]+items?\b/i;
+/**
+ * A scope AFTER the round, alone in the bracket's tail: `(class-check sweep,
+ * P1)` (v24), or after the items: `(fix round 1, 3 items, claude-usage #250)`.
+ */
+const VERIFY_TRAILING_SCOPE_RE = new RegExp(
+  String.raw`^(?:${VERIFY_ITEMS})?[ \t]*,[ \t]*(${VERIFY_SLICE_TARGET}|${VERIFY_BRANCH_TARGET}|${VERIFY_ROUND_TARGET}|${VERIFY_NAMED_SLICE})[ \t]*\)`,
+  "i",
+);
 const VERIFY_FINDINGS_CAP_RE = new RegExp(
   `^${VERIFY_LEAD}(\\d{1,4})[ \\t]*` +
     String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`,
@@ -3249,13 +3368,13 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
   const restOf = (i: number) =>
     quote.slice(raw[i]!.index + raw[i]![0].length, starts[i + 1] ?? quote.length);
   // The round a full-template skip inherits from the zero tally before it (v21).
-  let carried: { round: number | null; scope: string | null } | null = null;
+  let carried: { round: number | null; scope: string | null; items: number | null } | null = null;
   for (let i = 0; i < raw.length; i++) {
     const m = raw[i]!;
     const rest = restOf(i);
     const opensLine = VERIFY_OPENS_LINE_RE.test(quote.slice(0, m.index));
     const opensSentence = opensLine || VERIFY_OPENS_SENTENCE_RE.test(quote.slice(0, m.index));
-    if (m[4]) {
+    if (m[5]) {
       if (VERIFY_PROMISE_FIRST_RE.test(rest)) continue;
       // THE ROUND A SKIP NAMES (fix round 1): `verify pass skipped (fix round
       // 4): …` before the colon, or `verify pass skipped: comments only (fix
@@ -3263,10 +3382,13 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       // skip a session stated keyed alike, and a merge was all that told them
       // apart.
       const named = VERIFY_SKIP_ROUND_HEAD_RE.exec(m[0]) ?? VERIFY_SKIP_ROUND_REASON_RE.exec(rest.slice(0, 80));
+      // ...and its scope and items: `skipped (plan-card fix round 2, 6 items):` (fix round 1).
+      const scoped = VERIFY_SKIP_SCOPE_RE.exec(m[0]);
       out.push({
         skip: true,
         round: carried?.round ?? (named ? Number(named[1]) : null),
-        scope: carried?.scope ?? null,
+        scope: carried?.scope ?? (scoped?.[1]?.trim().toLowerCase() || null),
+        items: carried?.items ?? (scoped?.[2] ? Number(scoped[2]) : null),
         findings: null,
         defects: null,
         inertFixes: null,
@@ -3282,8 +3404,13 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       continue;
     }
     carried = null;
-    const scope = m[1] ? m[1].trim().toLowerCase() || null : null;
-    const round = m[2] ? Number(m[2]) : null;
+    // A class-check sweep is round 3, and its slice may follow it: `(class-check
+    // sweep, P1)` (v24). `, K items` rides after the round (ruling C2).
+    const trailing = !m[1]?.trim() ? VERIFY_TRAILING_SCOPE_RE.exec(m[4] ?? "") : null;
+    const scope = (m[1]?.trim() || trailing?.[1] || "").toLowerCase() || null;
+    const round = m[2] ? Number(m[2]) : m[3] ? 3 : null;
+    const itemsM = VERIFY_ITEMS_RE.exec(m[4] ?? "");
+    const items = itemsM ? Number(itemsM[1]) : null;
     // THE VALUE DECIDES, AND A COUNT WINS (`VERIFY_VALUE`'s own order). A skip
     // word in the statement's PROSE is not the statement's value: `verify pass
     // (fix round 3) on the PR whose CI everyone skipped: 4 findings, 0 defects`
@@ -3295,7 +3422,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       // Its reason gets the same promise refusal the `verify pass skipped:`
       // spelling gets: one rule for the kind, not two.
       const head = VERIFY_SKIP_VALUE_FIRST_RE.exec(rest);
-      const tail = !head && VERIFY_SKIP_VALUE_TAIL_RE.test(m[3] ?? "");
+      const tail = !head && VERIFY_SKIP_VALUE_TAIL_RE.test(m[4] ?? "");
       if (head || tail) {
         const reason = head ? rest.slice(head[0].length) : rest;
         // THE TERNARY IS A NO-OP since fix round 5: the two regexes are
@@ -3310,6 +3437,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
           skip: true,
           round,
           scope,
+          items,
           findings: null,
           defects: null,
           inertFixes: null,
@@ -3348,19 +3476,20 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     // pass with a disposition of its own and a skip after it are two rounds.
     const next = raw[i + 1];
     if (
-      next?.[4] &&
+      next?.[5] &&
       !VERIFY_PROMISE_FIRST_RE.test(restOf(i + 1)) &&
       Number(f[1]) === 0 &&
       (defects === null || defects === 0) &&
       VERIFY_TEMPLATE_FILLER_RE.test(inert ? afterDefects.slice(inert[0].length) : afterDefects)
     ) {
-      carried = { round, scope };
+      carried = { round, scope, items };
       continue;
     }
     out.push({
       skip: false,
       round,
       scope,
+      items,
       findings: Number(f[1]),
       defects,
       inertFixes: inert ? Number(inert[1]) : null,
@@ -3372,6 +3501,12 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
   }
   return out;
 }
+
+/** A skip's bracket in the C2 shape: scope, round, items (fix round 1). */
+const VERIFY_SKIP_SCOPE_RE = new RegExp(
+  String.raw`\bskipped[ \t]*\((${VERIFY_ROUND_SCOPE})${VERIFY_ROUND_PHRASE}[ \t]*\d{0,4}(?:[ \t]*,[ \t]*(\d{1,4})[ \t]+items?\b)?`,
+  "i",
+);
 
 /** A skip's round before its terminator: `skipped (fix round 4):`, `skipped runde 2:`. */
 const VERIFY_SKIP_ROUND_HEAD_RE = /\bskipped\b[^\n:—–]*?\b(?:round|runde)[ \t]+(\d{1,4})\b/i;
@@ -3434,11 +3569,16 @@ const foldDisposition = (text: string): string =>
  */
 export function normalizeVerifyScope(scope: string | null): string {
   if (!scope) return "";
-  // A leading campaign SLICE (v21) is its own coordinate, and `P8 #629` keys
-  // as the slice plus the PR. `PR 8` is the PR `#8`, spelled the way
+  const branch = VERIFY_BRANCH_SCOPE_RE.exec(scope);
+  if (branch) return `branch:${branch[1]!.toLowerCase()}`;
+  // A leading campaign SLICE (v21). `PR 8` is the PR `#8`, spelled the way
   // `GATE_PR_RE` reads it.
   const slice = VERIFY_SLICE_LEAD_RE.exec(scope);
-  const rest = (slice ? scope.slice(slice[0].length) : scope).replace(/\bpr[ \t](\d{1,6})\b/gi, "#$1");
+  // `PR#250`, `PR #250` and `PR 250` are `#250`; `claude-usage#250` is
+  // `claude-usage #250` (fix round 2), so every spelling reaches `GATE_PR_RE`.
+  const rest = (slice ? scope.slice(slice[0].length) : scope)
+    .replace(/([\w.-])#(\d)/g, "$1 #$2")
+    .replace(/\bpr[ \t]*#?(\d{1,6})\b/gi, "#$1");
   const refs: string[] = [];
   GATE_PR_RE.lastIndex = 0;
   for (let m = GATE_PR_RE.exec(rest); m; m = GATE_PR_RE.exec(rest)) {
@@ -3447,11 +3587,30 @@ export function normalizeVerifyScope(scope: string | null): string {
     const name = token.slice(token.lastIndexOf("/") + 1).toLowerCase();
     refs.push(`${name === "pr" ? "" : name}#${ref.pr}`);
   }
-  const prs = refs.length ? refs.join(",") : rest.replace(/[\s,]+$/, "").trim().toLowerCase();
-  if (!slice) return prs;
-  const head = `slice:${slice[0].replace(/\s+/g, "").toLowerCase()}`;
-  return prs ? `${head},${prs}` : head;
+  // The PR wins over the slice (fix round 1): `P8 #629` keys as `#629`. Any
+  // other scope is a slice, keyed `slice:<name>` however it was spelled.
+  if (refs.length) return refs.join(",");
+  if (slice) return `slice:${slice[0].replace(/\s+/g, "").toLowerCase()}`;
+  const name = rest.replace(/[\s,]+$/, "").trim().toLowerCase();
+  return name ? `slice:${name}` : "";
 }
+
+/**
+ * THE SCOPE THAT IDENTIFIES A ROUND (fix round 2): a PR, a branch, or a slice
+ * token with a digit (`P3`, `S1`, `v24`) — the key `normalizeVerifyScope`
+ * gives it. Any other slice (`plan-card`, `closing`, `follow-up`, `PR A`) is
+ * WEAK and returns "": it stays on the statement for display, and the dedup
+ * and `verify-unstated` read the line as unscoped — except that the dedup
+ * never folds it into a strongly scoped round, which names another slice. A word can be a slice name
+ * or a status, and only a number tells them apart without a stoplist.
+ */
+export function strongVerifyScope(scope: string | null): string {
+  const key = normalizeVerifyScope(scope);
+  return key.startsWith("slice:") && !/\d/.test(key) ? "" : key;
+}
+
+/** A whole scope that is `<owner>/<repo>@<branch>` (fix round 1). */
+const VERIFY_BRANCH_SCOPE_RE = new RegExp(String.raw`^[ \t]*(${VERIFY_BRANCH_TARGET})[ \t,]*$`);
 
 /**
  * `VERIFY_SLICE_TARGET` at the head of a stored scope, for the key. The stored
@@ -3503,10 +3662,19 @@ const VERIFY_SLICE_LEAD_RE = /^[ \t]*(?:p\d{1,3}[a-z]?|pr[ \t][a-z]|slice[ \t][a
  * when the session landed a merge between them (v21); what still folds is such
  * a pair with no landed merge between, or whose later line is bulleted.
  */
-const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): string =>
-  [
+const verifyStatementKey = (
+  sessionId: string | null,
+  s: VerifyStatement,
+  scope: string = normalizeVerifyScope(s.scope),
+): string =>
+  // A STATED SCOPE IS THE ROUND'S IDENTITY (v24, ruling C1): (session, scope,
+  // round), last statement wins. A re-tally of a scoped round is a correction;
+  // a merge splits it only as it splits an unscoped key (fix round 1).
+  scope !== ""
+    ? [sessionId ?? "", "scoped", scope, s.round ?? ""].join("\x1f")
+    : [
     sessionId ?? "",
-    normalizeVerifyScope(s.scope),
+    scope,
     s.round ?? "",
     s.skip ? "skip" : "pass",
     s.findings ?? "",
@@ -3521,7 +3689,9 @@ const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): strin
     // and a reworded restatement of one skip a few seconds later became two.
     // A round-less skip is not folded by this key at all: see
     // `dedupVerifyStatements`, which places it by merges and time.
-  ].join("\x1f");
+      ].join("\x1f");
+
+const isScoped = (s: VerifyStatement): boolean => normalizeVerifyScope(s.scope) !== "";
 
 /**
  * The window's verify statements, deduplicated into ROUNDS — the population
@@ -3531,22 +3701,20 @@ const verifyStatementKey = (sessionId: string | null, s: VerifyStatement): strin
  * Keyed by `verifyStatementKey`, last statement wins, with three refinements
  * (v21, reworked in fix round 1 against the 60-day corpus):
  *
- * 1. A KEY HOLDS SEVERAL ROUNDS when a MERGE of the session lies between two
- *    of its statements and the later one OPENS its line. `verify pass (fix
+ * 1. AN UNSCOPED KEY HOLDS SEVERAL ROUNDS when a MERGE of the session lies
+ *    between two of its statements and the later one OPENS its line (a scoped
+ *    key never splits, v24). `verify pass (fix
  *    round 1): 8 findings, 1 defect` stated for P6 and again, two hours and one
  *    merge later, for P7 is two rounds that one session numbered alike. A UI
  *    merge (`composed-unconfirmed`) ends a PR's work as surely as a landed
  *    one, so it counts too (see below for the state that does not).
  * 2. ...UNLESS THE STATEMENT'S BLOCK IS A RECAP: two or more statements of one
- *    message (same session and timestamp) restate rounds already counted, in
- *    round order: a round whose earlier statement precedes, across a merge,
- *    the earlier statement of a lower round of the block is the next PR's
- *    round and still splits (f6647009: #331's new `skipped (fix round 2)`
- *    beside its restated round 1, keyed like #329's skip from before #329
- *    merged). A landing summary re-emits every round of the PR it just merged, line-opening
- *    and bold (bf8dd6b1: four lines 17 s after #511), and one restated round in
- *    the block beside a new one (7f774028: r1 and r2 after #206, plus a new
- *    skip) is the same shape.
+ *    message (same session and timestamp) restate rounds already counted. A
+ *    landing summary re-emits every round of the PR it just merged,
+ *    line-opening and bold (bf8dd6b1: four lines 17 s after #511). The v21
+ *    round-order exception is gone (v24, issue #243); a recap that restates a
+ *    round beside the next PR's same-keyed new one folds them, which a scoped
+ *    line avoids.
  * 3. A ROUND-LESS SKIP has no key coordinates beyond "a skip", so it is placed
  *    by the session's own sequence instead: a bulleted or mid-sentence one is a
  *    mention and folds into the session's latest skip; a sentence-opening one
@@ -3577,19 +3745,56 @@ export function dedupVerifyStatements(
   type Round = { st: VerifyStatement; at: string | null; loose: boolean };
   const all: Round[] = [];
   const byKey = new Map<string, Round>();
+  const parsed = verifyEvents.map((e) => parseVerifyStatements(e.quote));
+  // ONE PR, ONE KEY (fix round 1): a bare `#250` keys with `claude-usage #250`
+  // when the session names #250 in one repo only; with two, each keeps its repo.
+  const repos = new Map<string, Set<string>>();
+  verifyEvents.forEach((e, i) => {
+    for (const st of parsed[i]!)
+      for (const part of normalizeVerifyScope(st.scope).split(",")) {
+        const m = /^([^#,]+)#(\d+)$/.exec(part);
+        if (m) {
+          const k = `${e.sessionId ?? ""}\x1f${m[2]}`;
+          repos.set(k, (repos.get(k) ?? new Set()).add(m[1]!));
+        }
+      }
+  });
+  // A WEAK scope keys as no scope (fix round 2): `strongVerifyScope`.
+  const scopeOf = (sid: string | null, st: VerifyStatement): string =>
+    strongVerifyScope(st.scope)
+      .split(",")
+      .map((part) => {
+        const m = /^([^#,]*)#(\d+)$/.exec(part);
+        return m && (repos.get(`${sid ?? ""}\x1f${m[2]}`)?.size ?? 0) <= 1 ? `#${m[2]}` : part;
+      })
+      .join(",");
+  const keyOf = (sid: string | null, st: VerifyStatement) => verifyStatementKey(sid, st, scopeOf(sid, st));
+  const scoped = (sid: string | null, st: VerifyStatement) => scopeOf(sid, st) !== "";
+  // A SCOPED round by its unscoped key too (v24): a recap that restates it
+  // without the scope is the same round, not a second one (0d42c638). Only a
+  // line with NO scope (fix round 2): a weak name beside a strong one names
+  // another slice (34e229d1: `orientation-cost` r2 and `P3` r2 tally alike).
+  const byShape = new Map<string, Round>();
+  const shapeKey = (sid: string | null, st: VerifyStatement) => verifyStatementKey(sid, st, "");
+  const known = (sid: string | null, st: VerifyStatement): Round | undefined =>
+    byKey.get(keyOf(sid, st)) ?? (st.scope ? undefined : byShape.get(shapeKey(sid, st)));
+  const tally = (st: VerifyStatement) => [st.skip, st.findings, st.defects].join("/");
   const lastSkip = new Map<string, Round>();
   let verifyStatements = 0;
   // Restatements of one round MERGE the I slot (fix round 2): a slotless
   // recap keeps the I an earlier statement carried, so the count does not
   // depend on which came last. Two different slotted I: the last one wins.
   const fold = (r: Round, st: VerifyStatement, at: string | null) => {
-    r.st = st.injected === null && r.st.injected != null ? { ...st, injected: r.st.injected } : st;
+    // ...and keep a scope and items an unscoped restatement does not repeat (v24).
+    const next = { ...st, scope: st.scope ?? r.st.scope, items: st.items ?? r.st.items };
+    r.st = st.injected === null && r.st.injected != null ? { ...next, injected: r.st.injected } : next;
     r.at = at ?? r.at;
   };
   const add = (st: VerifyStatement, at: string | null, loose: boolean, key: string | null, sid: string) => {
     const r: Round = { st, at, loose };
     all.push(r);
     if (key !== null) byKey.set(key, r);
+    if (key !== null && scoped(sid, st)) byShape.set(shapeKey(sid, st), r);
     if (st.skip) lastSkip.set(sid, r);
   };
   for (let i = 0; i < verifyEvents.length; ) {
@@ -3601,37 +3806,18 @@ export function dedupVerifyStatements(
       if (e.sessionId !== head.sessionId || (e.timestamp ?? null) !== (head.timestamp ?? null)) break;
       // PER STATEMENT, not per row: a recap line restates several rounds and
       // each one is a round — see `parseVerifyStatements`.
-      block.push(...parseVerifyStatements(e.quote));
+      block.push(...parsed[i]!);
     }
     const sid = head.sessionId ?? "";
     const at = head.timestamp ?? null;
     const isLoose = (st: VerifyStatement) => st.skip && st.round === null;
-    // A RECAP restates ONE PR's rounds, and a PR states its rounds in order
-    // (fix round 2). A restated round whose last statement precedes, across a
-    // merge, the last statement of a LOWER round in the same block is not a
-    // restatement: it is the next PR's round reusing the key. f6647009 restated
-    // #331's round 1 (stated after #329 merged) beside a new `skipped (fix round
-    // 2)` keyed like #329's own, and the recap folded #331's skip into #329's.
-    // 7f774028's recap of r1 (before #206 merged) and r2 (after) is in order.
-    const restated = block.flatMap((st) => {
-      const prev = isLoose(st) ? undefined : byKey.get(verifyStatementKey(head.sessionId, st));
-      return prev ? [{ st, prev }] : [];
-    });
+    // A RECAP is a block of two or more restated rounds; none of them splits.
+    // v21-v23 also split a restated round that a LOWER round of the block
+    // followed across a merge, assuming a recap restates one PR; a closing
+    // recap of PR A r1, A r2 and B r1 then minted phantom rounds of A r2
+    // (issue #243). Deleted in v24: a scoped line keys on its scope instead.
     const recapped = new Set(
-      restated
-        .filter(
-          (r) =>
-            !restated.some(
-              (t) =>
-                r.st.round !== null &&
-                t.st.round !== null &&
-                t.st.round < r.st.round &&
-                !!r.prev.at &&
-                !!t.prev.at &&
-                mergedBetween(head.sessionId, r.prev.at, t.prev.at),
-            ),
-        )
-        .map((r) => r.st),
+      block.filter((st) => !isLoose(st) && !!known(head.sessionId, st)),
     );
     const recap = recapped.size >= 2;
     for (const st of block) {
@@ -3647,8 +3833,16 @@ export function dedupVerifyStatements(
         } else add(st, at, true, null, sid);
         continue;
       }
-      const key = verifyStatementKey(head.sessionId, st);
-      const prev = byKey.get(key);
+      const key = keyOf(head.sessionId, st);
+      let prev = known(head.sessionId, st);
+      // ...and the other way round (fix round 1): an unscoped round stated
+      // first takes the scoped restatement with its tally, no merge between.
+      const bare = !prev && scoped(head.sessionId, st) ? byKey.get(shapeKey(head.sessionId, st)) : undefined;
+      if (bare && !bare.loose && !bare.st.scope && !(bare.at && at && mergedBetween(head.sessionId, bare.at, at))) {
+        prev = bare;
+        byKey.set(key, bare);
+        byShape.set(shapeKey(head.sessionId, st), bare);
+      }
       if (!prev && st.skip && last?.loose && quiet(last, recap ? Infinity : VERIFY_SKIP_ABSORB_MS)) {
         // The round-less skip, restated with its round — at any distance when
         // the restatement sits in a recap (448e9382: 48 min, in a block that
@@ -3658,7 +3852,17 @@ export function dedupVerifyStatements(
         byKey.set(key, last);
         continue;
       }
-      if (!prev || (!(recap && recapped.has(st)) && st.opensLine && prev.at && at && mergedBetween(head.sessionId, prev.at, at))) {
+      // A merge splits a key when the later line opens its line and is not a
+      // recap. A scoped key keys no tally, so it splits only when the tally
+      // changed too: the same tally after the merge is the round restated.
+      const splits =
+        !(recap && recapped.has(st)) &&
+        st.opensLine &&
+        !!prev?.at &&
+        !!at &&
+        mergedBetween(head.sessionId, prev!.at!, at) &&
+        (!scoped(head.sessionId, st) || tally(prev!.st) !== tally(st));
+      if (!prev || splits) {
         add(st, at, false, key, sid);
         continue;
       }
@@ -5150,6 +5354,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         reviewed,
         unreviewed,
         silentUnreviewed: unreviewed && floorStatedBy === null,
+        rebuildCheckMissing: false,
         indexInSession: i + 1,
       });
     }
@@ -5157,13 +5362,24 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
 
   out.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
   const reported = sinceIso ? out.filter((m) => m.timestamp >= sinceIso) : out;
+  const silences = silenceFlags(
+    out,
+    input.reviews.filter((r) => !sinceIso || r.timestamp >= sinceIso),
+    input.verifyEvents ?? [],
+    input.fixLoopEvents ?? [],
+  ).filter((f) => !sinceIso || f.timestamp >= sinceIso);
+  for (const m of reported)
+    m.rebuildCheckMissing = silences.some(
+      (f) => f.kind === "rebuild-check-missing" && f.sessionId === m.sessionId && f.timestamp === m.timestamp,
+    );
   return {
     merges: reported,
     campaigns: campaignCards(reported, gates, sessionTitles),
-    compliance: complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? []),
+    compliance: complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences),
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
     afterPenalty: PIPELINE_AFTER_PENALTY,
     markersVersion: input.markersVersion ?? null,
+    silences,
   };
 }
 
@@ -5466,6 +5682,7 @@ function complianceOf(
   splitCompliance: Map<string, { past2nd: boolean; stated: boolean }>,
   verifyEvents: LedgerVerifyEvent[],
   fixLoopEvents: LedgerFixLoopEvent[] = [],
+  silences: readonly SilenceFlag[] = [],
 ): PipelineCompliance {
   // The verify numbers, deduplicated ONCE so all five are counted over the same
   // population — see `PipelineCompliance.verifyRounds`. A restated line is the
@@ -5482,7 +5699,11 @@ function complianceOf(
   let verifyInertFolded = 0;
   let verifyWithInjectedSlot = 0;
   let verifyInjectedRounds = 0;
+  let verifyScoped = 0;
+  let verifyWithItems = 0;
   for (const st of byStatement) {
+    if (isScoped(st)) verifyScoped++;
+    if (st.items !== null) verifyWithItems++;
     if (st.skip) {
       verifySkips++;
       continue;
@@ -5563,6 +5784,10 @@ function complianceOf(
     verifyInjectedRounds,
     classChecks: countFixLoopDecisions(fixLoopEvents, "class-check", merges),
     rebuildChecks: countFixLoopDecisions(fixLoopEvents, "rebuild-check", merges),
+    verifyScoped,
+    verifyWithItems,
+    verifyUnstated: silences.filter((f) => f.kind === "verify-unstated").length,
+    rebuildCheckMissing: silences.filter((f) => f.kind === "rebuild-check-missing").length,
   };
 }
 
@@ -5601,6 +5826,7 @@ export function countFixLoopDecisions(
   const mergedBetween = (sid: string, a?: string | null, b?: string | null) =>
     !!a && !!b && (landed.get(sid) ?? []).some((t) => t > (a < b ? a : b) && t < (a < b ? b : a));
   const keys = new Set<string>();
+  const aliases = new Map<string, string>();
   const classes: { sid: string; round: number; surface: string[]; at?: string | null }[] = [];
   let count = 0;
   for (const e of events) {
@@ -5620,8 +5846,16 @@ export function countFixLoopDecisions(
       count++;
       continue;
     }
+    // `PR 2 (#616)` names the PR for its campaign index (fix round 1), so a
+    // later `PR 2` of the session is #616 too.
+    let target = st?.target ?? "";
+    if (st && target.startsWith("#")) {
+      const idx = REBUILD_INDEX_RE.exec(normalizeFixLoopText(e.quote));
+      if (idx && `#${idx[1]}` !== target) aliases.set(`${sid}\x1f#${idx[1]}`, target);
+      target = aliases.get(`${sid}\x1f${target}`) ?? target;
+    }
     const key = st
-      ? `${sid}\x1f${st.target ?? ""}\x1f${st.round ?? ""}\x1f${st.decisions}\x1f${st.sliceChanging}`
+      ? `${sid}\x1f${target}\x1f${st.round ?? ""}\x1f${st.decisions}\x1f${st.sliceChanging}`
       : `${sid}\x1f${e.quote.replace(/\s+/g, " ").trim().toLowerCase()}`;
     if (keys.has(key)) continue;
     keys.add(key);
@@ -5629,6 +5863,178 @@ export function countFixLoopDecisions(
   }
   return count;
 }
+
+/**
+ * WHAT A FIX LOOP LEFT UNSAID (v24, round-13 R13-5), one flag per silence:
+ *
+ * - `verify-unstated`: a verify-brief launch on or after
+ *   `VERIFY_UNSTATED_SINCE` (its brief opens with `VERIFY_TEMPLATE_OPEN_RE`
+ *   after its `Review target:` lines) with no verify statement answering it in
+ *   its session before the session's next verify launch on the same target,
+ *   or ever after the last one. Launches on one target and one round within
+ *   `VERIFY_FANOUT_MS` of the first are one verify fanned out (fix round 2).
+ *   A statement answers a launch when it is unscoped or weakly scoped
+ *   (`strongVerifyScope`), when the launch declares no target, or when its
+ *   scope names the launch's PR number, branch, or a slice the brief's
+ *   opening names.
+ * - `rebuild-check-missing`: a merge on or after `REBUILD_MISSING_SINCE`
+ *   carrying a campaign gate, for a PR that had a fix round in its session (a
+ *   verify launch for it, or a verify statement whose strong scope names its
+ *   PR or `P<index>`, or an unscoped or weak one when no other PR or slice is
+ *   named since the previous campaign merge — fix round 2), with no
+ *   rebuild-check row earlier in its session that names its PR (`#N`, the
+ *   campaign index as `PR N` or `P N`), or that names no mappable target and
+ *   follows the session's previous campaign merge.
+ *
+ * Reads only the rows it is handed: a rebuild check stated before the window
+ * opened reads as missing for a merge just inside it.
+ */
+export function silenceFlags(
+  merges: readonly Pick<PipelineMerge, "sessionId" | "timestamp" | "prNumber" | "campaignIndex" | "gates">[],
+  reviews: readonly Pick<LedgerReview, "toolUseId" | "sessionId" | "timestamp" | "quote">[],
+  verifyEvents: readonly LedgerVerifyEvent[],
+  fixLoopEvents: readonly LedgerFixLoopEvent[],
+): SilenceFlag[] {
+  const out: SilenceFlag[] = [];
+  type Launch = {
+    sid: string | null;
+    at: string;
+    target: string;
+    round: number | null;
+    prs: Set<number>;
+    branches: Set<string>;
+    open: string;
+  };
+  const seen = new Set<string>();
+  const raw: Launch[] = [];
+  for (const r of reviews) {
+    if (!r.toolUseId || seen.has(r.toolUseId) || !r.quote) continue;
+    const block = leadingTargetBlock(r.quote);
+    if (!VERIFY_TEMPLATE_OPEN_RE.test(block.rest)) continue;
+    seen.add(r.toolUseId);
+    const prs = new Set<number>();
+    const branches = new Set<string>();
+    for (const ref of block.refs) {
+      const pr = /\/pull\/(\d{1,6})\b|#(\d{1,6})\b/.exec(ref);
+      if (pr) prs.add(Number(pr[1] ?? pr[2]));
+      else if (ref.includes("@")) branches.add(ref.toLowerCase());
+    }
+    const target = block.refs.join(" ").toLowerCase();
+    const open = block.rest.trimStart().slice(0, 300).toLowerCase();
+    const round = /\bfix[ \t]+round[ \t]+(\d{1,4})\b/.exec(open);
+    raw.push({ sid: r.sessionId, at: r.timestamp, target, round: round ? Number(round[1]) : null, prs, branches, open });
+  }
+  raw.sort((a, b) => a.at.localeCompare(b.at));
+  // A FAN-OUT IS ONE LAUNCH (fix round 1): finders on one target and ROUND,
+  // within `VERIFY_FANOUT_MS` of the group's FIRST launch (fix round 2), so a
+  // chain of launches 100 s apart is not one group and round 2 is not round 1.
+  const launches: Launch[] = [];
+  for (const l of raw) {
+    const group = launches.findLast((g) => g.sid === l.sid && g.target === l.target && g.round === l.round);
+    if (!group || Date.parse(l.at) - Date.parse(group.at) > VERIFY_FANOUT_MS) launches.push(l);
+  }
+  const statements = verifyEvents.map((v) => ({ v, sts: parseVerifyStatements(v.quote) }));
+  // A WEAK scope answers like no scope (fix round 2): `strongVerifyScope`.
+  const answers = (l: Launch, st: VerifyStatement): boolean => {
+    const key = strongVerifyScope(st.scope);
+    if (!key || (!l.prs.size && !l.branches.size)) return true;
+    return key.split(",").some((part) => {
+      const pr = /#(\d+)$/.exec(part);
+      if (pr) return l.prs.has(Number(pr[1]));
+      if (part.startsWith("branch:")) return l.branches.has(part.slice(7));
+      const name = part.replace(/^slice:/, "");
+      return new RegExp(String.raw`(?<![\w-])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\w-])`).test(l.open);
+    });
+  };
+  for (const [i, l] of launches.entries()) {
+    if (l.at < VERIFY_UNSTATED_SINCE) continue;
+    const next = launches.slice(i + 1).find((n) => n.sid === l.sid && n.target === l.target);
+    const stated = statements.some(
+      ({ v, sts }) =>
+        v.sessionId === l.sid &&
+        !!v.timestamp &&
+        v.timestamp >= l.at &&
+        (!next || v.timestamp < next.at) &&
+        sts.some((st) => answers(l, st)),
+    );
+    if (!stated) out.push({ kind: "verify-unstated", sessionId: l.sid, timestamp: l.at, target: l.target });
+  }
+  const campaign = merges
+    .filter((m) => !!m.gates["gate-campaign"])
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  for (const [i, m] of campaign.entries()) {
+    if (m.timestamp < REBUILD_MISSING_SINCE) continue;
+    const prev = campaign.slice(0, i).reverse().find((p) => p.sessionId === m.sessionId);
+    const since = (at: string) => !prev || at > prev.timestamp;
+    // What a strong scope names, as the keys the merge answers to.
+    const own = (key: string): boolean =>
+      key.split(",").some((part) => {
+        const pr = /#(\d+)$/.exec(part);
+        if (pr) return m.prNumber !== null && Number(pr[1]) === m.prNumber;
+        return m.campaignIndex !== null && part === `slice:p${m.campaignIndex}`;
+      });
+    // ONE PR IN FLIGHT (fix round 2): no launch or strongly scoped statement of
+    // the session since its previous campaign merge names another PR or slice.
+    const inWindow = (at: string | null | undefined): at is string => !!at && at < m.timestamp && since(at);
+    const single =
+      !raw.some((l) => l.sid === m.sessionId && inWindow(l.at) && l.prs.size > 0 && !(m.prNumber !== null && l.prs.has(m.prNumber))) &&
+      !statements.some(
+        ({ v, sts }) =>
+          v.sessionId === m.sessionId &&
+          inWindow(v.timestamp) &&
+          sts.some((st) => {
+            const key = strongVerifyScope(st.scope);
+            return key !== "" && !own(key);
+          }),
+      );
+    // THE PR HAD A FIX ROUND (fix round 1): a verify launch or statement of its
+    // session before it, naming it, or naming no PR after the previous merge.
+    const fixRound =
+      raw.some(
+        (l) => l.sid === m.sessionId && l.at < m.timestamp && (m.prNumber !== null && l.prs.has(m.prNumber) ? true : !l.prs.size && since(l.at)),
+      ) ||
+      statements.some(
+        ({ v, sts }) =>
+          v.sessionId === m.sessionId &&
+          !!v.timestamp &&
+          v.timestamp < m.timestamp &&
+          sts.some((st) => {
+            // A strong scope counts only when it names this PR or its index
+            // (fix round 2); an unscoped or weak line only with one PR in flight.
+            const key = strongVerifyScope(st.scope);
+            if (key) return own(key);
+            return single && since(v.timestamp!);
+          }),
+      );
+    if (!fixRound) continue;
+    const names = new Set(
+      [m.prNumber, m.campaignIndex].filter((n): n is number => n !== null).flatMap((n) => [`#${n}`]),
+    );
+    if (m.campaignIndex !== null) names.add(`slice:p${m.campaignIndex}`);
+    const checked = fixLoopEvents.some((e) => {
+      if (e.kind !== "rebuild-check" || e.sessionId !== m.sessionId || !e.timestamp || e.timestamp >= m.timestamp)
+        return false;
+      const t = parseFixLoopStatement("rebuild-check", e.quote)?.target ?? null;
+      if (t && (t.startsWith("#") || /^slice:p\d/.test(t))) return names.has(t);
+      return since(e.timestamp);
+    });
+    if (!checked)
+      out.push({
+        kind: "rebuild-check-missing",
+        sessionId: m.sessionId,
+        timestamp: m.timestamp,
+        target: m.prNumber !== null ? `#${m.prNumber}` : "",
+      });
+  }
+  return out;
+}
+
+/** The Review target rule's skills commit 16b2888, as it landed: verify launches read from here on. */
+const VERIFY_UNSTATED_SINCE = "2026-10-02T20:23:23.000Z";
+/** The rebuild-check rule's skills commit f1379d8, as it landed: campaign merges read from here on. */
+const REBUILD_MISSING_SINCE = "2026-09-03T11:10:25.000Z";
+/** Verify launches on one target this close are one verify fanned out to several finders. */
+const VERIFY_FANOUT_MS = 120_000;
 
 /** One fix-loop decision as a line states it — see `parseFixLoopStatement`. */
 export interface FixLoopStatement {
@@ -5680,16 +6086,43 @@ export interface FixLoopStatement {
  * that way) — and never text inside backticks.
  */
 export function parseFixLoopStatement(kind: LedgerFixLoopEvent["kind"], text: string): FixLoopStatement | null {
-  // Code spans blanked to the same LENGTH, so offsets read the original too.
-  const plain = text.replace(/`[^`\n]*`/g, (m) => " ".repeat(m.length));
-  if (FIX_LOOP_TEMPLATE_RE.test(plain)) return null;
-  const phrase = kind === "class-check" ? /\bclass[ \t]+check\b/gi : /\brebuild[ \t]+check\b/gi;
-  for (let m = phrase.exec(plain); m; m = phrase.exec(plain)) {
-    const from = m.index + m[0].length;
-    const st = kind === "class-check" ? classCheckAt(plain, text, from) : rebuildCheckAt(plain.slice(from));
+  // ONE TEXT for every reading (v24, ruling C1): the surface match and the
+  // decision slot read the same normalized string, so a code span can no longer
+  // be a surface on one reading and a blank on the other (issue #243).
+  const n = normalizeFixLoopText(text);
+  if (FIX_LOOP_TEMPLATE_RE.test(n)) return null;
+  const phrase = kind === "class-check" ? /\b(?:class[ \t]+check|klassesjekk(?:en)?)\b/gi : /\brebuild[ \t]+check\b/gi;
+  for (let m = phrase.exec(n); m; m = phrase.exec(n)) {
+    // A statement is the rest of its line.
+    const rest = n.slice(m.index + m[0].length).split("\n", 1)[0]!;
+    const before = n.slice(0, m.index).split("\n").pop()!;
+    const st = kind === "class-check" ? classCheckAt(rest, before) : rebuildCheckAt(rest);
     if (st) return st;
   }
   return null;
+}
+
+/**
+ * The text every fix-loop reading parses (v24): each code span becomes ONE
+ * token of its word characters (`a: b` → `a_b`, `quote()` → `quote`), so its
+ * punctuation can neither end a surface nor fill the decision slot, and its
+ * words still tell two surfaces apart. A bracket over 60 characters becomes
+ * `(…)`: it is a gloss, and collapsing it keeps the statement inside the
+ * stored quote's 512 bytes (`gatesInLine` stores this text when the raw quote
+ * would cut the verb).
+ */
+export function normalizeFixLoopText(text: string): string {
+  const token = (_: string, code: string) =>
+    code.replace(/[^\p{L}\p{N}_]+/gu, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "code";
+  return (
+    text
+      .replace(/`([^`\n]*)`/g, token)
+      // A QUOTATION is a token too (fix round 1): a decision, a round or a
+      // phrase inside `"…"` or `“…”` is quoted, not stated.
+      .replace(/"([^"\n]*)"/g, token)
+      .replace(/“([^”\n]*)”/g, token)
+      .replace(/\([^()\n]{61,}\)/g, "(…)")
+  );
 }
 
 const FIX_LOOP_TEMPLATE_RE =
@@ -5698,11 +6131,25 @@ const FIX_LOOP_TEMPLATE_RE =
 const ORDINAL_ROUND: Readonly<Record<string, number>> = {
   third: 3, fourth: 4, fifth: 5, sixth: 6, seventh: 7, tredje: 3, fjerde: 4, femte: 5, sjette: 6, sjuende: 7, syvende: 7,
 };
+/** `third`, `tredje`, `4th` (v24). */
+const ORDINAL = String.raw`(${Object.keys(ORDINAL_ROUND).join("|")}|\d{1,2}(?:st|nd|rd|th))`;
+/** An ordinal round: `a third round`, `a 4th behavior patch`, `a third fix round` (v24). */
+const ORDINAL_ROUND_PHRASE =
+  String.raw`(?:(?:a|the|en|den)[ \t]+)?${ORDINAL}[ \t]+(?:[A-Za-zæøå-]+[ \t]+){0,2}?(?:fix[ \t]+round|round|runde|patch|fiksrunde)\b`;
+const ordinalRound = (word: string): number => ORDINAL_ROUND[word.toLowerCase()] ?? parseInt(word, 10);
 
 /** The round, opening what follows the phrase: `: round 3`, ` (runde 3`, `: a third round`. */
 const CLASS_CHECK_ROUND_RE = new RegExp(
   String.raw`^[*_]{0,3}[ \t]*[:,(—–-]?[*_]{0,3}[ \t]*` +
-    String.raw`(?:(?:round|runde)[ \t]+(\d{1,3})\b|(?:(?:a|the|en|den)[ \t]+)?(${Object.keys(ORDINAL_ROUND).join("|")})[ \t]+(?:round|runde)\b)`,
+    String.raw`(?:(?:round|runde)[ \t]+(\d{1,3})\b|${ORDINAL_ROUND_PHRASE})`,
+  "i",
+);
+/**
+ * ...or ANYWHERE in the line, when the decision is stated with its subject
+ * (v24): `So I'm removing that surface instead of patching it a fourth time`.
+ */
+const CLASS_CHECK_ROUND_AWAY_RE = new RegExp(
+  String.raw`\b(?:round|runde)[ \t]+(\d{1,3})\b|\b(?:a|the|en|den)[ \t]+${ORDINAL}[ \t]+(?:[A-Za-zæøå-]+[ \t]+){0,2}?(?:fix[ \t]+round|round|runde|patch|time|gang)\b`,
   "i",
 );
 /**
@@ -5719,31 +6166,92 @@ const CLASS_CHECK_ROUND_RE = new RegExp(
 const DECISION_SLOT =
   String.raw`^[ \t]*(?:\([^()\n]{0,400}\)[ \t]*)?(?:,[^.;—–\n]{1,120}?)?[)\]]?[*_]{0,3}[ \t]*` +
   String.raw`(?:—|–|-{1,2}|->|→|:|;|,|\.)[ \t]*[*_]{0,3}[ \t]*(?:(?:so|and|så)[ \t]+)?(?:(?:I'm|I’m|I[ \t]+am|we're|jeg)[ \t]+)?`;
-/** Done or ongoing forms only: the bare `enumerate`/`defer`, and the nouns, are the rule's wording and a promise's. */
-const CLASS_CHECK_DECISION_RE = new RegExp(
-  `${DECISION_SLOT}(?:(enumerating|enumerated|enumererer|enumererte|enumerert)|(deferring|deferred|utsetter|utsatte|utsatt))\\b`,
+/**
+ * Done or ongoing forms only: the bare `enumerate`/`defer`, and the nouns, are
+ * the rule's wording and a promise's. Replacing or removing the surface is a
+ * rebuild (v24); `slutter å lappe` ("stop patching", 4976a38f) enumerates.
+ */
+const CLASS_DECISION_VERBS =
+  String.raw`(?:(enumerating|enumerated|enumererer|enumererte|enumerert|slutter[ \t]+å[ \t]+lappe)` +
+  String.raw`|(deferring|deferred|utsetter|utsatte|utsatt)` +
+  String.raw`|(replacing|replaced|removing|removed|erstatter|erstattet|fjerner|fjernet))\b`;
+const CLASS_CHECK_DECISION_RE = new RegExp(`${DECISION_SLOT}${CLASS_DECISION_VERBS}`, "i");
+/** ...or the verb with its subject anywhere in the line (v24): `So I'm removing …`. */
+const CLASS_CHECK_SUBJECT_DECISION_RE = new RegExp(
+  String.raw`(?:^|[^\w’'])(?:I'm|I’m|I[ \t]+am|we're|we[ \t]+are|jeg|vi)[ \t]+(?:(?:now|instead|nå)[ \t]+)?${CLASS_DECISION_VERBS}`,
   "i",
 );
-/** `on <surface>` up to the dash, colon, sentence end or bold close that ends it. */
-const CLASS_CHECK_SURFACE_RE = /^[ \t]+(?:on|på)[ \t]+(.{1,120}?)(?=[ \t]*[—–:;(]|[ \t]-[ \t]|\*\*|[.!?](?:\s|$)|,[ \t]|$)/i;
+/** `on <surface>` up to the dash, colon, sentence end or bold close that ends it; a bracket is one atom (v24). */
+const CLASS_CHECK_SURFACE_RE = /^[ \t]+(?:on|på)[ \t]+((?:[^()\n]|\([^()\n]*\)){1,400}?)(?=[ \t]*[—–:;)]|[ \t]-[ \t]|\*\*|[.!?](?:\s|$)|,[ \t]|$)/i;
 const SURFACE_STOPWORDS = new Set([
   "the", "and", "for", "its", "this", "that", "same", "surface", "samme", "flate", "flaten", "den", "det", "sider",
 ]);
+/**
+ * Replacing or removing is a REBUILD only when its object is the surface, the
+ * approach, the design, the PR or the slice (fix round 1); replacing the
+ * patches WITH a map, list or enumeration is the enumeration; any other object
+ * (`removing the powerless assertion`) is one more patch.
+ */
+const REBUILD_OBJECT_RE =
+  /^[ \t]*(?:[\w'’#-]+[ \t]+){0,3}?(?:surface|approach|design|PR|slice|flaten?|tilnærming(?:en)?|designet|slicen)(?![\wæøå])/i;
+const ENUMERATE_OBJECT_RE =
+  /^[^.;:\n]{0,80}?(?<![\w])(?:with|med)[ \t]+[^.;\n]{0,60}?(?<![\w])(?:map|enumeration|list|table|state[ \t]+space|kravliste|liste|tabell)(?![\wæøå])/i;
+const decisionOf = (d: RegExpExecArray, after: string): FixLoopStatement["decision"] =>
+  d[1]
+    ? "enumerate"
+    : d[2]
+      ? "defer"
+      : REBUILD_OBJECT_RE.test(after)
+        ? "rebuild"
+        : ENUMERATE_OBJECT_RE.test(after)
+          ? "enumerate"
+          : "patch";
 
-function classCheckAt(plain: string, text: string, from: number): FixLoopStatement | null {
-  const r = CLASS_CHECK_ROUND_RE.exec(plain.slice(from));
-  if (!r) return null;
-  const afterRound = from + r[0].length;
-  const on = CLASS_CHECK_SURFACE_RE.exec(text.slice(afterRound).replace(/`/g, " "));
-  const d = CLASS_CHECK_DECISION_RE.exec(plain.slice(afterRound + (on ? on[0].length : 0)));
+/**
+ * A negation or a condition on the subject path (fix round 1): `is not due
+ * until round 3, so I'm deferring`, `we never reached round 3`, `round 3
+ * means I'm deferring`, `isn't needed`. The slot path binds its verb to the
+ * mandate's separator and needs none of this.
+ */
+const CLASS_CHECK_HEDGE_RE =
+  /(?<![\wæøå])(?:not|no|never|until|unless|if|would|could|should|means|yet|ikke|aldri|hvis|ennå|før)(?![\wæøå])|n['’]t\b/i;
+
+function classCheckAt(rest: string, before = ""): FixLoopStatement | null {
+  const r = CLASS_CHECK_ROUND_RE.exec(rest);
+  const afterRound = r ? r[0].length : 0;
+  const on = r ? CLASS_CHECK_SURFACE_RE.exec(rest.slice(afterRound)) : null;
+  const slotAt = afterRound + (on ? on[0].length : 0);
+  const slot = r ? CLASS_CHECK_DECISION_RE.exec(rest.slice(slotAt)) : null;
+  const d = slot ?? CLASS_CHECK_SUBJECT_DECISION_RE.exec(rest);
   if (!d) return null;
+  const after = slot ? rest.slice(slotAt + slot[0].length) : rest.slice(d.index + d[0].length);
+  let round: number;
+  let roundEnd: number;
+  if (r) {
+    round = r[1] ? Number(r[1]) : ordinalRound(r[2]!);
+    roundEnd = r[0].length;
+  } else {
+    const away = CLASS_CHECK_ROUND_AWAY_RE.exec(rest);
+    if (!away) return null;
+    round = away[1] ? Number(away[1]) : ordinalRound(away[2]!);
+    roundEnd = away.index + away[0].length;
+  }
+  // THE SUBJECT PATH (fix round 1): the round it states is 3 or later, no
+  // hedge governs the verb, and no `No`/`not` opens the phrase. A hedge
+  // governs it in the verb's own SENTENCE before it, or between the verb and a
+  // round stated after it (fix round 2): `a third round would still be on the
+  // same retry code. … I'm deferring` hedges the round, not the decision.
+  const sentence = /^(?:[^]*[.!?]\s)?/.exec(rest.slice(0, d.index))![0].length;
+  const governed = rest.slice(sentence, d.index) + (roundEnd > d.index ? rest.slice(d.index, roundEnd) : "");
+  if (!slot && (round < 3 || CLASS_CHECK_HEDGE_RE.test(governed) || /\b(?:no|not|ingen)[ \t*_]*$/i.test(before)))
+    return null;
   const surface = on
     ? [...new Set(on[1]!.toLowerCase().split(/[^a-z0-9æøå_]+/).filter((w) => w.length >= 3 && !SURFACE_STOPWORDS.has(w)))]
     : [];
   return {
     kind: "class-check",
-    decision: d[1] ? "enumerate" : "defer",
-    round: r[1] ? Number(r[1]) : ORDINAL_ROUND[r[2]!.toLowerCase()]!,
+    decision: decisionOf(d, after),
+    round,
     surface,
     target: null,
     decisions: null,
@@ -5751,28 +6259,79 @@ function classCheckAt(plain: string, text: string, from: number): FixLoopStateme
   };
 }
 
-const REBUILD_DECISIONS_RE = /(\d{1,3})[ \t]+(?:[\w-]+[ \t]+){0,2}?(?:decisions?|beslutning(?:er)?|avgjørelser?)\b/i;
+/**
+ * D is the number DIRECTLY before `decisions`, one or two words allowed
+ * between (`5 new decisions`) but no other number (v24, issue #243): `PR #594
+ * has 4 decisions` read 594, `PR 626 round 2 declares 5 decisions` read 2,
+ * `P1 has 6 decisions` read 1. No digit glued to a word or `#` before it.
+ */
+const REBUILD_DECISIONS_RE =
+  /(?<![\w#./-])(\d{1,3})[ \t]+(?:[A-Za-zæøåÆØÅ-]+[ \t]+){0,2}?(?:decisions?|beslutning(?:er)?|avgjørelser?)\b/i;
 const REBUILD_S_RE =
   /\bS[ \t]*=[ \t]*(\d{1,3})\b(?:[ \t]+slice-?changing\b)?|\b(\d{1,3}|no|none|zero|ingen)[ \t]+(?:(?:of[ \t]+them|av[ \t]+dem)[ \t]+)?slice-?changing\b/i;
-/** The decision, in the slot after the counts: `— rebuilding because …`, `— patching because S = 0`. */
-const REBUILD_VERB_RE = new RegExp(`${DECISION_SLOT}(?:(rebuilding|bygger[ \\t]+om)|(patching|lapper|patcher))\\b`, "i");
+/**
+ * The decision, in the slot after the counts: `— rebuilding because …`,
+ * `— patching because S = 0`, or `, so any fix rounds patch it` (v24, ef5fa7ab).
+ */
+const REBUILD_VERB_RE = new RegExp(
+  `${DECISION_SLOT}(?:(?:(?:any|all|the)[ \\t]+)?fix[ \\t]+rounds?[ \\t]+(?:(rebuild)|(patch))|` +
+    `(rebuilding|bygger[ \\t]+om)|(patching|lapper|patcher))\\b`,
+  "i",
+);
 /** The PR or slice a rebuild check names, first in its opening 60 characters. */
 const REBUILD_TARGET_RE = /#(\d{1,6})\b|\bPR[ \t]?#?(\d{1,6})\b|\bPR[ \t]?([A-Z](?:\d{1,2}[a-z]?)?|\d{1,3}[a-z])\b|\bP(\d{1,3}[a-z]?)\b/;
+
+/**
+ * ...or ANYWHERE after the counts (fix round 1): `0 slice-changing. … so I'm
+ * patching rather than rebuilding`, `S = 0 slice-changing, so it gets
+ * patched`. The first verb no negation or contrast precedes is the decision.
+ */
+const REBUILD_VERB_ANY_RE = /(?<![\w-])(?:(rebuilding|rebuilt|bygger[ \t]+om|bygget[ \t]+om)|(patching|patched|lapper|lappet|patcher))(?![\wæøå])/gi;
+const REBUILD_VERB_NEGATED_RE =
+  /(?<![\w])(?:not|no|never|without|than|instead[ \t]+of|ikke|uten|enn)[ \t]+(?:[\w'’]+[ \t]+)?$/i;
+/** The campaign index a rebuild check opens with: `Rebuild check: PR 2 (#616)`. */
+const REBUILD_INDEX_RE = /\brebuild[ \t]+check\b[^#\n\d]{0,20}?\bPR[ \t]?(\d{1,3})\b/i;
+/** A PR named by number or URL before the counts beats a campaign index (`PR 3 (#649)`, fix round 1). */
+const REBUILD_PR_RE = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/(\d{1,6})|#(\d{1,6})\b/;
+
+function rebuildVerbAfter(text: string): "rebuild" | "patch" | null {
+  const slot = REBUILD_VERB_RE.exec(text);
+  if (slot) return slot[1] || slot[3] ? "rebuild" : "patch";
+  REBUILD_VERB_ANY_RE.lastIndex = 0;
+  for (let v = REBUILD_VERB_ANY_RE.exec(text); v; v = REBUILD_VERB_ANY_RE.exec(text)) {
+    if (REBUILD_VERB_NEGATED_RE.test(text.slice(Math.max(0, v.index - 40), v.index))) continue;
+    // A promise is not the decision: `waiting on the fan-out; patching after it`.
+    if (REBUILD_PROMISE_RE.test(text.slice(0, v.index + v[0].length + 20))) return null;
+    return v[1] ? "rebuild" : "patch";
+  }
+  return null;
+}
+const REBUILD_PROMISE_RE =
+  /(?<![\w])(?:wait(?:ing)?|pending|will|once|after|later|until|unless|if|when|yet|venter|etter|senere|når|hvis)(?![\wæøå])|['’]ll\b/i;
 
 function rebuildCheckAt(rest: string): FixLoopStatement | null {
   const d = REBUILD_DECISIONS_RE.exec(rest);
   const sm = REBUILD_S_RE.exec(rest);
   if (!d || !sm) return null;
-  // The counts end where the later of D and S ends; the verb sits right after.
-  const v = REBUILD_VERB_RE.exec(rest.slice(Math.max(d.index + d[0].length, sm.index + sm[0].length)));
-  if (!v) return null;
+  // The counts end where the later of D and S ends; the verb follows them.
+  const decision = rebuildVerbAfter(rest.slice(Math.max(d.index + d[0].length, sm.index + sm[0].length)));
+  if (!decision) return null;
   const sWord = (sm[1] ?? sm[2])!.toLowerCase();
+  const pr = REBUILD_PR_RE.exec(rest.slice(0, Math.min(d.index, sm.index, 120)));
   const t = REBUILD_TARGET_RE.exec(rest.slice(0, 60));
   const round = /\bround[ \t]+(\d{1,3})\b/i.exec(rest.slice(0, 60));
-  const target = !t ? null : t[1] ?? t[2] ? `#${t[1] ?? t[2]}` : t[3] ? `slice:pr${t[3].toLowerCase()}` : `slice:p${t[4]!.toLowerCase()}`;
+  const target = pr
+    ? `#${pr[1] ?? pr[2]}`
+    : !t
+      ? null
+      : t[1] ?? t[2]
+        ? `#${t[1] ?? t[2]}`
+        : t[3]
+          ? `slice:pr${t[3].toLowerCase()}`
+          : `slice:p${t[4]!.toLowerCase()}`;
   return {
     kind: "rebuild-check",
-    decision: v[1] ? "rebuild" : "patch",
+    decision,
     round: round ? Number(round[1]) : null,
     surface: [],
     target,
@@ -6010,6 +6569,10 @@ export function renderPipelineMarkdown(
   // stop, never shares.
   out.push(`| Class checks stated (round 3 on one surface) | ${c.classChecks} | | |`);
   out.push(`| Rebuild checks stated (before a campaign fix round) | ${c.rebuildChecks} | | |`);
+  // v24: the C2 slots, and the two silence flags (`silenceFlags`) — counts.
+  out.push(`| ...verify rounds stating a scope / \`K items\` | ${c.verifyScoped} / ${c.verifyWithItems} | | |`);
+  out.push(`| Verify briefs with no verify line (verify-unstated) | ${c.verifyUnstated} | | |`);
+  out.push(`| Campaign merges with no rebuild check (rebuild-check-missing) | ${c.rebuildCheckMissing} | | |`);
   row("Reviewed (a verdict landed, or /code-review typed or model-run)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one

@@ -3346,6 +3346,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         compliance: ledger.compliance,
         campaigns,
         merges: ledger.merges,
+        silences: ledger.silences,
       });
     },
   });

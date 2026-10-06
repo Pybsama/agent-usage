@@ -3290,6 +3290,7 @@ describe("parseVerifyStatements", () => {
         skip: false,
         round: 2,
         scope: null,
+        items: null,
         findings: 5,
         defects: 1,
         // The mandated line states D whole, so nothing is folded into it.
@@ -8180,7 +8181,8 @@ describe("v21: scoped rounds, template skips and the merge-split dedup", () => {
     expect(st).toMatchObject({ skip: false, round: 2, scope: "p8", findings: 4, defects: 0, injected: 0 });
     expect(normalizeVerifyScope("p8")).toBe("slice:p8");
     expect(normalizeVerifyScope("pr d")).toBe("slice:prd");
-    expect(normalizeVerifyScope("p8 #629")).toBe("slice:p8,#629");
+    // v24 fix round 1: the PR wins over the slice.
+    expect(normalizeVerifyScope("p8 #629")).toBe("#629");
     // `P8` is a slice; `PR 8` is the PR `#8` (fix round 1).
     expect(normalizeVerifyScope("pr 8")).toBe(normalizeVerifyScope("#8"));
     expect(normalizeVerifyScope("p8")).not.toBe(normalizeVerifyScope("#8"));
@@ -8522,22 +8524,42 @@ describe("v21 fix round 1: class and rebuild checks counted as decisions (findin
  * risk, plus pins for the mutants that survived round 1. Fixtures are invented
  * shapes of the corpus cases named, not transcript lines.
  */
-describe("v21 fix round 2: a recap restates one PR's rounds, in order (finding 1)", () => {
+/**
+ * The v21 recap round-order rule is deleted in v24 (issue #243, ruling C1): an
+ * unscoped recap folds every round it restates, and the f6647009 shape keeps
+ * its two PRs apart only when the lines state their scope.
+ */
+describe("v24: a recap folds what it restates; a stated scope keeps PRs apart (#243)", () => {
   const sv = (quote: string, sec: number) => ({ sessionId: "s1", quote, timestamp: at(sec) });
   const r1 = "**verify pass (fix round 1): 6 findings, 0 defects — red→green 1/1 — accepted.**";
   const s2a = "**verify pass (fix round 2): skipped — comments only.** Checked mechanically.";
   const s2b = "**verify pass skipped (fix round 2): comments only** — the commit touches one doc.";
 
-  test("a new PR's skip beside its restated round 1 is a new skip, not the merged PR's (f6647009)", () => {
+  test("unscoped, the f6647009 recap folds the new skip into the merged PR's (v23 split it)", () => {
     const l = ledger({
       merges: [merged(40, 329)],
       verifyEvents: [sv(r1, 0), sv(s2a, 0), sv(r1, 14400), sv(r1, 14447), sv(s2b, 14447)],
     });
     expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifySkips).toBe(1);
+  });
+
+  test("scoped, the same session keeps both PRs' skips", () => {
+    const l = ledger({
+      merges: [merged(40, 329)],
+      verifyEvents: [
+        sv("**verify pass (#329 fix round 1): 6 findings, 0 defects — red→green 1/1 — accepted.**", 0),
+        sv("**verify pass (#329 fix round 2): skipped — comments only.**", 0),
+        sv("**verify pass (#331 fix round 1): 6 findings, 0 defects — red→green 1/1 — accepted.**", 14400),
+        sv("**verify pass (#331 fix round 1): 6 findings, 0 defects — red→green 1/1 — accepted.**", 14447),
+        sv("**verify pass (#331 fix round 2): skipped — comments only.**", 14447),
+      ],
+    });
+    expect(l.compliance.verifyRounds).toBe(2);
     expect(l.compliance.verifySkips).toBe(2);
   });
 
-  test("...and a recap of three keeps its two in-order rounds while the out-of-order skip splits", () => {
+  test("a recap of three folds all three, the out-of-order skip included", () => {
     const p1 = "verify pass (fix round 1): 4 findings, 1 defect — red→green 2/2 — fix round 2.";
     const p2 = "verify pass (fix round 2): 2 findings, 0 defects — red→green 1/1 — merging.";
     const s3 = "verify pass skipped (fix round 3): comments only";
@@ -8546,7 +8568,7 @@ describe("v21 fix round 2: a recap restates one PR's rounds, in order (finding 1
       verifyEvents: [sv(p1, 0), sv(p2, 10), sv(s3, 20), sv(p1, 100), sv(p2, 110), sv(p1, 120), sv(p2, 120), sv(s3, 120)],
     });
     expect(l.compliance.verifyRounds).toBe(4);
-    expect(l.compliance.verifySkips).toBe(2);
+    expect(l.compliance.verifySkips).toBe(1);
   });
 });
 

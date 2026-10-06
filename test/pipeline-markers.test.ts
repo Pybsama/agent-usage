@@ -1676,10 +1676,13 @@ describe("the mandated statements still mint (markers v12)", () => {
   test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.line] as const))(
     "fixture %s: its line states its phrase",
     (_name, phrase, line) => {
+      // v24: `<scope>` is a repo-and-number or a slice name, `K` a count.
       const pattern = phrase
         .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        .replace("<scope>", "[\\w.-]+(?: #\\d+)?")
         .replace(/\bN\b/g, "\\d+")
-        .replace(/\bM\b/g, "\\d+");
+        .replace(/\bM\b/g, "\\d+")
+        .replace(/\bK\b/g, "\\d+");
       expect(new RegExp(pattern, "i").test(line)).toBe(true);
     },
   );
@@ -1725,13 +1728,14 @@ describe("the mandated statements still mint (markers v12)", () => {
       // parser cannot read. Every other kind takes a count as happily as a word.
       // A fix-loop kind mints only off a stated DECISION (v21 fix round 1), so
       // its probe carries one — still with the fixture's phrase as its head.
+      const head = phrase.replace("<scope>", "plan-card");
       const probe = kinds.includes("class-check")
         ? `${phrase}: round 3 on the probe — enumerating the state space`
         : kinds.includes("rebuild-check")
           ? `${phrase}: PR 2 — 3 decisions, 0 slice-changing — patching`
-          : phrase.endsWith(":")
-            ? `${phrase} 0 findings`
-            : `${phrase}: 0 findings`;
+          : head.endsWith(":")
+            ? `${head} 0 findings`
+            : `${head}: 0 findings`;
       const minted = kindsMintedFor(probe).map(String);
       expect(minted.filter((k) => !kinds.includes(k))).toEqual([]);
       expect(minted.length > 0).toBe(kinds.length > 0);
@@ -4850,12 +4854,14 @@ describe("v21 fix round 1: fix-loop statements and the slice grammar", () => {
     expect(minted(line)).toEqual(["gate-verify"]);
   });
 
-  test.each(["verify pass (pr a fix round 2): 0 findings", "verify pass (p8 fix round 2): 0 findings"])(
-    "a lowercase slice spelling does not: %p",
-    (line) => {
-      expect(minted(line)).toEqual([]);
-    },
-  );
+  test.each(["verify pass (pr a fix round 2): 0 findings"])("a lowercase `PR <letter>` slice does not: %p", (line) => {
+    expect(minted(line)).toEqual([]);
+  });
+
+  // v24 fix round 1: a slice token is case-insensitive (`s1`, `v24`, `p8`).
+  test("a lowercase `p8` is the slice token `p8`", () => {
+    expect(minted("verify pass (p8 fix round 2): 0 findings")).toEqual(["gate-verify"]);
+  });
 });
 
 /**
