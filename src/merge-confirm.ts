@@ -209,8 +209,8 @@ export function formatConfirmLine(r: RepoConfirmResult): string {
       `(${r.slug} listed ${r.listedAt}` +
       (r.listedAt !== r.generatedAt ? `, OLDER than the file's ${r.generatedAt}: its gh list keeps failing there` : "") +
       `) for ${plural(r.scanned, "unconfirmed PR")} on ${r.slug} ` +
-      `(no checkout here; confirmed by remote export, gh not asked; only ${r.remoteHost}'s own PRs are ` +
-      `exported, so a PR someone else authored stays unconfirmed here)`
+      `(no checkout here; confirmed by remote export, gh not asked; only PRs ${r.remoteHost}'s gh user ` +
+      `authored or merged are exported, so a PR nobody there authored or merged stays unconfirmed here)`
     );
   }
   if (r.via === "gh") {

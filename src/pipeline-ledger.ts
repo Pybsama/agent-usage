@@ -647,12 +647,152 @@ export interface LedgerInput {
    */
   knownRepos?: string[];
   /**
+   * PRs the pushed confirm export says the user MERGED (`exportedMergesByUser`,
+   * R13-3). Each one in the window with no merge event under its canonical
+   * (repo, PR) becomes a `landed-unledgered` row. Absent reads as none.
+   */
+  exportedMerges?: LedgerExportedMerge[];
+  /**
+   * Every (repo, PR) any merge event names, read whole — what "the ledger has
+   * a row" means for `exportedMerges`, so a merge whose session sits outside
+   * the window's session set is not reported as unledgered. `repo` is the
+   * event's `repo`, and its `project` only when `repo` is null (fix round 1):
+   * `gh pr merge 355 -R example-org/billing-component` run from the
+   * meadow-e2e-tests checkout is no row for meadow-e2e-tests #355.
+   */
+  ledgeredPrs?: { repo: string; prNumber: number }[];
+  /**
    * Every `project` a merge event was recorded in — the keys `confirmFor`
    * treats as repositories that never borrow another repo's confirmation (see
    * `buildConfirmIndex`). Read whole, like `knownRepos`, and for the same
    * reason; `store.mergesForSessions` reads the same set.
    */
   repoProjects?: string[];
+}
+
+/** One exported merge, as the ledger reads it — `confirm-export.ts`'s `ExportedMerge`. */
+export interface LedgerExportedMerge {
+  slug: string;
+  prNumber: number;
+  mergedAt: string;
+  sha: string;
+  subject: string;
+  host: string;
+  listedAt: string;
+}
+
+/**
+ * How far a numberless merge row (`gh pr merge --squash` on the current
+ * branch, a `for n in 335 334; do gh pr merge $n` loop) reaches to hold an
+ * exported merge of its repo as ledgered (fix round 1): from 15 minutes
+ * before GitHub's `mergedAt` — the loop that merged meadow-e2e-tests #335
+ * ran 6 minutes before it — to 60 s after, for clock skew between the
+ * transcript's host and GitHub. A command runs before the merge it causes.
+ * Read off the ledger's own rows: 15 minutes is inside the 20-minute context
+ * margin `pipelineLedgerInput` loads sessions with, so such a row's session
+ * is always loaded for an in-window merge.
+ */
+export const NUMBERLESS_MERGE_REACH_BEFORE_MS = 15 * 60_000;
+export const NUMBERLESS_MERGE_REACH_AFTER_MS = 60_000;
+
+/**
+ * The `landed-unledgered` rows (R13-3): every exported merge in the window
+ * whose canonical (repo, PR) no ledger row and no merge event holds. The
+ * export's slug resolves through the same `canon` the rows were keyed with,
+ * and through `repoUrls` read backwards (a checkout whose slug only
+ * `repoUrls` names); a match on any of those keys is a row.
+ */
+export function landedUnledgeredRows(
+  exported: readonly LedgerExportedMerge[],
+  ledgered: Iterable<{ repo: string; prNumber: number | null; timestamp?: string }>,
+  canon: (repo: string) => string,
+  opts: { sinceIso?: string; repoUrls?: Record<string, string>; repoAliases?: Map<string, string> } = {},
+): PipelineMerge[] {
+  const keyOf = (repo: string, pr: number) => `${canon(repo).toLowerCase()}#${pr}`;
+  const have = new Set<string>();
+  // Numberless merge commands, per canonical repo: their times (fix round 1).
+  const numberless = new Map<string, number[]>();
+  for (const r of ledgered) {
+    if (r.prNumber !== null) {
+      have.add(keyOf(r.repo, r.prNumber));
+      continue;
+    }
+    const ms = r.timestamp ? Date.parse(r.timestamp) : NaN;
+    if (Number.isNaN(ms)) continue;
+    const k = canon(r.repo).toLowerCase();
+    const list = numberless.get(k) ?? [];
+    list.push(ms);
+    numberless.set(k, list);
+  }
+  const numberlessNear = (repo: string, atMs: number) =>
+    (numberless.get(canon(repo).toLowerCase()) ?? []).some(
+      (ms) => ms >= atMs - NUMBERLESS_MERGE_REACH_BEFORE_MS && ms <= atMs + NUMBERLESS_MERGE_REACH_AFTER_MS,
+    );
+  const urlKeys = new Map<string, string[]>();
+  for (const [k, v] of Object.entries(opts.repoUrls ?? {})) {
+    const list = urlKeys.get(v.toLowerCase()) ?? [];
+    list.push(k);
+    urlKeys.set(v.toLowerCase(), list);
+  }
+  const out: PipelineMerge[] = [];
+  const seen = new Set<string>();
+  for (const x of exported) {
+    const atMs = Date.parse(x.mergedAt);
+    if (Number.isNaN(atMs)) continue;
+    const timestamp = new Date(atMs).toISOString();
+    if (opts.sinceIso && timestamp < opts.sinceIso) continue;
+    const keys = [x.slug, ...(urlKeys.get(x.slug.toLowerCase()) ?? [])];
+    if (keys.some((k) => have.has(keyOf(k, x.prNumber)) || numberlessNear(k, atMs))) continue;
+    const repo = canon(x.slug);
+    const own = keyOf(x.slug, x.prNumber);
+    if (seen.has(own)) continue;
+    seen.add(own);
+    out.push({
+      repo,
+      repoKeyUnresolved: slugKeyUnresolved(repo, opts.repoAliases),
+      prNumber: x.prNumber,
+      sessionId: null,
+      sessionTitle: null,
+      host: x.host,
+      provider: "unknown",
+      project: repo,
+      timestamp,
+      via: "export",
+      state: "landed-unledgered",
+      confirm: {
+        project: repo,
+        prNumber: x.prNumber,
+        sha: x.sha,
+        subject: x.subject,
+        confirmedAt: x.listedAt,
+        source: "remote-gh",
+      },
+      mode: "ad-hoc",
+      campaignIndex: null,
+      gates: {},
+      floorStatedBy: null,
+      gated: false,
+      gatedBy: null,
+      gateChannel: null,
+      ciPaused: false,
+      review: {
+        verdicts: 0,
+        launchedNoVerdict: 0,
+        findings: 0,
+        empirical: false,
+        typed: false,
+        typedDeltaSec: null,
+        modelRun: false,
+        modelRunDeltaSec: null,
+      },
+      reviewed: false,
+      unreviewed: false,
+      silentUnreviewed: false,
+      rebuildCheckMissing: false,
+      indexInSession: 0,
+    });
+  }
+  return out;
 }
 
 /** One `class-check` / `rebuild-check` row. */
@@ -687,8 +827,13 @@ export interface LedgerVerifyEvent {
  * `composed-unconfirmed` — a squash message was composed and nothing else. Never
  *   rendered as a merge: it is either a UI merge this box cannot see or an
  *   abandoned PR, and the two are only told apart by `merge_confirm`.
+ * `landed-unledgered` — no session recorded it: GitHub says (through the pushed
+ *   confirm export) that the user merged this PR, and no merge event of any
+ *   session sits under its canonical (repo, PR) — a UI merge from a shared
+ *   compose, a merge script, a merge nobody stated (round-13 R13-3). Counted on
+ *   its own (`PipelineCompliance.landedUnledgered`) and in no other number.
  */
-export type MergeState = "merged" | "merge-unconfirmed" | "composed-unconfirmed";
+export type MergeState = "merged" | "merge-unconfirmed" | "composed-unconfirmed" | "landed-unledgered";
 
 /** An associated gate, with the signed distance that won it. */
 export interface AssociatedGate {
@@ -813,8 +958,8 @@ export interface PipelineMerge {
   provider: string;
   project: string;
   timestamp: string;
-  /** Which marker kind this row was built from (the precedence winner). */
-  via: "merge-cmd" | "squash-composed";
+  /** Which marker kind this row was built from (the precedence winner); `export` for `landed-unledgered`. */
+  via: "merge-cmd" | "squash-composed" | "export";
   state: MergeState;
   /** Present when git confirmed the PR number in the repo's history. */
   confirm: LedgerConfirm | null;
@@ -1096,6 +1241,13 @@ export interface PipelineCompliance {
   merged: number;
   mergeUnconfirmed: number;
   composedUnconfirmed: number;
+  /**
+   * PRs the confirm export says the user merged in the window that no session
+   * recorded (`landed-unledgered`, R13-3). BESIDE `merges`, never in it or in
+   * any other count (fix round 1): the ledger has no gate or review evidence
+   * about them, and `merges` divides the landed and unconfirmed shares.
+   */
+  landedUnledgered?: number;
   /** The floor stated in any of its forms — see `reviewFloorStated`, the predicate. */
   reviewFloorStated: number;
   /** ...and the floor's stated EXEMPTION ("review skipped: docs-only"), separately. */
@@ -1789,6 +1941,29 @@ export function canonRepoKey(
   return (
     aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base
   );
+}
+
+/**
+ * The repo key an `owner/repo` slug from GitHub (the confirm export) is filed
+ * under: the alias map's answer when it has one (`canonRepoKey`), else the one
+ * canonical key `repoUrls` maps that slug from, read backwards; else the slug.
+ * Two different keys in `repoUrls` for one slug resolve to the slug.
+ */
+export function slugRepoKey(
+  slug: string,
+  aliases?: Map<string, string>,
+  repoUrls?: Record<string, string>,
+): string {
+  const direct = canonRepoKey(slug, aliases);
+  if (direct !== slug) return direct;
+  const want = slug.toLowerCase();
+  const keys = new Set<string>();
+  for (const [k, v] of Object.entries(repoUrls ?? {})) {
+    if (v.toLowerCase() !== want) continue;
+    const key = canonRepoKey(k, aliases);
+    if (key.toLowerCase() !== want) keys.add(key);
+  }
+  return keys.size === 1 ? [...keys][0]! : slug;
 }
 
 /**
@@ -3994,8 +4169,9 @@ export type InheritedPlacement =
  * arguments named a PR (`codeReviewArgsTarget`). Each declared PR is placed
  * like a named ref. A BRANCH target (`owner/repo@branch`, v26, ruling C3) is
  * placed as the PR whose head that branch was (`branchPr`), and places
- * nothing when no merged PR, or more than one, had that head; no clock runs
- * for a declaration either way. A brief with no target line keeps the clock. The finders a forked `/code-review` launched, and the
+ * nothing when no PR in reach, or more than one, had that head. A branch no
+ * known head names at all is placed by the clock, onto a merge of the target's
+ * repo only (fix round 2); no other declaration runs the clock. A brief with no target line keeps the clock. The finders a forked `/code-review` launched, and the
  * forked run's own verdict, are orphans: they take the run's placement through
  * `inherited`, keyed by the run's agent id — its PRs from its launch time, the
  * clock row it took, or the orphan clock from its launch. A FORK agent's
@@ -4015,7 +4191,7 @@ function associateReviews(
   landed: (row: MergeRow) => boolean,
   inherited: Map<string, InheritedPlacement> = new Map(),
   checkoutOf: (path: string) => string | undefined = () => undefined,
-  branchPr: (target: string, at: number) => { prNumber: number; repo: string } | undefined = () => undefined,
+  branchPr: (target: string, at: number) => BranchTargetHit | undefined = () => undefined,
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
   const placed = new Set<string>();
@@ -4163,9 +4339,11 @@ function associateReviews(
         if (!t.declared) continue;
         if (t.r.prNumber === null) {
           // A BRANCH target (v26, ruling C3): the PR whose head that branch
-          // was, else nothing.
+          // was. A branch no head names (the heads come from the example-org export
+          // only) falls to the clock, onto a merge of the target's repo alone.
           const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
-          if (hit) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group);
+          if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group);
+          else if (hit) placeByClock(t.r, at, group, (row) => canon(row.repo) === hit.repo);
           continue;
         }
         let named = t.word === null ? undefined : resolveRepo(t.word);
@@ -4241,18 +4419,26 @@ export interface PrHeadRef {
 }
 
 /**
+ * What a branch target resolves to: the PR whose head it was, or `prNumber:
+ * null` when no known head names that branch in that repo at all, which the
+ * caller places by the clock onto a merge of `repo` only.
+ */
+export type BranchTargetHit = { prNumber: number | null; repo: string };
+
+/**
  * The PR a branch target names (v26, ruling C3): `owner/repo@branch` → the
  * one PR of that repo whose head was that branch (`PrHeadRef`), merged inside
  * `[launch, launch + PIPELINE_REVIEW_CROSS_SESSION_DAYS]`. Undefined when the
- * repo does not resolve, when no merged PR had that head, or when several did
- * (a reused branch name): guessing among them would credit a PR nobody
- * reviewed.
+ * repo does not resolve, when heads name the branch but none merged in reach,
+ * or when several did (a reused branch name): guessing among them would credit
+ * a PR nobody reviewed. `prNumber: null` when no head names the branch (fix
+ * round 2: the heads cover the example-org export only).
  */
 export function branchTargetPr(
   heads: PrHeadRef[],
   resolveRepo: (token: string) => string | undefined,
   canon: (repo: string) => string,
-): (target: string, at: number) => { prNumber: number; repo: string } | undefined {
+): (target: string, at: number) => BranchTargetHit | undefined {
   const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
   return (target, at) => {
     const cut = target.indexOf("@");
@@ -4260,13 +4446,16 @@ export function branchTargetPr(
     const branch = target.slice(cut + 1);
     if (repo === undefined || !branch) return undefined;
     const prs = new Set<number>();
+    let named = false;
     for (const h of heads) {
       if (h.headRef !== branch || !h.repo) continue;
       const head = canon(h.repo);
       if (head !== repo && repoLeaf(head) !== repoLeaf(repo)) continue;
+      named = true;
       const ms = msOf(h.mergedAt);
       if (ms >= at && ms - at <= reachMs) prs.add(h.prNumber);
     }
+    if (!named) return { prNumber: null, repo };
     return prs.size === 1 ? { prNumber: [...prs][0]!, repo } : undefined;
   };
 }
@@ -5437,10 +5626,24 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     m.rebuildCheckMissing = silences.some(
       (f) => f.kind === "rebuild-check-missing" && f.sessionId === m.sessionId && f.timestamp === m.timestamp,
     );
+  // The export's merges no session recorded (R13-3) — joined AFTER every
+  // count above is taken from the ledgered rows, so no existing number moves.
+  const unledgered = landedUnledgeredRows(
+    input.exportedMerges ?? [],
+    [...out, ...(input.ledgeredPrs ?? [])],
+    canon,
+    { sinceIso, repoUrls, repoAliases },
+  );
+  // `merges` stays the ledger's own count (fix round 1): the rows sit BESIDE
+  // it, so `landed / merges` and every share over `merges` keep their series.
+  const compliance = complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences);
+  compliance.landedUnledgered = unledgered.length;
   return {
-    merges: reported,
+    merges: unledgered.length
+      ? [...reported, ...unledgered].sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+      : reported,
     campaigns: campaignCards(reported, gates, sessionTitles),
-    compliance: complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences),
+    compliance,
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
     afterPenalty: PIPELINE_AFTER_PENALTY,
     markersVersion: input.markersVersion ?? null,
@@ -5823,6 +6026,7 @@ function complianceOf(
     merged: landedRows.length,
     mergeUnconfirmed: merges.filter((m) => m.state === "merge-unconfirmed").length,
     composedUnconfirmed: merges.filter((m) => m.state === "composed-unconfirmed").length,
+    landedUnledgered: merges.filter((m) => m.state === "landed-unledgered").length,
     // The floor STATED, in each of the forms that states a mechanism rather than
     // an exemption — `closing` among them since R7-4, for the reason on
     // `PipelineMerge.floorStatedBy`. `skip` is counted separately below because
@@ -6518,6 +6722,9 @@ export function renderPipelineMarkdown(
   row("...landed (merge-ok or git-confirmed)", c.landed, c.merges);
   row("...merged, result unconfirmed", c.mergeUnconfirmed, c.merges);
   row("...composed, unconfirmed", c.composedUnconfirmed, c.merges);
+  // BESIDE the total, not a share of it: these rows are not in `merges` (fix
+  // round 1). Absent from an older payload; such a ledger reads none.
+  out.push(`| Plus landed with no ledger row (confirm export) | ${c.landedUnledgered ?? 0} | | |`);
   // The review rows are counted over LANDED merges, numerator and denominator
   // alike — see `PipelineCompliance.landed`.
   // The label names all THREE forms the numerator counts. It said "long form or
@@ -6719,8 +6926,12 @@ export function renderPipelineMarkdown(
       m.review.typed ? `/code-review typed (${m.review.typedDeltaSec}s)` : "",
       m.review.modelRun ? `/code-review model-run (${m.review.modelRunDeltaSec}s)` : "",
     ].filter(Boolean);
-    const reviews =
-      m.review.verdicts || m.review.launchedNoVerdict || !builtin.length
+    // A row no session recorded has no evidence either way (fix round 1):
+    // "0 verdicts" and "— #0 · unknown" read as an unreviewed session merge.
+    const noSession = m.state === "landed-unledgered";
+    const reviews = noSession
+      ? "no evidence"
+      : m.review.verdicts || m.review.launchedNoVerdict || !builtin.length
         ? `${m.review.verdicts} verdict${m.review.verdicts === 1 ? "" : "s"}` +
           (m.review.launchedNoVerdict ? `, ${m.review.launchedNoVerdict} no verdict` : "") +
           (m.review.verdicts && m.review.empirical ? ", empirical" : "") +
@@ -6733,8 +6944,10 @@ export function renderPipelineMarkdown(
         `${m.silentUnreviewed ? " ⚠︎" : ""} | ${m.mode}` +
         `${m.campaignIndex === null ? "" : ` ${m.campaignIndex}`} | ${floor} | ` +
         `${gate("gate-split-check")} | ${reviews} | ` +
-        `${m.sessionId ? m.sessionId.slice(0, 8) : "—"} #${m.indexInSession}` +
-        `${m.provider === "claude" ? "" : ` · ${m.provider}`}` +
+        (noSession
+          ? "no session"
+          : `${m.sessionId ? m.sessionId.slice(0, 8) : "—"} #${m.indexInSession}` +
+            `${m.provider === "claude" ? "" : ` · ${m.provider}`}`) +
         `${m.ciPaused ? " · CI paused" : ""} |`,
     );
   }

@@ -1736,11 +1736,13 @@ Round-13 R13-4 and the class fix for #245 (rulings C1 and C3, 2026-10-06):
   is `Scoped verify pass` is a review launch for any agent type.
 - **Branch targets.** Every declared `owner/repo@branch` is stored, and the
   ledger credits it to the one PR of that repo whose head the branch was
-  (`PrHeadRef`). **Nothing feeds `PrHeadRef` yet**, so a branch target credits
-  no PR: a transcript does not name a merge's head for certain, so none is
-  minted from one (it fired on 0 of 19 branch-target launches anyway). GitHub's
-  `headRefName` is the planned source. `merge-head` rows an earlier v26 build
-  stored are never read. A brief with no target line keeps the clock
+  (`PrHeadRef`). The source is GitHub's `headRefName` in the laptop's confirm
+  export (R13-3), re-keyed onto the canonical repo; a repo the export does not
+  list credits nothing. A transcript does not name a merge's head for certain,
+  so none is minted from one (it fired on 0 of 19 branch-target launches
+  anyway), and `merge-head` rows an earlier v26 build stored are never read.
+  A launch in another session is loaded when its branch was the head of a PR
+  the loaded sessions merged. A brief with no target line keeps the clock
   placement, which is how the three uncommitted #635 reviews still reach
   #635.
 - **Ordinals.** A dash tail (`#N–M`) is a slate position only when N < 100:
@@ -2007,6 +2009,19 @@ merged. `gh` is looked up on `PATH`, then at `/opt/homebrew/bin/gh` and
 `/usr/local/bin/gh` (launchd's default `PATH` holds neither); when there is no
 binary at all the repo reports `gh-not-found` and nothing is held back. A repo
 with a checkout keeps the git path above and its no-fetch rule.
+
+A merge no session recorded still reaches the ledger (round-13 R13-3). The
+laptop's confirm export ([cross-machine](./cross-machine.md)) lists every PR
+its `gh` user authored or merged; each one that user MERGED inside the window
+with no `pipeline_merge_event` under its canonical (repo, PR) — any session,
+any time, under the event's `repo` (its `project` only when `repo` is null),
+and no numberless merge row of that repo from 15 minutes before to 60 s after
+GitHub's `mergedAt` — becomes a
+`landed-unledgered` row with no session. These are the UI merges from a
+shared compose, the merges inside a script, and the ones nobody stated. They
+are counted in `landedUnledgered` only, beside `merges` and never in it, in
+`landed` or in a review share. No marker or rebuild is involved: the ledger reads the export at
+report time.
 
 A `# gate:` first line on the `pbcopy` command that composes a squash message
 for a UI merge (skills `16b2888`) mints its gate kinds on that block, read with

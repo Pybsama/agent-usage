@@ -208,8 +208,11 @@ function renderTiles(p: PipelinePayload): HTMLElement {
     tile(
       "Merges landed",
       String(c.landed),
-      `${c.merges} in window · ${c.mergeUnconfirmed} unconfirmed · ` +
-        `${c.composedUnconfirmed} composed only`,
+      `${c.merges} in window` +
+        // R13-3, BESIDE the total and not in it (fix round 1); absent from an
+        // older server's payload.
+        (c.landedUnledgered ? ` + ${c.landedUnledgered} landed without a row` : "") +
+        ` · ${c.mergeUnconfirmed} unconfirmed · ${c.composedUnconfirmed} composed only`,
     ),
     // Each coverage tile names the gate kind its numerator is counted over and
     // `coverageBig` checks it against `PRECISION_BEARING_GATE_KINDS`, whose header
@@ -395,6 +398,8 @@ function gateCell(m: PipelineMerge, kind: AssociableGateKind): HTMLElement {
 
 /** The reviews cell — the same sentence the markdown report writes. */
 function reviewsLabel(m: PipelineMerge): string {
+  // No session recorded it, so there is no evidence either way (fix round 1).
+  if (m.state === "landed-unledgered") return "no evidence";
   const r = m.review;
   const builtin = [
     r.typed ? `/code-review typed (${r.typedDeltaSec}s)` : "",
@@ -456,7 +461,13 @@ function renderMergesTable(rows: PipelineMerge[], filters: MergeFilters, onClear
   const body = el("tbody");
   for (const m of rows) {
     const tr = el("tr", m.silentUnreviewed ? { class: "pipe-alarm-row" } : {});
-    const state = el("td", {}, m.state);
+    const state = el(
+      "td",
+      m.state === "landed-unledgered"
+        ? { title: "GitHub says you merged this PR; no session recorded the merge (confirm export)" }
+        : {},
+      m.state,
+    );
     if (m.silentUnreviewed) {
       state.append(el("span", { class: "pipe-alarm", title: "Silently unreviewed" }, " ⚠︎"));
     }
@@ -482,7 +493,9 @@ function renderMergesTable(rows: PipelineMerge[], filters: MergeFilters, onClear
           class: "muted",
           title: (m.sessionTitle ?? "") + (m.ciPaused ? " · CI paused" : ""),
         },
-        `${m.sessionId ? m.sessionId.slice(0, 8) : GATE_MARKS.absent} #${m.indexInSession}`,
+        m.state === "landed-unledgered"
+          ? "no session"
+          : `${m.sessionId ? m.sessionId.slice(0, 8) : GATE_MARKS.absent} #${m.indexInSession}`,
       ),
     );
     if (m.sessionId) {

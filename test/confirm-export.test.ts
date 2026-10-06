@@ -14,6 +14,7 @@ import {
   staleExportLine,
   type ConfirmExportFile,
   type GhListRunner,
+  type GhWhoami,
 } from "../src/confirm-export";
 import { formatConfirmLine, ghNotAllowedReason, MergeConfirmRefresher, refreshFromServe } from "../src/merge-confirm";
 import {
@@ -37,8 +38,13 @@ const ghList = (prs: { number: number; title: string; oid: string | null }[]) =>
       title: p.title,
       mergedAt: "2026-10-01T13:53:11Z",
       mergeCommit: p.oid ? { oid: p.oid } : null,
+      author: { login: "RuneLind" },
+      mergedBy: { login: "RuneLind" },
     })),
   );
+
+/** The `gh api user` lookup, answered without a `gh` (R13-3). */
+const me: GhWhoami = async () => ({ ok: true, login: "RuneLind" });
 
 describe("confirm-export: the laptop half", () => {
   test("exportSlugs: repoPaths keys and repoUrls values whose owner is exported, one per repo", () => {
@@ -63,7 +69,7 @@ describe("confirm-export: the laptop half", () => {
         ]),
       ),
     ).toEqual([
-      { pr: 3523, sha: "de3fc6153d", subject: "8307 Avvist vedtaksfatting (#3523)", mergedAt: "2026-10-01T13:53:11Z" },
+      { pr: 3523, sha: "de3fc6153d", subject: "8307 Avvist vedtaksfatting (#3523)", mergedAt: "2026-10-01T13:53:11Z", author: "RuneLind", mergedBy: "RuneLind" },
     ]);
     expect(parseGhPrList("not json")).toBeNull();
     expect(parseGhPrList("{}")).toBeNull();
@@ -84,6 +90,7 @@ describe("confirm-export: the laptop half", () => {
         };
       };
       const res = await runConfirmExport({
+        whoami: me,
         out,
         slugs: ["example-org/meadow-api", "example-org/meadow-e2e-tests"],
         owners: ["example-org"],
@@ -98,12 +105,13 @@ describe("confirm-export: the laptop half", () => {
         generatedAt: "2026-10-03T12:00:00.000Z",
         host: "example-laptop",
         owners: ["example-org"],
+        user: "RuneLind",
         repos: {
           "example-org/meadow-api": [
-            { pr: 3523, sha: "de3fc6153d", subject: "8307 Avvist vedtaksfatting (#3523)", mergedAt: "2026-10-01T13:53:11Z" },
+            { pr: 3523, sha: "de3fc6153d", subject: "8307 Avvist vedtaksfatting (#3523)", mergedAt: "2026-10-01T13:53:11Z", author: "RuneLind", mergedBy: "RuneLind" },
           ],
           "example-org/meadow-e2e-tests": [
-            { pr: 358, sha: "b7c8602816", subject: "Test (#358)", mergedAt: "2026-10-01T13:53:11Z" },
+            { pr: 358, sha: "b7c8602816", subject: "Test (#358)", mergedAt: "2026-10-01T13:53:11Z", author: "RuneLind", mergedBy: "RuneLind" },
           ],
         },
         listedAt: {
@@ -127,12 +135,14 @@ describe("confirm-export: the laptop half", () => {
       const out = join(dir, CONFIRM_EXPORT_FILE);
       const base = { out, owners: ["example-org"], host: "h", sinceIso: "2026-07-05T00:00:00Z" };
       await runConfirmExport({
+        whoami: me,
         ...base,
         slugs: ["example-org/a", "example-org/b"],
         runGh: async (slug) => ({ ok: true, out: ghList([{ number: slug === "example-org/a" ? 1 : 2, title: "t", oid: "abcdef1" }]) }),
       });
       const before = readFileSync(out, "utf8");
       const partial = await runConfirmExport({
+        whoami: me,
         ...base,
         slugs: ["example-org/a", "example-org/b"],
         runGh: async (slug) =>
@@ -146,6 +156,7 @@ describe("confirm-export: the laptop half", () => {
       const afterPartial = readFileSync(out, "utf8");
       expect(afterPartial).not.toBe(before);
       const total = await runConfirmExport({
+        whoami: me,
         ...base,
         slugs: ["example-org/a", "example-org/b"],
         runGh: async () => ({ ok: false, out: "", error: "offline" }),
@@ -435,7 +446,8 @@ describe("confirm-export fix round 1", () => {
         "#!/bin/sh",
         `printf '%s\\n' "$*" >> '${log}'`,
         `case "$*" in *broken*) echo 'GraphQL: Resource protected by organization SAML enforcement' >&2; exit 1;; esac`,
-        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"}}]'`,
+        `case "$*" in "api user"*) echo RuneLind; exit 0;; esac`,
+        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"},"author":{"login":"RuneLind"},"mergedBy":{"login":"RuneLind"},"headRefName":"b"}]'`,
         "",
       ].join("\n"),
     );
@@ -456,7 +468,7 @@ describe("confirm-export fix round 1", () => {
     };
   };
 
-  test("the CLI lists only Rune's own PRs: every gh pr list search carries author:@me", () => {
+  test("the CLI lists every merged PR (no author:@me, R13-3) after one gh api user lookup", () => {
     const dir = scratch();
     try {
       const r = runCli(dir, { repoPaths: { "example-org/meadow-api": "/nowhere/a", "example-org/meadow-web": "/nowhere/b" } });
@@ -464,8 +476,12 @@ describe("confirm-export fix round 1", () => {
       // Per repo: the reachability probe (no --search), then the search list.
       const lists = r.ghCalls.filter((c) => c.includes("--search"));
       expect(lists).toHaveLength(2);
-      expect(r.ghCalls).toHaveLength(4);
-      for (const call of lists) expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} author:@me /);
+      // One login lookup per run, then two calls per repo.
+      expect(r.ghCalls).toHaveLength(5);
+      expect(r.ghCalls[0]).toBe("api user --jq .login");
+      for (const call of lists) {
+        expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName /);
+      }
       // ...and the file carries this host's checkout of each repo (round-13 R13-2).
       expect((JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile).paths).toEqual([
         { slug: "example-org/meadow-api", path: "/nowhere/a" },
@@ -506,8 +522,9 @@ describe("confirm-export fix round 1", () => {
       const out = join(dir, CONFIRM_EXPORT_FILE);
       const base = { out, owners: ["example-org"], host: "h", sinceIso: "2026-07-05T00:00:00Z", slugs: ["example-org/a", "example-org/b"] };
       const ok: GhListRunner = async () => ({ ok: true, out: ghList([{ number: 1, title: "t", oid: "abcdef1" }]) });
-      await runConfirmExport({ ...base, runGh: ok, now: () => Date.parse(T0) });
+      await runConfirmExport({ ...base, whoami: me, runGh: ok, now: () => Date.parse(T0) });
       const second = await runConfirmExport({
+        whoami: me,
         ...base,
         now: () => Date.parse(T1),
         runGh: async (slug) => (slug === "example-org/b" ? { ok: false, out: "", error: "SSO" } : ok(slug, "", 0)),
@@ -665,7 +682,8 @@ describe("confirm-export fix round 2", () => {
         "#!/bin/sh",
         `printf '%s\\n' "$*" >> '${log}'`,
         `case "$*" in *gone*--search*) echo '[]'; exit 0;; *gone*) echo "GraphQL: Could not resolve to a Repository with the name 'example-org/gone'. (repository)" >&2; exit 1;; esac`,
-        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"}}]'`,
+        `case "$*" in "api user"*) echo RuneLind; exit 0;; esac`,
+        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"},"author":{"login":"RuneLind"},"mergedBy":{"login":"RuneLind"},"headRefName":"b"}]'`,
         "",
       ].join("\n"),
     );
@@ -712,12 +730,12 @@ describe("confirm-export fix round 2", () => {
     }
   });
 
-  test("a covered repo's report line says only the exporter's own PRs are exported", () => {
+  test("a covered repo's report line says only PRs the exporter's user authored or merged are exported (R13-3)", () => {
     const line = formatConfirmLine({
       repo: "example-org/meadow-api", path: null, skipped: null, scanned: 2, confirmed: 1, changed: 1,
       via: "remote", slug: "example-org/meadow-api", remoteHost: "macpro", generatedAt: T0, listedAt: T0,
     });
-    expect(line).toContain("only macpro's own PRs are exported");
+    expect(line).toContain("only PRs macpro's gh user authored or merged are exported");
   });
 
   // Pins: behavior already correct at f69bc98.

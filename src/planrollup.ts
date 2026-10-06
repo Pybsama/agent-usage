@@ -61,6 +61,7 @@ import {
   repoAliasMap,
   type CampaignCard,
   type PipelineMerge,
+  type PrHeadRef,
 } from "./pipeline-ledger";
 import { reworkSplit, type ReworkInput } from "./rework";
 import type { CampaignCensusRow, CampaignUsage, SqliteStore } from "./store";
@@ -680,6 +681,8 @@ export interface PlanRollupOptions {
   repoUrls?: Record<string, string>;
   /** `config.repoPaths`, for canonicalizing both the ledger and `repoUrls`. */
   repoPaths?: Record<string, string>;
+  /** The pushed exports' head refs, read per refresh: the source `/api/pipeline` reads. */
+  headRefs?: () => PrHeadRef[];
 }
 
 /**
@@ -698,6 +701,7 @@ export class PlanRollupIndex {
   private readonly muninnUrl: string | null;
   private readonly repoUrls: Map<string, string>;
   private readonly repoPaths?: Record<string, string>;
+  private readonly headRefs?: () => PrHeadRef[];
   private warm: PlansPayload | null = null;
 
   /**
@@ -728,6 +732,7 @@ export class PlanRollupIndex {
     this.muninnUrl = opts.muninnUrl || null;
     this.repoUrls = canonicalRepoUrls(opts.repoUrls, opts.repoPaths);
     if (opts.repoPaths) this.repoPaths = opts.repoPaths;
+    if (opts.headRefs) this.headRefs = opts.headRefs;
   }
 
   /**
@@ -761,6 +766,9 @@ export class PlanRollupIndex {
           // passes it: without it one real merge is recorded under two repo keys
           // and the plan counts it twice.
           ...(this.repoPaths ? { repoPaths: this.repoPaths } : {}),
+          // ...and its head refs, so a branch-target review credits the same
+          // PR here as on `/api/pipeline`.
+          ...(this.headRefs ? { headRefs: this.headRefs() } : {}),
           refreshedAt: new Date(startedMs).toISOString(),
           refreshMs: 0,
         }),
@@ -816,6 +824,8 @@ export function readPlansRollupInput(
     muninnUrl: string | null;
     repoUrls: ReadonlyMap<string, string>;
     repoPaths?: Record<string, string>;
+    /** The pushed exports' head refs — see `PlanRollupOptions.headRefs`. */
+    headRefs?: PrHeadRef[];
     /** `config.planDir` is set — see `PlansPayload.configured`. */
     configured?: boolean;
     refreshedAt: string;
@@ -826,7 +836,10 @@ export function readPlansRollupInput(
   const nowMs = opts.nowMs ?? Date.now();
   const sinceIso = new Date(nowMs - PLANS_MAX_DAYS * 86_400_000).toISOString();
   const ledger = buildPipelineLedger(
-    store.pipelineLedgerInput(sinceIso, opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+    store.pipelineLedgerInput(sinceIso, {
+      ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+      ...(opts.headRefs?.length ? { headRefs: opts.headRefs } : {}),
+    }),
   );
 
   // THE ATTRIBUTION IS THE WARM ONE, EXTENDED — never recomputed. What the warm

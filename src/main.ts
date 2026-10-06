@@ -49,6 +49,8 @@ import {
   exportIsStale,
   exportSlugs,
   formatExportLog,
+  exportedMergesByUser,
+  indexHeadRefs,
   readRemoteConfirmExports,
   runConfirmExport,
   staleExportLine,
@@ -844,6 +846,9 @@ async function pipelineReport(
 ): Promise<void> {
   const sinceIso = parsePipelineSince(since, Date.now());
   let refresh: { ranAt: string; caveat: string; lines: string[] } | null = null;
+  // Read once: the refresh confirms from it, and the ledger reads its merges
+  // for `landed-unledgered` rows (R13-3) — with or without `--no-refresh`.
+  const exports = remoteExports(cfg);
   if (noRefresh) {
     console.error(`Reading ${dbPath} (no merge_confirm refresh: --no-refresh).`);
   } else {
@@ -852,7 +857,6 @@ async function pipelineReport(
         `(read-only elsewhere; pass --no-refresh to skip the write).`,
     );
     const refresher = new MergeConfirmRefresher();
-    const exports = remoteExports(cfg);
     const report = await refresher.refresh(
       {
         sink: store,
@@ -882,6 +886,8 @@ async function pipelineReport(
     store.pipelineLedgerInput(sinceIso, {
       repoPaths: cfg?.repoPaths,
       repoUrls: cfg?.repoUrls,
+      exportedMerges: exportedMergesByUser(exports),
+      headRefs: indexHeadRefs(exports),
     }),
   );
   console.log(

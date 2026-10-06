@@ -7,7 +7,7 @@
 // has no checkout, and `gh pr view` answers "Resource protected by organization
 // SAML enforcement". The laptop has both. So the laptop lists the merged PRs of
 // those repos with two `gh pr list` calls per repo (a reachability probe, then
-// the search) and writes them to a file; the
+// the search), after one `gh api user` per run, and writes them to a file; the
 // existing transcript push carries the file to the mini (it lives inside the
 // pushed tree, `~/.claude/projects/`, and is not a `.jsonl`, so no transcript
 // walker reads it; the transport-freshness walk, which reads every file's
@@ -15,10 +15,14 @@
 // reads it and confirms from it, never asking `gh` about an owner a FRESH
 // export covers (`CONFIRM_EXPORT_COVERAGE_MAX_MS`).
 //
-// ONLY RUNE'S OWN PRs (ruled 2026-10-03): the list is `author:@me`, so
-// colleagues' merge titles never leave the laptop. A PR Rune merged but did not
-// author is therefore not confirmed from the export; the ledger's rows come
-// from his own sessions, so that is the rare case.
+// ONLY PRs RUNE AUTHORED OR MERGED (ruled 2026-10-03, widened by round-13
+// R13-3): the list is every PR merged in the window, filtered on the laptop to
+// those whose `author` or `mergedBy` is the authenticated `gh` user
+// (`gh api user`), so colleagues' own merges never leave the laptop. The
+// `author:@me` search it replaced missed a Dependabot PR Rune merged
+// (meadow-api #3535). `mergedBy` is what the ledger's `landed-unledgered`
+// rows read (`exportedMergesByUser`), and `headRef` is GitHub's own head
+// branch (`exportHeadRefs`).
 //
 // Both halves live here: the export (`runConfirmExport`, the `confirm-export`
 // verb in main.ts) and the reader (`readRemoteConfirmExports`, used by the
@@ -74,6 +78,12 @@ export interface ExportedPr {
   /** `<title> (#N)` — the subject GitHub writes for an unedited squash merge. */
   subject: string;
   mergedAt: string;
+  /** The author's login (`app/dependabot` for a bot) — absent in a file from before R13-3. */
+  author?: string;
+  /** Who merged it, as GitHub records it (the enqueuer for a merge-queue merge) — absent before R13-3. */
+  mergedBy?: string;
+  /** The PR's head branch (`headRefName`) — absent before R13-3. */
+  headRef?: string;
 }
 
 export interface ConfirmExportFile {
@@ -81,6 +91,12 @@ export interface ConfirmExportFile {
   host: string;
   /** The owners this export speaks for — the mini never asks `gh` about them. */
   owners: string[];
+  /**
+   * The `gh` login the export was filtered on (R13-3): a PR is in the file
+   * because this user authored or merged it. Absent in an older file, which
+   * then speaks for no `landed-unledgered` row.
+   */
+  user?: string;
   repos: Record<string, ExportedPr[]>;
   /**
    * Per repo: when its list was last fetched successfully. Equal to
@@ -158,10 +174,14 @@ async function spawnGh(argv: string[]): ReturnType<GhListRunner> {
   }
 }
 
+/** The fields one list asks for; `parseGhPrList` reads them. */
+export const CONFIRM_EXPORT_GH_FIELDS = "number,title,mergedAt,mergeCommit,mergedBy,author,headRefName";
+
 /**
- * `gh pr list` of one repo's merged PRs since a date, after the reachability
- * probe (`ghRepoProbeArgv`); a failing probe fails the repo. `author:@me` keeps
- * colleagues' PRs (and their titles) off the export.
+ * `gh pr list` of one repo's PRs merged since a date — EVERY author, one call
+ * (R13-3) — after the reachability probe (`ghRepoProbeArgv`); a failing probe
+ * fails the repo. The caller filters to the user's own PRs (`parseGhPrList`)
+ * before anything is written, so colleagues' PRs never reach the file.
  */
 export async function spawnGhPrList(
   slug: string,
@@ -174,14 +194,43 @@ export async function spawnGhPrList(
   if (!probe.ok) return { ok: false, out: "", error: `repo not reachable: ${probe.error}` };
   return spawnGh([
     gh, "pr", "list", "-R", slug, "--state", "merged",
-    "--search", `merged:>=${sinceDate} author:@me`,
-    "--json", "number,title,mergedAt,mergeCommit",
+    "--search", `merged:>=${sinceDate}`,
+    "--json", CONFIRM_EXPORT_GH_FIELDS,
     "--limit", String(limit),
   ]);
 }
 
-/** A `gh pr list --json number,title,mergedAt,mergeCommit` answer, or null when it is not one. */
-export function parseGhPrList(out: string): ExportedPr[] | null {
+/** The authenticated `gh` login, or why there is none. */
+export type GhWhoami = () => Promise<{ ok: boolean; login?: string; error?: string }>;
+
+/** `gh api user --jq .login` — one read-only call per export run. */
+export async function spawnGhWhoami(gh: string | null = resolveGhBinary()): ReturnType<GhWhoami> {
+  if (!gh) return { ok: false, error: `gh not found on PATH or at ${GH_FALLBACK_PATHS.join(", ")}` };
+  const res = await spawnGh([gh, "api", "user", "--jq", ".login"]);
+  const login = res.out.trim();
+  if (!res.ok) return { ok: false, error: res.error };
+  return /^[\w.-]+$/.test(login) ? { ok: true, login } : { ok: false, error: `gh api user answered ${JSON.stringify(login)}` };
+}
+
+const loginOf = (x: unknown): string | undefined => {
+  const l = (x as { login?: unknown } | null | undefined)?.login;
+  return typeof l === "string" && l ? l : undefined;
+};
+
+/**
+ * A `gh pr list --json CONFIRM_EXPORT_GH_FIELDS` answer, or null when it is not
+ * one. With `user`, only the PRs that user authored or merged (case-insensitive
+ * login) are kept — the export's privacy rule; without it, every PR.
+ */
+export function parseGhPrList(out: string, user?: string): ExportedPr[] | null {
+  return parseGhPrListCounted(out, user)?.prs ?? null;
+}
+
+/**
+ * `parseGhPrList`, plus `listed`: how many entries gh returned BEFORE the user
+ * filter — what `--limit` truncates, so what the truncation check compares.
+ */
+export function parseGhPrListCounted(out: string, user?: string): { prs: ExportedPr[]; listed: number } | null {
   let j: unknown;
   try {
     j = JSON.parse(out);
@@ -193,10 +242,25 @@ export function parseGhPrList(out: string): ExportedPr[] | null {
   for (const p of j as any[]) {
     const oid = p?.mergeCommit?.oid;
     if (!Number.isInteger(p?.number) || typeof oid !== "string" || !oid || typeof p.mergedAt !== "string") continue;
+    const author = loginOf(p.author);
+    const mergedBy = loginOf(p.mergedBy);
+    if (user !== undefined) {
+      const me = user.toLowerCase();
+      if (author?.toLowerCase() !== me && mergedBy?.toLowerCase() !== me) continue;
+    }
     const title = typeof p.title === "string" ? p.title.trim() : "";
-    prs.push({ pr: p.number, sha: oid, subject: `${title} (#${p.number})`, mergedAt: p.mergedAt });
+    const headRef = typeof p.headRefName === "string" && p.headRefName ? p.headRefName : undefined;
+    prs.push({
+      pr: p.number,
+      sha: oid,
+      subject: `${title} (#${p.number})`,
+      mergedAt: p.mergedAt,
+      ...(author ? { author } : {}),
+      ...(mergedBy ? { mergedBy } : {}),
+      ...(headRef ? { headRef } : {}),
+    });
   }
-  return prs.sort((a, b) => b.pr - a.pr);
+  return { prs: prs.sort((a, b) => b.pr - a.pr), listed: j.length };
 }
 
 export interface ConfirmExportRepoResult {
@@ -214,9 +278,11 @@ export interface ConfirmExportRepoResult {
 }
 
 export interface ConfirmExportResult {
-  /** Null when nothing was written: every repo failed (or there were none). */
+  /** Null when nothing was written: every repo failed, there were none, or the login lookup failed. */
   written: ConfirmExportFile | null;
   repos: ConfirmExportRepoResult[];
+  /** Why the run asked no repo at all — the `gh api user` lookup failed. */
+  error?: string;
 }
 
 /** The previous export at `path`, or null when there is none or it does not parse. */
@@ -250,10 +316,15 @@ export async function runConfirmExport(opts: {
   /** Slug → this host's checkout of it, for the file's `paths` (`exportPaths`). */
   repoPaths?: Record<string, string>;
   runGh?: GhListRunner;
+  /** The login lookup; a failure writes nothing, since no list can be filtered without it. */
+  whoami?: GhWhoami;
   now?: () => number;
   limit?: number;
 }): Promise<ConfirmExportResult> {
   const runGh = opts.runGh ?? spawnGhPrList;
+  const who = await (opts.whoami ?? (() => spawnGhWhoami()))();
+  if (!who.ok || !who.login) return { written: null, repos: [], error: `gh api user failed — ${who.error ?? "no login"}` };
+  const user = who.login;
   const limit = opts.limit ?? CONFIRM_EXPORT_GH_LIMIT;
   const sinceDate = opts.sinceIso.slice(0, 10);
   const previous = existsSync(opts.out) ? readPrevious(opts.out) : null;
@@ -264,8 +335,9 @@ export async function runConfirmExport(opts: {
   let anyOk = false;
   for (const slug of opts.slugs) {
     const res = await runGh(slug, sinceDate, limit);
-    const prs = res.ok ? parseGhPrList(res.out) : null;
-    if (prs) {
+    const parsed = res.ok ? parseGhPrListCounted(res.out, user) : null;
+    const prs = parsed?.prs;
+    if (parsed && prs) {
       anyOk = true;
       repos[slug] = prs;
       listedAt[slug] = generatedAt;
@@ -274,7 +346,9 @@ export async function runConfirmExport(opts: {
         ok: true,
         prs: prs.length,
         listedAt: generatedAt,
-        ...(prs.length >= limit ? { truncated: true } : {}),
+        // gh's raw count, not the user's slice of it: `--limit` cuts the list
+        // before the filter runs (fix round 1).
+        ...(parsed.listed >= limit ? { truncated: true } : {}),
       });
       continue;
     }
@@ -298,6 +372,7 @@ export async function runConfirmExport(opts: {
     generatedAt,
     host: opts.host,
     owners: [...opts.owners],
+    user,
     repos,
     listedAt,
     paths: exportPaths(opts.repoPaths),
@@ -349,6 +424,7 @@ export function formatExportLog(result: ConfirmExportResult, out: string, sinceI
       (counts ? ` (${counts})` : "") +
       (failed ? `; ${failed} failed` : ""),
   ];
+  if (result.error) lines.push(`${nowIso} confirm-export: ${result.error}`);
   for (const r of result.repos) {
     if (!r.ok) {
       lines.push(
@@ -380,11 +456,20 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
   const rawListed = o.listedAt && typeof o.listedAt === "object" ? (o.listedAt as Record<string, unknown>) : {};
   for (const [slug, list] of Object.entries(o.repos as Record<string, unknown>)) {
     if (!SLUG_RE.test(slug) || !Array.isArray(list)) continue;
-    repos[slug] = list.filter(
-      (p: any): p is ExportedPr =>
-        Number.isInteger(p?.pr) && p.pr > 0 && typeof p.sha === "string" && /^[0-9a-f]{7,64}$/i.test(p.sha) &&
-        typeof p.subject === "string" && !!p.subject && typeof p.mergedAt === "string",
-    );
+    repos[slug] = list
+      .filter(
+        (p: any): p is ExportedPr =>
+          Number.isInteger(p?.pr) && p.pr > 0 && typeof p.sha === "string" && /^[0-9a-f]{7,64}$/i.test(p.sha) &&
+          typeof p.subject === "string" && !!p.subject && typeof p.mergedAt === "string",
+      )
+      // The R13-3 fields only when they are strings; a malformed one is dropped, not the PR.
+      .map((p: any) => {
+        const pr: ExportedPr = { pr: p.pr, sha: p.sha, subject: p.subject, mergedAt: p.mergedAt };
+        for (const k of ["author", "mergedBy", "headRef"] as const) {
+          if (typeof p[k] === "string" && p[k]) pr[k] = p[k];
+        }
+        return pr;
+      });
     // Missing or unparseable (a file from before the field): the file's own time.
     const at = rawListed[slug];
     listedAt[slug] = typeof at === "string" && !Number.isNaN(Date.parse(at)) ? at : o.generatedAt;
@@ -395,16 +480,28 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
           typeof p?.slug === "string" && SLUG_RE.test(p.slug) && typeof p.path === "string" && p.path.startsWith("/"),
       ).map((p) => ({ slug: p.slug, path: p.path }))
     : [];
-  return { generatedAt: o.generatedAt, host: typeof o.host === "string" ? o.host : "", owners, repos, listedAt, paths };
+  return {
+    generatedAt: o.generatedAt,
+    host: typeof o.host === "string" ? o.host : "",
+    owners,
+    ...(typeof o.user === "string" && o.user ? { user: o.user } : {}),
+    repos,
+    listedAt,
+    paths,
+  };
 }
 
 /** One remote export, as the dashboard host reads it. */
 export interface RemoteExport {
   /** The dashboard's own label for the remote that pushed it (`remotes[].host`). */
   host: string;
+  /** The repo as the export spells it (the index key is lower-cased); absent, the key. */
+  slug?: string;
   generatedAt: string;
   /** When THIS repo's list was last fetched — the confirmation's `confirmed_at`. */
   listedAt: string;
+  /** The file's `user` (R13-3); absent for an older exporter. */
+  user?: string;
   prs: Map<number, ExportedPr>;
 }
 
@@ -492,11 +589,84 @@ export function readRemoteConfirmExports(remotes: { host: string; dir: string }[
       if (prior && Date.parse(prior.listedAt) >= Date.parse(listedAt)) continue;
       index.bySlug.set(key, {
         host: r.host,
+        slug,
         generatedAt: file.generatedAt,
         listedAt,
+        ...(file.user ? { user: file.user } : {}),
         prs: new Map(list.map((p) => [p.pr, p])),
       });
     }
   }
   return index;
+}
+
+/** One exported PR the export's own user merged — a `landed-unledgered` candidate (R13-3). */
+export interface ExportedMerge {
+  /** The `owner/repo` as the export spells it. */
+  slug: string;
+  prNumber: number;
+  mergedAt: string;
+  sha: string;
+  subject: string;
+  /** The dashboard's label for the remote that pushed the export. */
+  host: string;
+  /** When that repo's list was fetched. */
+  listedAt: string;
+}
+
+/**
+ * Every PR in the index that the export's user MERGED (`mergedBy` = `user`,
+ * case-insensitively). A PR the user authored and someone else merged is not
+ * one, and neither is any PR of a file with no `user` (an older exporter).
+ */
+export function exportedMergesByUser(index: RemoteConfirmIndex | undefined): ExportedMerge[] {
+  const out: ExportedMerge[] = [];
+  for (const [key, e] of index?.bySlug ?? []) {
+    const me = e.user?.toLowerCase();
+    if (!me) continue;
+    for (const p of e.prs.values()) {
+      if (p.mergedBy?.toLowerCase() !== me) continue;
+      out.push({ slug: e.slug ?? key, prNumber: p.pr, mergedAt: p.mergedAt, sha: p.sha, subject: p.subject, host: e.host, listedAt: e.listedAt });
+    }
+  }
+  return out.sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || a.slug.localeCompare(b.slug) || b.prNumber - a.prNumber);
+}
+
+/** A PR's head branch as GitHub records it — the shape PR #250's `PrHeadRef` ledger input takes. */
+export interface PrHeadRef {
+  repo: string;
+  prNumber: number;
+  headRef: string;
+  mergedAt: string;
+}
+
+/**
+ * One file's head refs: one per exported PR that carries `headRef`, keyed by
+ * the export's slug. The dashboard reads the index instead (`indexHeadRefs`).
+ */
+export function exportHeadRefs(file: ConfirmExportFile | null | undefined): PrHeadRef[] {
+  const out: PrHeadRef[] = [];
+  for (const [repo, list] of Object.entries(file?.repos ?? {})) {
+    for (const p of list) {
+      if (p.headRef) out.push({ repo, prNumber: p.pr, headRef: p.headRef, mergedAt: p.mergedAt });
+    }
+  }
+  return out;
+}
+
+/**
+ * The head refs of every repo in the index — the dashboard's GitHub head
+ * source for branch-target review credit (`SqliteStore.prHeadRefs`, which
+ * re-keys each slug onto the canonical repo). Every exported PR counts, not
+ * only the user's merges: a PR the user authored and a colleague merged was
+ * still reviewed from its branch.
+ */
+export function indexHeadRefs(index: RemoteConfirmIndex | undefined): PrHeadRef[] {
+  const out: PrHeadRef[] = [];
+  for (const [key, e] of index?.bySlug ?? []) {
+    for (const p of e.prs.values()) {
+      if (p.headRef) out.push({ repo: e.slug ?? key, prNumber: p.pr, headRef: p.headRef, mergedAt: p.mergedAt });
+    }
+  }
+  return out;
 }

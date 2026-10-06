@@ -184,6 +184,8 @@ import {
   buildPipelineLedger,
   markersVersionCaveat,
   parsePipelineSince,
+  type LedgerExportedMerge,
+  type PrHeadRef,
   type PipelineMerge,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED_DATE,
@@ -659,6 +661,13 @@ export interface ServerContext {
    * is never guessed from a checkout path.
    */
   readonly repoUrls?: Record<string, string>;
+  /**
+   * The pushed confirm exports, read per `GET /api/pipeline` — one small JSON
+   * file per remote: the merges by their user (`exportedMergesByUser`, R13-3)
+   * for its `landed-unledgered` rows, and every exported PR's head ref
+   * (`indexHeadRefs`) for branch-target review credit. Absent: neither.
+   */
+  readonly pipelineExports?: () => { exportedMerges: LedgerExportedMerge[]; headRefs: PrHeadRef[] };
   /**
    * The warm plan index (`config.planDir`), refreshed on the ingest tick and
    * read once per live session. Always present as an OBJECT — a server with no
@@ -3289,6 +3298,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         store.pipelineLedgerInput(sinceIso, {
           repoPaths: ctx.repoPaths,
           repoUrls: ctx.repoUrls,
+          ...(ctx.pipelineExports?.() ?? {}),
         }),
       );
       // The campaign cards' spend half. STILL BUILT AND STILL SERVED, though the

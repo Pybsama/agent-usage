@@ -878,3 +878,36 @@ describe("the page", () => {
     expect(mount.querySelector("table")).toBeNull();
   });
 });
+
+// Round-13 R13-3: a merge GitHub reports and no session recorded.
+describe("landed-unledgered on the page", () => {
+  test("the Merges-landed tile counts it and the row's state names it, with a dead row", async () => {
+    const p = payload();
+    // Not in `merges` (fix round 1): the tile prints it beside the total.
+    p.compliance = { ...p.compliance, landedUnledgered: 1 };
+    p.merges = [
+      ...p.merges,
+      merge({ prNumber: 3535, state: "landed-unledgered", via: "export", sessionId: null, sessionTitle: null, indexInSession: 0 }),
+    ];
+    const { mount } = await mountPage(p);
+    const card = [...mount.querySelectorAll(".card")].find((c) => c.querySelector(".label")?.textContent === "Merges landed")!;
+    expect(card.querySelector(".small")!.textContent).toBe("4 in window + 1 landed without a row · 0 unconfirmed · 0 composed only");
+    const row = [...mount.querySelectorAll(".pipe-table tbody tr")].find((r) => r.textContent?.includes("#3535"))!;
+    const cell = [...row.querySelectorAll("td")].find((td) => td.textContent === "landed-unledgered")!;
+    expect(cell.getAttribute("title")).toMatch(/no session recorded the merge/);
+    expect(row.classList.contains("pipe-row-dead")).toBe(true);
+  });
+
+  test("its Reviews cell says no evidence and its Session cell no session (fix round 1)", async () => {
+    const p = payload();
+    p.compliance = { ...p.compliance, landedUnledgered: 1 };
+    p.merges = [
+      ...p.merges,
+      merge({ prNumber: 3535, state: "landed-unledgered", via: "export", sessionId: null, sessionTitle: null, provider: "unknown", indexInSession: 0 }),
+    ];
+    const { mount } = await mountPage(p);
+    const row = [...mount.querySelectorAll(".pipe-table tbody tr")].find((r) => r.textContent?.includes("#3535"))!;
+    const cells = [...row.querySelectorAll("td")].map((td) => td.textContent);
+    expect(cells.slice(-2)).toEqual(["no evidence", "no session"]);
+  });
+});

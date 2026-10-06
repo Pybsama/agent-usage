@@ -43,6 +43,7 @@ import {
   type LedgerEvent,
   type LedgerInput,
   type LedgerReview,
+  type LedgerExportedMerge,
   type LedgerFixLoopEvent,
   type LedgerVerifyEvent,
   type PrHeadRef,
@@ -55,6 +56,7 @@ import {
   prTitleAgrees,
   repoAliasMap,
   repoFoldRoots,
+  slugRepoKey,
   solePrKey,
   soleRepoPrs,
 } from "./pipeline-ledger";
@@ -5552,12 +5554,23 @@ export class SqliteStore
 
   /**
    * The `(repo, PR) → head branch` source the ledger credits branch targets
-   * through (`PrHeadRef`), for the named branches. EMPTY until a GitHub head
-   * source lands (fix round 2 of v26): transcripts name no head for certain,
-   * and `merge-head` rows an earlier v26 build stored are never read.
+   * through (`PrHeadRef`), for the named branches: GitHub's own `headRefName`
+   * from the pushed confirm export (`indexHeadRefs`, R13-3), its slug re-keyed
+   * onto the canonical repo (`slugRepoKey`). Transcripts name no head for
+   * certain, and `merge-head` rows an earlier v26 build stored are never read.
+   * A RuneLind repo no export lists has no head, so its branch targets credit
+   * nothing.
    */
-  prHeadRefs(_branches: string[]): PrHeadRef[] {
-    return [];
+  prHeadRefs(
+    branches: string[],
+    source: readonly PrHeadRef[] = [],
+    keys: { repoAliases?: Map<string, string>; repoUrls?: Record<string, string> } = {},
+  ): PrHeadRef[] {
+    if (!branches.length || !source.length) return [];
+    const want = new Set(branches);
+    return source
+      .filter((h) => want.has(h.headRef))
+      .map((h) => ({ ...h, repo: slugRepoKey(h.repo, keys.repoAliases, keys.repoUrls) }));
   }
 
   /**
@@ -5597,7 +5610,14 @@ export class SqliteStore
    */
   pipelineLedgerInput(
     sinceIso: string,
-    opts: { repoPaths?: Record<string, string>; repoUrls?: Record<string, string> } = {},
+    opts: {
+      repoPaths?: Record<string, string>;
+      repoUrls?: Record<string, string>;
+      /** The pushed export's merges by its user (`exportedMergesByUser`, R13-3). */
+      exportedMerges?: LedgerExportedMerge[];
+      /** The pushed export's head refs (`indexHeadRefs`), slugs as exported. */
+      headRefs?: PrHeadRef[];
+    } = {},
   ): LedgerInput {
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
     const contextFrom = new Date(Date.parse(sinceIso) - windowMs).toISOString();
@@ -5680,8 +5700,25 @@ export class SqliteStore
           .get(contextFrom) as { v: number | null }
       ).v;
 
+    // Every (repo, PR) a merge event names, for the `landed-unledgered` check
+    // (R13-3) — read only when there is an export to check, and whole, so a
+    // merge composed in a session outside the window's set still counts as
+    // ledgered. Keyed by `repo`, the `project` only when `repo` is null (fix
+    // round 1). Numberless merge commands are not read here: one near an
+    // in-window export merge is in a loaded session (see
+    // `NUMBERLESS_MERGE_REACH_BEFORE_MS`), so the ledger's own rows carry it.
+    const ledgeredPrs = opts.exportedMerges?.length
+      ? (this.db
+          .query(
+            `SELECT DISTINCT COALESCE(repo, project) AS repo, pr_number AS prNumber
+               FROM pipeline_merge_event
+              WHERE pr_number IS NOT NULL AND COALESCE(repo, project) IS NOT NULL`,
+          )
+          .all() as { repo: string; prNumber: number }[])
+      : [];
     return {
       ...this.ledgerInputForSessions(sessionIds, opts),
+      ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges, ledgeredPrs } : {}),
       verifyEvents,
       fixLoopEvents,
       markersVersion: {
@@ -5723,6 +5760,8 @@ export class SqliteStore
       repoAliases?: Map<string, string>;
       /** `config.repoUrls`, read in reverse — see `LedgerInput.repoUrls`. */
       repoUrls?: Record<string, string>;
+      /** GitHub head refs, slugs as exported — see `prHeadRefs`. */
+      headRefs?: PrHeadRef[];
     } = {},
   ): LedgerInput {
     const evCols =
@@ -5823,6 +5862,36 @@ export class SqliteStore
           .all(...([reachFrom, ...sessionIds, ...sessionIds] as never[])) as LaunchRow[]),
       );
     }
+    // ...and launches from OTHER sessions whose BRANCH target was the head of
+    // a PR these sessions merged (C3), the same reach. Matched on the PR number
+    // and the branch only; `branchTargetPr` checks the repo and the uniqueness.
+    const headRefs = opts.headRefs ?? [];
+    if (earliest && headRefs.length) {
+      const mergedPrs = new Set(
+        bySession<{ n: number }>(
+          `SELECT DISTINCT pr_number AS n FROM pipeline_merge_event
+            WHERE pr_number IS NOT NULL AND session_id IN (${holes})`,
+        ).map((r) => r.n),
+      );
+      const branches = [...new Set(headRefs.filter((h) => mergedPrs.has(h.prNumber)).map((h) => h.headRef))];
+      if (branches.length) {
+        const reachFrom = new Date(Date.parse(earliest) - reachMs).toISOString();
+        launches.push(
+          ...(this.db
+            .query(
+              `SELECT ${launchCols}
+                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+                  AND p.tool_use_id IN (
+                    SELECT q.tool_use_id FROM pipeline_event q
+                     WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''
+                       AND q.pr_number IS NULL AND q.repo LIKE '=%@%'
+                       AND substr(q.repo, instr(q.repo, '@') + 1) IN (${branches.map(() => "?").join(", ")}))
+                  AND p.session_id NOT IN (${holes})`,
+            )
+            .all(...([reachFrom, ...branches, ...sessionIds] as never[])) as LaunchRow[]),
+        );
+      }
+    }
     // ...and the PR heads every loaded branch target names: the ledger credits
     // a branch only when ONE merged PR had it.
     const branchTargets = [
@@ -5832,7 +5901,10 @@ export class SqliteStore
           .map((l) => l.repo!.slice(l.repo!.indexOf("@") + 1)),
       ),
     ];
-    const prHeads = this.prHeadRefs(branchTargets);
+    const prHeads = this.prHeadRefs(branchTargets, headRefs, {
+      repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
+      repoUrls: opts.repoUrls,
+    });
     // ...and the `/code-review` runs of OTHER sessions whose arguments named a
     // PR these sessions merged (v22): the same reach, for a run placed by its
     // arguments. A model-started run is its `review-skill` event plus its

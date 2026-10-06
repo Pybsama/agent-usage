@@ -698,15 +698,20 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
        --out ~/.claude/projects/.claude-usage-confirm-export.json
    ```
    Two `gh pr list` calls per repo: a reachability probe without `--search`, then
-   `gh pr list -R <slug> --state merged --search "merged:>=<since> author:@me"`,
+   `gh pr list -R <slug> --state merged --search "merged:>=<since>" --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName`,
    for every `repoPaths` key (configured or derived from a checkout's remote,
    see `repoPaths` above) or `repoUrls` value whose owner is in
    `confirmExportOwners` (default `example-org`), plus every `confirmExportRepos`
-   slug, since the ledger's 90-day horizon (`--since` overrides). **Only your
-   own PRs** (`author:@me`, ruled 2026-10-03), so colleagues' merge titles never
-   leave the laptop; a PR you merged but did not author is not confirmed from
-   the export. The file is
-   `{generatedAt, host, owners, repos: {<slug>: [{pr, sha, subject, mergedAt}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`,
+   slug, since the ledger's 90-day horizon (`--since` overrides). **Only PRs you
+   authored or merged** (ruled 2026-10-03, widened by round-13 R13-3): one `gh
+   api user --jq .login` per run names you, and the list is filtered on
+   `author.login` or `mergedBy.login` before anything is written, so a
+   colleague's own merge never leaves the laptop, while a Dependabot PR you
+   merged is in the file (the `author:@me` search before R13-3 missed
+   meadow-api #3535). A failed login lookup writes nothing. The file is
+   `{generatedAt, host, owners, user, repos: {<slug>: [{pr, sha, subject, mergedAt, author, mergedBy, headRef}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`;
+   `user`, `author`, `mergedBy` and `headRef` are absent in a file from an
+   older build, and an older reader ignores them,
    written atomically. `paths` lists the laptop's checkout of every repo it
    knows one of, at any owner, so the mini learns slug ↔ path pairs without a
    `repoPaths` entry; a file without it (an older build) reads as no pairs. A successful call replaces that repo's list with the
@@ -748,9 +753,22 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    and `report --pipeline` prints a line for it. A stale file only delays
    confirmations; it never removes one.
 
-   The export lists only the exporter's own PRs (`author:@me`), so a covered
-   repo's PR someone else authored stays unconfirmed on the mini (`composed-unconfirmed` or `merge-unconfirmed`); the
-   report line for a covered repo says so.
+   The export lists only PRs the exporter's `gh` user authored or merged, so a
+   covered repo's PR nobody there authored or merged stays unconfirmed on the
+   mini (`composed-unconfirmed` or `merge-unconfirmed`); the report line for a
+   covered repo says so.
+
+   Every exported PR whose `mergedBy` is the file's `user`, merged inside the
+   ledger window, with no merge event of any session under its canonical
+   (repo, PR), is a `landed-unledgered` ledger row (round-13 R13-3) on both
+   `GET /api/pipeline` and `report --pipeline`: a UI merge from a shared
+   compose, a merge script, a merge nobody stated. A PR you authored and
+   someone else merged is not one. Each exported PR's `headRef` is also the
+   GitHub head source for branch-target review credit (`Review target:
+   owner/repo@branch`, ruling C3): its slug is re-keyed onto the canonical
+   repo (the alias map, then `repoUrls` read backwards). Only repos the
+   export lists get that credit — the example-org repos today; a RuneLind repo the
+   export does not list gets none, and the mini never asks `gh` for it.
 
 Check it on the mini: `bun run src/main.ts report --pipeline --config
 claude-usage.json --no-refresh` reads the result, and the refresh lines in a

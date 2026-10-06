@@ -85,7 +85,7 @@ import {
 import { CodexRolloutScanner } from "./codex-ingest";
 import { ingestOpencode } from "./opencode-scan";
 import { MergeConfirmRefresher, refreshFromServe } from "./merge-confirm";
-import { readRemoteConfirmExports } from "./confirm-export";
+import { exportedMergesByUser, indexHeadRefs, readRemoteConfirmExports } from "./confirm-export";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -712,6 +712,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     muninnUrl: opts.muninnUrl,
     ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
     ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+    // The head refs `/api/pipeline` reads (`pipelineExports` below), so a
+    // branch-target review credits the same PR on both surfaces. Called on the
+    // tick, after `remoteRoots` exists.
+    headRefs: () =>
+      indexHeadRefs(readRemoteConfirmExports(remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir })))),
   });
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
@@ -1210,6 +1215,12 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // ...and the coordinate map beside it: `/api/merges` resolves PR links
     // server-side through the same pair the plan surfaces use.
     ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
+    // The pushed exports, read once per `/api/pipeline` request: their merges
+    // for the `landed-unledgered` rows, their head refs for branch targets.
+    pipelineExports: () => {
+      const index = readRemoteConfirmExports(remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir })));
+      return { exportedMerges: exportedMergesByUser(index), headRefs: indexHeadRefs(index) };
+    },
     planIndex,
     planRollup,
     applyDerived,
