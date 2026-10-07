@@ -42,6 +42,10 @@ export const PRICING: Record<string, ModelPrice> = {
   "claude-sonnet-4-6": { input: 3, output: 15 },
   "claude-sonnet-4-5": { input: 3, output: 15 },
   "claude-sonnet-4": { input: 3, output: 15 },
+  // Haiku 5.5 — $0.10 / $0.50 for prompts ≤100k tokens; over 100k it is
+  // $0.50 / $2.50. Rows are priced in aggregate, so only the ≤100k tier is
+  // modeled: largest Haiku 5.5 prompt on 2026-10-07 was 44,254 tokens.
+  "claude-haiku-5-5": { input: 0.1, output: 0.5 },
   // Haiku tier — $1 / $5 per 1M
   "claude-haiku-4-5": { input: 1, output: 5 },
 
