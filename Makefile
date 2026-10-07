@@ -89,6 +89,16 @@ endef
 #
 #   make deploy SERVE_HOST=127.0.0.1,100.64.0.10
 #   make install SERVE_HOST=127.0.0.1,100.64.0.10
+#
+# A HOST THAT ALWAYS SERVES TAILSCALE says so once, in a gitignored local.mk
+# next to this file, and every re-render picks it up:
+#
+#   SERVE_HOST ?= 127.0.0.1,100.64.0.10
+#
+# The mini lost its Tailscale bind on 2026-10-06 to an install run without the
+# argument. A SERVE_HOST on the command line or in the environment still wins
+# over local.mk.
+-include $(REPO)/local.mk
 SERVE_HOST ?= 127.0.0.1
 
 # AN EMPTY `SERVE_HOST=` IS REFUSED HERE, on both arms, rather than rendered.
@@ -113,6 +123,7 @@ define require-host
 		echo "make: SERVE_HOST is empty — that names no address to bind." >&2; \
 		echo "  Leave it unset for loopback, or give one: make $@ SERVE_HOST=127.0.0.1" >&2; \
 		echo "  A Tailscale-reachable host names both: SERVE_HOST=127.0.0.1,<tailscale ip>" >&2; \
+		echo "  (Also check $(REPO)/local.mk and the environment for an empty SERVE_HOST.)" >&2; \
 		exit 1; }
 endef
 
@@ -223,7 +234,7 @@ SHELL_SRC := $(filter-out $(REPO)/scripts/live-attach.sh,$(wildcard $(REPO)/scri
 # dedupe must not change what the line says.
 .PHONY: help
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) \
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(REPO)/Makefile \
 		| awk 'BEGIN{FS=":.*?## "}!seen[$$1]++{printf "  \033[36m%-15s\033[0m %s\n", $$1, $$2}'
 
 # `bun test` TRANSPILES rather than type-checks, so nothing in this repo ran

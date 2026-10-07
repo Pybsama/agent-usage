@@ -26,7 +26,9 @@ No runtime dependencies, no framework — just Bun and the standard library.
 > unattended and restarts forever: `make install-serve` renders `127.0.0.1`
 > into the LaunchAgent (or the systemd unit), and reaching it from another
 > machine takes saying so —
-> `make install-serve SERVE_HOST=127.0.0.1,<this-host's-tailscale-ip>`. Prefer
+> `make install-serve SERVE_HOST=127.0.0.1,<this-host's-tailscale-ip>`, or once
+> for every re-render in a gitignored `local.mk` next to the Makefile:
+> `SERVE_HOST ?= <same list>`. Prefer
 > that comma list to `0.0.0.0`: it binds one listener per address, so the
 > machines you named reach the dashboard and the rest of your LAN does not.
 > `make run` binds `$SERVE_HOST` too, and defaults to loopback the same way.

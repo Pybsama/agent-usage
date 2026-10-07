@@ -977,7 +977,8 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 `make restart`. `install` reaches `install-serve`, and `deploy` runs the suite
 and a smoke poll before doing the same — so both render the bind address, and on
 **this deployment's** dashboard host both need
-`SERVE_HOST=127.0.0.1,100.64.0.10` to keep the mac pro reaching it. On a host
+`SERVE_HOST=127.0.0.1,100.64.0.10` to keep the mac pro reaching it — set once
+in a gitignored `local.mk` (`SERVE_HOST ?= …`), which the mini carries. On a host
 that serves only itself the default is what you want; see the warning at the top
 of the README before widening it.
 

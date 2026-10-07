@@ -602,6 +602,10 @@ run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
 # Substitute this host's own Tailscale address (`tailscale ip -4`).
 make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # renders every placeholder, mkdirs, bootstraps
 
+# Better: say it once. A gitignored local.mk in the repo is read by every
+# install/deploy/run, so a bare `make install` keeps the Tailscale bind:
+echo 'SERVE_HOST ?= 127.0.0.1,100.64.0.10' > local.mk
+
 # ...or the same thing by hand:
 mkdir -p ~/Library/Logs/claude-usage
 cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
