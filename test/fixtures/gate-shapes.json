@@ -396,21 +396,21 @@
     },
     {
       "name": "verify pass (stated)",
-      "phrase": "verify pass (<scope> fix round N, K items):",
+      "phrase": "verify pass (<scope> fix round N batch B, K items):",
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "Its result is stated in assistant prose as *\"verify pass (<scope> fix round N, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `plan-card` or `P3`, and K is the number of findings the round set out to fix (D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I; append \"(Z existence)\" to the tally when any red was existence-only)."
+          "text": "Its result is stated in assistant prose as *\"verify pass (<scope> fix round N batch B, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `P3` (keep a digit in it: the ledger reads a digitless token as a weak scope), `batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3 (D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I; append \"(Z existence)\" to the tally when any red was existence-only)."
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (<scope> fix round N, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `plan-card` or `P3`, and K is the number of findings the round set out to fix (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
+          "text": "Its result is stated in assistant prose as a ledger-parsed line, with the red→green tally riding INSIDE it: *\"verify pass (<scope> fix round N batch B, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*, where `<scope>` is the PR (its URL or `<repo> #<n>`), the branch (`<owner>/<repo>@<branch>`), or the slice, as one token such as `P3` (keep a digit in it: the ledger reads a digitless token as a weak scope), `batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3 (same `gate-verify` marker; **D is the count of findings that are a production defect or an inert fix — state `0 defects` explicitly, never omit the slot; I = how many of those D the fix round itself introduced, the injection rate's numerator since markers v15 — a defect that was already on main counts in D, not in I (round-11 R11-5, 2026-09-28: D mixed injected and pre-existing defects, so the rate overstated injection)**: round 9 measured 217/218 verified rounds returning findings, so the findings count cannot say whether the remedy injected anything, and the ledger reads the injection rate as rounds with D > 0 over rounds carrying the slot — markers v12, 2026-09-10; a line whose disposition is `pending`/`dispatching` mints nothing)."
         }
       ],
       "expectCount": 3,
       "kinds": ["gate-verify"],
       "channels": ["prose"],
-      "line": "verify pass (claude-usage #250 fix round 2, 3 items): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
+      "line": "verify pass (claude-usage #250 fix round 2 batch 2, 3 items): 4 findings, 2 defects (1 injected) — red→green 3/3 — merged."
     },
     {
       "name": "verify pass (skipped)",
@@ -425,7 +425,7 @@
           "text": "Skipping it is stated too (\"verify pass skipped: <why>\", e.g. a pure-revert or docs-only fix) — silence is the violation, not the skip."
         }
       ],
-      "expectCount": 4,
+      "expectCount": 5,
       "kinds": ["gate-verify"],
       "channels": ["prose"],
       "line": "verify pass skipped: comments only"
@@ -443,7 +443,7 @@
           "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
         }
       ],
-      "expectCount": 11,
+      "expectCount": 17,
       "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the ledger's gate association — enumerating the state space."
@@ -489,7 +489,7 @@
           "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
         }
       ],
-      "expectCount": 11,
+      "expectCount": 17,
       "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the merge-command shell lexer — deferring to follow-up, merging."
@@ -503,7 +503,7 @@
           "text": "- **Rebuild check, before any fix round** (added 2026-09-03 — the WRITE side of the decision section): read the PR body's `## Decisions not in the spec`. Classify each decision as **in-slice** (a choice the slice left open) or **slice-changing** (it alters what the slice asked for, contradicts it, or is a user overrule). If **S ≥ 1 slice-changing** decisions exist, do not open a fix round on that branch — state one line, count first, \"rebuild check: PR N — D decisions, S slice-changing — rebuilding because … / patching because S = 0\", and on rebuild correct the plan slice, close the PR unmerged, and dispatch a fresh `opus-implementer` from the corrected slice. Rationale: fix rounds are the least-reviewed code shipped (12/12 injecting, round 8), and a PR whose executor decided the design is a spec defect, not a code defect. An overrule always re-enters as a spec correction, never as a review comment. **The ≥3-total-decisions trigger is retired (round 9, 2026-09-10):** 16 of 16 rebuild-check lines that window chose \"patching\" against PRs declaring 4–10 decisions, every one \"inside the slice\" — a total count does not fork. S is the trigger; a line that states no S is not a rebuild check."
         }
       ],
-      "expectCount": 6,
+      "expectCount": 9,
       "kinds": ["rebuild-check"],
       "channels": ["prose"],
       "line": "rebuild check: PR 3 — 6 decisions, 0 slice-changing — patching because S = 0."
@@ -517,7 +517,7 @@
           "text": "- **Rebuild check, before any fix round** (added 2026-09-03 — the WRITE side of the decision section): read the PR body's `## Decisions not in the spec`. Classify each decision as **in-slice** (a choice the slice left open) or **slice-changing** (it alters what the slice asked for, contradicts it, or is a user overrule). If **S ≥ 1 slice-changing** decisions exist, do not open a fix round on that branch — state one line, count first, \"rebuild check: PR N — D decisions, S slice-changing — rebuilding because … / patching because S = 0\", and on rebuild correct the plan slice, close the PR unmerged, and dispatch a fresh `opus-implementer` from the corrected slice. Rationale: fix rounds are the least-reviewed code shipped (12/12 injecting, round 8), and a PR whose executor decided the design is a spec defect, not a code defect. An overrule always re-enters as a spec correction, never as a review comment. **The ≥3-total-decisions trigger is retired (round 9, 2026-09-10):** 16 of 16 rebuild-check lines that window chose \"patching\" against PRs declaring 4–10 decisions, every one \"inside the slice\" — a total count does not fork. S is the trigger; a line that states no S is not a rebuild check."
         }
       ],
-      "expectCount": 6,
+      "expectCount": 9,
       "kinds": ["rebuild-check"],
       "channels": ["prose"],
       "line": "rebuild check: PR 6 — 3 decisions, 1 slice-changing — rebuilding because the slice asked for the opposite."
@@ -525,9 +525,154 @@
   ],
   "clauses": [
     {
+      "name": "verify-brief opening (the line's scope and batch before the round; VERIFY_TEMPLATE_OPEN_RE, VERIFY_BRIEF_ROUND_RE)",
+      "file": "review-floor/SKILL.md",
+      "text": "*\"Adversarial verify of <scope> fix round N[ batch B] on <PR/branch>."
+    },
+    {
       "name": "verify-brief verdict (one D and one I; an inert or partial remedy counts in I)",
       "file": "review-floor/SKILL.md",
       "text": "one-line verdict: count; D, the number of those that are a production defect, an inert fix or a partial remedy; I, how many of those D this fix round itself introduced, where an inert or partial remedy counts in I, including one for an older defect; ONE number for D and ONE for I, never a conditional alternative (\"if you count it as …, it becomes …\"); the tallies as YOU re-derived them; and what you executed."
+    },
+    {
+      "name": "fix-round cap (global: at most 3 findings, N counts finding sets)",
+      "file": "global/CLAUDE.md",
+      "text": "- **A fix round takes at most 3 findings.** `fix round N` counts finding sets: round 1 fixes the review's findings, and round N+1 fixes what all of round N's verify passes returned."
+    },
+    {
+      "name": "fix-round batches (global: batch B only over 3 findings; the batched skip form verifyBatchRefused reads)",
+      "file": "global/CLAUDE.md",
+      "text": "If a set has more than 3 findings, run it as consecutive batches (`batch 1`, `batch 2`, …), each a fix diff with its own red→green and its own scoped verify pass; omit `batch B` when the set has 3 or fewer, and skip a batch's verify pass as `verify pass skipped (<scope> fix round N batch B, K items): <why>`."
+    },
+    {
+      "name": "stop rule and class check count N (global: round 2's batches, any round-2 verify pass)",
+      "file": "global/CLAUDE.md",
+      "text": "The stop rule (max 2 rounds) and the class check (round 3) count N, never batches: round 2's remaining batches still run and close with their own verify passes, and a defect any round-2 verify pass finds goes to the class check or a rebuild, never a round-3 patch."
+    },
+    {
+      "name": "mid-round slice change (global: a rebuild-check line with S ≥ 1)",
+      "file": "global/CLAUDE.md",
+      "text": "When fixing a finding would change what the slice asked for, take it out of the batch, state a rebuild-check line for that PR with S ≥ 1 and rebuild from the corrected slice; in ad-hoc work with no slice, put it to the user as a spec question."
+    },
+    {
+      "name": "fix-round cap (review-floor: at most 3 findings, batch B only over 3)",
+      "file": "review-floor/SKILL.md",
+      "text": "- **Batch cap, at most 3 findings per fix:** `fix round N` counts finding sets — round 1 fixes the review's findings, round N+1 fixes what all of round N's verify passes returned. A set of more than 3 findings runs as consecutive batches (`batch 1`, `batch 2`, …), each a fix diff with its own red→green and its own scoped verify pass, and each closes with its own line carrying `batch B`; a set of 3 or fewer omits the token."
+    },
+    {
+      "name": "batched skip form (review-floor; verifyBatchRefused, parseVerifyStatements)",
+      "file": "review-floor/SKILL.md",
+      "text": "A skipped batch states `verify pass skipped (<scope> fix round N batch B, K items): <why>`; the plain `verify pass skipped: <why>` is for a round with no batches."
+    },
+    {
+      "name": "stop rule and class check count N (review-floor: dedup key, any round-2 verify pass)",
+      "file": "review-floor/SKILL.md",
+      "text": "The stop rule (max 2 rounds) and the class check (round 3) count N, never batches; the ledger dedups on (session, scope, round, batch) (markers v28). Round 2's remaining batches still run and close with their own verify passes, and a defect any round-2 verify pass finds goes to the class check or a rebuild, never a round-3 patch."
+    },
+    {
+      "name": "mid-round slice change (review-floor: the rebuild-check line with S ≥ 1)",
+      "file": "review-floor/SKILL.md",
+      "text": "When fixing a finding would change what the slice asked for, take it out of the batch, state a rebuild-check line for that PR with S ≥ 1 (*\"rebuild check: PR N — D decisions, S slice-changing — rebuilding because …\"*, the rebuild check in `fable-orchestrate`) and rebuild from the corrected slice; in ad-hoc work with no slice, put it to the user as a spec question."
+    },
+    {
+      "name": "class check counts rounds, not batches (review-floor)",
+      "file": "review-floor/SKILL.md",
+      "text": "- **Class check at round 3:** at the third fix round (round N, not batch) touching the SAME surface,"
+    },
+    {
+      "name": "fix-round stop rule, verbatim default (fable-orchestrate: batches only over 3 findings, any round-2 verify pass)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "The default, stated verbatim unless the PR needs another: *\"fix-round stop rule: max 2 rounds, and a round with more than 3 findings runs as batches of at most 3; non-defect findings after that land as-is and are enumerated; a defect a round-2 verify pass finds triggers the class check or a rebuild, never a third patch round\"*. Round 2's remaining batches still run and close with their own verify passes; a defect any round-2 verify pass finds goes to the class check or a rebuild, never a round-3 patch."
+    },
+    {
+      "name": "fix-round batch cap (fable-orchestrate: omit batch B at 3 or fewer, count N)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "**Batch cap:** a fix round takes at most 3 findings; `fix round N` counts finding sets (round N+1 fixes what all of round N's verify passes returned), and a set of more than 3 runs as consecutive batches, each a fix diff with its own red→green and its own scoped verify pass; omit `batch B` when the set has 3 or fewer. The stop rule and the class check count N, never batches."
+    },
+    {
+      "name": "fix dispatch per batch (fable-orchestrate)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "**fresh `opus-implementer` agent**, one dispatch per batch of at most 3 findings"
+    },
+    {
+      "name": "mid-round rebuild check (fable-orchestrate: S ≥ 1)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "**Mid-round:** when fixing a finding would change what the slice asked for, take it out of the batch, state the line for that PR with S ≥ 1 (the correction counts in S), and rebuild from the corrected slice."
+    },
+    {
+      "name": "batched skip form (fable-orchestrate)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "*\"verify pass skipped: <why>\"* (a batch: *\"verify pass skipped (<scope> fix round N batch B, K items): <why>\"*)"
+    },
+    {
+      "name": "ship-pr stop rule, verbatim default (batches only over 3 findings, a round-2 verify pass)",
+      "file": "ship-pr/SKILL.md",
+      "text": "Before the first fix round, state the stop rule in one line of prose — default *\"fix-round stop rule: max 2 rounds, and a round with more than 3 findings runs as batches of at most 3; non-defect findings after that land as-is and are enumerated; a defect a round-2 verify pass finds triggers the class check or a rebuild, never a third patch round\"*"
+    },
+    {
+      "name": "ship-pr verify line: batch B only over 3, K this round or this batch, batched skip form",
+      "file": "ship-pr/SKILL.md",
+      "text": "`batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3 (N counts finding sets, B the batches of a set over 3 findings; D = production defects, inert fixes or partial remedies among the findings, `0 defects` stated, never omitted; I = those the round itself introduced, an inert or partial remedy for an older defect included — the ledger's injection rate reads I), or *\"verify pass skipped: <why>\"* (a batch: *\"verify pass skipped (<scope> fix round N batch B, K items): <why>\"*)."
+    },
+    {
+      "name": "ship-pr batches: omit batch B at 3 or fewer, round 2's remaining batches, class check counts N",
+      "file": "ship-pr/SKILL.md",
+      "text": "Repeat per fix round, and split a round of more than 3 findings into batches of at most 3, each with its own fix diff, red→green and verify pass; omit `batch B` when the round has 3 or fewer. Round 2's remaining batches still run and close with their own verify passes. If fixing a finding would change what the PR set out to do, take it out of the batch and put it to the user as a spec question. At round 3 (N, not batch) on the same surface, state the class check and take that path."
+    },
+    {
+      "name": "squash gate verify line: batch B only over 3, K this round or this batch, batched skip form",
+      "file": "squash-pr-message/SKILL.md",
+      "text": "`batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3 (N counts finding sets, B the batches of a set over 3; D = production defects, inert fixes or partial remedies among the findings, stated even when 0; I = those the round itself introduced, an inert or partial remedy for an older defect included), or \"verify pass skipped: <why>\" (a batch: \"verify pass skipped (<scope> fix round N batch B, K items): <why>\")."
+    },
+    {
+      "name": "opus-implementer: at most 3 findings per fix dispatch",
+      "file": "agents/opus-implementer.md",
+      "text": "- In a fix round, take at most 3 findings per dispatch — one batch — and never widen it: report a defect outside the batch instead of fixing it."
+    },
+    {
+      "name": "opus-implementer: one slice-changing decision (S ≥ 1) triggers the rebuild check",
+      "file": "agents/opus-implementer.md",
+      "text": "Reviewers treat an undeclared deviation as a finding, and one slice-changing decision (S ≥ 1) triggers the orchestrator's rebuild check rather than a fix round."
+    },
+    {
+      "name": "code-reviewer: a batch's verify pass covers that batch only",
+      "file": "agents/code-reviewer.md",
+      "text": "When the brief names a batch (`fix round N batch B`), your pass covers that batch's fix diff and findings only; each other batch gets its own pass."
+    },
+    {
+      "name": "code-reviewer: verdict line the ledger reads the count from",
+      "file": "agents/code-reviewer.md",
+      "text": "End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line; without it, it guesses from the report and has read a quoted \"797 findings\" or a checked-clean \"0 findings\" as the count (round-14 audit, 8 reports)."
+    },
+    {
+      "name": "opus-finder: a batch's verify pass covers that batch only",
+      "file": "agents/opus-finder.md",
+      "text": "- In a fix-round verify, when the brief names a batch (`fix round N batch B`), your pass covers that batch's fix diff and findings only; each other batch gets its own pass."
+    },
+    {
+      "name": "opus-finder: verdict line the ledger reads the count from",
+      "file": "agents/opus-finder.md",
+      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line; without it, it guesses from the report and has read a quoted \"797 findings\" as the count (round-14 audit, 8 reports)."
+    },
+    {
+      "name": "documentation stop rule: a round-2 verify pass (global)",
+      "file": "global/CLAUDE.md",
+      "text": "On a documentation page, a wrong claim a round-2 verify pass finds follows the documentation stop rule in the `review-floor` skill's class-check bullet."
+    },
+    {
+      "name": "documentation stop rule: a round-2 verify pass (review-floor)",
+      "file": "review-floor/SKILL.md",
+      "text": "On a documentation page (a wiki or docs page, not code comments in a code PR), a wrong claim found by a round-2 verify pass is handled through the class-check path as one enumerated fact sweep over the page, closed by a verify pass whose red→green slot reads `no test surface: documentation`; a wrong claim that closing pass finds is deferred to a follow-up with the claim listed, never patched unverified."
+    },
+    {
+      "name": "documentation stop rule: a round-2 verify pass (fable-orchestrate)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "On a documentation page, a wrong claim a round-2 verify pass finds follows the documentation stop rule in the `review-floor` skill's class-check bullet"
+    },
+    {
+      "name": "verify line gloss: batch B only over 3, K this round or this batch (fable-orchestrate)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "as a weak scope), `batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3"
     }
   ]
 }

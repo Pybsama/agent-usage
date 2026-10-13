@@ -115,6 +115,26 @@ import { PIPELINE_MARKERS_SOURCE, PIPELINE_MARKERS_VERSION } from "../src/pipeli
  */
 export const MANDATE_FILES = ["global/CLAUDE.md", "review-floor/SKILL.md", "fable-orchestrate/SKILL.md"] as const;
 
+/**
+ * Files that RESTATE a rule the ledger reads but do not define it: the
+ * pipeline skill, the squash gate and the three agent definitions a fix round
+ * dispatches (markers v28 fix round 2 batch 3). A clause may name one; a
+ * shape's anchors and counts never do, so `expectCount` still counts the
+ * mandate alone. Before this list, the batch clause of ship-pr's stop rule, the
+ * squash gate's cap and the implementer's S ≥ 1 could each be reverted with
+ * this check exiting 0.
+ */
+export const RULE_FILES = [
+  "ship-pr/SKILL.md",
+  "squash-pr-message/SKILL.md",
+  "agents/opus-implementer.md",
+  "agents/code-reviewer.md",
+  "agents/opus-finder.md",
+] as const;
+
+/** Every file the checker reads: the mandate, then the files that restate it. */
+export const READ_FILES = [...MANDATE_FILES, ...RULE_FILES] as const;
+
 /** One file's copy of a defining sentence. A rule stated in both files has two. */
 export type Anchor = { file: string; text: string };
 
@@ -167,9 +187,10 @@ const anchorProblem = (
   twins: ReadonlySet<string>,
   mandate: Files,
   elsewhere: Files,
+  readList = "MANDATE_FILES",
 ): string | null => {
   if (!(a.file in mandate))
-    return `anchor names ${a.file}, which is not one of MANDATE_FILES — the checker does not read it`;
+    return `anchor names ${a.file}, which is not one of ${readList} — the checker does not read it`;
   // `"anything".includes("")` is true, so an empty anchor would pass vacuously
   // on every mandate there will ever be.
   if (a.text === "") return `fixture has an EMPTY anchor for ${a.file}, which would pass vacuously`;
@@ -183,8 +204,8 @@ const anchorProblem = (
   const outside = Object.keys(elsewhere).filter((f) => elsewhere[f]!.includes(a.text));
   if (outside.length > 0)
     return (
-      `anchor MOVED out of the mandate, to ${outside.join(", ")}, which the checker does not read — ` +
-      `add that file to MANDATE_FILES`
+      `anchor MOVED out of the mandate, to ${outside.join(", ")}, which this check does not read — ` +
+      `add that file to ${readList}`
     );
   const within = Object.keys(mandate).filter((f) => mandate[f]!.includes(a.text));
   if (within.length > 0)
@@ -232,7 +253,7 @@ export const checkShapes = (
 };
 
 /**
- * A CLAUSE the mandate states that is not a gate phrase (markers v24 fix round
+ * A CLAUSE the mandate, or one of `RULE_FILES`, states that is not a gate phrase (markers v24 fix round
  * 1): the verify brief's verdict asks for one D and one I, with an inert or
  * partial remedy counted in I. Its numbers feed the verify line the ledger
  * parses, so deleting or flipping it changes what `D` and `I` mean. Checked
@@ -246,15 +267,22 @@ export const checkClauses = (
   rawElsewhere: Files = {},
 ): { name: string; why: string | null }[] => {
   const mandate = normalizeFiles(rawMandate);
-  const elsewhere = normalizeFiles(rawElsewhere);
+  // A file the clauses read is never where a clause moved OUT to.
+  const elsewhere = normalizeFiles(Object.fromEntries(Object.entries(rawElsewhere).filter(([f]) => !(f in mandate))));
   return clauses.map((c) => ({
     name: c.name,
-    why: anchorProblem({ file: c.file, text: normalizeWhitespace(c.text) }, new Set(), mandate, elsewhere),
+    why: anchorProblem(
+      { file: c.file, text: normalizeWhitespace(c.text) },
+      new Set(),
+      mandate,
+      elsewhere,
+      "MANDATE_FILES or RULE_FILES",
+    ),
   }));
 };
 
 /**
- * Every `.md` in the checkout outside `MANDATE_FILES`, read only to say where a
+ * Every `.md` in the checkout outside `MANDATE_FILES` (`RULE_FILES` included), read only to say where a
  * missing anchor went. Where the checkout is a git repo: tracked files AND
  * untracked ones git does not ignore, because a sentence moved into a new file
  * sits in an untracked file until the move is committed, and reading tracked
@@ -288,12 +316,12 @@ if (import.meta.main) {
     console.log(`skipped: no skills checkout at ${root} (set SKILLS_DIR to point at one)`);
     process.exit(0);
   }
-  const missing = MANDATE_FILES.filter((f) => !existsSync(join(root, f)));
+  const missing = READ_FILES.filter((f) => !existsSync(join(root, f)));
   if (missing.length > 0) {
     console.error(
       `mandate file(s) missing from ${root}: ${missing.join(", ")}\n` +
         `The checkout exists, so this is the mandate moving, not an absent checkout: find where\n` +
-        `the defining sentences went and update MANDATE_FILES.`,
+        `the defining sentences went and update MANDATE_FILES or RULE_FILES.`,
     );
     process.exit(1);
   }
@@ -310,7 +338,9 @@ if (import.meta.main) {
         (r.why === null ? "" : `\n          ${r.why}`),
     );
   }
-  const clauses = checkClauses(mandate, gateShapes.clauses, readElsewhere(root));
+  console.log(`rules: ${RULE_FILES.map((f) => join(root, f)).join(" + ")} (clauses only)`);
+  const rules = Object.fromEntries(RULE_FILES.map((f) => [f, readFileSync(join(root, f), "utf8")]));
+  const clauses = checkClauses({ ...mandate, ...rules }, gateShapes.clauses, readElsewhere(root));
   for (const c of clauses)
     console.log(`  ${c.why === null ? "ok  " : "FAIL"}  clause — ${c.name}` + (c.why === null ? "" : `\n          ${c.why}`));
 

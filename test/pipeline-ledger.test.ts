@@ -3290,6 +3290,7 @@ describe("parseVerifyStatements", () => {
         skip: false,
         round: 2,
         scope: null,
+        batch: null,
         items: null,
         findings: 5,
         defects: 1,

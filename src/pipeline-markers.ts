@@ -58,6 +58,8 @@ import {
   VERIFY_ROUND_SCOPE,
   VERIFY_ROUND_PHRASE,
   VERIFY_TERMINATED_BY_COUNT,
+  verifyBatchRefused,
+  VERIFY_RUN,
   parseFixLoopStatement,
   normalizeFixLoopText,
   leadingTargetBlock,
@@ -579,8 +581,29 @@ import { readFileSync } from "node:fs";
  * from reads of the task's output and the harness's notification
  * (`merge-ok`/`merge-queued`/`merge-failed`), resolved order-free by the view.
  * Needs `--force --rebuild`.
+ *
+ * 28 — THE FIX-ROUND BATCH (round-14 R14-1, rulings D1, D4 and E1,
+ * 2026-10-13). A fix round takes at most 3 findings, so a larger finding set
+ * runs as consecutive batches, and the verify line names one: `verify pass
+ * (<scope> fix round N batch B, K items): …`, B 1–99. `fix round N` counts
+ * finding sets. The dedup keys on (session, scope, round, batch), and the
+ * `verify-unstated` flag reads the batch too; the class check, the stop rule
+ * and the rebuild check read N only. A
+ * line without `batch` mints, parses and keys exactly as at v27. Any
+ * `batch` after the round other than one well-formed token refuses the line,
+ * the skip forms included (`verifyBatchRefused`, a bracket scanner both ends
+ * call since the round-3 class check).
+ * No stored line states one (0 of the mini's 993 `gate-verify` rows at
+ * 3b08dbb), so `--rebuild` changes no row.
+ * The verify-brief template names the line's scope and batch before the round
+ * (`Adversarial verify of P3 fix round 2 batch 1 on …`), and
+ * `VERIFY_TEMPLATE_OPEN_RE` reads it beside the scopeless opening; a verify
+ * launch naming a batch is its own launch for `verify-unstated` (fix round 1
+ * batch 2). On the mini at 3b08dbb this newly opens 1 stored review row (a
+ * 2026-08-30 `Adversarial verify of the fix round on …`, before the flag's
+ * start), and no ledger output moves.
  */
-export const PIPELINE_MARKERS_VERSION = 27;
+export const PIPELINE_MARKERS_VERSION = 28;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -711,9 +734,31 @@ export const PIPELINE_MARKERS_VERSION = 27;
  *
  * 43781c4 → 311819f (v24 fix round 2): `<scope>` names the branch form too,
  * and the I clause carries no nested parenthetical.
+ *
+ * 311819f → 9595b71 (v28, branch `r14-cap`): the verify line carries `batch
+ * B`, a fix round takes at most 3 findings, and the slice example is `P3`.
+ * `class check` 11 → 14 and `rebuild check` 6 → 9: the batch-cap text names
+ * both once per mandate file.
+ *
+ * 9595b71 → 11eface (v28 fix round 1 batch 2): the verify-brief template
+ * opens `Adversarial verify of <scope> fix round N[ batch B] on …`, anchored
+ * as a clause. No pinned count moves.
+ *
+ * 11eface → c14e7c2 (v28 fix round 1 batch 3): one stop-rule default that
+ * batches only a set over 3 findings, the batched skip form, a round-2 verify
+ * pass in each batch, and the mid-round rebuild check, each anchored as a
+ * clause. `verify pass skipped:` 4 → 5, `class check` 14 → 17.
+ *
+ * c14e7c2 → 99cf75a (v28 fix round 2 batch 3): K glossed as this round, or
+ * this batch when the set runs in batches, and `batch B` only over 3 findings,
+ * in every verify-line statement; the checker reads `RULE_FILES` (ship-pr,
+ * squash-pr-message, three agents) for clauses. No pinned count moves.
+ *
+ * 99cf75a → be4ad04: the same four commits rebased onto skills main e9f0ba5
+ * (an mdx-explainer change); no mandate or rule file differs.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 311819f";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ be4ad04";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1958,8 +2003,8 @@ const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
 
 const VERIFY_PASS_PHRASE =
   String.raw`verify\s+pass\s+(?:` +
-  String.raw`\(${VERIFY_ROUND_SCOPE}${VERIFY_ROUND_PHRASE}${VERIFY_TERMINATED_BY_COUNT}` +
-  String.raw`|skipped\b${VERIFY_NOT_PROMISED})`;
+  String.raw`\(${VERIFY_ROUND_SCOPE}${VERIFY_ROUND_PHRASE}(?:(?<=round)[ \t]*(?:\d{1,4})?)?${VERIFY_TERMINATED_BY_COUNT}${VERIFY_RUN}` +
+  String.raw`|skipped\b${VERIFY_NOT_PROMISED}${VERIFY_RUN})`;
 
 /**
  * A PROMISE IS NOT A FACT (v12), and the rule that says so is the mandate's own
@@ -2038,9 +2083,9 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
   // Fix-loop decisions, not gates: never associated with a merge (v21).
   { kind: "class-check", re: gateRe(CLASS_CHECK_PHRASE) },
   { kind: "rebuild-check", re: gateRe(REBUILD_CHECK_PHRASE) },
-  // "verify pass (fix round 2): 3 findings" reaches its colon through
-  // `PHRASE_TAIL`'s 40-char budget; "verify pass skipped: <why>" through the
-  // immediate-verdict alternative (the `skipped` is part of the PHRASE here,
+  // "verify pass (fix round 2): 3 findings" and "verify pass skipped: <why>"
+  // consume `VERIFY_RUN` up to their terminator (v28 fix round 2), so
+  // `PHRASE_TAIL` meets the colon at once (the `skipped` is part of the PHRASE here,
   // so the tail is the colon and the reason). The paste of the rule text is
   // refused by the same quote guards as every other kind.
   { kind: "gate-verify", re: gateRe(VERIFY_PASS_PHRASE) },
@@ -5083,6 +5128,25 @@ function fixLoopQuote(kind: FixLoopStatement["kind"], stmt: string, st: FixLoopS
 }
 
 /**
+ * A `gate-verify` match the batch scanner (`verifyBatchRefused`, shared with
+ * `parseVerifyStatements`) accepts: a refused statement is skipped and the
+ * search resumes one character later, where the regex guard it replaced
+ * resumed.
+ */
+const VERIFY_GLOBAL = new Map<RegExp, RegExp>();
+function verifyHit(re: RegExp, line: string): RegExpExecArray | null {
+  let g = VERIFY_GLOBAL.get(re);
+  if (!g) VERIFY_GLOBAL.set(re, (g = new RegExp(re.source, re.flags.replace("g", "") + "g")));
+  g.lastIndex = 0;
+  for (let hit = g.exec(line); hit; hit = g.exec(line)) {
+    const at = hit.index + hit[0].search(/verify/i);
+    if (!verifyBatchRefused(line, at)) return hit;
+    g.lastIndex = hit.index + 1;
+  }
+  return null;
+}
+
+/**
  * The gates one LINE states, with the campaign index when it states one.
  *
  * Lifted out of the prose loop in v13 so the merge command's `# gate:` comment
@@ -5097,7 +5161,10 @@ function gatesInLine(
 ): { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] {
   const out: { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] = [];
   for (const marker of PROSE_GATE_MARKERS) {
-    const hit = (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
+    const hit =
+      marker.kind === "gate-verify"
+        ? verifyHit(marker.re, line)
+        : (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
     if (!hit || insideCode(hit.index)) continue;
     if (marker.kind === "class-check" || marker.kind === "rebuild-check") {
       // The door has no `PHRASE_TAIL`, so it asks the tail's quotation
@@ -5135,7 +5202,7 @@ function gatesInLine(
               ? TRIVIALITY_INLINE_CLAUSES
               : null;
     for (const clause of inline ?? []) {
-      const c = clause.re.exec(line);
+      const c = clause.kind === "gate-verify" ? verifyHit(clause.re, line) : clause.re.exec(line);
       if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
         out.push({ kind: clause.kind, prNumber: null, at: c.index });
       }

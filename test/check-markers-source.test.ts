@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import gateShapes from "./fixtures/gate-shapes.json";
 import * as checker from "../scripts/check-markers-source";
-import { MANDATE_FILES, checkShapes, readElsewhere, type GateShape } from "../scripts/check-markers-source";
+import { MANDATE_FILES, READ_FILES, checkShapes, readElsewhere, type GateShape } from "../scripts/check-markers-source";
 import { PIPELINE_MARKERS_SOURCE } from "../src/pipeline-markers";
 
 /**
@@ -168,6 +168,18 @@ describe("check-markers-source", () => {
     }
     for (const s of gateShapes.shapes)
       for (const a of s.anchors) expect(MANDATE_FILES as readonly string[]).toContain(a.file);
+    for (const c of gateShapes.clauses) expect(READ_FILES as readonly string[]).toContain(c.file);
+  });
+
+  // v28 fix round 2 batch 3: a rule restated outside the mandate is pinned too.
+  test("a RULE_FILES clause is read, and reverting it fails", () => {
+    const rule = gateShapes.clauses.find((c) => c.file === "agents/opus-implementer.md" && c.text.includes("S ≥ 1"))!;
+    expect(checker.RULE_FILES as readonly string[]).toContain(rule.file);
+    const run = (text: string) => checker.checkClauses({ [rule.file]: text }, [rule])[0]!.why;
+    expect(run(`x ${rule.text} y`)).toBeNull();
+    expect(run(rule.text.replace("one slice-changing decision (S ≥ 1) triggers", "≥3 decisions on one PR trigger"))).toContain(
+      "anchor not found verbatim",
+    );
   });
 });
 
@@ -197,8 +209,9 @@ describe("check-markers-source CLI", () => {
   };
   /** Every anchor in its named file. Counts will not match; anchors will. */
   const faithful = (): Record<string, string> => {
-    const files: Record<string, string> = Object.fromEntries(MANDATE_FILES.map((f) => [f, ""]));
+    const files: Record<string, string> = Object.fromEntries(READ_FILES.map((f) => [f, ""]));
     for (const s of gateShapes.shapes) for (const a of s.anchors) files[a.file] += `${a.text}\n`;
+    for (const c of gateShapes.clauses) files[c.file] += `${c.text}\n`;
     return files;
   };
 
@@ -266,8 +279,9 @@ describe("check-markers-source CLI", () => {
     const cls = gateShapes.shapes.find((s) => s.phrase === "class check")!.anchors[0]!;
     // Two entries share the class check's anchors, so every copy goes.
     files[cls.file] = files[cls.file]!.split(`${cls.text}\n`).join("");
-    // `fable-orchestrate/SKILL.md` is a mandate file since v21; `ship-pr` is not.
-    files["ship-pr/SKILL.md"] = `${cls.text}\n`;
+    // `fable-orchestrate/SKILL.md` is a mandate file since v21; `ship-pr` is a
+    // RULE_FILES file, which a shape's anchors and counts never read.
+    files["ship-pr/SKILL.md"] += `${cls.text}\n`;
     withCheckout(files, (root) => {
       const r = run(root);
       expect(r.code).toBe(1);

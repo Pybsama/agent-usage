@@ -1687,13 +1687,14 @@ describe("the mandated statements still mint (markers v12)", () => {
   test.each(gateShapes.shapes.map((s) => [s.name, s.phrase, s.line] as const))(
     "fixture %s: its line states its phrase",
     (_name, phrase, line) => {
-      // v24: `<scope>` is a repo-and-number or a slice name, `K` a count.
+      // v24: `<scope>` is a repo-and-number or a slice name, `K` a count; v28: `B` a batch.
       const pattern = phrase
         .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
         .replace("<scope>", "[\\w.-]+(?: #\\d+)?")
         .replace(/\bN\b/g, "\\d+")
         .replace(/\bM\b/g, "\\d+")
-        .replace(/\bK\b/g, "\\d+");
+        .replace(/\bK\b/g, "\\d+")
+        .replace(/\bB\b/g, "\\d+");
       expect(new RegExp(pattern, "i").test(line)).toBe(true);
     },
   );
@@ -1739,7 +1740,10 @@ describe("the mandated statements still mint (markers v12)", () => {
       // parser cannot read. Every other kind takes a count as happily as a word.
       // A fix-loop kind mints only off a stated DECISION (v21 fix round 1), so
       // its probe carries one — still with the fixture's phrase as its head.
-      const head = phrase.replace("<scope>", "plan-card");
+      // v28 fix round 1: a batch token needs digits on both sides of `batch`
+      // (`fix round batch 2` and `batch B` refuse), so the batch shape's
+      // placeholders are filled; every other phrase keeps its letters.
+      const head = phrase.replace("<scope>", "plan-card").replace("fix round N batch B", "fix round 2 batch 1");
       const probe = kinds.includes("class-check")
         ? `${phrase}: round 3 on the probe — enumerating the state space`
         : kinds.includes("rebuild-check")
@@ -2552,6 +2556,11 @@ describe("the mandated statements still mint (markers v12)", () => {
       ["parser skipTail", VERIFY_PARSER_SOURCES.skipTail, VERIFY_GRAMMAR.emph],
       ["parser promiseFirst", VERIFY_PARSER_SOURCES.promiseFirst, VERIFY_GRAMMAR.promiseGap],
       ["parser promiseAfter", VERIFY_PARSER_SOURCES.promiseAfter, VERIFY_GRAMMAR.promiseGap],
+      // THE BATCH (v28 fix round 1): one token, every reader. The guard is a
+      // function both ends call (`verifyBatchRefused`, round-3 class check),
+      // pinned by the bracket-scanner table in fix-round-batch-v28.test.ts.
+      ["parser batch", VERIFY_PARSER_SOURCES.batch, VERIFY_GRAMMAR.batch],
+      ["parser skipScope", VERIFY_PARSER_SOURCES.skipScope, VERIFY_GRAMMAR.batch],
     ];
     for (const [sideName, src, piece] of WHOLE) {
       if (!src.includes(asSource(piece))) {
