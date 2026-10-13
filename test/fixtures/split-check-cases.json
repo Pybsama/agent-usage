@@ -1,0 +1,368 @@
+[
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: 2 PRs / ~<hours>h — continuing because <reason>",
+    "split": false,
+    "note": "G1: the deny text's own suggestion, real N"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: N PRs / ~<hours>h — continuing because <reason>",
+    "split": false,
+    "note": "G1: the deny suggestion, template N"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: 2 PRs / ~1h — continuing because <reason>",
+    "split": false,
+    "note": "G1: a <reason> slot"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: <mechanism, incl. empirical>; split check: 2 PRs / ~1h — continuing because small",
+    "split": false,
+    "note": "G1: review floor slot"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: review skipped: <reason>; split check: 2 PRs / ~1h — continuing because small",
+    "split": false,
+    "note": "G1: triviality slot"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: N PRs / ~Xh — continuing because small",
+    "split": false,
+    "note": "template N PRs / ~Xh"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~<hours>h — continuing because <reason>.",
+    "split": false,
+    "note": "G1 in prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: N PRs / ~Xh — continuing because small.",
+    "split": false,
+    "note": "template in prose"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test), split check: 2 PRs / ~1h — continuing because small",
+    "split": false,
+    "note": "G2: comma join on a review floor"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test) (split check: 2 PRs / ~1h)",
+    "split": false,
+    "note": "G2: parenthesis on a review floor"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test) — no split check needed: first PR here",
+    "split": false,
+    "note": "G2: negated after a dash"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: review skipped: plan page only. No merge this session, so no split check. Docs: none",
+    "split": false,
+    "note": "G2: v17 corpus negative"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); no split check — first PR",
+    "split": false,
+    "note": "G2: no split check"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check skipped",
+    "split": false,
+    "note": "G2: skipped"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check not satisfied",
+    "split": false,
+    "note": "G2: not satisfied"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: n/a",
+    "split": false,
+    "note": "G2: n/a"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical) — no split check needed: first PR here",
+    "split": false,
+    "note": "G2: negated clause on a campaign line"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical); split check skipped — first PR",
+    "split": false,
+    "note": "G2: skipped on a campaign line"
+  },
+  {
+    "channel": "prose",
+    "text": "I did not do a split check: not needed.",
+    "split": false,
+    "note": "G2: prose negation"
+  },
+  {
+    "channel": "prose",
+    "text": "no split check — first PR",
+    "split": false,
+    "note": "G2: prose no split check"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check skipped — first PR.",
+    "split": false,
+    "note": "G2: prose skipped"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check not satisfied.",
+    "split": false,
+    "note": "G2: prose not satisfied"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: n/a",
+    "split": false,
+    "note": "G2: prose n/a"
+  },
+  {
+    "channel": "prose",
+    "text": "review skipped: plan page only. No merge this session, so no split check. Docs: none",
+    "split": false,
+    "note": "G2: v17 corpus negative, prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent (empirical: bun test), split check: 2 PRs / ~1h — continuing because small.",
+    "split": false,
+    "note": "G2: comma join, prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent (empirical: bun test) (split check: 2 PRs / ~1h)",
+    "split": false,
+    "note": "G2: parenthesis, prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Shape: `; split check: 2 PRs / ~1h`",
+    "split": false,
+    "note": "inside a code span"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 3/5: reviewed by 3 opus-finders (correctness, tracer, empirical); split check: 3 PRs / ~5.9h — split trigger hit, continuing because the slate is nearly done",
+    "split": true,
+    "note": "campaign line, round-14 shape"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: 1 PR / ~1h",
+    "split": true,
+    "note": "review floor ; split check"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: review skipped: docs-only — split check: 2 PRs / ~1h — continuing because small",
+    "split": true,
+    "note": "triviality — split check"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: closing gate (campaign session): PR 4/8 — claude-usage #193 — reviewed by three opus-finders (empirical); split check: 1 PR / ~2h — session ends here",
+    "split": true,
+    "note": "closing gate (campaign session)"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 5/5: reviewed by 3 opus-finders (empirical); closing gate: PR 1/5 — claude-usage #261 — reviewed by code-reviewer; split check: 5 PRs / ~6h — continuing because last merge",
+    "split": true,
+    "note": "split check after the closing gate"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical), split check: 2 PRs / ~1h — continuing because small",
+    "split": true,
+    "note": "comma join on a campaign line: the ledger reads it (clauseRe)"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: 2 PRs / ~1h — continuing because no handoff is needed",
+    "split": true,
+    "note": "a negator later in the value"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: review skipped: trivial — 2-line CI config; actionlint green; split check: 1 PR this session — n/a",
+    "split": true,
+    "note": "real 2026-10 line: n/a after the count"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 3/4: reviewed by 4 opus-finders + 3 fix rounds (nested-<Question> focus deferred); split check: 3 PRs / ~4h — continuing because one left",
+    "split": true,
+    "note": "real shape: a <Capitalized> component name is no placeholder"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~2h — continuing because small.",
+    "split": true,
+    "note": "standalone prose"
+  },
+  {
+    "channel": "prose",
+    "text": "**Split check:** 2 PRs / ~3h — continuing because the last leg is small.",
+    "split": true,
+    "note": "bold label"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent.\nSplit check: 2 PRs / ~2h — continuing because small.\nThe template reads `split check: N PRs / ~Xh`.",
+    "split": true,
+    "note": "G3: quoted template on another line"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~2h — continuing because small. The template reads `N PRs / ~Xh`.",
+    "split": true,
+    "note": "G3: template in a code span on the same line"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~2h — continuing because small, not \"N PRs / ~Xh\".",
+    "split": true,
+    "note": "G3: template in a quotation on the same line"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check closed at 3 PRs / ~2h — campaign done, no further phases.",
+    "split": true,
+    "note": "real: closed at"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: no PRs landed this session, short session.",
+    "split": true,
+    "note": "real: no PRs is a count"
+  },
+  {
+    "channel": "prose",
+    "text": "- **Split check:** not triggered — 1st PR this session, ~1h elapsed.",
+    "split": true,
+    "note": "real: not triggered is a result"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent (empirical: bun test); split check: 2 PRs / ~1h — continuing because small.",
+    "split": true,
+    "note": "prose ; join"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical); the rule reads \"state a split check: 2 PRs / ~1h\"",
+    "split": false,
+    "note": "a split check inside a quotation on a campaign line"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent; the old shape was `<mechanism>`.\nSplit check: 2 PRs / ~1h — continuing because small.",
+    "split": true,
+    "note": "G3: a template in a code span on the review-floor line"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical) — no split check needed at PR 1 — split check: 2 PRs / ~1h — continuing because small",
+    "split": true,
+    "note": "a refused clause, then a real one on the same line"
+  },
+  {
+    "channel": "prose",
+    "text": "- **R5-1** (your ruling): campaigns now state one compressed gate line per merge — \"campaign gate PR N/M: reviewed by <mechanism incl. empirical>; split check: N PRs/~Xh — continuing because…\" — plus a closing gate.",
+    "split": false,
+    "note": "stored row 6024: the rule quoted, not stated"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~2h — the session's last leg, continuing because it's small.",
+    "split": true,
+    "note": "apostrophes are no quotation"
+  },
+  {
+    "channel": "prose",
+    "text": "Review floor: code-reviewer agent, and a mutation check against `main`'s script. **Split check: 1 PR this session / ~1h — continuing**, below both triggers.",
+    "split": true,
+    "note": "stored row 7852: a possessive after a code span is no quotation"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: campaign gate PR 2/3: reviewed by 3 opus-finders (empirical); the rule reads 'state a split check: 2 PRs / ~1h'",
+    "split": false,
+    "note": "a split check in a single quotation on a campaign line"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (fixed the `\"` escaping bug); split check: 2 PRs / ~2h — continuing because small",
+    "split": true,
+    "note": "Q1: a `\"` inside a code span opens no quotation"
+  },
+  {
+    "channel": "prose",
+    "text": "Fixed the `\"` escape. Split check: 2 PRs / ~2h — continuing because small.",
+    "split": true,
+    "note": "Q1: a `\"` inside a code span, in prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Fixed the `\n\"` escape. Split check: 2 PRs / ~2h — continuing because small.",
+    "split": true,
+    "note": "Q1: a `\"` in a code span opened on the line before"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent; the rule says \"run `make test`; split check: 2 PRs / ~2h — continuing because small\"",
+    "split": false,
+    "note": "Q1 control: a real quotation around a code span still refuses"
+  },
+  {
+    "channel": "prose",
+    "text": "The rule says \"run `make test`. Split check: 2 PRs / ~2h — continuing because small.\"",
+    "split": false,
+    "note": "Q1 control: a real quotation around a code span, in prose"
+  },
+  {
+    "channel": "gate",
+    "text": "# gate: Review floor: code-reviewer agent (empirical: bun test); split check: N PRs / ~2h — continuing because small",
+    "split": false,
+    "note": "Q2: an `N PRs` template alone"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: N PRs / ~2h — continuing because small.",
+    "split": false,
+    "note": "Q2: an `N PRs` template alone, in prose"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~3h — continuing. The deny text suggests ~<hours>h.",
+    "split": true,
+    "note": "Q2: the segment ends at a sentence end"
+  },
+  {
+    "channel": "prose",
+    "text": "Split check: 2 PRs / ~3h — continuing because <reason>",
+    "split": false,
+    "note": "Q2: a template as the line's last word"
+  }
+]

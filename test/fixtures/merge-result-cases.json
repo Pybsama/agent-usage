@@ -1,0 +1,98 @@
+[
+  {
+    "text": "GraphQL: Pull request is not mergeable (mergePullRequest)",
+    "api": false,
+    "fails": true,
+    "note": "gh's refusal, exit status lost through `| tail -3`"
+  },
+  {
+    "text": "X Pull request acme/widget#5 is not mergeable: the merge commit cannot be cleanly created.",
+    "api": false,
+    "fails": true,
+    "note": "not mergeable, TTY spelling"
+  },
+  {
+    "text": "! Pull request acme/widget#5 was already merged",
+    "api": false,
+    "fails": true,
+    "note": "already merged: this call merged nothing"
+  },
+  {
+    "text": "✓ Auto-merge disabled for pull request acme/widget#5",
+    "api": false,
+    "fails": true,
+    "note": "--disable-auto merges nothing"
+  },
+  {
+    "text": "USAGE\n  gh pr merge [<number> | <url> | <branch>] [flags]\n",
+    "api": false,
+    "fails": true,
+    "note": "usage text: a help form printed it"
+  },
+  {
+    "text": "Usage:  gh pr merge [<number> | <url> | <branch>] [flags]",
+    "api": false,
+    "fails": true,
+    "note": "usage text, flag-error spelling"
+  },
+  {
+    "text": "GraphQL: Projects (classic) is being deprecated in favor of the new Projects experience.\n✓ Squashed and merged pull request acme/widget#5",
+    "api": false,
+    "fails": false,
+    "note": "the Projects-classic warning prints beside a merge that landed"
+  },
+  {
+    "text": "failed to delete local branch fix-x: cannot delete branch 'fix-x' used by worktree",
+    "api": false,
+    "fails": false,
+    "note": "a landed merge whose cleanup failed"
+  },
+  {
+    "text": "✓ Squashed and merged pull request acme/widget#5 (Fix x)",
+    "api": false,
+    "fails": false,
+    "note": "gh's success line"
+  },
+  {
+    "text": "",
+    "api": false,
+    "fails": false,
+    "note": "no output (a pipe that printed nothing)"
+  },
+  {
+    "text": "{\"sha\":\"abc\",\"merged\":true,\"message\":\"Pull Request successfully merged\"}",
+    "api": true,
+    "fails": false,
+    "note": "REST merge success"
+  },
+  {
+    "text": "{\"merged\": false, \"message\": \"Head branch was modified\"}",
+    "api": true,
+    "fails": true,
+    "note": "REST merged:false"
+  },
+  {
+    "text": "gh: Pull Request is not mergeable (HTTP 405)",
+    "api": true,
+    "fails": true,
+    "note": "REST HTTP 405"
+  },
+  {
+    "text": "{\"errors\": [{\"message\": \"x\"}]}",
+    "api": true,
+    "fails": true,
+    "note": "GraphQL errors array"
+  },
+  {
+    "text": "{\"data\": {}, \"errors\": []}",
+    "api": true,
+    "fails": false,
+    "note": "an empty errors array is no failure"
+  },
+  {
+    "text": "gh: Not Found (HTTP 404)",
+    "api": false,
+    "fails": false,
+    "note": "API_FAILURE_RE is read only on an API verb"
+  }
+]

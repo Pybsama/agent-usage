@@ -1300,5 +1300,159 @@
     "repo": "o/r",
     "pr": 5,
     "note": "fix2 F: two line continuations right after -X"
+  },
+  {
+    "command": "cd x && \\\n  gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256: a line continuation after an operator"
+  },
+  {
+    "command": "env '-i' gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256: a quoted option (pins the literal -i read)"
+  },
+  {
+    "command": "timeout '5' gh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256: a quoted duration (pins the literal 5 read)"
+  },
+  {
+    "command": "f(){ gh pr merge 5; }; f",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: a `{` right after `)` opens a command (a function body)"
+  },
+  {
+    "command": "m(){ gh pr merge \"$1\" --squash; }; m 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": null,
+    "note": "#256 revert pin: a function body whose merge names $1"
+  },
+  {
+    "command": "if true; then\\\n gh pr merge 5; fi",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: `then` ending in a line continuation is still `then`"
+  },
+  {
+    "command": "for i in 1; do\\\n gh pr merge 5; done",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: `do` ending in a line continuation is still `do`"
+  },
+  {
+    "command": "if false; then :; else\\\n gh pr merge 5; fi",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: `else` ending in a line continuation is still `else`"
+  },
+  {
+    "command": "if\\\n gh pr merge 5; then :; fi",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: `if` ending in a line continuation is still `if`"
+  },
+  {
+    "command": "while\\\n gh pr merge 5; do break; done",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: `while` ending in a line continuation is still `while`"
+  },
+  {
+    "command": "cat > f <<EOF \\\nbody\nEOF\ngh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: a heredoc opener's line continuation does not join the line after EOF"
+  },
+  {
+    "command": "echo `{ gh pr merge 5; }`",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 revert pin: a `{` group inside backticks"
+  },
+  {
+    "command": "GH pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#266: APFS runs GH as gh"
+  },
+  {
+    "command": "/OPT/homebrew/bin/GH pr merge 5 --squash",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#266: a GH path in any case"
+  },
+  {
+    "command": "Gh api -X PUT repos/o/r/pulls/5/merge",
+    "isMerge": true,
+    "repo": "o/r",
+    "pr": 5,
+    "note": "#266: Gh api REST merge"
+  },
+  {
+    "command": "GH pr merge --help",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "#266: GH pr merge --help is the bare help probe"
+  },
+  {
+    "command": "gh PR merge 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "#266: gh's subcommands are case-sensitive (unknown command \"PR\")"
+  },
+  {
+    "command": "gh pr MERGE 5",
+    "isMerge": false,
+    "repo": null,
+    "pr": null,
+    "note": "#266: unknown command \"MERGE\" for \"gh pr\""
+  },
+  {
+    "command": "until\\\n gh pr merge 5; do break; done",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 fail-open pin: `until` ending in a line continuation is still `until`"
+  },
+  {
+    "command": "if false; then :; elif\\\n gh pr merge 5; then :; fi",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 fail-open pin: `elif` ending in a line continuation is still `elif`"
+  },
+  {
+    "command": "cat <<-EOF \\\nx\nEOF\ngh pr merge 5",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 fail-open pin: a merge after a `<<-` heredoc whose operator line continues"
+  },
+  {
+    "command": "f(){ g(){ gh pr merge 5; }; g; }; f",
+    "isMerge": true,
+    "repo": null,
+    "pr": 5,
+    "note": "#256 fail-open pin: a merge in a nested function body"
   }
 ]

@@ -673,8 +673,29 @@ import { dirname, join } from "node:path";
  * enqueue that names a PR by node id resolves through the confirm export
  * (`resolveNodeIdMerges`; the export gains `id`, older exports still read).
  * Needs `--force --rebuild`.
+ *
+ * 32 — SEED AND WALK (claude-usage #256; 30 and 31 are the round-14 siblings).
+ * (a) The `verb-flags` row's quote gains a second line, `landed <JSON>`: the
+ * merge's own landed expectation (its `--subject`, and whether the command
+ * ends in `git log -1`). An append-resume seed reads it and never the quote
+ * window, which could open inside a quoted span and lose `--subject` (huginn
+ * #96, muninn #565: a resumed read missed `merge-ok`). A v27–v31 row reads
+ * its quote for `landed` as before, without the re-read.
+ * (b) was a word-start walk for #256 item 2; fix round 1 reverted it (it
+ * read `f(){ gh pr merge 5; }; f` and `then\⏎ gh pr merge 5` as no merge),
+ * so the walk is 0699bce's and #256 item 2 is open.
+ * (c) The split check mints where the deny hook accepts one, and no more
+ * (#265 fix round 1 batch 3): a negated, skipped or n/a split check, or one
+ * whose segment holds a template, mints no `gate-split-check`
+ * (`splitRefused`); a `# gate:` comment holding a `<lowercase>` placeholder
+ * mints no gate. `test/fixtures/split-check-cases.json` is the case table
+ * both ends read.
+ * (d) The `gh` command word and `clip.sh` match in any case (#266: APFS runs
+ * `GH` and `clip.SH`); gh's `pr`/`merge`/`api` and `pbcopy` stay lower case
+ * (`gh PR` is an unknown command, and `PbCopy` pastes).
+ * Needs `--force --rebuild` for (a), (c) and (d) on stored rows.
  */
-export const PIPELINE_MARKERS_VERSION = 31;
+export const PIPELINE_MARKERS_VERSION = 32;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -2033,6 +2054,86 @@ function quoteOpenBefore(line: string, at: number): boolean {
 const WORD_CHAR_RE = /[A-Za-z0-9]/;
 
 const SPLIT_CHECK_PHRASE = String.raw`split\s+check`;
+
+/**
+ * A SPLIT CHECK THAT STATES NONE (v32, #265 fix round 1 batch 3). The tail
+ * minted `split check skipped`, `split check not satisfied` and `split check:
+ * n/a`, and a campaign line's clause minted `— no split check needed: …`. A
+ * hit is refused when it sits in a double quotation, a negator sits in the three
+ * words before the phrase, a refusal word in its tail, or the value opens
+ * with one; or when the check's own segment (to the next `;` or sentence
+ * end) holds a
+ * template outside a code span or quotation. The deny hook ports this rule and both read
+ * `test/fixtures/split-check-cases.json`.
+ */
+const SPLIT_PHRASE_RE = /split\s+check/i;
+const SPLIT_NEG_BEFORE_RE =
+  /(?:^|[^A-Za-z0-9_'])(?:no|not|never|without|nor|skip(?:s|ped|ping)?|ingen|ikke|uten|[A-Za-z]+n't)(?:[ \t*_]+[A-Za-z0-9_'-]+){0,2}[ \t*_]*$/i;
+const SPLIT_NEG_WORD =
+  String.raw`n\/?a|none|skip(?:s|ped|ping)?|not[ \t]+(?:satisfied|closed|met|needed|applicable|required|done` +
+  String.raw`|run|performed|stated|due|necessary)|pending|tbd|deferred|to[ \t]+follow` +
+  String.raw`|no(?=[ \t]*(?:$|[.;,:—–()]))`;
+const SPLIT_NEG_TAIL_RE = new RegExp(String.raw`(?:^|[^A-Za-z0-9_/])(?:` + SPLIT_NEG_WORD + String.raw`)(?![A-Za-z0-9_/])`, "i");
+const SPLIT_NEG_VALUE_RE = new RegExp(String.raw`^[*_ \t]*(?:` + SPLIT_NEG_WORD + String.raw`)(?![A-Za-z0-9_/])`, "i");
+const SPLIT_TEMPLATE_RE = /\bN[ \t]+PRs?\b|~[ \t]*[Xx][ \t]*h\b|<[a-z][a-z ,.'-]{0,60}>|#[XN]\b|\bN\/M\b/g;
+/** The check's segment ends at a `;` or a sentence end: a later sentence may quote `~<hours>h`. */
+const SPLIT_SEGMENT_END_RE = /;|[.!?](?=\s|$)/g;
+
+function splitRefused(line: string, hit: RegExpExecArray, insideCode: (at: number) => boolean): boolean {
+  const p = SPLIT_PHRASE_RE.exec(hit[0])!;
+  const at = hit.index + p.index;
+  const end = hit.index + hit[0].length;
+  if (doubleQuoteOpenBefore(line, at, insideCode)) return true;
+  const before = line.slice(0, at);
+  const cut = Math.max(...[";", ".", "!", "?", "—", "–", ":", ",", "("].map((c) => before.lastIndexOf(c)));
+  if (SPLIT_NEG_BEFORE_RE.test(before.slice(cut + 1))) return true;
+  if (SPLIT_NEG_TAIL_RE.test(line.slice(at + p[0].length, end)) || SPLIT_NEG_VALUE_RE.test(line.slice(end))) {
+    return true;
+  }
+  SPLIT_SEGMENT_END_RE.lastIndex = at;
+  const stop = SPLIT_SEGMENT_END_RE.exec(line)?.index ?? line.length;
+  const segment = line.slice(0, stop);
+  SPLIT_TEMPLATE_RE.lastIndex = at;
+  for (let t = SPLIT_TEMPLATE_RE.exec(segment); t; t = SPLIT_TEMPLATE_RE.exec(segment)) {
+    if (!insideCode(t.index) && !quoteOpenBefore(line, t.index)) return true;
+  }
+  return false;
+}
+
+/**
+ * A straight or curly DOUBLE quotation open at `at`: the pasted rule quotes the
+ * whole line that way. Single quotes are not asked, since a possessive after a
+ * code span (`` `main`'s ``) reads as one to `quoteOpenBefore`. A quote inside
+ * a code span is not counted (`` fixed the `"` escape ``): `insideCode(0)` says
+ * whether the line opens inside one, and each backtick toggles it.
+ */
+function doubleQuoteOpenBefore(line: string, at: number, insideCode: (at: number) => boolean): boolean {
+  let dq = 0;
+  let cq = 0;
+  let code = insideCode(0);
+  for (let i = 0; i < at; i++) {
+    const c = line[i];
+    if (c === "`") code = !code;
+    else if (code) continue;
+    else if (c === '"') dq++;
+    else if (c === "“") cq++;
+    else if (c === "”" && cq > 0) cq--;
+  }
+  return dq % 2 === 1 || cq > 0;
+}
+
+/** The first `gate-split-check` match `splitRefused` accepts, like `verifyHit`. */
+const SPLIT_GLOBAL = new Map<RegExp, RegExp>();
+function splitHit(re: RegExp, line: string, insideCode: (at: number) => boolean): RegExpExecArray | null {
+  let g = SPLIT_GLOBAL.get(re);
+  if (!g) SPLIT_GLOBAL.set(re, (g = new RegExp(re.source, re.flags.replace("g", "") + "g")));
+  g.lastIndex = 0;
+  for (let hit = g.exec(line); hit; hit = g.exec(line)) {
+    if (!splitRefused(line, hit, insideCode)) return hit;
+    g.lastIndex = hit.index + 1;
+  }
+  return null;
+}
 const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
 
 /**
@@ -2714,8 +2815,10 @@ function scanWordEnd(s: string, i: number): number {
  * their options. Which option takes a value is not known, so an option
  * followed by a word not starting with `-` is walked both ways (fix round 2:
  * a per-prefix option table dropped `env -S gh pr merge 5`); a visited
- * (offset, mode) pair is never walked again, across separators too, so the
- * walk is linear in the words. The deny hook's `command_starts` is the same walk.
+ * (offset, mode) pair is never walked again, across separators too. That does
+ * not make it linear: a separator inside a word (`'x'{`, a `\⏎`) starts a walk
+ * mid-word, and that input grows superlinearly (#256 item 2, open). The deny
+ * hook's `command_starts` is the same walk.
  */
 function commandStarts(view: string, code: string, quotedNl: Set<number>): number[] {
   const starts = new Set<number>();
@@ -2842,11 +2945,12 @@ function ghPositional(words: string[], i: number): number | null {
  * The `gh pr merge` or `gh api` the command word at `p` runs: the verb, the
  * index of the first word after `merge`/`api`, and the command's raw words.
  * Read on `code`, so a flag between the words counts (`gh pr --help=false
- * merge 5` merges), and the command word through `literalWord` (`\gh`).
+ * merge 5` merges), and the command word through `literalWord` (`\gh`), in
+ * any case (#266: APFS runs `GH`; gh's `pr` and `merge` are case-sensitive).
  */
 function ghCall(code: string, p: number): { verb: "merge" | "api"; i: number; words: string[] } | null {
   const q = scanWordEnd(code, p);
-  if ((literalWord(code.slice(p, q)) ?? "").split("/").pop() !== "gh") return null;
+  if ((literalWord(code.slice(p, q)) ?? "").split("/").pop()!.toLowerCase() !== "gh") return null;
   const words = codeWords(code, q);
   const i = ghPositional(words, 0);
   if (i === null) return null;
@@ -2868,7 +2972,7 @@ const BARE_POSITION_RE = /(?:^|[\n;&|(`{])[ \t]*(?:(?:then|do|else|if|elif|while
  * --help=false`), `-d=t`, an `&>` hiding later words, `xargs` appending stdin,
  * an expansion. No `-R`, no prefix word.
  */
-const BARE_HELP_RE = /^gh[ \t]+pr[ \t]+merge[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?[ \t]*(?:$|\n|;|&&|\|\|?|&(?!>))/;
+const BARE_HELP_RE = /^[Gg][Hh][ \t]+pr[ \t]+merge[ \t]+(?:--help|-h)(?:[ \t]+2>&1)?[ \t]*(?:$|\n|;|&&|\|\|?|&(?!>))/;
 
 /** A shell function or alias named `gh`: then no `gh pr merge` spelling is a probe. */
 const GH_FUNCTION_RE = /(?:^|[\s;&|({])(?:function[ \t]+gh\b|gh[ \t]*\([ \t]*\)|alias[ \t]+gh=)/;
@@ -3287,6 +3391,17 @@ const MERGE_QUEUE_RE =
 const GH_MERGE_USAGE_RE = /^(?:USAGE[ \t]*\n[ \t]+|Usage:[ \t]+)gh pr merge\b/m;
 
 /**
+ * A merge result whose text says the merge did not land, whatever its exit
+ * status: the signatures above (`API_FAILURE_RE` only for an API verb). The
+ * merge-gate hook carries a copy of these regexes to decide which merges count
+ * toward the split check; `test/fixtures/merge-result-cases.json` holds both
+ * readings to the same answers, and the hook's harness compares the sources.
+ */
+export function mergeResultFails(text: string, api: boolean): boolean {
+  return MERGE_FAILURE_RE.test(text) || GH_MERGE_USAGE_RE.test(text) || (api && API_FAILURE_RE.test(text));
+}
+
+/**
  * The whole tool_result of a Bash call run in the background (v27). It says
  * nothing about the merge (#3545 minted `merge-ok` off it through v26); the
  * outcome is in `tasks/<id>.output`.
@@ -3320,7 +3435,7 @@ function mergeOutcome(
   background: boolean,
 ): "merge-failed" | "merge-queued" | "merge-ok" | null {
   const landed = landedIn(text, p.landed, p.prNumber);
-  if (!landed && (MERGE_FAILURE_RE.test(text) || GH_MERGE_USAGE_RE.test(text) || (p.api && API_FAILURE_RE.test(text)))) {
+  if (!landed && mergeResultFails(text, !!p.api)) {
     return "merge-failed";
   }
   if (!landed && MERGE_QUEUE_RE.test(text)) return "merge-queued";
@@ -4168,14 +4283,18 @@ export function newPipelineScanState(
   for (const m of seed) {
     // A row extracted before v27 has no flags row; only it takes the re-read.
     const legacy = !m.flags && (m.markersVersion ?? 0) < 27;
+    // The persisted flags (v27 fix round 1) and, since v32, the landed
+    // expectation (#256): a 512-byte window can lose `--auto` past a long
+    // `--body`, or start inside a quote and lose the merge's own `--subject`.
+    // A v32 row never reads its quote; a v27–v31 row reads it for `landed`
+    // only, without the re-read.
+    const f = m.flags ? readVerbFlags(m.flags) : null;
     const pending: PendingMerge = {
       prNumber: m.prNumber,
       repo: m.repo,
-      landed: m.quote ? landedFromQuote(m.quote, legacy) : null,
-      // The persisted flags (fix round 1) when the row has them: a 512-byte
-      // window can lose `--auto` past a long `--body`, or start inside a quote.
-      ...(m.flags
-        ? flagsOfQuote(m.flags)
+      landed: f && f.landed !== undefined ? f.landed : m.quote ? landedFromQuote(m.quote, legacy) : null,
+      ...(f
+        ? { enqueue: f.enqueue, api: f.api }
         : m.quote
           ? verbFlagsFromQuote(m.quote, legacy)
           : {}),
@@ -4218,18 +4337,39 @@ function verbFlagsFromQuote(q: string, legacy: boolean): Pick<PendingMerge, "enq
  * re-reads a v27 quote, whose re-read found a `--body` text's verb). An API
  * verb's quote also carries every PR node id the WHOLE command names (v31 fix
  * round 1): the merge-cmd quote is a 512-byte window, and an id past it could
- * not resolve the row (`resolveNodeIdMerges`).
+ * not resolve the row (`resolveNodeIdMerges`). Since v32 (#256) a second line,
+ * `landed <JSON>`, carries the landed expectation (`null` when there is none):
+ * the window can open inside a quoted span and lose the merge's own
+ * `--subject`, so the seed reads this line instead.
  */
-function verbFlagsQuote(v: MergeVerb, command: string): string {
+function verbFlagsQuote(v: MergeVerb, command: string, landed: LandedExpectation | null): string {
   const flags = [v.kind !== "pr-merge" ? "api" : "", v.enqueue ? "enqueue" : ""].filter(Boolean);
   if (v.kind !== "pr-merge") flags.push(...prNodeIdsIn(command));
-  return truncateMessageText(flags.length ? flags.join(" ") : "plain", PIPELINE_QUOTE_MAX_BYTES);
+  const head = truncateMessageText(flags.length ? flags.join(" ") : "plain", PIPELINE_QUOTE_MAX_BYTES);
+  return `${head}\nlanded ${JSON.stringify(landed)}`;
 }
 
-/** A stored `verb-flags` quote, read token by token: a node id may hold `-api-`. */
-function flagsOfQuote(q: string): Pick<PendingMerge, "enqueue" | "api"> {
-  const tokens = new Set(q.split(/\s+/));
-  return { enqueue: tokens.has("enqueue"), api: tokens.has("api") };
+/**
+ * A `verb-flags` quote, read: its flags line token by token (a node id may hold
+ * `-api-`), and its landed line when the row is v32 or later (`undefined`
+ * before, so the seed falls back to the quote).
+ */
+function readVerbFlags(q: string): { enqueue: boolean; api: boolean; landed?: LandedExpectation | null } {
+  const [head = "", ...rest] = q.split("\n");
+  const tokens = new Set(head.split(/\s+/));
+  const out = { enqueue: tokens.has("enqueue"), api: tokens.has("api") };
+  const line = rest.find((l) => l.startsWith("landed "));
+  if (line === undefined) return out;
+  let landed: LandedExpectation | null = null;
+  try {
+    const j = JSON.parse(line.slice("landed ".length));
+    if (j && typeof j === "object" && typeof j.logLast === "boolean") {
+      landed = { subject: typeof j.subject === "string" ? j.subject : null, logLast: j.logLast };
+    }
+  } catch {
+    landed = null;
+  }
+  return { ...out, landed };
 }
 
 /**
@@ -5222,10 +5362,11 @@ const GATE_COMMENT_RE = /^[ \t]*#[ \t]*gate:/;
 
 /**
  * ...and the hook's TEMPLATE refusal, character for character: a comment
- * carrying `<mechanism`, `#X`, `#N` or `N/M` is the mandate's own shape being
- * quoted — a handoff prompt, a skill's text.
+ * carrying `<mechanism`, `#X`, `#N`, `N/M` or a `<lowercase>` placeholder
+ * (`<hours>`, `<reason>`, v32 fix round 1) is the mandate's own shape being
+ * quoted — a handoff prompt, a skill's text, the deny text's own suggestion.
  */
-const GATE_COMMENT_TEMPLATE_RE = /<mechanism|#X\b|#N\b|N\/M/;
+const GATE_COMMENT_TEMPLATE_RE = /<mechanism|#X\b|#N\b|N\/M|<[a-z][a-z ,.'-]{0,60}>/;
 
 /**
  * ...and the hook's PHRASE test, mirrored too (fix round 1).
@@ -5334,7 +5475,9 @@ function gatesInLine(
     const hit =
       marker.kind === "gate-verify"
         ? verifyHit(marker.re, line)
-        : (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
+        : marker.kind === "gate-split-check"
+          ? splitHit(marker.re, line, insideCode)
+          : (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
     if (!hit || insideCode(hit.index)) continue;
     if (marker.kind === "class-check" || marker.kind === "rebuild-check") {
       // The door has no `PHRASE_TAIL`, so it asks the tail's quotation
@@ -5372,7 +5515,12 @@ function gatesInLine(
               ? TRIVIALITY_INLINE_CLAUSES
               : null;
     for (const clause of inline ?? []) {
-      const c = clause.kind === "gate-verify" ? verifyHit(clause.re, line) : clause.re.exec(line);
+      const c =
+        clause.kind === "gate-verify"
+          ? verifyHit(clause.re, line)
+          : clause.kind === "gate-split-check"
+            ? splitHit(clause.re, line, insideCode)
+            : clause.re.exec(line);
       if (c && !insideCode(c.index) && !quoteOpenBefore(line, c.index)) {
         out.push({ kind: clause.kind, prNumber: null, at: c.index });
       }
@@ -5798,11 +5946,12 @@ export function pipelineEventsFromEntry(
           ? mergeRepo(reading, verbAt, prNumber, ctx, project())
           : (cdRepo(reading.code, verbAt, ctx, project()) ?? project()));
       // Remembered for the result half — see `PipelineScanState`.
+      const landed = merge.kind === "pr-merge" ? landedExpectation(outside, verbAt, reading.view) : null;
       if (id) {
         state.pendingMerges.set(id, {
           prNumber,
           repo,
-          landed: merge.kind === "pr-merge" ? landedExpectation(outside, verbAt, reading.view) : null,
+          landed,
           enqueue: merge.enqueue,
           api: merge.kind !== "pr-merge",
         });
@@ -5812,10 +5961,11 @@ export function pipelineEventsFromEntry(
         prNumber,
         repo,
       });
-      // The verb's flags, PERSISTED (fix round 1) for the increment seed, which
-      // otherwise re-derives them off the 512-byte quote window above; on
-      // every merge-cmd since fix round 2, `plain` included.
-      if (id) push("verb-flags", seq, verbFlagsQuote(merge, outside), { toolUseId: id, prNumber, repo });
+      // The verb's flags and its landed expectation, PERSISTED for the
+      // increment seed, which otherwise re-derives them off the 512-byte quote
+      // window above (v27 fix round 1; the landed line since v32, #256): on
+      // every merge-cmd since v27 fix round 2, `plain` included.
+      if (id) push("verb-flags", seq, verbFlagsQuote(merge, outside, landed), { toolUseId: id, prNumber, repo });
       // THE GATE ON THE COMMAND (round-10 R10-1). The comment is the channel
       // the R9-1 deny hook reads, and the practice uses it (the round-10 audit
       // measured 43 of 43 merge invocations carrying it across both hosts). It
@@ -5907,10 +6057,11 @@ export function pipelineEventsFromEntry(
  * on the raw text: `echo "then pbcopy it"` beside a `cat > /tmp/m.txt <<'EOF'`
  * composed, and `cat <<'EOF' | ~/.claude/skills/clipboard/clip.sh` did not.
  * The prefixes are the hook's: assignments, `command`, `nohup`, `!`, `time`,
- * and `env`/`timeout`/`xargs` with their options.
+ * and `env`/`timeout`/`xargs` with their options. `clip.sh` in any case (#266:
+ * APFS runs `clip.SH`); `pbcopy` in lower case only, as `PbCopy` pastes.
  */
 const COPY_AT_COMMAND_RE =
-  /(?:^|[\n;&|(`{]|\b(?:then|do|else|if|elif|while|until)[ \t])[ \t]*(?:(?:[A-Za-z_]\w*=\S*|command|nohup|!|time(?:[ \t]+-p)?|(?:env|timeout|xargs)(?:[ \t]+-\S+(?:[ \t]+\S+)??)*?(?:[ \t]+\d\S*)?)[ \t]+)*(?:\S*\/)?(?:pbcopy|clip\.sh)(?![\w.-])/;
+  /(?:^|[\n;&|(`{]|\b(?:then|do|else|if|elif|while|until)[ \t])[ \t]*(?:(?:[A-Za-z_]\w*=\S*|command|nohup|!|time(?:[ \t]+-p)?|(?:env|timeout|xargs)(?:[ \t]+-\S+(?:[ \t]+\S+)??)*?(?:[ \t]+\d\S*)?)[ \t]+)*(?:\S*\/)?(?:pbcopy|[Cc][Ll][Ii][Pp]\.[Ss][Hh])(?![\w.-])/;
 
 /**
  * The squash subject a command composes, or null.

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { UsageScanner, makeScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
+  mergeResultFails,
   mergeVerbsOf,
   newPipelineScanState,
   pipelineEventsFromEntry,
@@ -15,6 +16,7 @@ import {
 } from "../src/pipeline-markers";
 import { buildPipelineLedger, confirmFor, type LedgerConfirm } from "../src/pipeline-ledger";
 import mergeVerbCases from "./fixtures/merge-verb-cases.json";
+import mergeResultCases from "./fixtures/merge-result-cases.json";
 
 const ctx = { sourceFile: "probe", isProjectRoot: (p: string) => p === "/src/mine", fallbackProject: "/src/mine", host: "h" };
 const SID = "a1b2c3d4-0000-4000-8000-000000000027";
@@ -59,6 +61,19 @@ const run = (entries: unknown[]): PipelineEvent[] => {
   return entries.flatMap((e) => pipelineEventsFromEntry(e, ctx, state));
 };
 const kinds = (evs: PipelineEvent[]) => evs.filter((e) => e.kind.startsWith("merge")).map((e) => `${e.kind}:${e.toolUseId}`);
+
+// The merge-gate hook reads the same table (merge-gate-deny.test.py): a merge
+// whose result fails here does not count toward its split check.
+describe("the shared result table (test/fixtures/merge-result-cases.json)", () => {
+  for (const c of mergeResultCases as { text: string; api: boolean; fails: boolean; note: string }[]) {
+    test(`${c.fails ? "fails" : "lands"}: ${c.note}`, () => {
+      expect(mergeResultFails(c.text, c.api)).toBe(c.fails);
+      const cmd = c.api ? "gh api -X PUT repos/o/r/pulls/5/merge 2>&1 | tail -3" : "gh pr merge 5 --squash 2>&1 | tail -3";
+      const evs = run([bash("tu_r", cmd, 0), result("tu_r", c.text, 1)]);
+      expect(kinds(evs).includes("merge-ok:tu_r")).toBe(!c.fails);
+    });
+  }
+});
 
 describe("the shared case table (test/fixtures/merge-verb-cases.json)", () => {
   for (const c of mergeVerbCases as { command: string; isMerge: boolean; repo: string | null; pr: number | null; note: string }[]) {

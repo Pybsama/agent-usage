@@ -5256,6 +5256,13 @@ describe("v19: repo key from the command", () => {
     ]);
   });
 
+  test("clip.sh in any case composes; pbcopy only in lower case (#266, the hook's COPY_AT)", () => {
+    expect(kinds(`cat <<'EOF' | ~/.claude/skills/clipboard/clip.SH\nShip it (#4)\nEOF`)).toEqual(["squash-composed"]);
+    expect(kinds(`CLIP.SH <<'EOF'\nShip it (#4)\nEOF`)).toEqual(["squash-composed"]);
+    // pbcopy's binary picks its mode off argv[0]: `PbCopy` pastes.
+    expect(kinds(`PbCopy <<'EOF'\nShip it (#4)\nEOF`)).toEqual([]);
+  });
+
   test("`<<-` strips the subject's leading tabs (fix round 1)", () => {
     expect(kinds(`pbcopy <<-'EOF'\n\tShip it (#4)\n\tBody.\n\tEOF`)).toEqual(["squash-composed"]);
   });

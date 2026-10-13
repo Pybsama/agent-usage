@@ -429,8 +429,9 @@ export interface LedgerEvent {
   /** `pipeline_merge_event.merge_queued` (markers v27) — 0/1. */
   mergeQueued?: number;
   /**
-   * A numberless `merge-cmd`'s `verb-flags` quote, which since v31 carries the
-   * PR node ids the whole command named (`resolveNodeIdMerges`). Absent on
+   * A numberless `merge-cmd`'s `verb-flags` quote, whose first line since v31
+   * carries the PR node ids an API verb's whole command named
+   * (`resolveNodeIdMerges`). Absent on
    * every other row.
    */
   flags?: string | null;
@@ -743,10 +744,12 @@ export function resolveNodeIdMerges<E extends Pick<LedgerEvent, "prNumber" | "ki
   const byId = new Map(nodeIds.map((n) => [n.nodeId, n]));
   return events.map((e) => {
     if (e.prNumber !== null || e.kind !== "merge-cmd") return e;
-    // The quote is a 512-byte window; the flags row holds every id the whole
-    // command named (v31 fix round 1), so an id past the window still reads.
+    // The quote is a 512-byte window; the flags row's FIRST line holds every
+    // id an API verb's whole command named (v31 fix round 1), so an id past the
+    // window still reads. Its `landed` line (v32) holds the `--subject`, whose
+    // text names no PR to merge, so it is not read.
     const hits = new Set<LedgerPrNodeId>();
-    for (const id of [...prNodeIdsIn(e.quote), ...prNodeIdsIn(e.flags ?? "")]) {
+    for (const id of [...prNodeIdsIn(e.quote), ...prNodeIdsIn((e.flags ?? "").split("\n", 1)[0]!)]) {
       const hit = byId.get(id);
       if (hit) hits.add(hit);
     }

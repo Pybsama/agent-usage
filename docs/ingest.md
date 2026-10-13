@@ -1059,7 +1059,7 @@ gates on one line, and `kind` is what keeps them apart.
 | `merge-ok` | that command's non-error `tool_result`, with no failure signature in its text; for a background merge (v27), the harness's task notification with exit 0 or a read of the task's output that ends `[exited with code 0]` | the same `tool_use_id`, so the two halves join like `agent_links`' do — never by time proximity |
 | `merge-queued` | (v27) the result says the PR was ENQUEUED: gh's `! The merge strategy … is set by the merge queue` line, `--auto`, or an `enqueuePullRequest`/`enablePullRequestAutoMerge` mutation | the merge's `tool_use_id` |
 | `merge-bg` | (v27) the result `Command running in background with ID: <task>` | the merge's `tool_use_id`; the quote names the task, which the increment seed reads |
-| `verb-flags` | (v27 fix round 1) the merge command itself — every merge command since fix round 2 | the merge's `tool_use_id`; the quote is `api`, `enqueue`, `api enqueue`, or `plain` for a `gh pr merge` without `--auto` — the flags the increment seed reads instead of re-deriving them off the 512-byte quote window, which can start inside a quoted span or lose a late `--auto` |
+| `verb-flags` | (v27 fix round 1) the merge command itself — every merge command since fix round 2 | the merge's `tool_use_id`; the quote's first line is `api`, `enqueue`, `api enqueue`, or `plain` for a `gh pr merge` without `--auto`; since v32 a second line, `landed <JSON>`, holds the merge's landed expectation (`{"subject":…,"logLast":…}` or `null`) — what the increment seed reads instead of re-deriving it off the 512-byte quote window, which can start inside a quoted span and lose `--subject`, or lose a late `--auto` |
 | `merge-failed` | (v27) a read of a background merge's output that shows a failure | the merge's `tool_use_id` |
 | `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
 | `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose**, or (markers **v13**) a merge command's leading `# gate:` comment — see below | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index. Since **markers v11** the phrase may reach its colon across one balanced PARENTHETICAL of at most 80 characters — `**Closing gate (jira-chat-first, all landed PRs + review mechanism):**` — which is a separate allowance from the 40-character free-text budget because a parenthetical is already delimited by its brackets; the class is quote-, bracket- **and colon-free, with no whitespace between the `)` and the `:`**. An emphasis run may also lead a single `GATE_LABEL_WORD` (`**Campaign closing gate:**`) |
@@ -1148,7 +1148,8 @@ Two columns to read carefully:
   wins. An append-resume read reads the head of the file
   before it weighs any hint, so the answer does not depend on where the scan
   increment split the file. A composition is `pbcopy` or the clipboard skill's
-  `clip.sh` at command position with a heredoc whose first line — after a
+  `clip.sh` (in any case; `pbcopy` in lower case only, since `PbCopy` pastes)
+  at command position with a heredoc whose first line — after a
   leading `# gate:` line, and with `<<-` tabs stripped — is a squash subject:
   the merge-gate hook's own rule.
 - **`pr_number` on a `merge-cmd` row has two sources, both in the command
@@ -1200,7 +1201,10 @@ Two columns to read carefully:
   character until a verb is found (v27 fix round 1) — only for a row extracted
   before v27, with no `verb-flags` sidecar (fix round 2: on a v27 row the
   re-read found a verb inside a `--body` text). A row with the sidecar takes its
-  flags from there. Raw text is the
+  flags from there, and since v32 its landed expectation too, so a v32 seed
+  never reads the quote (#256: huginn #96 and muninn #565 lost their own
+  `--subject` on a resumed read); a v27–v31 sidecar has no landed line, and
+  the seed reads that row's quote for it once, without the re-read. Raw text is the
   phantom class — `echo "\ngh pr merge 999 --squash"`, and a hook-test payload
   that minted a "skills #551" merge (v15).
   **Three populations, re-measured whole 2026-08-13** over the local corpus,
@@ -1263,7 +1267,8 @@ Two things follow, and the first one is a bug fix rather than a widening:
   tests are mirrored: the comment must state one of its four PHRASES
   (`campaign gate PR`, `closing gate`, `review floor`, `review skipped:`, case
   insensitive), and TEMPLATE text is refused — a comment carrying `<mechanism`,
-  `#X`, `#N` or `N/M` is the shape being quoted, not stated. The phrase test is
+  `#X`, `#N`, `N/M` or (v32) a `<lowercase>` placeholder such as `<hours>` is
+  the shape being quoted, not stated. The phrase test is
   not decoration: the hook DENIES a merge whose comment states only a split
   check, so such a comment can only sit beside a merge that ran on other
   evidence, and minting a gate off it credits the merge with the statement the
@@ -1283,6 +1288,15 @@ Two things follow, and the first one is a bug fix rather than a widening:
   (after a `;`, a dash or a sentence end): read anywhere, the replay minted a
   split check off "…so no split check. Docs: …". `test/fixtures/gate-shapes.json`
   names each entry's `channels`, and the suite mints every line in each.
+- **Markers v32: a split check that states none mints nothing, in either
+  channel.** A hit is refused when it sits in a double quotation, a negator
+  sits in the three words before the phrase (`no split check — first PR`), its
+  tail says `skipped` or `not satisfied`, its value opens with `n/a`, `none` or
+  `not needed`, or its own segment (to the next `;`) holds a template (`N PRs`,
+  `~Xh`, `<hours>`) outside a code span or quotation. The deny hook accepts a
+  split check by the same rule; `test/fixtures/split-check-cases.json` is the
+  case table both suites read. On the mini at 3b08dbb this un-mints 2 of 796
+  stored `gate-split-check` rows (a quoted rule and `not stated at …`).
 
 **Downstream the two channels are INDEPENDENT FACTS per (merge, gate kind), and
 the command channel never enters the association.** Command evidence is read
@@ -1771,13 +1785,17 @@ merge` behind prefixes walked as words (`env`, `command`, `timeout`, `xargs`,
 assignments; an option followed by a word is walked both ways, since which
 option takes a value is not known, so `env -i echo gh pr merge 5` is an
 accepted false positive), the command word read as the shell reads it (`\gh`,
-`'gh'`), and with any flag between `gh`, `pr` and `merge` (`--disable-auto`
+`'gh'`) and in any case (#266: APFS runs `GH`; gh's `pr` and `merge` are
+case-sensitive), and with any flag between `gh`, `pr` and `merge` (`--disable-auto`
 included: gh's `Auto-merge disabled` output lands nothing); `gh api` with a
 literal `PUT` on a literal `repos/<o>/<r>/pulls/<n>/merge`; `gh api graphql`
 whose literal `query` names `enqueuePullRequest`, `mergePullRequest` or
 `enablePullRequestAutoMerge`. A variable, file or stdin form is no merge. Only
 the bare `gh pr merge --help|-h` is no merge. The deny hook reads the same rule,
-pinned by one case table, `test/fixtures/merge-verb-cases.json`.
+pinned by one case table, `test/fixtures/merge-verb-cases.json`. A walk can
+start inside a word (`echo 'x'{` x4000 takes about 1 s); #256 item 2 is open,
+and the table pins the shapes a word-start walk read as no merge
+(`f(){ gh pr merge 5; }; f`, `then\⏎ gh pr merge 5`).
 
 A background merge stays pending for the whole session: every later read of its
 output and the harness's notification records evidence on the merge's
