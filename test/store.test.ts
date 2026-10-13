@@ -4464,7 +4464,8 @@ describe("migration 13 (review-run-source, markers v16)", () => {
         q: string;
       };
     expect(row()).toEqual({ source: null, q: "Verdict: 3 findings" });
-    // NULL ranks as text: an EARLIER handback still replaces it.
+    // The source no longer ranks (v29 fix round 1): an EARLIER handback with a
+    // count does not replace a later row with one.
     s.upsertReviewRun({
       agentId: "a_old",
       sessionId: "s",
@@ -4475,7 +4476,7 @@ describe("migration 13 (review-run-source, markers v16)", () => {
       source: "handback",
       markersVersion: PIPELINE_MARKERS_VERSION,
     });
-    expect(row()).toEqual({ source: "handback", q: "Verdict: 11 findings" });
+    expect(row()).toEqual({ source: null, q: "Verdict: 3 findings" });
     s.close();
   });
 });

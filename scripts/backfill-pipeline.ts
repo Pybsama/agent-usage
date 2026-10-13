@@ -93,10 +93,8 @@ import {
   PIPELINE_MARKERS_VERSION,
   isReviewerTranscriptHead,
   newPipelineScanState,
-  addReviewerActivity,
-  type ReviewerActivity,
   pipelineEventsFromEntry,
-  reviewRunFromEntry,
+  reviewRunFromTranscript,
   subagentMeta,
   NO_SUBAGENT_META,
   type PipelineEvent,
@@ -208,28 +206,18 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   // whether the transcript belongs to a reviewer.
   const launchedAsReviewer = subagent && isReviewerTranscriptHead(read.firstLine);
   const agentMeta = subagent ? subagentMeta(f.file) : NO_SUBAGENT_META;
-  // What the subagent DID, over the whole file — see `ReviewerActivity`. The
-  // scanner reads the same fact off the same bytes.
-  let activity: ReviewerActivity | undefined;
-  const activityOf = () => {
-    if (!activity) {
-      activity = { toolUses: 0, executing: 0 };
-      for (const entry of read.entries) addReviewerActivity(activity, entry);
-    }
-    return activity;
-  };
   // Per FILE, matching the scanner's per-READ state: it is what lets a
   // `merge-ok` be recognised at all (a tool_result carries no reference to the
   // command that produced it), and a whole-file read never splits a pair.
   const state = newPipelineScanState();
   const out: FileMarkers = { events: [], runs: [] };
-  for (const entry of read.entries) {
-    if (subagent) {
-      const run = reviewRunFromEntry(entry, read.ctx, f.file, launchedAsReviewer, activityOf, agentMeta);
-      if (run) out.runs.push(run);
-    } else {
-      out.events.push(...pipelineEventsFromEntry(entry, read.ctx, state));
-    }
+  // The review row is a fact about the whole file (`reviewRunFromTranscript`),
+  // which the scanner re-reads after every increment.
+  if (subagent) {
+    const run = reviewRunFromTranscript(read.entries, read.ctx, f.file, launchedAsReviewer, agentMeta);
+    if (run) out.runs.push(run);
+  } else {
+    for (const entry of read.entries) out.events.push(...pipelineEventsFromEntry(entry, read.ctx, state));
   }
   return out;
 }
@@ -251,7 +239,7 @@ export interface BackfillResult {
   eventsRepeated: number;
   /** Offers dropped because the row was in the table before this run started. */
   eventsPresent: number;
-  /** Verdict-shaped entries offered — several per reviewer is normal. */
+  /** Review rows offered: at most one per transcript (`reviewRunFromTranscript`). */
   runsOffered: number;
   /** Review-run writes that stood, i.e. an insert or a later verdict winning. */
   runsWritten: number;
@@ -314,7 +302,7 @@ export function backfill(
         }
       }
       for (const r of m.runs) {
-        store.upsertReviewRun(r);
+        store.replaceReviewRun(r.agentId, r);
         result.runsWritten += (changes.get() as { n: number }).n;
       }
     }
@@ -633,8 +621,8 @@ function run(): void {
       `Backfilled ${result.eventsInserted} pipeline events (${result.eventsOffered} ` +
         `offered, ${result.eventsPresent} already in the table, ${result.eventsRepeated} ` +
         `re-offered by a replayed uuid within this walk) and ` +
-        `${result.runsWritten} review-run writes that stood (${result.runsOffered} verdict ` +
-        `entries offered; several per reviewer is normal, the latest one wins) from ` +
+        `${result.runsWritten} review-run writes that stood (${result.runsOffered} ` +
+        `offered, one per reviewer transcript) from ` +
         `${result.files} files in ${result.seconds.toFixed(1)}s`,
     );
     if (opencode) {

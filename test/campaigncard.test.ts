@@ -134,3 +134,24 @@ describe("the money says what it is counted over", () => {
     expect(card().textContent).not.toContain("Whole-session numbers");
   });
 });
+
+describe("a count with verdict-missing reviews in it says so (ruling E3)", () => {
+  const findingsValue = (node: HTMLElement): string => {
+    const stat = [...node.querySelectorAll(".pipe-stat")].find(
+      (n) => n.querySelector(".k")?.textContent === "Findings",
+    );
+    return stat?.querySelector(".v")?.textContent ?? "";
+  };
+
+  test("every verdict missing never reads as a clean zero", () => {
+    expect(findingsValue(card({ findings: 0, verdictMissing: 13 }))).toBe("0 · 13 verdict-missing");
+  });
+
+  test("a partial count names the verdicts it could not read", () => {
+    expect(findingsValue(card({ findings: 13, verdictMissing: 6 }))).toBe("13 · 6 verdict-missing");
+  });
+
+  test("a card with every verdict counted prints the bare count", () => {
+    expect(findingsValue(card({ findings: 7, verdictMissing: 0 }))).toBe("7");
+  });
+});

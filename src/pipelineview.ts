@@ -411,6 +411,7 @@ function reviewsLabel(m: PipelineMerge): string {
   return (
     `${r.verdicts} verdict${r.verdicts === 1 ? "" : "s"}` +
     (r.launchedNoVerdict ? `, ${r.launchedNoVerdict} no verdict` : "") +
+    (r.verdictMissing ? `, ${r.verdictMissing} verdict-missing` : "") +
     (r.verdicts && r.empirical ? ", empirical" : "") +
     (r.typed ? ", /code-review typed" : "") +
     (r.modelRun ? ", /code-review model-run" : "")

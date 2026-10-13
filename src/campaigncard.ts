@@ -97,6 +97,15 @@ function censusRow(row: CampaignCensusRow): HTMLElement {
   );
 }
 
+/**
+ * The suffix a findings count carries when verdicts behind it had no closing
+ * `Verdict:` line (ruling E3): their findings are unknown, so a bare `0` or `—`
+ * would read as a clean review. One spelling for the card and the plans page.
+ */
+export function verdictMissingSuffix(verdictMissing: number): string {
+  return verdictMissing ? ` · ${verdictMissing} verdict-missing` : "";
+}
+
 /** A `k`/`v` pair of a campaign card's stat strip. */
 function stat(k: string, v: string, alarm = false, title = ""): HTMLElement {
   return el(
@@ -182,7 +191,7 @@ export function renderCampaignCard(c: CampaignCardData, phraseDate: string): HTM
     stat("Reviewed", `${c.reviewed}/${c.merges}`),
     stat("Floor stated", `${c.reviewFloorStated}/${c.merges}`, false, noPhrase),
     stat("Split check", `${c.splitCheckStated}/${c.merges}`),
-    stat("Findings", String(c.findings)),
+    stat("Findings", String(c.findings) + verdictMissingSuffix(c.verdictMissing)),
     c.preStandardPhrase
       ? stat("Closing gate", NO_PHRASE_DATA, false, noPhrase)
       : stat("Closing gate", c.closingGate ? "stated" : "not stated", !c.closingGate),

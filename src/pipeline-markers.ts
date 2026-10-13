@@ -66,8 +66,11 @@ import {
   VERIFY_TEMPLATE_OPEN_RE,
   type FixLoopStatement,
 } from "./pipeline-ledger";
+import { fenceCloses, fenceOpener } from "./fence";
 import { normalizeProject, stripWorktree } from "./project";
+import { PLAN_IMPLEMENTER_AGENT_TYPES } from "./plans";
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 /**
  * Bumped whenever a phrase's SHAPE changes (not when a comment does), and
@@ -602,8 +605,35 @@ import { readFileSync } from "node:fs";
  * batch 2). On the mini at 3b08dbb this newly opens 1 stored review row (a
  * 2026-08-30 `Adversarial verify of the fix round on …`, before the flag's
  * start), and no ledger output moves.
+ *
+ * 29 — REVIEW CREDIT (round-14 R14-3, claude-usage #253 and #254; rulings E3,
+ * E4 and E6 of 2026-10-13). 28 is the sibling verify-line change.
+ * (a) A `Review target:` line no longer makes a review launch: a reviewer
+ * type, the verify template or a review-role opener after the target block
+ * does (`isReviewLaunch`); an implementer type (`opus-implementer`) never
+ * does, on the launch or the verdict side. The line still places the credit.
+ * (b) `parseVerdict` reads the count from the report's closing `Verdict: N
+ * findings` line only (skills `96f4dbf`). A report without it is still a
+ * review, with `findingsCount` null (`verdict-missing`); every free-text
+ * count layer is gone. The report is the handback, or the transcript's last
+ * assistant entry's text — never an earlier entry's prose. Fix round 1: the
+ * row is the whole file's (`reviewRunFromTranscript`, the closing line beats
+ * its absence, the latest such wins) on both sinks after every scanner
+ * increment, and a forked `/code-review`'s own subagents write none.
+ * Fix round 1 batch 2: the line may be labelled as reviewers write it
+ * (`## Verdict`, `| Verdict: …`, `One-line verdict:`, `Verdikt: N funn`, the
+ * verify-pass phrase, a `## Verdict` heading over its count line) and is
+ * never read inside a fence or a `>` quote; a verdict-missing quote is a
+ * prose line. With a target block, a reviewer/verifier role noun, a review or
+ * verify pass opener or "review this PR" makes a review launch; a brief
+ * whose task is to apply, implement or fix findings never does.
+ * (c) Ledger-side, no marker change: a branch target is credited through
+ * GitHub heads the merge-confirm `gh` path now records for `ghConfirmOwners`
+ * owners (`pr_head_ref`, store migration 18), and each placement is stated
+ * (`ReviewPlacement`).
+ * Needs `--force --rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 28;
+export const PIPELINE_MARKERS_VERSION = 29;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -756,9 +786,19 @@ export const PIPELINE_MARKERS_VERSION = 28;
  *
  * 99cf75a → be4ad04: the same four commits rebased onto skills main e9f0ba5
  * (an mdx-explainer change); no mandate or rule file differs.
+ *
+ * be4ad04 → c0c8890 (v29 fix round 1 batch 5, branch `r14-credit`): the
+ * verify-brief template ends on the agents' closing `Verdict: N findings, D
+ * defects (I injected) — …` line, the agents read a report without it as
+ * verdict-missing, and the target-line rule gives the v29 reason. The three
+ * verdict clauses are re-pinned; no pinned count moves.
+ *
+ * c0c8890 → 5fd81a3: the target-line reason says the line widens the review
+ * opener; the verify-brief closing line uses X and names the reviewer as the
+ * one who fills it; code-reviewer puts the tally above the closing line.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ be4ad04";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 5fd81a3";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1096,16 +1136,18 @@ export type PipelineEventKind =
 export type ReviewRunSource = "handback" | "text";
 
 /**
- * Whether `next` replaces `held` for one agent: a handback beats final text
- * whatever their order, and within one source the later timestamp wins (`>`,
- * so a re-offered entry is a no-op). The SQLite upsert spells the same rule.
+ * Whether `next` replaces `held` for one agent (v29, ruling E3): a report with
+ * a closing `Verdict:` line (a non-null count) beats one without, whatever
+ * their source or order, and between two of the same kind the later timestamp
+ * wins (`>`, so a re-offered entry is a no-op). The SQLite upsert spells the
+ * same rule; `reviewRunFromTranscript` applies it in file order.
  */
 export function reviewRunSupersedes(
-  held: { source?: ReviewRunSource | null; timestamp: string },
-  next: { source?: ReviewRunSource | null; timestamp: string },
+  held: { findingsCount: number | null; timestamp: string },
+  next: { findingsCount: number | null; timestamp: string },
 ): boolean {
-  const rank = (s?: ReviewRunSource | null) => (s === "handback" ? 1 : 0);
-  if (rank(next.source) !== rank(held.source)) return rank(next.source) > rank(held.source);
+  const rank = (r: { findingsCount: number | null }) => (r.findingsCount !== null ? 1 : 0);
+  if (rank(next) !== rank(held)) return rank(next) > rank(held);
   return next.timestamp > held.timestamp;
 }
 
@@ -1121,10 +1163,9 @@ export interface ReviewRun {
    */
   timestamp: string;
   /**
-   * 0 for a review that stated a clean verdict, a count when one is stated or
-   * countable, null only when the prose stated a verdict shape with nothing
-   * countable in it. A clean review MUST reach 0 and not null: null reads as
-   * "crashed, unreviewed", the worst direction for this ledger to be wrong in.
+   * The count on the report's closing `Verdict: N findings` line (v29), 0 for
+   * a clean one; null when the report has no such line — `verdict-missing`,
+   * which is still a review (ruling E3). A row's null count IS the marker.
    */
   findingsCount: number | null;
   /**
@@ -1137,8 +1178,8 @@ export interface ReviewRun {
   verdictQuote: string;
   /**
    * Which text the verdict was read from (v16). A `handback` row is the
-   * delivered report, and a later `text` row of the same agent (the "Report
-   * delivered: …" closer) never replaces it — see `reviewRunSupersedes`.
+   * delivered report; a `text` row is an assistant entry that ends a turn.
+   * Which of an agent's reports the row keeps: `reviewRunFromTranscript`.
    */
   source: ReviewRunSource;
   /**
@@ -1275,7 +1316,7 @@ const REVIEW_CODE_OBJECT =
   String.raw`\bdiff\b|\bpull\s+request\b|\bPRs?\s*#?\d|` +
   String.raw`\bbranch(?:es)?\b(?![ \t]+(?:nam(?:e|es|ing)|convention))|` +
   String.raw`\bcommits?\b(?![ \t]+(?:history|log|messages?))|` +
-  String.raw`\bworktree\b|\bgh\s+pr\b`;
+  String.raw`\bworktree\b|\bgh\s+pr\b|github\.com/[\w.-]+/[\w.-]+/pull/\d`;
 
 /** An imperative opening: `Review PR #56 …`, `Review the diff at /tmp/x.diff …`. */
 const REVIEW_IMPERATIVE_RE = new RegExp(
@@ -1306,6 +1347,75 @@ const NOT_A_REVIEW_RE =
   /\b(?:appl(?:y|ying|ies)|address(?:ing)?|implement(?:ing)?|fix(?:es|ing)?|land|ship(?:ping)?|incorporat\w*|respond(?:ing)?\s+to)\b[^.\n]{0,60}?code[-\s]?review/i;
 
 /**
+ * A brief whose TASK is to act on findings: "apply findings F1 and F2",
+ * "Fix round 1: implement the findings and push", "You are the code reviewer's
+ * fixer: fix the three findings" (v29 fix round 1, V3).
+ *
+ * Read on the brief's OPENING only (`briefOpening`, its first two sentences),
+ * and only where a clause STARTS with the verb (imperative mood), or where
+ * "you are" names the fixer or implementer. A verb after a subject describes what
+ * a round did ("The round was meant to fix F2", "The author is implementing
+ * findings"), and a verb after a negation is a prohibition ("don't fix
+ * findings", "Do NOT apply the findings"): both are a reviewer's brief, and
+ * neither starts its clause with the verb, so no negation guard is needed
+ * (v29 fix round 2, C1/C2).
+ */
+const FINDINGS_ACT = String.raw`(?:appl(?:y|ying)|implement(?:ing)?|fix(?:ing)?|address(?:ing)?)[ \t]+(?:[\w-]+[ \t]+){0,3}?(?:findings?|F\d+)\b`;
+const ACTS_ON_FINDINGS_CLAUSE_RE = new RegExp(
+  String.raw`^[\s>*_#\-]*(?:(?:please|now|then|and|so)[ \t]+)*${FINDINGS_ACT}`,
+  "i",
+);
+const FIXER_ROLE_RE = /\byou(?:'re|’re|\s+are)\s+(?:the|an?|one)\s+(?:[\w'’-]+\s+){0,3}?(?:fixer|implementer)\b/i;
+
+function actsOnFindings(head: string): boolean {
+  return briefOpening(head).some(
+    (sentence) =>
+      FIXER_ROLE_RE.test(sentence) ||
+      sentence.split(/[:;]|\s[—–-]\s/).some((clause) => ACTS_ON_FINDINGS_CLAUSE_RE.test(clause)),
+  );
+}
+
+/**
+ * WITH A LEADING `Review target:` BLOCK ONLY (v29 fix round 1, V3): the target
+ * line names the code, so the opener may name the role without the `code
+ * review` token. Without the block these stay out: `/plan-review-loop` opens
+ * "You are an independent, skeptical reviewer" and reviews a plan.
+ *
+ * A role noun after "you are" / "du er" and up to four adjectives: "You are a
+ * fresh reviewer.", "You are an independent reviewer of this diff.", "Du er en
+ * fersk verifiseringsreviewer". The noun is the complement of "you are": an
+ * adjective run needs a determiner before it and holds no article, preposition
+ * or participle, so "You are working alongside a reviewer" is not the role
+ * (v29 fix round 2, C3). A possessive ("the code reviewer's fixer") is not
+ * the role either.
+ */
+const NOT_A_ROLE_ADJECTIVE =
+  String.raw`${NOT_A_ROLE_WORD}|the|an?|one|en|ei|et|alongside|with|beside|next|to|for|of|and|or|\w+ing`;
+const TARGETED_ROLE_NOUN_RE = new RegExp(
+  String.raw`^[\s>*_#-]{0,8}(?:you(?:'re|\s+are)|du\s+er)\s+(?:(?:the|an?|one|en|ei|et)\s+` +
+    String.raw`(?:(?!(?:${NOT_A_ROLE_ADJECTIVE})(?![\p{L}\w-]))[\p{L}][\p{L}\w-]*,?[ \t]+){0,4})?` +
+    String.raw`[\p{L}-]*(?:reviewer|verifier|verifiserer|kontrollør)(?![\p{L}\w'’-])`,
+  "iu",
+);
+
+/**
+ * ...or a brief whose FIRST LINE opens with a review named by one to four
+ * adjectives, or a verify pass: "Read-only review with an EMPIRICAL angle",
+ * "Read-only EMPIRICAL review:". A later line is context, not the opening:
+ * "Make these edits.\nThe verify pass found …" is an implementer's brief (v29
+ * fix round 2, C3). A plan, spec or design review is not one.
+ */
+const PASS_ADJECTIVE = String.raw`(?!(?:${NOT_A_ROLE_WORD}|plan\w*|spec\w*|design\w*|doc\w*)(?![\w-]))[A-Za-z][\w-]*[ \t]+`;
+const TARGETED_PASS_OPEN_RE = new RegExp(
+  String.raw`^[ \t>*_#-]{0,8}(?:(?:${PASS_ADJECTIVE}){1,4}review|(?:${PASS_ADJECTIVE}){0,4}verif(?:y|ication)[ \t]+pass)(?![\w-])`,
+  "i",
+);
+
+/** ...or a review imperative whose object is the declared PR: "Review this PR for correctness bugs". */
+const TARGETED_IMPERATIVE_RE =
+  /^[\s>*_#-]{0,8}(?:please\s+)?(?:code[-\s]?)?review\b[^\n]{0,40}?\b(?:this|the)\s+(?:PR|pull\s+request|diff|change|commit)\b/i;
+
+/**
  * The brief's opening sentence — up to the first sentence terminator followed by
  * whitespace, or the first line break, whichever comes first.
  *
@@ -1318,6 +1428,12 @@ const NOT_A_REVIEW_RE =
 function briefSubject(head: string): string {
   const stop = head.search(/[.!?](?:\s|$)|\n/);
   return stop < 0 ? head : head.slice(0, stop + 1);
+}
+
+/** The brief's first two sentences (`briefSubject` twice): where it states its task. */
+function briefOpening(head: string): string[] {
+  const first = briefSubject(head);
+  return [first, briefSubject(head.slice(first.length).replace(/^\s+/, ""))];
 }
 
 // --- The declared review target (markers v22, round-12 R12-4) ---------------
@@ -1451,20 +1567,38 @@ function afterTargetLines(prompt: string): string {
  *   two named reviewer types, which the type gate takes anyway.
  */
 export function isReviewLaunchPrompt(prompt: string): boolean {
-  // A brief that DECLARES its target, or opens with the verify template, is a
-  // review for any agent type (v22, ruled 2026-10-03). Both run before the veto:
-  // the template's own subject, "verify of fix round N", is where the
-  // implementer veto's `fix … code-review` would otherwise read.
-  if (VERIFY_TEMPLATE_OPEN_RE.test(afterTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN)))) return true;
-  if (reviewTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN))) return true;
-  const head = prompt.slice(0, REVIEW_PROMPT_HEAD);
-  if (NOT_A_REVIEW_RE.test(briefSubject(head))) return false;
+  // The brief OPENS with its role, read after any leading `Review target:`
+  // block. The target line alone no longer makes a review (v29, #254): it
+  // drives association, and the round-14 audit found it on two implementer
+  // briefs. The verify template runs before the veto: its own subject,
+  // "verify of fix round N", is where the implementer veto's `fix …
+  // code-review` would otherwise read.
+  const brief = afterTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN));
+  if (VERIFY_TEMPLATE_OPEN_RE.test(brief)) return true;
+  const head = brief.slice(0, REVIEW_PROMPT_HEAD);
+  if (NOT_A_REVIEW_RE.test(briefSubject(head)) || actsOnFindings(head)) return false;
+  const targeted = leadingTargetBlock(prompt.slice(0, MAX_MARKER_TEXT_LEN)).refs.length > 0;
   return (
     REVIEW_ROLE_OPEN_RE.test(head) ||
     REVIEW_ROLE_SENTENCE_RE.test(head) ||
     REVIEW_IMPERATIVE_RE.test(head) ||
-    REVIEW_SECOND_PERSON_RE.test(head)
+    REVIEW_SECOND_PERSON_RE.test(head) ||
+    (targeted &&
+      (TARGETED_ROLE_NOUN_RE.test(head) || TARGETED_PASS_OPEN_RE.test(head) || TARGETED_IMPERATIVE_RE.test(head)))
   );
+}
+
+/** Agent types that implement and never review (v29, ruling E4): `PLAN_IMPLEMENTER_AGENT_TYPES`. */
+const IMPLEMENTER_AGENT_TYPES: ReadonlySet<string> = new Set(PLAN_IMPLEMENTER_AGENT_TYPES);
+
+/**
+ * Is a launch of `type` with this brief a REVIEW launch? A reviewer type, or a
+ * brief that opens as a review (`isReviewLaunchPrompt`); an implementer type
+ * never, whatever its brief says (v29, ruling E4).
+ */
+export function isReviewLaunch(type: string, prompt: string): boolean {
+  if (IMPLEMENTER_AGENT_TYPES.has(type)) return false;
+  return REVIEWER_AGENT_TYPES.has(type) || isReviewLaunchPrompt(prompt);
 }
 
 /**
@@ -3441,138 +3575,52 @@ export function launchPrRef(text: string): LaunchPrRef | null {
 
 // --- Review verdict shapes -------------------------------------------------
 
+const VERDICT_LEAD = String.raw`^[ \t]*(?:(?:[-*+]|\d{1,3}[.)]|#{1,6}|\|)[ \t]+)?[*_\`]{0,3}[ \t]*`;
+const VERDICT_LABEL = String.raw`(?:one[- ]line[ \t]+)?verdi[ck]t[*_\`]{0,3}[ \t]*`;
+const VERDICT_COUNT = String.raw`[*_\`]{0,3}(\d{1,4})[*_\`]{0,3}[ \t]+(?:findings?|funn)(?![-\w])`;
 /**
- * An explicit findings COUNT in a verdict line ("Verdict: 13 findings", "5
- * findings, none blocking"). Digits only — the spelled-out forms in the corpus
- * are all inside section headers like "## Verified clean (no finding)", which
- * are NOT verdicts and would zero a report that has ten of them.
+ * THE CLOSING VERDICT LINE (v29, round-14 R14-3, ruling E3). Skills `96f4dbf`
+ * makes `code-reviewer` and `opus-finder` end every report with
+ * `Verdict: N findings — <what ran>`, and a verify pass with
+ * `Verdict: N findings, D defects (I injected) — …`. The count is read from
+ * a verdict-LABELLED line and nowhere else: the free-text layers it replaces
+ * mis-read 8 of the round-14 window's reports (a quoted "797 findings", a
+ * checked-clean "0 findings").
  *
- * `(?![-\w])` rather than `\b`: "Ran 3 findings-free checks" ended a `\b` and
- * was read as three findings.
+ * Fix round 1 (V4) widens the label's markup to what reviewers write, still a
+ * label opening its line: a bullet, `1.`, a heading, a table pipe, emphasis or
+ * a backtick before it (never `>`: a quoted line is not this report's
+ * verdict); `Verdict`, `One-line verdict` or Norwegian `Verdikt`; `:` or a
+ * dash after it; the mandated verify phrase `verify pass (<scope>):` before
+ * the count; emphasis around the digits; `findings` or `funn`.
  */
-const COUNT_WORDS =
-  "one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty";
-const COUNT_WORD_VALUE = new Map(COUNT_WORDS.split("|").map((w, i) => [w, i + 1]));
-/**
- * ...spelled out too (fix round 1): "The six findings below" is how a report
- * with no count line states one. NOT a count of the review's findings when a
- * participle says what happened TO other findings ("61 findings removed, 1
- * added" is a lint diff inside the evidence).
- */
-const FINDINGS_COUNT_RE = new RegExp(
-  String.raw`\b(\d{1,3}|${COUNT_WORDS})\s+(?:confirmed\s+|real\s+|new\s+)?(?:findings?|defects?)(?![-\w])` +
-    String.raw`(?![ \t]+(?:removed|added|dropped|fixed|resolved|culled|deleted|changed|moved|remain(?:ing)?|left|re-?messaged|before|after|on[ \t]+(?:main|origin|both|the[ \t]+branch))\b)`,
+const CLOSING_VERDICT_RE = new RegExp(
+  VERDICT_LEAD +
+    VERDICT_LABEL +
+    String.raw`(?::|[—–-])[ \t]*[*_\`]{0,3}[ \t]*` +
+    String.raw`(?:verify[ \t]+pass[ \t]*\((?:[^()\n]|\([^()\n]*\))*\)[ \t]*:[ \t]*)?` +
+    VERDICT_COUNT,
   "i",
 );
-const countValue = (token: string): number => COUNT_WORD_VALUE.get(token.toLowerCase()) ?? Number(token);
-
-/** How a verdict/clean statement may open: indent, bullet or heading, emphasis. */
-const VERDICT_OPEN = String.raw`^[ \t]{0,8}(?:[-*+>][ \t]*|#{1,6}[ \t]*)*[*_]{0,3}`;
-/** The words a review uses to label its own bottom line. */
-const VERDICT_WORD = String.raw`verdict|result|conclusion`;
-/** "no findings", "zero confirmed defects", "none of the 12 issues". */
-const NO_FINDINGS = String.raw`(?:no|zero|none|0)[ \t]+(?:\w+[ \t]+){0,2}?(?:findings?|defects?|issues?|blockers?|bugs?)`;
-/** "all 12 brief items pass", "everything passes", "clean". */
-const ALL_PASS = String.raw`(?:all|every)\b[^\n]{0,40}?\b(?:pass(?:es|ed)?)\b|\bclean\b`;
-/**
- * The clean words a LABELLED verdict may carry (fix round 1): `no findings`,
- * `zero defects`, `none of the issues` — with NO qualifier and no restricting
- * clause. "Verdict: no production defect", "Result: no blocking defect" and "I
- * found no defects that let a write through" say nothing about the other
- * findings, and read as 0 they erased 3, 6 and 8 listed below them.
- */
-const STRICT_NO_FINDINGS = String.raw`(?:no|zero|none|0)[ \t]+(?:of[ \t]+the[ \t]+(?:\d+[ \t]+)?)?(?:findings?|defects?|issues?|blockers?|bugs?)\b(?![ \t]+(?:that|which|in|on|for|beyond|other|except|besides|of|at|with|from|to|under)\b)`;
+/** A `## Verdict` / `**Verdict**` heading alone on its line... */
+const VERDICT_HEADING_RE = new RegExp(VERDICT_LEAD + VERDICT_LABEL + String.raw`:?[ \t]*[*_\`]{0,3}[ \t]*$`, "i");
+/** ...whose next non-empty line opens with the count: `**3 findings** — ran bun test`. */
+const HEADING_COUNT_RE = new RegExp(String.raw`^[ \t]*` + VERDICT_COUNT, "i");
+/** A blockquote line: quoted text, never this report's verdict or quote. */
+const BLOCKQUOTE_LINE_RE = /^[ \t]*>/;
+/** A line that is one markup tag, as opencode wraps a task's output (`</task_result>`). */
+const BARE_TAG_LINE_RE = /^[ \t]*<\/?[\w-]+(?:[ \t][^>\n]*)?>[ \t]*$/;
 
 /**
- * A LABELLED clean verdict: a line that names itself a verdict AND says there is
- * nothing in it. Authoritative — it beats the counting fallback, because a
- * review that closes "## Verdict: all 12 brief items pass" and then enumerates
- * its 12 pieces of evidence has 12 evidence items and no findings.
- *
- * The negative lookahead is what keeps "## Verdict: not clean — one confirmed
- * regression" out: a verdict clause containing `not`/`n't`/`fail` is not a clean
- * verdict whatever else it says.
+ * Can this line be a verdict-missing report's QUOTE (fix round 1, V10)? A
+ * line outside fences and blockquotes (the caller skips those) that holds a
+ * letter or a digit, and is not a markup tag or a table row. That skips `]`,
+ * fence lines, `---`, `| a | b |` and `|---|`, which 20 window rows stored.
  */
-/**
- * How a CLEAN verdict may open: as `VERDICT_OPEN`, but at the top level of its
- * list (fix round 1). "   - **Result:** all 47 tests still pass" is a test
- * run's result nested inside a finding, not the review's bottom line.
- */
-const CLEAN_OPEN = String.raw`^[ \t]?(?:[-*+>][ \t]*|#{1,6}[ \t]*)*[*_]{0,3}`;
-const CLEAN_VERDICT_RE = new RegExp(
-  CLEAN_OPEN +
-    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?(?:${STRICT_NO_FINDINGS}|${ALL_PASS})`,
-  "im",
-);
-/**
- * ...and the QUALIFIED one — "## Verdict: no correctness defects", "Verdict:
- * no production defect" — which says nothing about the report's `## Findings`
- * list (fix round 1): it is read after that list's count, and before the
- * whole-report fallbacks, which would count its checks.
- */
-const QUALIFIED_CLEAN_VERDICT_RE = new RegExp(
-  CLEAN_OPEN +
-    `(?:${VERDICT_WORD})\\b(?![^\\n]{0,80}?(?:\\bnot\\b|n't|\\bfail))[^\\n]{0,80}?${NO_FINDINGS}`,
-  "im",
-);
+function isQuotableLine(line: string): boolean {
+  return /[\p{L}\p{N}]/u.test(line) && !BARE_TAG_LINE_RE.test(line) && !/^[ \t]*\|/.test(line);
+}
 
-/**
- * A BARE clean statement — "No findings.", "No findings on my angle.",
- * "## Nothing found on the parser" — with no verdict word to label it.
- *
- * Not optional: a clean review that never writes the word "verdict" used to
- * write findings_count = null, which reads as a crashed or unreviewed agent, and
- * across 121 rows the labelled shape fired 0 times. A review ledger in which
- * "clean" is unrepresentable is wrong in its worst direction.
- *
- * Consulted LAST, after the counting fallback, and that order is the whole
- * reason it is a separate constant: "## Nothing found on aria" is also how a
- * report with six real findings titles its one clean SECTION, and treating a
- * section header as the bottom line zeroed a report that had them.
- */
-const BARE_CLEAN_RE = new RegExp(
-  VERDICT_OPEN + `(?:${NO_FINDINGS}\\b|nothing[ \\t]+(?:found|to[ \\t]+report))`,
-  "im",
-);
-
-/**
- * A line that OPENS as a verdict — what makes an explicit count the review's
- * bottom line rather than a number in its prose. Shares `VERDICT_OPEN` and
- * `VERDICT_WORD` with `CLEAN_VERDICT_RE`, which is the point of spelling those
- * as fragments instead of one 155-character literal.
- */
-const VERDICT_OPENER_RE = new RegExp(
-  VERDICT_OPEN + `(?:${VERDICT_WORD}|findings?)\\b`,
-  "i",
-);
-
-/**
- * The counting FALLBACK, in three shapes, most-structural first.
- *
- * Necessary, not belt-and-braces: most reviewer reports lay their findings out
- * rather than closing with a count (see `PIPELINE_CORPUS_MEASURED`), and a
- * parser that only read the mandated count line would score ~25% on the corpus
- * it exists to read.
- *
- * HEADING-numbered findings are checked FIRST and win outright when present.
- * They are the report's own structure (`## 1.`, `### 1.`, `## A.`), and a report
- * that has them also has numbered lists of methods, evidence and
- * recommendations inside each finding — counting those together read 5 findings
- * as 10. `\d{1,3}|[A-Z]` because lettered sections are as common as numbered
- * ones and a review does not renumber itself halfway.
- */
-const HEADING_FINDING_RE =
-  /^[ \t]{0,4}#{2,6}[ \t]+(?:[*_]{0,3})?(?:\d{1,3}|[A-Z])[.)][ \t]+\S/;
-const NUMBERED_FINDING_RE = /^[ \t]{0,4}(?:[-*+][ \t]+)?[*_]{0,3}(\d{1,3})[.)][ \t]+\S/;
-const SEVERITY_HEADER_RE =
-  /^[ \t]{0,4}#{2,4}[ \t]+(?:[*_]{0,3})?(?:\[[A-Z]{2,12}\]|F\d+\b|finding\b|(?:critical|high|medium|low)[ \t]*(?:[—–:]|-[ \t]))/i;
-/**
- * A finding stated as a BOLD paragraph — `**F1: HIGH. …**`, `**F1 — Medium,
- * regression vs main.**` — the house plain-language report shape, which has no
- * count sentence and no heading. Counted by DISTINCT number, because the same
- * report routinely restates `- **F1, medium: …**` in a closing summary (v16).
- */
-const BOLD_FINDING_RE = /^[ \t]{0,4}(?:[-*+][ \t]+)?\*\*F(\d{1,3})\b/;
 /** "empirical pass executed", "Empirical basis: …" — the mandated pass. */
 const EMPIRICAL_RE = /\bempiric(?:al|ally)\b/i;
 /**
@@ -5547,7 +5595,7 @@ export function pipelineEventsFromEntry(
       // `REVIEWER_AGENT_TYPES` and `isReviewLaunchPrompt`. Both halves are
       // needed: the named types are three days old, and the briefs older than
       // them went to `general-purpose` and `Explore`.
-      if (!REVIEWER_AGENT_TYPES.has(type) && !isReviewLaunchPrompt(text)) continue;
+      if (!isReviewLaunch(type, text)) continue;
       // One event PER candidate ref (fix round 1), the k-th at `seq + k *
       // LAUNCH_REF_SEQ_STRIDE` so the event key stays unique; the ledger folds
       // them back into one launch by `tool_use_id`. A launch naming none is
@@ -5794,10 +5842,11 @@ function squashSubjectIn(
  * in the same entry, and a row written on the agent-type half alone was blind
  * to every review dispatched before the named reviewer types existed.
  *
- * A forward-only scanner cannot know which prose entry is the CLOSING one, so
- * every verdict-shaped entry writes the row and later ones overwrite earlier
- * ones by timestamp — the same shape as the row store's latest-occurrence-wins
- * dedup, and for the same reason: the last statement is the complete one.
+ * An implementer type is never a reviewer (v29, ruling E4). The caller says
+ * whether the entry ends a turn (`finalEntry`, default true for a caller that
+ * hands over the report alone, as opencode does): only such an entry's text,
+ * or a handback, is a report. Which report of a transcript the agent's row
+ * keeps is `reviewRunFromTranscript`'s choice.
  */
 /** The tool a subagent delivers its report through since Claude Code 2.1.272. */
 export const SUBAGENT_HANDBACK_TOOL = "SubagentHandback";
@@ -5838,11 +5887,10 @@ export function reviewRunFromEntry(
   launchedAsReviewer = false,
   activity?: ReviewerActivity | (() => ReviewerActivity),
   meta: SubagentMeta = NO_SUBAGENT_META,
+  finalEntry: boolean | (() => boolean) = true,
 ): ReviewRun | null {
   const obj = entry as any;
-  const type = obj?.attributionAgent;
-  if (typeof type !== "string") return null;
-  if (!launchedAsReviewer && !REVIEWER_AGENT_TYPES.has(type)) return null;
+  if (!isReviewerEntry(obj, launchedAsReviewer, meta)) return null;
   const agentId =
     typeof obj.agentId === "string" && obj.agentId
       ? obj.agentId
@@ -5851,27 +5899,24 @@ export function reviewRunFromEntry(
   const timestamp = typeof obj.timestamp === "string" ? obj.timestamp : "";
   if (!timestamp) return null;
 
-  // THE HANDBACK WINS OVER THE FINAL TEXT (round-10 R10-2). Since Claude Code
-  // 2.1.272 a subagent delivers its report as a `SubagentHandback` tool call
-  // whose `input.message` is the whole report, and the assistant text that
-  // follows reads "Report delivered." — which is not a verdict and parses as
-  // none. Measured on the mini, launches-with-a-verdict per day: 21 of 59 on
-  // 09-15, 0 of 19 on 09-16, and `empirical` false on every row that did parse.
-  // The final-text path stays for every transcript written before the release.
-  //
-  // WINS WHERE IT HAS A VERDICT, and falls through where it does not (fix round
-  // 1). `??` made the handback's mere PRESENCE silence the text path, so an
-  // entry that hands back "Handing back." and states its verdict in the text
-  // parsed as no review at all — the same loss R10-2 exists to repair, one
-  // shape further in.
-  //
-  // Both are capped: a report is a report either way, and the marker cap is
-  // what keeps a megabyte out of a regex. `allowSidechain` is not optional —
-  // every line of every real subagent transcript sets the flag, so the search
-  // corpus's rule would reject all of it.
+  // WHICH TEXT IS THE REPORT (v29, ruling E3), read off the transcript and
+  // never off the prose's shape. A `SubagentHandback` message (Claude Code
+  // 2.1.272+, round-10 R10-2) is the report by definition. The assistant text
+  // is a report only on an entry that ENDS A TURN (`finalEntry`, which the
+  // caller derives from the whole file; see `turnEndingEntries`): what a
+  // subagent hands back is its turn's last message, and a mid-turn "Let me
+  // read the diff" is not. Text in the handback's own entry stands beside it,
+  // and of the two the one with a closing verdict line wins. An API-error
+  // entry (`isApiErrorMessage`, model `<synthetic>`) has text but no
+  // `attributionAgent`, so it is never a report, and the text before it is
+  // mid-turn: a crashed reviewer has no report. Both are capped: the marker
+  // cap keeps a megabyte out of a regex. `allowSidechain` is not optional —
+  // every line of every real subagent transcript sets the flag.
+  const handback = handbackMessage(obj);
+  const isFinal = typeof finalEntry === "function" ? finalEntry() : finalEntry;
   const sources: [ReviewRunSource, string | null][] = [
-    ["handback", handbackMessage(obj)],
-    ["text", assistantTextFromEntry(obj, { allowSidechain: true }) ?? null],
+    ["handback", handback],
+    ["text", handback || isFinal ? (assistantTextFromEntry(obj, { allowSidechain: true }) ?? null) : null],
   ];
   let prose = "";
   let source: ReviewRunSource = "text";
@@ -5880,12 +5925,11 @@ export function reviewRunFromEntry(
     if (!text) continue;
     const capped = text.slice(0, MAX_MARKER_TEXT_LEN);
     const parsed = parseVerdict(capped);
-    if (parsed) {
-      prose = capped;
-      source = kind;
-      verdict = parsed;
-      break;
-    }
+    if (!parsed || (verdict && parsed.verdictMissing)) continue;
+    if (verdict && !verdict.verdictMissing) break;
+    prose = capped;
+    source = kind;
+    verdict = parsed;
   }
   if (!verdict) return null;
 
@@ -5904,6 +5948,114 @@ export function reviewRunFromEntry(
   };
 }
 
+/**
+ * Could this entry bear a review row: an assistant line whose self-declared
+ * type is a reviewer type, or of a transcript launched as a reviewer. The
+ * vetoes in `isReviewerEntry` then yield null, which deletes any row an older
+ * rule wrote.
+ */
+export function mayBearReviewRow(entry: unknown, launchedAsReviewer: boolean): boolean {
+  const type = (entry as { attributionAgent?: unknown })?.attributionAgent;
+  return typeof type === "string" && (launchedAsReviewer || REVIEWER_AGENT_TYPES.has(type));
+}
+
+/**
+ * Could appending this entry change `reviewRunFromTranscript`'s answer (fix
+ * round 2): an entry that may bear a row, or an assistant entry with no
+ * `attributionAgent` — every real API-error entry (`<synthetic>`) is one, and
+ * it ends the turn of the text before it. Only an assistant entry can change
+ * the answer: it is a new candidate or it makes the previous text mid-turn
+ * (`turnEndingEntries`), and the activity count reads assistant entries only.
+ * An attributed non-reviewer entry never shares a file with a reviewer's. The
+ * scanner re-reads the whole file after an increment with such an entry.
+ */
+export function mayChangeReviewRow(entry: unknown, launchedAsReviewer: boolean): boolean {
+  if (mayBearReviewRow(entry, launchedAsReviewer)) return true;
+  const obj = entry as { type?: unknown; attributionAgent?: unknown } | null;
+  return obj?.type === "assistant" && typeof obj.attributionAgent !== "string";
+}
+
+/**
+ * The assistant entries that end a turn (fix round 2): each one the next
+ * assistant entry does not follow directly, that is, with a user entry that
+ * is not a tool result (a prompt, a resume, a notification) or the end of the
+ * file after it. Other entry types (attachments, system lines) and tool
+ * results are inside the turn. Only an appended assistant entry can take an
+ * entry out of this set.
+ */
+function turnEndingEntries(entries: readonly unknown[]): Set<unknown> {
+  const ending = new Set<unknown>();
+  let open: unknown = null;
+  for (const entry of entries) {
+    const type = (entry as { type?: unknown })?.type;
+    if (type === "assistant") open = entry;
+    else if (type === "user" && open && !isToolResultEntry(entry)) {
+      ending.add(open);
+      open = null;
+    }
+  }
+  if (open) ending.add(open);
+  return ending;
+}
+
+function isToolResultEntry(entry: unknown): boolean {
+  const content = (entry as { message?: { content?: unknown } })?.message?.content;
+  return Array.isArray(content) && content.some((b) => (b as { type?: unknown })?.type === "tool_result");
+}
+
+/**
+ * The reviewer gate: `mayBearReviewRow`, but never an implementer type (v29,
+ * ruling E4) nor a forked `/code-review`'s own finder or verifier
+ * (`SubagentMeta.inCodeReviewFork`, v29 fix round 1).
+ */
+function isReviewerEntry(entry: unknown, launchedAsReviewer: boolean, meta: SubagentMeta): boolean {
+  if (!mayBearReviewRow(entry, launchedAsReviewer) || meta.inCodeReviewFork) return false;
+  return !IMPLEMENTER_AGENT_TYPES.has((entry as { attributionAgent: string }).attributionAgent);
+}
+
+/**
+ * The review row one subagent transcript yields, read over ALL its entries
+ * (v29 fix round 1), or null. Both sinks call it on the same bytes — the
+ * backfill once per file, the scanner after every increment — so the stored
+ * row is a function of the file, never of where a scan tick fell.
+ *
+ * The candidates are `reviewRunFromEntry`'s per entry: each handback, and the
+ * text of each entry that ends a turn (`turnEndingEntries`, fix round 2). A
+ * candidate with a closing `Verdict:` line beats one without and the latest
+ * such wins (ruling E3: the last closing line wins); with no line anywhere,
+ * the latest candidate is the row, verdict missing. A transcript that ends on
+ * interim prose ("Let me read the diff") reads as a verdict-missing review
+ * until a later assistant entry (a tool call, an API error) makes that prose
+ * mid-turn, and the scanner then rewrites or deletes the row
+ * (`mayChangeReviewRow`, `ReviewRunStore.replaceReviewRun`). A reviewer killed
+ * with no later entry keeps that row.
+ */
+export function reviewRunFromTranscript(
+  entries: readonly unknown[],
+  ctx: ParseContext,
+  sourceFile: string,
+  launchedAsReviewer = false,
+  meta: SubagentMeta = NO_SUBAGENT_META,
+): ReviewRun | null {
+  const turnEnding = turnEndingEntries(entries);
+  let activity: ReviewerActivity | undefined;
+  const activityOf = () => {
+    if (!activity) {
+      activity = { toolUses: 0, executing: 0 };
+      for (const entry of entries) addReviewerActivity(activity, entry);
+    }
+    return activity;
+  };
+  let kept: ReviewRun | null = null;
+  for (const entry of entries) {
+    const run = reviewRunFromEntry(entry, ctx, sourceFile, launchedAsReviewer, activityOf, meta, turnEnding.has(entry));
+    if (!run) continue;
+    // File order, not timestamps: a later entry is a later report.
+    if (!kept || run.findingsCount !== null || kept.findingsCount === null) kept = run;
+  }
+  return kept;
+}
+
 /** What a subagent transcript's sibling `agent-<id>.meta.json` says about its launch. */
 export interface SubagentMeta {
   /** The subagent that launched this one; null for the main loop's. */
@@ -5914,6 +6066,13 @@ export interface SubagentMeta {
    * measured at 192.3–568 s), and a stored `false` would never be refilled.
    */
   isFork: boolean | null;
+  /**
+   * The launching agent is a forked `/code-review` run: its sibling
+   * `agent-<parent>.forked-skill.json`, written at the fork's start, names the
+   * `code-review` skill (v29 fix round 1). Its finders and verifiers hand back
+   * JSON fragments to the run, and the run's own result is the review.
+   */
+  inCodeReviewFork?: boolean;
 }
 
 export const NO_SUBAGENT_META: SubagentMeta = { parentAgentId: null, isFork: null };
@@ -5929,278 +6088,95 @@ export function subagentMeta(transcript: string): SubagentMeta {
   if (!transcript.endsWith(".jsonl")) return NO_SUBAGENT_META;
   try {
     const meta = JSON.parse(readFileSync(transcript.replace(/\.jsonl$/, ".meta.json"), "utf8"));
+    const parentAgentId = typeof meta?.parentAgentId === "string" && meta.parentAgentId ? meta.parentAgentId : null;
     return {
-      parentAgentId: typeof meta?.parentAgentId === "string" && meta.parentAgentId ? meta.parentAgentId : null,
+      parentAgentId,
       isFork: meta?.isFork === true,
+      ...(parentAgentId && isCodeReviewFork(join(dirname(transcript), `agent-${parentAgentId}`))
+        ? { inCodeReviewFork: true }
+        : {}),
     };
   } catch {
     return NO_SUBAGENT_META;
   }
 }
 
-/**
- * A section heading: a markdown heading, or a line that is only a bold label
- * (`**What I ran:**`). Its title decides how the lines under it count.
- */
-const SECTION_HEADING_RE =
-  /^[ \t]{0,3}(?:#{1,6}[ \t]+[*_]{0,3}([^\n]{1,120}?)[*_:]{0,4}[ \t]*$|[*_]{2}([^*\n]{1,60}?):?[*_]{2}:?[ \t]*$)/;
-type SectionKind = "none" | "verdict" | "findings" | "method" | "other";
-/** The review's bottom line: counts stated under it are verdict counts. */
-const VERDICT_SECTION_RE = /^[^\w]*(?:verdict|result|conclusion|bottom[ \t]+line|tally|summary)\b/i;
-/** A findings list's heading — not "Checked, no defect" or "Findings removed". */
-const FINDINGS_SECTION_RE = /\b(?:findings?|issues?|defects?|problems?|concerns?|bugs?)\b/i;
-const NOT_FINDINGS_SECTION_RE =
-  /\b(?:no|zero)[ \t-]+(?:\w+[ \t-]+)?(?:findings?|defects?|issues?|problems?|bugs?)\b|\b(?:clean|verified|checked|passed|removed|resolved|fixed|prior|previous|earlier)\b/i;
-/**
- * The review's METHOD — "Checks run", "What I executed", "Evidence",
- * "Mutation survey" (fix round 1): a numbered list under it is steps, not
- * findings. aca5428b counted 14 findings for 9 off its "Checks run" list.
- */
-const METHOD_SECTION_RE =
-  /\b(?:checks?[ \t]+(?:run|ran|performed|done)|what[ \t]+i[ \t]+(?:ran|run|executed|did|checked|measured)|(?:commands?|tests?|probes?|mutations?)[ \t]+(?:i[ \t]+)?(?:ran|run|executed)|executed|execution|evidence|method(?:ology)?|mutation[ \t]+survey|how[ \t]+i[ \t]+(?:tested|checked|verified))\b/i;
-function sectionKind(title: string): SectionKind {
-  if (VERDICT_SECTION_RE.test(title)) return "verdict";
-  if (FINDINGS_SECTION_RE.test(title) && !NOT_FINDINGS_SECTION_RE.test(title)) return "findings";
-  if (METHOD_SECTION_RE.test(title)) return "method";
-  return "other";
+/** Does `<agentBase>.forked-skill.json` name the `code-review` skill? */
+function isCodeReviewFork(agentBase: string): boolean {
+  try {
+    return JSON.parse(readFileSync(`${agentBase}.forked-skill.json`, "utf8"))?.skillName === "code-review";
+  } catch {
+    return false;
+  }
 }
-/**
- * A finding stated as a bold SEVERITY paragraph inside a findings section —
- * `**LOW — src/a.ts:636: …**`, `**INFO — …**` (fix round 1).
- */
-const BOLD_SEVERITY_RE =
-  /^[ \t]{0,3}(?:[-*+][ \t]+)?\*\*(?:critical|blocker|high|major|medium|med|low|minor|info|nit)\b/i;
-/**
- * ...and the same severity as a top-level bold PARAGRAPH anywhere outside a
- * method section, read when the report has no findings section (v26):
- * `**HIGH: src/auth/origin.ts:84 …**`, `**MED — …**`. Two of muninn #644's
- * seven finders wrote their findings this way under no heading at all, one of
- * them a HIGH, and read as no verdict. The severity word must end at `:`, a
- * dash, `(` or the closing `**`, so `**High-level summary**` is no finding.
- */
-const BOLD_SEVERITY_PARAGRAPH_RE =
-  /^[ \t]{0,3}\*\*(?:critical|blocker|high|major|medium|med|low|minor|info|nit)[ \t]*(?::|[\u2013\u2014]|-[ \t]|\(|\*\*)/i;
-/**
- * A bold severity paragraph whose body says nothing is no finding (fix round
- * 2): empty, `none`, `—`/`-`, `n/a`, `0`, or a tally (`**Critical:** 0`,
- * `**High: 0, Medium: 0, Low: 0**`, `**High:** 0 findings`).
- */
-const EMPTY_SEVERITY_BODY_RE =
-  /^(?:none|n\/a|findings?|issues?|critical|blocker|high|major|medium|med|low|minor|info|nit|[\d\s,;:.()|\/\u2013\u2014-])*$/i;
-const emptySeverityBody = (line: string): boolean =>
-  EMPTY_SEVERITY_BODY_RE.test(line.replace(BOLD_SEVERITY_PARAGRAPH_RE, "").replace(/[*_`]/g, ""));
-/**
- * A CommonMark code fence line (fix round 2): its character, length and info
- * string. A fence closes only on the same character, at least as long, with
- * no info string; a backtick fence's info string holds no backtick.
- */
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-/**
- * A top-level BOLD bullet — `- **setup.sh:38**: the password …` — the last
- * item shape a findings section is read in. Not a bare label (`- **Not
- * tested:**` with nothing after it), which heads a sub-list.
- */
-const BOLD_BULLET_RE = /^[ \t]?[-*+][ \t]+\*\*([^*\n]+?)\*\*(.*)$/;
-const isBoldBulletItem = (line: string): boolean => {
-  const m = BOLD_BULLET_RE.exec(line);
-  return !!m && !(/:$/.test(m[1]!.trim()) && !m[2]!.trim()) && !emptyLabelItem(line);
-};
-/**
- * A bold label whose body says there is nothing — `- **HIGH:** none.`,
- * `- **aria: CLEAN.**`, `**Critical trap … — VERIFIED CORRECT.**` (fix round
- * 2): a severity or an angle reported empty, not a finding. The body is what
- * follows the label's first `:`, `—` or ` - `.
- */
-const EMPTY_LABEL_BODY_RE =
-  /^(?:none(?![ \t]+of)|clean|n\/a|no[ \t-]+(?:\w+[ \t-]+)?(?:findings?|issues?|defects?|problems?)|verified[ \t]+correct)\b/i;
-const emptyLabelItem = (line: string): boolean => {
-  const plain = line.replace(/^[ \t]*(?:[-*+][ \t]+|#{1,6}[ \t]+)?/, "").replace(/[*_`]/g, "");
-  const sep = /:|[—–]|[ \t]-[ \t]/.exec(plain);
-  return !!sep && EMPTY_LABEL_BODY_RE.test(plain.slice(sep.index + sep[0].length).trim());
-};
-/** A list item at the top level of its list (not a nested evidence step). */
-const TOP_LEVEL_ITEM_RE = /^[ \t]?(?:[-*+][ \t]+)?[*_]{0,3}\d{1,3}[.)][ \t]+\S/;
 
 /**
- * The findings count and the line that states it, or null when this prose is not
- * a verdict at all.
- *
- * FIVE SOURCES, in precedence order, and the order is the whole design:
- *
- * 1. An explicit count on a VERDICT-shaped line, LAST one wins. A review states
- *    its count when it closes; taking the first match anywhere read "Ran 3
- *    findings-free checks" in the opening paragraph as the answer.
- * 2. A LABELLED clean verdict — 0, not null, not a count of whatever lists
- *    follow it. A review that closes "## Verdict: all 12 brief items pass" and
- *    then enumerates 12 evidence items and 6 non-blocking deviations was read as
- *    18 findings.
- * 3. An explicit count anywhere, LAST one wins.
- * 4. The counting fallback: heading-numbered findings if the report has any (the
- *    report's own structure), else bold `**F1 …**` paragraphs when they are at
- *    least as many as the item counts (v16), else numbered items, else
- *    severity headers, else bold severity paragraphs (`**HIGH: …**`, v26).
- * 5. A BARE clean statement — after the fallback, never before it, because
- *    "## Nothing found on aria" is also how a report with six findings titles
- *    its one clean section.
+ * What a reviewer's report says about its findings: the count on its LAST
+ * closing `Verdict: N findings` line (`CLOSING_VERDICT_RE`), or — with no such
+ * line — `findingsCount: null` and `verdictMissing` (v29, ruling E3). A report
+ * without the line is still a review; its count is not guessed. A `## Verdict`
+ * heading counts when its next non-empty line opens with the count. Lines in
+ * a fenced block (`fencedLines`) or a `>` blockquote never count (fix round
+ * 1, V4). The quote
+ * is the verdict line (the count line, for a heading), or the report's last
+ * `isQuotableLine`, or empty. Null only for prose with no text but tags.
  */
 export function parseVerdict(
   prose: string,
-): { findingsCount: number | null; quote: string } | null {
+): { findingsCount: number | null; quote: string; verdictMissing: boolean } | null {
+  let last: { n: number; line: string } | null = null;
+  let tail = "";
+  let anyText = false;
+  let heading = false;
   const lines = prose.split("\n");
-  // Counted over the whole report, as before…
-  let headings = 0;
-  let numbered = 0;
-  let severity = 0;
-  const boldFindings = new Set<string>();
-  let firstBoldLine = "";
-  let firstHeadingLine = "";
-  let firstFindingLine = "";
-  // …and inside a `## Findings` section only (fix round 1).
-  const inFindings = {
-    headings: 0,
-    numbered: 0,
-    severity: 0,
-    boldSeverity: 0,
-    boldBullets: 0,
-    bold: new Set<string>(),
-    first: "",
-    firstBullet: "",
-  };
-  let methodLine = "";
-  // Bold severity paragraphs outside a method section (v26).
-  let boldSeverityParagraphs = 0;
-  let firstBoldSeverityParagraph = "";
-  // ...and never inside a fenced code block (fix round 2).
-  let fence: { ch: string; len: number } | null = null;
-  const bold0 = (line: string) => BOLD_FINDING_RE.test(line);
-  let lastCount: { n: number; line: string } | null = null;
-  let lastVerdictCount: { n: number; line: string } | null = null;
-  let section: SectionKind = "none";
+  const fenced = fencedLines(lines);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.trim() && !BARE_TAG_LINE_RE.test(line)) anyText = true;
+    if (fenced[i]) {
+      heading = false;
+      continue;
+    }
+    if (!line.trim()) continue;
+    if (BLOCKQUOTE_LINE_RE.test(line)) {
+      heading = false;
+      continue;
+    }
+    if (isQuotableLine(line)) tail = line;
+    const m: RegExpExecArray | null = CLOSING_VERDICT_RE.exec(line) ?? (heading ? HEADING_COUNT_RE.exec(line) : null);
+    if (m) last = { n: Number(m[1]), line };
+    heading = !m && VERDICT_HEADING_RE.test(line);
+  }
+  if (last) return { findingsCount: last.n, quote: last.line, verdictMissing: false };
+  if (!anyText) return null;
+  return { findingsCount: null, quote: tail, verdictMissing: true };
+}
 
-  for (const line of lines) {
-    const headingNumbered = HEADING_FINDING_RE.test(line);
-    const severityLike = !headingNumbered && SEVERITY_HEADER_RE.test(line);
-    const severityHeader = severityLike && !emptyLabelItem(line);
-    // A section heading that is not itself a finding item re-scopes the lines
-    // under it. `## 1.` and `### F1` are items, and leave the scope alone.
-    // A bold LABEL line (`**What I ran:**`) re-scopes only when it names a
-    // kind; `**Repro:**` inside a finding does not end the findings section.
-    // A severity heading reported empty (`### LOW — none`) opens a clean
-    // section, never a findings one (fix round 2).
-    if (severityLike && !severityHeader) section = "other";
-    else if (!headingNumbered && !severityHeader && !BOLD_FINDING_RE.test(line)) {
-      const m = SECTION_HEADING_RE.exec(line);
-      if (m?.[1] !== undefined) section = sectionKind(m[1]);
-      else if (m?.[2] !== undefined) {
-        const kind = sectionKind(m[2]);
-        if (kind !== "other") section = kind;
-      }
+/**
+ * Which lines are a fenced block's, fence lines included. An opener that
+ * never closes fences only itself: reviewers nest fences ambiguously (a
+ * ```` ``` ```` block holding a ```` ```ts ```` block closes early and leaves a
+ * stray opener), and reading the rest of the report as code lost 3 real
+ * closing lines in the 60-day corpus. Once an opener of a character and width
+ * is known unclosed, no later opener of that character at that width or wider
+ * can close either, so each scan to the end runs at most once per width.
+ */
+function fencedLines(lines: string[]): boolean[] {
+  const out: boolean[] = new Array<boolean>(lines.length).fill(false);
+  const unclosedFrom = new Map<string, number>();
+  for (let i = 0; i < lines.length; i++) {
+    const open = fenceOpener(lines[i]!);
+    if (!open) continue;
+    out[i] = true;
+    if (open.width >= (unclosedFrom.get(open.char) ?? Infinity)) continue;
+    let j = i + 1;
+    while (j < lines.length && !fenceCloses(lines[j]!, open.char, open.width)) j++;
+    if (j >= lines.length) {
+      unclosedFrom.set(open.char, open.width);
+      continue;
     }
-    const fenceLine = FENCE_RE.exec(line);
-    const fenced = fence !== null;
-    if (fence) {
-      if (fenceLine && fenceLine[1]![0] === fence.ch && fenceLine[1]!.length >= fence.len && !fenceLine[2]!.trim()) {
-        fence = null;
-      }
-    } else if (fenceLine && !(fenceLine[1]![0] === "`" && fenceLine[2]!.includes("`"))) {
-      fence = { ch: fenceLine[1]![0]!, len: fenceLine[1]!.length };
-    }
-    const explicit = FINDINGS_COUNT_RE.exec(line);
-    if (explicit) {
-      const hit = { n: countValue(explicit[1]!), line };
-      lastCount = hit;
-      if (VERDICT_OPENER_RE.test(line) || section === "verdict") lastVerdictCount = hit;
-    }
-    // Numbered lists under a heading that names checks, commands or evidence
-    // are the review's method, not its findings.
-    const listed = section !== "method";
-    if (headingNumbered) {
-      headings++;
-      if (!firstHeadingLine) firstHeadingLine = line;
-      if (section === "findings") {
-        inFindings.headings++;
-        if (!inFindings.first) inFindings.first = line;
-      }
-    } else if (NUMBERED_FINDING_RE.test(line)) {
-      if (listed) {
-        numbered++;
-        if (!firstFindingLine) firstFindingLine = line;
-      }
-      if (section === "findings" && TOP_LEVEL_ITEM_RE.test(line)) {
-        inFindings.numbered++;
-        if (!inFindings.first) inFindings.first = line;
-      }
-    } else if (severityHeader) {
-      severity++;
-      if (!firstFindingLine) firstFindingLine = line;
-      if (section === "findings") {
-        inFindings.severity++;
-        if (!inFindings.first) inFindings.first = line;
-      }
-    }
-    if (section === "findings" && !bold0(line) && BOLD_SEVERITY_RE.test(line) && !emptyLabelItem(line)) {
-      inFindings.boldSeverity++;
-      if (!inFindings.first) inFindings.first = line;
-    }
-    if (
-      section !== "method" &&
-      !fenced &&
-      !bold0(line) &&
-      BOLD_SEVERITY_PARAGRAPH_RE.test(line) &&
-      !emptyLabelItem(line) &&
-      !emptySeverityBody(line)
-    ) {
-      boldSeverityParagraphs++;
-      if (!firstBoldSeverityParagraph) firstBoldSeverityParagraph = line;
-    }
-    if (section === "findings" && isBoldBulletItem(line)) {
-      inFindings.boldBullets++;
-      if (!inFindings.firstBullet) inFindings.firstBullet = line;
-    }
-    if (section === "method" && NUMBERED_FINDING_RE.test(line) && !methodLine) methodLine = line;
-    const bold = BOLD_FINDING_RE.exec(line);
-    if (bold) {
-      boldFindings.add(bold[1]!);
-      if (!firstBoldLine) firstBoldLine = line;
-      if (section === "findings") {
-        inFindings.bold.add(bold[1]!);
-        if (!inFindings.first) inFindings.first = line;
-      }
-    }
+    for (let k = i; k <= j; k++) out[k] = true;
+    i = j;
   }
-
-  if (lastVerdictCount) {
-    return { findingsCount: lastVerdictCount.n, quote: lastVerdictCount.line };
-  }
-  const labelled = CLEAN_VERDICT_RE.exec(prose);
-  if (labelled) return { findingsCount: 0, quote: labelled[0] };
-  if (lastCount) return { findingsCount: lastCount.n, quote: lastCount.line };
-  // The report's own `## Findings` section, when it lists anything: its items
-  // are the findings, whatever the rest of the report numbers.
-  const f = inFindings;
-  const sectionCount =
-    f.headings || f.severity || Math.max(f.numbered, f.bold.size, f.boldSeverity);
-  if (sectionCount > 0) return { findingsCount: sectionCount, quote: f.first };
-  if (f.boldBullets > 0) return { findingsCount: f.boldBullets, quote: f.firstBullet };
-  const qualified = QUALIFIED_CLEAN_VERDICT_RE.exec(prose);
-  if (qualified) return { findingsCount: 0, quote: qualified[0] };
-  if (headings > 0) return { findingsCount: headings, quote: firstHeadingLine };
-  const counted = Math.max(numbered, severity);
-  // Bold `**F1 …**` paragraphs outrank the item counts when there are at least
-  // as many: a report in that shape numbers its evidence steps, not its findings.
-  if (boldFindings.size > 0 && boldFindings.size >= counted) {
-    return { findingsCount: boldFindings.size, quote: firstBoldLine };
-  }
-  if (counted > 0) return { findingsCount: counted, quote: firstFindingLine };
-  // Findings as bold severity paragraphs under no findings heading (v26) —
-  // after every list shape, before a bare clean statement, the same standing
-  // as the other counting fallbacks.
-  if (boldSeverityParagraphs > 0) return { findingsCount: boldSeverityParagraphs, quote: firstBoldSeverityParagraph };
-  const bare = BARE_CLEAN_RE.exec(prose);
-  if (bare) return { findingsCount: 0, quote: bare[0] };
-  // A report whose only lists are its METHOD ("## What I executed\n1. …") is
-  // a report, not a crash — a verdict row with no count, never a count of
-  // its steps (fix round 1).
-  if (methodLine) return { findingsCount: null, quote: methodLine };
-  return null;
+  return out;
 }

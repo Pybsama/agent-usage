@@ -48,6 +48,7 @@ import {
   newPipelineScanState,
   pipelineEventsFromEntry,
   isReviewLaunchPrompt,
+  isReviewLaunch,
   isReviewerTranscriptHead,
   addReviewerActivity,
   bashExecutes,
@@ -780,26 +781,22 @@ describe("pipeline marker events", () => {
       "a5555555555555555",
       "a6666666666666666",
     ]);
-    // The counting fallback, which is the common case: most reviewer reports lay
-    // their findings out rather than closing with a count.
+    // The count is the closing `Verdict: N findings` line (v29).
     expect(scanned.reviewRuns.get("a1111111111111111")).toMatchObject({
       findingsCount: 3,
       empirical: true,
       sessionId: "p_ship",
       host: "h",
     });
-    // A labelled clean verdict is a verdict: zero findings, not "no review".
+    // A report with no closing line is still a review — a row, its count null
+    // (`verdict-missing`, v29 ruling E3): "## Verdict: clean …" and heading-
+    // numbered findings are no longer read as counts.
     expect(scanned.reviewRuns.get("a3333333333333333")).toMatchObject({
-      findingsCount: 0,
+      findingsCount: null,
       empirical: true,
     });
-    // HEADING-numbered findings — the shape 17 of the 24 silent reviewer
-    // transcripts used. The method/evidence/recommendation lists NESTED under
-    // each heading must not be counted with them (that read 5 findings as 10),
-    // and "Ran 3 findings-free checks" in the opening line is not a count.
-    expect(scanned.reviewRuns.get("a4444444444444444")!.findingsCount).toBe(3);
-    // A clean review with no verdict WORD must still reach 0. Null reads as
-    // "crashed, unreviewed" — the worst direction for this ledger to be wrong in.
+    expect(scanned.reviewRuns.get("a4444444444444444")!.findingsCount).toBeNull();
+    // A clean closing line is 0, not null.
     expect(scanned.reviewRuns.get("a5555555555555555")!.findingsCount).toBe(0);
     // The implementer states a count in the same shape and is not a review.
     expect(scanned.reviewRuns.has("a2222222222222222")).toBe(false);
@@ -1425,36 +1422,22 @@ describe("the phrase shapes themselves", () => {
     expect(isReviewerTranscriptHead("")).toBe(false);
   });
 
-  test("verdict parsing prefers an explicit count, then clean, then counts", () => {
+  test("verdict parsing reads the closing Verdict line, and nothing else (v29)", () => {
     expect(
       parseVerdict("**Verdict: 13 findings, 6 of them in the follow-up.**"),
-    ).toMatchObject({ findingsCount: 13 });
-    // A section header stating a sub-claim must not zero a report that has ten
-    // findings under it — the clean rule needs a verdict-shaped opening.
-    const withSections =
-      "## Verified clean (no defect)\nTraced the seams.\n\n**1. a real one.**\n**2. another.**";
-    expect(parseVerdict(withSections)).toMatchObject({ findingsCount: 2 });
-    expect(parseVerdict("## Verdict: clean — no findings confirmed.")).toMatchObject({
-      findingsCount: 0,
-    });
-    // "all N items pass" is a clean verdict too, and the evidence list under it
-    // is evidence — this exact report was read as 18 findings.
-    expect(
-      parseVerdict(
-        "## Verdict: all 12 brief items pass.\n1. item one\n2. item two\n3. item three",
-      ),
-    ).toMatchObject({ findingsCount: 0 });
-    // ...but "not clean" is not clean, whatever else the line says.
-    expect(
-      parseVerdict("## Verdict: not clean — one confirmed regression.\n### 1. the one"),
-    ).toMatchObject({ findingsCount: 1 });
-    // A count in the opening prose is not the bottom line, and `findings-free`
-    // is not a count at all.
-    expect(
-      parseVerdict("Ran 3 findings-free checks.\n\n## 1. a real one\n## 2. another"),
-    ).toMatchObject({ findingsCount: 2 });
-    // Prose that states no verdict at all writes no row.
-    expect(parseVerdict("Reading the store, then I will report back.")).toBeNull();
+    ).toMatchObject({ findingsCount: 13, verdictMissing: false });
+    // Shapes the free-text layers used to count are verdict-missing now.
+    for (const prose of [
+      "## Verified clean (no defect)\nTraced the seams.\n\n**1. a real one.**\n**2. another.**",
+      "## Verdict: clean — no findings confirmed.",
+      "## Verdict: all 12 brief items pass.\n1. item one\n2. item two\n3. item three",
+      "Ran 3 findings-free checks.\n\n## 1. a real one\n## 2. another",
+      "Reading the store, then I will report back.",
+    ]) {
+      expect(parseVerdict(prose)).toMatchObject({ findingsCount: null, verdictMissing: true });
+    }
+    // Empty prose is no report at all.
+    expect(parseVerdict("  \n\n")).toBeNull();
   });
 });
 
@@ -1595,12 +1578,14 @@ describe("the mandated statements still mint (markers v12)", () => {
     expect(minted).toEqual(kinds);
   });
   test.each(gateShapes.shapes.filter((s) => s.channels.includes("brief")).map((s) => [s.name, s] as const))(
-    "mandated %s stores its declared ref and nothing else, for any agent type",
+    "mandated %s stores its declared ref and nothing else, for a reviewer type (v29)",
     (_name, s) => {
       const x = s as { line: string; pr?: number | null; repo?: string };
-      for (const type of ["code-reviewer", "general-purpose"]) {
+      for (const type of ["code-reviewer", "opus-finder"]) {
         expect(briefEvents(x.line, type).map((e) => [e.prNumber, e.repo])).toEqual([[x.pr ?? null, x.repo ?? null]]);
       }
+      // The line alone launches no review for any other type (#254).
+      for (const type of ["general-purpose", "opus-implementer"]) expect(briefEvents(x.line, type)).toEqual([]);
     },
   );
 
@@ -2892,19 +2877,55 @@ describe("a reviewer's handback carries the verdict (v13)", () => {
     expect(run?.findingsCount).toBe(6);
   });
 
-  test("...and the OLD path is unchanged: the same entry without the handback", () => {
-    // Pinned so the fallback for pre-2.1.272 transcripts cannot be dropped
-    // silently, and so "Report delivered." is shown to be the non-verdict it is.
-    expect(
-      reviewRunFromEntry(entry([{ type: "text", text: "Report delivered." }]), ctx, "agent-a9999999999999999.jsonl"),
-    ).toBeNull();
-    const old = reviewRunFromEntry(
-      entry([{ type: "text", text: REPORT }]),
-      ctx,
-      "agent-a9999999999999999.jsonl",
-    );
+  test("...and the OLD path: the transcript's final text is the report, an earlier one is not (v29)", () => {
+    // Pinned so the path for pre-2.1.272 transcripts cannot be dropped silently.
+    const final = (text: string, isFinal: boolean) =>
+      reviewRunFromEntry(
+        entry([{ type: "text", text }]),
+        ctx,
+        "agent-a9999999999999999.jsonl",
+        false,
+        undefined,
+        undefined,
+        isFinal,
+      );
+    const old = final(REPORT, true);
     expect(old?.findingsCount).toBe(6);
     expect(old?.empirical).toBe(true);
+    expect(old?.source).toBe("text");
+    // The same report on an entry that is not the last is interim prose.
+    expect(final(REPORT, false)).toBeNull();
+    // "Report delivered." as the last entry is a report with no closing line:
+    // a row, count null; the handback before it outranks it in the store.
+    expect(final("Report delivered.", true)).toMatchObject({ findingsCount: null, verdictQuote: "Report delivered." });
+  });
+
+  test("an implementer's handback is never a review run, whatever its brief (v29, E4)", () => {
+    const run = reviewRunFromEntry(
+      { ...entry([{ type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: REPORT } }]), attributionAgent: "opus-implementer" },
+      ctx,
+      "agent-a9999999999999999.jsonl",
+      true,
+    );
+    expect(run).toBeNull();
+  });
+
+  test("a handback with no closing line is still a review, count null; a text with one in the same entry wins", () => {
+    const hb = (text?: string) =>
+      reviewRunFromEntry(
+        entry([
+          ...(text ? [{ type: "text", text }] : []),
+          { type: "tool_use", id: "tu_hb", name: "SubagentHandback", input: { message: "## Findings\n1. a race\n2. a leak" } },
+        ]),
+        ctx,
+        "agent-a9999999999999999.jsonl",
+        false,
+        undefined,
+        undefined,
+        false,
+      );
+    expect(hb()).toMatchObject({ findingsCount: null, source: "handback", verdictQuote: "2. a leak" });
+    expect(hb("Verdict: 2 findings — ran the suite")).toMatchObject({ findingsCount: 2, source: "text" });
   });
 });
 
@@ -3178,7 +3199,8 @@ describe("fix round 1 — reading the handback", () => {
     const r = run([
       handback(`${"filler line\n".repeat(7000)}Verdict: 5 findings, 0 defects — empirical pass ran.`),
     ]);
-    expect(r).toBeNull();
+    // A review still (v29, E3), with the count past the cap unread.
+    expect(r?.findingsCount).toBeNull();
     // ...and the same report inside the cap IS read, so the null above is the
     // cap and not the shape.
     expect(run([handback("Verdict: 5 findings, 0 defects — empirical pass ran.")])?.findingsCount).toBe(5);
@@ -3711,15 +3733,16 @@ describe("v16: the handback row survives the closer", () => {
     expect([tx.source, tx.empirical]).toEqual(["text", false]);
   });
 
-  test("the later text row does NOT replace the handback row — Map and SQLite agree", () => {
+  test("the later line-less text row does NOT replace the handback row — Map and SQLite agree", () => {
     const hb = reviewRunFromEntry(handback, ctx, file)!;
     const tx = reviewRunFromEntry(closer, ctx, file)!;
     expect(reviewRunSupersedes(hb, tx)).toBe(false);
-    // ...while a later handback still replaces an earlier one, and a handback
-    // replaces a text row whatever the order.
+    // ...while a later report with a closing line still replaces an earlier
+    // one, one with the line replaces one without whatever the order, and
+    // between two without, the later wins (v29 fix round 1).
     expect(reviewRunSupersedes(hb, { ...hb, timestamp: at(20) })).toBe(true);
     expect(reviewRunSupersedes(tx, hb)).toBe(true);
-    expect(reviewRunSupersedes({ ...tx, source: "text" }, { ...tx, timestamp: at(30) })).toBe(true);
+    expect(reviewRunSupersedes(tx, { ...tx, timestamp: at(30) })).toBe(true);
 
     const dir = mkdtempSync(join(tmpdir(), "cu-r11-"));
     try {
@@ -3735,10 +3758,6 @@ describe("v16: the handback row survives the closer", () => {
       expect(row().source).toBe("handback");
       expect(row().empirical).toBe(1);
       expect(row().q.startsWith("**Verdict: 11 findings")).toBe(true);
-      // A pre-v16 row (NULL source) ranks as text: a handback replaces it.
-      store.db.exec("UPDATE review_run SET source = NULL, timestamp = '2026-09-26T14:00:00.000Z'");
-      store.upsertReviewRun(hb);
-      expect(row().source).toBe("handback");
       store.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -3856,101 +3875,6 @@ describe("v16: empirical is what the reviewer RAN (fix round 1)", () => {
     // No tool call at all: the prose decides ("I ran …").
     expect(reviewRunFromEntry(handback, ctx, f, false, acc)?.empirical).toBe(true);
     expect(reviewRunFromEntry(said("Verdict: 1 finding."), ctx, f, false, () => activity(ran("bun test")))?.empirical).toBe(true);
-  });
-});
-
-describe("v16: bold `**F1 …**` findings are a verdict", () => {
-  test("the two shapes the round-11 window missed parse, counted by distinct number", () => {
-    const colon = parseVerdict(
-      "## Findings\n\n**F1: HIGH. The gate is bypassed.**\nbody\n\n**F2: LOW. Other forms.** body\n\n" +
-        "## Summary\n- **F1, high: bypass.**\n- **F2, low: forms.**",
-    );
-    expect(colon?.findingsCount).toBe(2);
-    expect(colon?.quote).toBe("**F1: HIGH. The gate is bypassed.**");
-    const dash = parseVerdict(
-      "## Findings\n\n**F1 — Medium, regression vs main.** `a.ts:72`\n- **Repro:** steps\n" +
-        "   1. write once\n   2. write twice\n   3. count\n\n**F2 — Medium, not a regression.**\n**F3 — Low.**",
-    );
-    expect(dash?.findingsCount).toBe(3);
-  });
-
-  test("an explicit count still wins over the bold paragraphs", () => {
-    expect(parseVerdict("**Verdict: 5 findings.**\n\n**F1 — a.**\n**F2 — b.**")?.findingsCount).toBe(5);
-  });
-
-  test("with no findings section, bold paragraphs win a TIE with the numbered steps", () => {
-    const v = parseVerdict("**F1 — a stale cache.**\n1. write once\n**F2 — a lost row.**\n2. read twice");
-    expect(v).toEqual({ findingsCount: 2, quote: "**F1 — a stale cache.**" });
-  });
-});
-
-/**
- * THE COUNT, fix round 1: the handback now wins, so the report's first line
- * is read — and "no <qualifier> defect" there is not a count.
- */
-describe("v16: parseVerdict reads the findings list, not the qualified clean line", () => {
-  test.each<[string, string, number | null]>([
-    [
-      "a93c3dda: 'Verdict: no production defect' over a Findings list",
-      "**Verdict:** no production defect found in the SQL.\n\n## What I ran\n1. bun test\n2. a probe\n\n" +
-        "## Findings\n\n1. **routes.ts:1684** a param is dropped.\n2. **routes.ts:1734** off by one.\n3. **docs/api.md** wrong.",
-      3,
-    ],
-    [
-      "aec3fc6b: 'no defects that let a write through'",
-      "**Verdict: the gate is correct. I found no defects that let a write through.**\n\n## Findings\n\n" +
-        "1. **LOW: ordering.**\n   - a\n2. **LOW: preflight.**\n3. **INFO: 415 before 413.**\n\n## Verified clean\n1. pure move",
-      3,
-    ],
-    [
-      "a0b90696: a nested 'Result: all 47 tests still pass', and the count under '## Verdict'",
-      "## Findings (most severe first)\n\n1. **Test gap.**\n   - **Result:** all 47 tests still pass.\n" +
-        "2. **Stale doc.**\n3. **Nit.**\n\n## Verdict\n3 findings (1 test gap, 1 stale doc, 1 nit), 0 production defects.",
-      3,
-    ],
-    [
-      "ac0f036a: 'Result: no blocking defect' over bold bullets",
-      "**Result: no blocking defect.**\n\n## Checks run\n1. Setup.\n2. Run twice.\n3. Restore.\n\n" +
-        "## Findings, all low severity, none blocking\n- **setup.sh:38**: the password command.\n" +
-        "  - Reproduction: …\n- **Setup `:57`**: backups pile up.\n- **Not tested, by rule:**\n  - launchctl",
-      2,
-    ],
-    [
-      "aca5428b: a 'Checks run' list is not findings",
-      "## Checks run\n1. a\n2. b\n3. c\n4. d\n5. e\n\n## Findings\n1. x\n2. y",
-      2,
-    ],
-    [
-      "affee8f9: '61 findings removed' is a lint diff, not the count",
-      "### Findings\n1. **lint-series.ts:521** a culled page counts.\n2. **lint.ts:479** orphan.\n3. **store.ts** aliases.\n\n" +
-        "### Regression sweep\n- 61 findings removed, all on culled subjects. 1 added (finding 1).",
-      3,
-    ],
-    ["ab3db1c8: a spelled count", "Verdict: I found no production defect. The six findings below are minor.", 6],
-    [
-      "a nested 'Result: all … pass' inside a finding is not the bottom line",
-      "## Findings\n\n1. **Test gap.**\n   - **Result:** all 47 tests still pass.\n2. **Stale doc.**",
-      2,
-    ],
-    [
-      "a count stated under '## Verdict' beats a later count in the notes",
-      "## Verdict\n2 findings.\n\n## Notes\n- 5 findings in the old run were stale.",
-      2,
-    ],
-    [
-      "a qualified clean verdict over a list of CHECKS is 0",
-      "## Verdict: no significant findings\n\n### 1. AgentKind — consistent\n### 2. SSE contract — exact match",
-      0,
-    ],
-    ["a report whose only list is its method has no count", "## What I executed\n1. `bunx tsc --noEmit` → exit 0.\n2. `bun test` → 49 pass.", null],
-  ])("%s", (_name, report, want) => {
-    const v = parseVerdict(report);
-    expect(v).not.toBeNull();
-    expect(v!.findingsCount).toBe(want);
-  });
-
-  test("a412a6c0: an explicit '0 findings' verdict stays 0", () => {
-    expect(parseVerdict("**Verdict:** 0 findings, 0 production defects.\n\n### 1. Corpus\n### 2. Fuzz")?.findingsCount).toBe(0);
   });
 });
 
@@ -4132,46 +4056,6 @@ describe("v16 fix round 2: what counts as running code", () => {
   });
 });
 
-describe("v16 fix round 2: an empty label is not a finding", () => {
-  test.each<[string, string, number | null]>([
-    [
-      "a2261cbd: HIGH none, MEDIUM none, one LOW",
-      "All clean on the brief.\n\n## Findings\n- **HIGH:** none.\n- **MEDIUM:** none.\n- **LOW (design nuance):** `pending` is sourced from the live set, so a dismissed topic re-enters.\n",
-      1,
-    ],
-    [
-      "a30e397d: two MEDIUM headings, then a No-findings section of CLEAN bullets",
-      "## Angle: UI — PR #373\n\n### Slug parity — VERIFIED CLEAN\nParity holds.\n\n### MEDIUM — Optimistic `started` leaves a dangling link\nText.\n\n### MEDIUM — The drafting button is destroyed by a re-render\nText.\n- **Different topic_key: NOT backstopped.** Text.\n\n### LOW — No-findings and minor notes\n- **Listener leak: CLEAN.** Text.\n- **Double-click same render: CLEAN.** Text.\n- **Resize: CLEAN.** Text.\n",
-      2,
-    ],
-    [
-      "a67fa216: VERIFIED CORRECT under Findings",
-      "## Findings\n\n**No real defects found.** Details:\n\n**Critical trap (legacy slot-reinsertion) — VERIFIED CORRECT.** The sort is stable.\n\n**Sort stability — CORRECT.** Equal timestamps keep order.\n",
-      0,
-    ],
-    [
-      "a3ee1709: an empty severity heading closes the findings, it opens none",
-      "## Review\n\n### Finding 1 — TOP, operational (blocks the smoke)\nText.\n\n### Finding 2 — none (PR code is correct)\n- **Arithmetic correct**: yes.\n- **No XSS**: escaped.\n\n### Finding 3 — the test encodes the bug\nText.\n",
-      2,
-    ],
-    [
-      "a020f7a4: a LOW bullet that reports no issue",
-      "### Ranked findings\n\n- **MEDIUM — content drift the PR introduces.** Text.\n- **LOW — Ask answers are not hooked.** Text.\n- **LOW — no observed issue with the shared load Promise.** Text.\n",
-      2,
-    ],
-  ])("%s", (_name, report, want) => {
-    expect(parseVerdict(report)?.findingsCount).toBe(want);
-  });
-
-  // PINS: a bold label whose body says something is still a finding.
-  test.each<[string, number]>([
-    ["## Findings\n- **HIGH:** none of the three writers takes the lock.\n- **LOW:** a stale comment.\n", 2],
-    ["## Findings\n- **setup.sh:38**: the password is logged.\n", 1],
-  ])("pin: %p", (report, want) => {
-    expect(parseVerdict(report)?.findingsCount).toBe(want);
-  });
-});
-
 describe("v16 fix round 2: a launch's refs, and which list is joined", () => {
   const refs = (prompt: string) => launchPrRefs(prompt).map((r) => [r.pr, r.repo, r.joined]);
   test.each<[string, (string | number | boolean | null)[][]]>([
@@ -4203,11 +4087,6 @@ describe("v16 fix round 2: a launch's refs, and which list is joined", () => {
 });
 
 describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", () => {
-  test("a hyphenated no-findings heading is not a findings section", () => {
-    const report = "## Findings\n- **src/a.ts:3**: the lock is dropped.\n\n## No-findings notes\n- **Resize**: redraws.\n";
-    expect(parseVerdict(report)?.findingsCount).toBe(1);
-  });
-
   // PINS (green at 490d537).
   test.each(["Decode &#123; and &#8217; first", "Tokens x.#3, foo-#4 and path/#5"])("pin: no bare PR in %p", (text) => {
     expect(launchPrRefs(text)).toEqual([]);
@@ -4414,16 +4293,23 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
     expect(refsOf("Review target: the local branch\nReview muninn #5.")).toEqual([[5, "muninn"]]);
   });
 
-  test("a target line or the verify template's opening makes any agent type a review launch", () => {
+  test("the verify template's opening, or a role opener after the target line, makes a review launch (v29)", () => {
     // The synthetic acceptance launch: a general-purpose brief that opens with
     // the template, with no target line.
     const verify = "Adversarial verify of fix round 1 on https://github.com/RuneLind/muninn/pull/632. Scope: ONLY …";
     expect(isReviewLaunchPrompt(verify)).toBe(true);
     expect(refsOf(verify, "general-purpose")).toEqual([[632, "RuneLind/muninn"]]);
-    expect(isReviewLaunchPrompt(`Review target: https://github.com/o/r/pull/3\n\n*"${verify}`)).toBe(true);
-    expect(refsOf("Review target: https://github.com/o/r/pull/3\nCheck the store.", "Explore")).toEqual([
-      [3, "=o/r"],
-    ]);
+    expect(isReviewLaunchPrompt(`Review target: https://github.com/o/r/pull/3\n\n**${verify}`)).toBe(true);
+    // The target line ALONE no longer makes a review (#254)...
+    expect(refsOf("Review target: https://github.com/o/r/pull/3\nCheck the store.", "Explore")).toEqual([]);
+    // ...a role opener after it does, and the line still places the launch.
+    expect(
+      refsOf("Review target: https://github.com/o/r/pull/3\n\nAdversarial code review: check the store.", "Explore"),
+    ).toEqual([[3, "=o/r"]]);
+    // An implementer type never launches a review, whatever its brief (E4).
+    expect(refsOf(`Review target: https://github.com/o/r/pull/3\n\n${verify}`, "opus-implementer")).toEqual([]);
+    expect(isReviewLaunch("opus-implementer", "Adversarial code review, single angle.")).toBe(false);
+    expect(isReviewLaunch("opus-finder", "Implement slice S1.")).toBe(true);
     // Free-form openers are not added, and the placeholder line is no target.
     expect(isReviewLaunchPrompt("You are a fresh verify reviewer for the store change.")).toBe(false);
     expect(isReviewLaunchPrompt("Research/review task — compare the two parsers.")).toBe(false);

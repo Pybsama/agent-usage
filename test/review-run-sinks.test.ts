@@ -191,7 +191,7 @@ describe("fix round 2: a fork whose meta file arrives after its transcript", () 
     sqScanner.scan([{ dir: root, host: "h" }]);
     expect(fork()).toEqual([{ f: 1, p: "a265ae7e8de8ecab9" }]);
     expect([...mem.reviewRuns.values()].map((r) => r.isFork)).toEqual([true]);
-    expect(backfill()).toEqual([true, true]);
+    expect(backfill()).toEqual([true]);
     store.close();
   });
 });

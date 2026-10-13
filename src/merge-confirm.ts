@@ -49,6 +49,7 @@ import {
   exportIsStale,
   staleExportCheck,
   formatExportAge,
+  type PrHeadRef,
   type RemoteConfirmIndex,
   type RemoteExport,
 } from "./confirm-export";
@@ -77,6 +78,13 @@ export const MERGE_CONFIRM_GH_MAX_CALLS = 10;
  * common case and stays open for days.
  */
 export const MERGE_CONFIRM_GH_RETRY_MS = 60 * 60_000;
+
+/**
+ * The longest a head ask waits after failures (fix round 1): a transient
+ * failure holds it `MERGE_CONFIRM_GH_RETRY_MS`, doubling per consecutive
+ * failure up to this.
+ */
+export const HEAD_ASK_BACKOFF_MAX_MS = 24 * 60 * 60_000;
 
 /**
  * Minimum gap between two refreshes of the same refresher.
@@ -235,7 +243,55 @@ export interface MergeConfirmReport {
   /** Set when the whole run failed before any repo was reached. */
   failed?: string;
   caveat: string;
+  /**
+   * The head-ref half (migration 18): merged PRs of a `ghConfirmOwners` owner
+   * asked for their `headRefName`, heads recorded (from those calls and from
+   * the confirm calls' answers), and PRs left for a later refresh because the
+   * shared budget ran out or the asks stopped early. Absent when no head was
+   * wanted.
+   */
+  heads?: HeadAskReport;
 }
+
+/**
+ * Why a head ask failed, transiently. `gh-missing`, `auth`, `rate-limit` and
+ * `network` are facts about this host: they stop the refresh's head asks and
+ * back them all off. `other` holds back that one PR.
+ */
+export type HeadAskFailure = "gh-missing" | "auth" | "rate-limit" | "network" | "other";
+
+/**
+ * The head-ref half of a refresh. `notMerged` counts answers that the PR did
+ * not merge: `CLOSED` and `NOT_FOUND` are recorded and never asked again,
+ * `OPEN` is held back like a failure and asked again. `deferred` counts the
+ * PRs left unasked — past the budget, or after an early stop. `failed` counts
+ * transient failures by kind; `lastError` is the last one's text. The
+ * optional fields are absent when zero.
+ */
+export interface HeadAskReport {
+  asked: number;
+  recorded: number;
+  deferred: number;
+  notMerged?: number;
+  failed?: Partial<Record<HeadAskFailure, number>>;
+  lastError?: string;
+}
+
+/**
+ * What a failed `gh pr view` says: `not-found` (the PR does not exist — a
+ * definitive answer) or a transient `HeadAskFailure`. A missing repository is
+ * `other`, not `not-found`: gh says the same for a repo the token cannot see.
+ */
+export function classifyGhFailure(res: { notFound?: boolean; error?: string }): HeadAskFailure | "not-found" {
+  if (res.notFound) return "gh-missing";
+  const e = res.error ?? "";
+  if (/Could not resolve to a PullRequest/i.test(e)) return "not-found";
+  if (/rate limit/i.test(e)) return "rate-limit";
+  if (/gh auth login|HTTP 401|Bad credentials|authenticat|not logged in/i.test(e)) return "auth";
+  if (/error connecting|dial tcp|timed? ?out|TLS|connection (reset|refused)|no such host|network/i.test(e)) return "network";
+  return "other";
+}
+
 
 /** Where a repo key's checkout is, as configured. */
 export type RepoPaths = Record<string, string> | undefined;
@@ -350,6 +406,7 @@ export async function spawnGhPrView(
   slug: string,
   prNumber: number,
   gh: string | null = resolveGhBinary(),
+  timeoutMs: number = MERGE_CONFIRM_GH_TIMEOUT_MS,
 ): ReturnType<GhRunner> {
   if (!gh) {
     return {
@@ -361,16 +418,21 @@ export async function spawnGhPrView(
   }
   try {
     const proc = Bun.spawn(
-      [gh, "pr", "view", String(prNumber), "-R", slug, "--json", "state,mergedAt,mergeCommit,title"],
+      [gh, "pr", "view", String(prNumber), "-R", slug, "--json", "state,mergedAt,mergeCommit,title,headRefName"],
       { stdout: "pipe", stderr: "pipe", stdin: "ignore" },
     );
-    const timer = setTimeout(() => proc.kill(), MERGE_CONFIRM_GH_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill();
+    }, timeoutMs);
     const [out, err, code] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
       proc.exited,
     ]);
     clearTimeout(timer);
+    if (timedOut) return { ok: false, out: "", error: `gh timed out after ${timeoutMs / 1000}s` };
     if (code !== 0) return { ok: false, out: "", error: err.trim() || `gh exited ${code}` };
     return { ok: true, out };
   } catch (e) {
@@ -408,6 +470,43 @@ export function confirmationFromGh(
     confirmedAt: nowIso,
     source: "gh",
   };
+}
+
+/**
+ * What one `gh pr view` answer says about a landed PR's head: the head of a
+ * MERGED PR, the state GitHub names when not MERGED (`CLOSED`, `OPEN`), or
+ * null for an answer that is neither (unparseable, or MERGED with no head).
+ */
+export function headAnswerFromGh(
+  slug: string,
+  prNumber: number,
+  out: string,
+): PrHeadRef | { state: string } | null {
+  const head = headRefFromGh(slug, prNumber, out);
+  if (head) return head;
+  let j: any;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  return typeof j?.state === "string" && j.state && j.state !== "MERGED" ? { state: j.state } : null;
+}
+
+/**
+ * The head branch one `gh pr view` answer records for a MERGED PR, keyed by
+ * `slug` as the confirm export keys its heads, or null (migration 18).
+ */
+export function headRefFromGh(slug: string, prNumber: number, out: string): PrHeadRef | null {
+  let j: any;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  const head = j?.headRefName;
+  if (j?.state !== "MERGED" || typeof head !== "string" || !head || typeof j.mergedAt !== "string") return null;
+  return { repo: slug, prNumber, headRef: head, mergedAt: j.mergedAt };
 }
 
 /** One commit, as `readCommits` yields it. */
@@ -544,6 +643,10 @@ export function confirmationsFrom(
 export interface ConfirmSink {
   /** False when the row was already there unchanged; void counts as written. */
   upsertMergeConfirm(c: LedgerConfirm): boolean | void;
+  /** Record a merged PR's head (`pr_head_ref`); absent, no head is asked. */
+  upsertPrHeadRef?(h: PrHeadRef): boolean | void;
+  /** Record GitHub's definitive no for a head ask, so it is never asked again. */
+  upsertPrHeadMiss?(m: { repo: string; prNumber: number; state: string }): boolean | void;
 }
 
 export interface RefreshOptions {
@@ -577,6 +680,17 @@ export interface RefreshOptions {
    * case-insensitively. Absent, any owner no remote export speaks for.
    */
   ghOwners?: readonly string[];
+  /**
+   * The merges that LANDED (`SqliteStore.pipelineMergedPrs`), newest first:
+   * a landed PR of an owner `ghOwners` names that `knownHeads` does not hold
+   * is asked for its `headRefName` with the budget the confirm calls left
+   * (migration 18). Git-confirmed PRs included: a checkout's log carries no
+   * head. `knownHeads` holds every PR already answered (`answeredHeadAsks`):
+   * a stored head, `CLOSED` or `NOT_FOUND` — none is asked again. An `OPEN`
+   * answer and a transient failure are asked again after a hold.
+   */
+  merged?: UnconfirmedPr[];
+  knownHeads?: readonly { repo: string; prNumber: number }[];
 }
 
 /**
@@ -620,6 +734,16 @@ export class MergeConfirmRefresher {
   private inFlight: Promise<MergeConfirmReport> | null = null;
   /** `slug#N` → when `gh` last said it is not merged — see `MERGE_CONFIRM_GH_RETRY_MS`. */
   private readonly ghAskedMs = new Map<string, number>();
+  /**
+   * Head asks held back after a transient failure, `slug#N` → consecutive
+   * failures and until when; `*` holds them all (a host-wide failure).
+   */
+  private readonly headHold = new Map<string, { failures: number; untilMs: number }>();
+  /**
+   * Head asks answered `CLOSED` or `NOT_FOUND` by this refresher: not asked
+   * again in this process, whether or not the sink stored the row.
+   */
+  private readonly headAnswered = new Set<string>();
   /** Export host → whether it was past the coverage limit when last seen. */
   private readonly exportStale = new Map<string, boolean>();
 
@@ -808,8 +932,19 @@ export class MergeConfirmRefresher {
         ...(sinkError ? { error: sinkError } : {}),
       });
     }
-    if (ghRepos.size) await this.askGh(opts, ghRepos, nowMs, ranAt);
-    return { ranAt, repos, throttled: null, caveat: MERGE_CONFIRM_STALE_CAVEAT };
+    const heads: HeadAskReport = { asked: 0, recorded: 0, deferred: 0 };
+    let budget = MERGE_CONFIRM_GH_MAX_CALLS;
+    if (ghRepos.size) budget = await this.askGh(opts, ghRepos, nowMs, ranAt, heads);
+    if (opts.merged?.length && opts.sink.upsertPrHeadRef && opts.ghOwners?.length) {
+      await this.askHeads(opts, nowMs, budget, heads);
+    }
+    return {
+      ranAt,
+      repos,
+      throttled: null,
+      caveat: MERGE_CONFIRM_STALE_CAVEAT,
+      ...(heads.asked || heads.recorded || heads.deferred || heads.notMerged || heads.failed ? { heads } : {}),
+    };
   }
 
   /**
@@ -822,7 +957,8 @@ export class MergeConfirmRefresher {
     ghRepos: Map<string, RepoConfirmResult>,
     nowMs: number,
     ranAt: string,
-  ): Promise<void> {
+    heads: { recorded: number },
+  ): Promise<number> {
     const runGh = opts.runGh ?? spawnGhPrView;
     let budget = MERGE_CONFIRM_GH_MAX_CALLS;
     let notFound: string | null = null;
@@ -864,12 +1000,140 @@ export class MergeConfirmRefresher {
         this.ghAskedMs.set(k, nowMs);
         continue;
       }
+      // The same answer names the head: recorded at no extra call, for an
+      // owner `ghConfirmOwners` lists only.
+      const owner = result.slug!.split("/")[0]!.toLowerCase();
+      const headOwner = opts.ghOwners?.some((o) => o.toLowerCase() === owner) ?? false;
+      const head = opts.sink.upsertPrHeadRef && headOwner ? headRefFromGh(result.slug!, pr, res.out) : null;
+      if (head) {
+        try {
+          if (opts.sink.upsertPrHeadRef!(head) !== false) heads.recorded++;
+        } catch {
+          // The head is a by-product; the confirmation below still lands.
+        }
+      }
       try {
         if (opts.sink.upsertMergeConfirm(c) !== false) result.changed++;
         result.confirmed++;
       } catch (e) {
         result.skipped = "sink-failed";
         result.error = (e as Error).message;
+      }
+    }
+    return budget;
+  }
+
+  /**
+   * The head-ref half (migration 18): each landed PR of an owner `ghOwners`
+   * names, whose slug resolves, that no export speaks for and that GitHub has
+   * not answered (`knownHeads`), asked once with `gh pr view` — newest first,
+   * one ask per slug and PR, within what is left of the refresh's budget.
+   *
+   * A head is recorded; a definitive no (`CLOSED`, a PR GitHub cannot find)
+   * is recorded too (`upsertPrHeadMiss`), so neither is asked again. A
+   * transient failure backs off from `MERGE_CONFIRM_GH_RETRY_MS`, doubling per
+   * consecutive failure up to `HEAD_ASK_BACKOFF_MAX_MS` — for every PR when it
+   * is a fact about this host (`HeadAskFailure`), else for that PR. `OPEN`
+   * holds that PR the same way: it may still merge. When the asks stop early,
+   * the PRs left unasked count as `deferred`.
+   */
+  private async askHeads(
+    opts: RefreshOptions,
+    nowMs: number,
+    budget: number,
+    heads: HeadAskReport,
+  ): Promise<void> {
+    const held = (k: string) => {
+      const h = this.headHold.get(k);
+      return h !== undefined && nowMs < h.untilMs;
+    };
+    const known = new Set((opts.knownHeads ?? []).map((h) => `${h.repo.toLowerCase()}#${h.prNumber}`));
+    const seen = new Set<string>();
+    const todo: { slug: string; pr: number; key: string }[] = [];
+    for (const { repo, prNumber: pr } of opts.merged!) {
+      const slug = ghSlugFor(repo, opts.repoPaths, opts.repoUrls);
+      // `ghOwners` is set here, so this also refuses an owner it does not list.
+      if (!slug || ghNotAllowedReason(slug, opts.remoteExports, opts.ghOwners, nowMs)) continue;
+      const key = `${slug.toLowerCase()}#${pr}`;
+      // Two repo keys of one repository name its PRs twice: asked, and counted, once.
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (known.has(key) || this.headAnswered.has(key) || held(key)) continue;
+      todo.push({ slug, pr, key });
+    }
+    if (held("*")) {
+      heads.deferred += todo.length;
+      return;
+    }
+    const runGh = opts.runGh ?? spawnGhPrView;
+    const hold = (holdKey: string) => {
+      const failures = (this.headHold.get(holdKey)?.failures ?? 0) + 1;
+      const waitMs = Math.min(MERGE_CONFIRM_GH_RETRY_MS * 2 ** (failures - 1), HEAD_ASK_BACKOFF_MAX_MS);
+      this.headHold.set(holdKey, { failures, untilMs: nowMs + waitMs });
+      return waitMs;
+    };
+    const fail = (kind: HeadAskFailure, holdKey: string, error: string | undefined) => {
+      const waitMs = hold(holdKey);
+      heads.failed = { ...heads.failed, [kind]: (heads.failed?.[kind] ?? 0) + 1 };
+      heads.lastError = `${kind}: ${error ?? "gh failed"} (asks held back ${Math.round(waitMs / 60_000)} min)`;
+    };
+    for (let i = 0; i < todo.length; i++) {
+      const { slug, pr, key } = todo[i]!;
+      // An early stop leaves the rest of the backlog for a later refresh.
+      const stop = (unasked: number) => {
+        heads.deferred += todo.length - i - 1 + unasked;
+      };
+      if (budget <= 0) {
+        heads.deferred++;
+        continue;
+      }
+      const res = await runGh(slug, pr);
+      if (!res.ok && res.notFound) {
+        // No binary: no call was made, and no other PR is asked either.
+        fail("gh-missing", "*", res.error);
+        return stop(1);
+      }
+      budget--;
+      heads.asked++;
+      const answer = res.ok ? headAnswerFromGh(slug, pr, res.out) : null;
+      const failure = res.ok ? null : classifyGhFailure(res);
+      // GitHub answered: whatever held every ask is over.
+      if (failure === null || failure === "not-found" || failure === "other") this.headHold.delete("*");
+      let miss: string | null = null;
+      if (answer && "headRef" in answer) {
+        this.headHold.delete(key);
+        known.add(key);
+        try {
+          if (opts.sink.upsertPrHeadRef!(answer) !== false) heads.recorded++;
+        } catch {
+          return stop(0);
+        }
+        continue;
+      }
+      if (answer) miss = answer.state;
+      else if (failure === "not-found") miss = "NOT_FOUND";
+      if (miss === "OPEN") {
+        hold(key);
+        heads.notMerged = (heads.notMerged ?? 0) + 1;
+        continue;
+      }
+      if (miss !== null) {
+        this.headHold.delete(key);
+        this.headAnswered.add(key);
+        heads.notMerged = (heads.notMerged ?? 0) + 1;
+        try {
+          opts.sink.upsertPrHeadMiss?.({ repo: slug, prNumber: pr, state: miss });
+        } catch {
+          return stop(0);
+        }
+        continue;
+      }
+      const kind = (failure ?? "other") as HeadAskFailure;
+      const error = res.ok ? "gh answered MERGED with no head" : res.error;
+      if (kind === "other") fail(kind, key, error);
+      else {
+        fail(kind, "*", error);
+        return stop(0);
       }
     }
   }
@@ -931,6 +1195,9 @@ function fromRemote(
 export interface ServeConfirmStore extends ConfirmSink {
   pipelineRepoKeys(sinceIso: string, aliases?: ReadonlyMap<string, string>): string[];
   pipelineUnconfirmedPrs?(sinceIso: string, aliases?: ReadonlyMap<string, string>): UnconfirmedPr[];
+  /** The landed merges and the answered head asks — the head-ref half's inputs. */
+  pipelineMergedPrs?(sinceIso: string, aliases?: ReadonlyMap<string, string>): UnconfirmedPr[];
+  answeredHeadAsks?(): { repo: string; prNumber: number }[];
 }
 
 /**
@@ -971,11 +1238,15 @@ export function refreshFromServe(
   const sinceIso = new Date(nowMs - PIPELINE_MAX_DAYS * 86_400_000).toISOString();
   let repos: string[];
   let unconfirmed: UnconfirmedPr[];
+  let merged: UnconfirmedPr[];
+  let knownHeads: { repo: string; prNumber: number }[];
   let remoteExports: RemoteConfirmIndex | undefined;
   try {
     const aliases = repoAliasMap(opts.repoPaths);
     repos = opts.store.pipelineRepoKeys(sinceIso, aliases);
     unconfirmed = opts.store.pipelineUnconfirmedPrs?.(sinceIso, aliases) ?? [];
+    merged = opts.store.pipelineMergedPrs?.(sinceIso, aliases) ?? [];
+    knownHeads = opts.store.answeredHeadAsks?.() ?? [];
     remoteExports = opts.loadRemoteExports?.();
     for (const err of remoteExports?.errors ?? []) log(`[merge-confirm] remote export unreadable: ${err}`);
     for (const line of refresher.noteExportAges(remoteExports, nowMs)) log(line);
@@ -990,6 +1261,8 @@ export function refreshFromServe(
       repoPaths: opts.repoPaths,
       repoUrls: opts.repoUrls,
       unconfirmed,
+      merged,
+      knownHeads,
       sinceIso,
       ...(opts.nowMs !== undefined ? { now: () => nowMs } : {}),
       ...(remoteExports ? { remoteExports } : {}),
@@ -1007,6 +1280,10 @@ export function refreshFromServe(
       // Quiet when nothing is NEW: the tick fires every few minutes, and a
       // line restating every existing confirmation says nothing.
       const changed = report.repos.reduce((n, r) => n + r.changed, 0);
+      if (report.heads?.recorded) {
+        log(`[merge-confirm] ${report.heads.recorded} PR head ref${report.heads.recorded === 1 ? "" : "s"} recorded from gh`);
+      }
+      if (report.heads?.failed) log(`[merge-confirm] ${formatHeadFailures(report.heads)}`);
       if (report.throttled || changed === 0) return report;
       const skipped = report.repos.filter((r) => r.skipped).length;
       log(
@@ -1016,4 +1293,12 @@ export function refreshFromServe(
       );
       return report;
     });
+}
+
+/** One line for a refresh's failed head asks, by kind, with the last error. */
+export function formatHeadFailures(heads: HeadAskReport): string {
+  const kinds = Object.entries(heads.failed ?? {})
+    .map(([k, n]) => `${k} ${n}`)
+    .join(", ");
+  return `PR head asks failed (${kinds}): ${heads.lastError ?? "gh failed"}`;
 }

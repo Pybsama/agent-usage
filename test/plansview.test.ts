@@ -1232,6 +1232,7 @@ describe("the facet chips", () => {
       handovers: t.handovers,
       landed: t.landed,
       findings: t.findings,
+      verdictMissing: t.verdictMissing,
       costUSD: t.costUSD,
     });
     const one = planTileTotals(payload.plans.filter((p) => p.slug === PARALLEL_SLUG));
@@ -2711,5 +2712,52 @@ describe("the campaign cards", () => {
     const mount = await renderPage(filterPlansSince(payload, after));
     const section = mount.querySelector<HTMLElement>(".pl-unplanned")!;
     expect(section.querySelector("h2")!.textContent).toBe("Unplanned campaigns (0)");
+  });
+});
+
+describe("a findings count with verdict-missing reviews in it says so (ruling E3)", () => {
+  // Every verdict on the plan's first merge had no closing line: findings 0,
+  // which this page draws as `—` — the same glyph as a clean PR.
+  const missingPayload = (): PlansPayload => {
+    const body = structuredClone(payload) as PlansPayload;
+    const r = body.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const pr = r.prs[0]!;
+    pr.findings = 0;
+    pr.verdictMissing = 6;
+    r.findings = r.prs.reduce((a, p) => a + p.findings, 0);
+    r.verdictMissing = 6;
+    return body;
+  };
+
+  test("the row's findings cell, the merges table, the tick and the tile all name them", async () => {
+    const mount = await renderPage(missingPayload());
+    const node = rowNode(mount, SLATED_SLUG);
+    const cell = [...node.querySelectorAll(".pl-m")].find(
+      (m) => m.querySelector(".pl-m-l")?.textContent === "findings",
+    )!;
+    expect(cell.textContent).toContain("6 verdict-missing");
+    expect(cell.querySelector("[aria-label]")?.getAttribute("aria-label")).toContain("6 verdict-missing");
+    const ticks = [...node.querySelectorAll<HTMLElement>("[title]")].map((t) => t.title);
+    expect(ticks.some((t) => t.includes("0 findings · 6 verdict-missing"))).toBe(true);
+    node.querySelector<HTMLElement>(".pl-head")!.click();
+    const cells = [...node.querySelectorAll(".pl-table tbody td")].map((td) => td.textContent);
+    expect(cells).toContain("— · 6 verdict-missing");
+    const tile = [...mount.querySelectorAll(".pl-tile")].find(
+      (t) => t.querySelector(".pl-tile-l")?.textContent === "findings",
+    )!;
+    expect(tile.textContent).toContain("6 verdict-missing");
+    // Said as a pair, not one glued number: a label in words, every glyph
+    // under it hidden, and a separator for copied text.
+    const v = tile.querySelector<HTMLElement>(".pl-tile-v")!;
+    const n = v.textContent!.match(/^(\d+) · 6 verdict-missing$/)?.[1];
+    expect(n).toBeDefined();
+    expect(v.getAttribute("role")).toBe("img");
+    expect(v.getAttribute("aria-label")).toBe(`${n} findings, 6 verdict-missing`);
+    expect([...v.childNodes].every((c) => (c as Element).getAttribute?.("aria-hidden") === "true")).toBe(true);
+  });
+
+  test("a row with every verdict counted keeps the bare count", async () => {
+    const mount = await renderPage();
+    expect(mount.textContent).not.toContain("verdict-missing");
   });
 });

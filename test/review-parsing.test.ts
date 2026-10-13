@@ -144,94 +144,59 @@ describe("R13-4: what counts as running code", () => {
   });
 });
 
-describe("R13-4: bold severity paragraphs under no findings heading", () => {
-  // muninn #644's two verdictless finders (ab2b3aaf, ab51588d), shortened.
-  const SERVER = [
-    "Server-side correctness review of https://github.com/RuneLind/muninn/pull/644. I edited nothing in the shared tree.",
-    "",
-    "**HIGH: `src/auth/origin.ts:84` (`SIDE_EFFECTING_GETS`)**",
-    "- **Defect:** `GET /api/summaries/factcheck` is not in the list.",
-    "- **Verified:** `isSideEffectingRequest(...)` returns false.",
-    "",
-    "**MED: `src/dashboard/routes/summaries-factcheck.ts:158` (`claimCount === 0` guard)**",
-    "- **Defect:** the guard only blocks a run with no real verdicts.",
-    "",
-    "**MED: `src/summaries/factcheck-body.ts:19-23`**",
-    "- **Defect:** the cut drops everything after the first heading.",
-    "",
-    "**LOW: `src/dashboard/routes/factcheck-sse.ts:1275` (`!clientState.gone`)**",
-    "- **Defect:** a run whose claims all finished is thrown away.",
-    "",
-    "**LOW: `src/dashboard/routes/summaries-factcheck.ts:132-134`**",
-    "- **Defect:** the check refuses outright.",
-    "",
-    "**Checked, no defect:**",
-    "- The collection comes only from the allowlist.",
-    "",
-    "Tests I ran:",
-    "- `src/summaries/factcheck-body.test.ts`: 23 pass.",
-  ].join("\n");
-  const REUSE = [
-    "Review target: https://github.com/RuneLind/muninn/pull/644 (reuse / simplification / conventions)",
-    "",
-    "**MED: src/dashboard/views/components/sum-factcheck-render.ts:9,22**. The 108 KB bundle comes from re-rendering markdown.",
-    "- Measured with `bun build` + metafile: 102.8 KB unminified.",
-    "",
-    "**LOW: src/summaries/factcheck-body.ts:31-45**. `claimSourceUrls` is a second URL grammar.",
-    "",
-    "**LOW: package.json `test:unit`**. The new file is missing.",
-    "",
-    "**Checked, no findings:**",
-    "- Summarizer bot comes from `resolveSummarizerBot`.",
-  ].join("\n");
+/**
+ * THE CLOSING VERDICT LINE (v29, round-14 R14-3, #253, ruling E3). The count
+ * is read from `Verdict: N findings` and nowhere else; a report without the
+ * line is a review whose count is null (`verdict-missing`).
+ */
+describe("v29: the closing Verdict line is the only count", () => {
+  const read = (t: string) => {
+    const v = parseVerdict(t);
+    return v && [v.findingsCount, v.verdictMissing];
+  };
 
-  test("each paragraph is one finding, the first one quoted", () => {
-    expect(parseVerdict(SERVER)).toEqual({
-      findingsCount: 5,
-      quote: "**HIGH: `src/auth/origin.ts:84` (`SIDE_EFFECTING_GETS`)**",
-    });
-    expect(parseVerdict(REUSE)?.findingsCount).toBe(3);
+  test("the mandated line, with its verify slots, emphasis or a bullet", () => {
+    expect(read("Report.\n\nVerdict: 3 findings — ran bun test")).toEqual([3, false]);
+    expect(read("Verdict: 3 findings, 1 defects (0 injected) — red→green 1/1")).toEqual([3, false]);
+    expect(read("**Verdict:** 4 findings, all low")).toEqual([4, false]);
+    expect(read("**Verdict: 1 finding, D=1, I=1** (low severity).")).toEqual([1, false]);
+    expect(read("- Verdict: 0 findings — ran the suite")).toEqual([0, false]);
+    expect(parseVerdict("x\nVerdict: 2 findings — y")?.quote).toBe("Verdict: 2 findings — y");
   });
 
-  test("a severity reported empty, a non-severity word and a method step are no finding", () => {
-    expect(parseVerdict("**HIGH:** none.\n\n**High-level summary**\nAll good.")).toBeNull();
-    expect(parseVerdict("## What I ran\n\n**LOW: bun test**: 12 pass")?.findingsCount ?? null).toBeNull();
+  test("the LAST closing line wins", () => {
+    expect(read("Verdict: 9 findings — quoted from round 1\n\nVerdict: 2 findings — mine")).toEqual([2, false]);
   });
 
-  const count = (t: string) => parseVerdict(t)?.findingsCount ?? null;
-  const HIGH = "**HIGH: src/auth/origin.ts:84 — origin guard bypass**\nA request with `Origin: null` passes.";
-
-  test("the paragraphs outrank a bare clean statement, as every counting fallback does (fix round 2)", () => {
-    expect(count(`Reviewed the auth angle.\n\n${HIGH}\n\n**LOW: src/a.ts:3 — naming**\n\nNo other issues on this angle.`)).toBe(2);
-    expect(count(`Reviewed.\n\n${HIGH}\n\nNo further findings.`)).toBe(1);
-    expect(count(`Reviewed.\n\n${HIGH}\n\n## Nothing found on aria\nChecked the labels.`)).toBe(1);
-    expect(count("Verify pass.\n\n**HIGH: src/x.ts:12 — prior bug not fixed**\nStill null.\n\n**MED: src/y.ts:4 — new race**")).toBe(2);
-    // The severity may close the bold.
-    expect(count("Reviewed.\n\n**High** — src/a.ts:84 origin guard bypass")).toBe(1);
-    expect(count("Reviewed.\n\n**HIGH** src/a.ts:84 origin guard bypass")).toBe(1);
+  // The verify-pass form (`Verdict: verify pass (…): N findings`) counts since
+  // fix round 1 (V4); see test/review-shapes-r14.test.ts.
+  test("anything else is verdict-missing, quoted by the report's last line", () => {
+    for (const t of [
+      "6 findings, D = 2 (findings 1 and 2), I = 2.",
+      "The verdict: 3 findings.",
+      "Verdict: three findings",
+      "Verdict: 3 real findings",
+      "Verdict: 3 findings-free checks",
+    ]) {
+      expect([t, read(t)]).toEqual([t, [null, true]]);
+    }
+    expect(parseVerdict("## Findings\n1. a race\n2. a leak\n</task_result>\n</task>")?.quote).toBe("2. a leak");
   });
 
-  test("a tally or an empty body is no finding (fix round 2)", () => {
-    expect(count("Review of the diff.\n\n**Critical:** 0\n**High:** 0\n**Medium:** 1\n**Low:** 2\n")).toBeNull();
-    expect(count("Checked the parser.\n\n## Verdict\n**High: 0, Medium: 0, Low: 0**\n")).toBeNull();
-    expect(count("Review.\n\n**Critical:** —\n**High:** -\n**Medium:** n/a\n**Low:** none\n")).toBeNull();
-    expect(count("Angle: auth.\n\n**High**\nnone\n\n**Medium**\nnone\n")).toBeNull();
-    expect(count("Review.\n\n**High** none\n**Medium** n/a\n")).toBeNull();
-    expect(count("Review.\n\n**High:** 0 issues\n**Low:** 0 issues\n")).toBeNull();
-  });
-
-  test("a fenced example is not the report; a fence closes on its own character and length (fix round 2)", () => {
-    expect(count("No issues.\n\nFormat:\n\n```\n**HIGH: src/a.ts:1 — something**\n```\n")).toBe(0);
-    // A ```` fence wrapping a ``` line closes on ````, not on the ``` inside.
-    expect(count("Review.\n\n**HIGH: src/a.ts:84 — x**\n\n````\n```\n````\n\n**MED: src/b.ts:2 — real race**")).toBe(2);
-    expect(count("Review.\n\n```\n~~~\n```\n\n**MED: src/b.ts:2 — real race**")).toBe(1);
-    // A closing fence carries no info string; a backtick info string holds no backtick.
-    expect(count("Review.\n\n```\n```ts\n```\n\n**MED: src/b.ts:2 — real race**")).toBe(1);
-    expect(count("Review.\n\n```a``` is inline\n**MED: src/b.ts:2 — real race**")).toBe(1);
-  });
-
-  test("a stated count still wins over the paragraphs", () => {
-    expect(parseVerdict(`${SERVER}\n\n**Verdict:** 4 findings.`)?.findingsCount).toBe(4);
+  // The round-14 audit's eight F3 reports (yggdrasil #10, #11, #13; muninn
+  // #668, #669, #671, #676), shortened: four read a stray count, four read
+  // none. Each is verdict-missing now; none is a guessed number.
+  test.each<[string, string]>([
+    ["a0b83b7f, muninn #669: a quoted lint count", "- **Lint** (`lintWiki` via `getWikiIndex`): mimir has 797 findings, none new.\nAll 7 specs pass."],
+    ["ad1be91c, muninn #669: a checked-clean count", "- huginn-jarvis wiki: no config, 0 findings.\n- **One undeclared deviation:** D14 counts questions."],
+    ["a3ec354e, yggdrasil #13: a sweep's count", "The 1-arg sweep reported 60 defects; 2 of them are Kotlin cases.\n- **Missing decisions:** (a) the filter."],
+    ["a2e63b93, muninn #668: a PR body's count", "13. **PR body count is slightly off.** It claims \"28 findings\".\nArtifacts are in /tmp/x."],
+    ["a01ab497, muninn #671: a list with no count", "- #8 (`ROLE_PAGE` gains a prose line): true at e2e/x.ts."],
+    ["a913348b, muninn #676: numbered findings", "1. src/format/item-dates.ts:98, lookbehind includes `-`\n2. a second one"],
+    ["a9958667, yggdrasil #10: a census", "## Findings\n1. a\n\n- Nested-callable census."],
+    ["a7ef0255, yggdrasil #11: bold numbered findings", "1. **Kotlin plain constructor parameter vs same-name property**\n**PR body:** checked."],
+  ])("%s", (_name, report) => {
+    expect(read(report)).toEqual([null, true]);
   });
 });
 

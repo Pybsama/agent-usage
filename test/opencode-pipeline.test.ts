@@ -313,7 +313,7 @@ describe("readOpencodePipeline: merges", () => {
 
 describe("readOpencodePipeline: reviews", () => {
   const BRIEF = "You are an adversarial code reviewer. Review PR #41 in acme/app.";
-  const REPORT = "## Findings\n1. a\n2. b\n\n## Verdict\n2 findings, 0 defects.";
+  const REPORT = "## Findings\n1. a\n2. b\n\nVerdict: 2 findings — ran bun test";
 
   test("a reviewer task mints review-launch, links its child and reads its report", () => {
     session("ses_rev", "ses_root", "/repo/app");
@@ -334,15 +334,27 @@ describe("readOpencodePipeline: reviews", () => {
     expect(read().runs.map((r) => r.empirical)).toEqual([false]);
   });
 
-  test("a Review target: brief launches for any agent type; its run is no fork and has no parent agent", () => {
+  test("a Review target: brief with a review-role opener launches for any agent type; its run is no fork and has no parent agent", () => {
     session("ses_rev", "ses_root", "/repo/app");
-    const brief = "Review target: https://github.com/acme/app/pull/41\n\nMap the diff and report.";
+    const brief = "Review target: https://github.com/acme/app/pull/41\n\nAdversarial code review: map the diff and report.";
     const id = task("ses_root", T0, "ses_rev", brief, REPORT, "explore");
     const { events, runs } = read();
     expect(events.map((e) => [e.kind, e.toolUseId, e.prNumber, e.repo])).toEqual([
       ["review-launch", id, 41, "=acme/app"],
     ]);
     expect(runs.map((r) => [r.agentId, r.parentAgentId, r.isFork])).toEqual([["ses_rev", null, false]]);
+  });
+
+  test("a Review target: line alone launches nothing (v29, #254)", () => {
+    session("ses_rev", "ses_root", "/repo/app");
+    task("ses_root", T0, "ses_rev", "Review target: https://github.com/acme/app/pull/41\n\nMap the diff and report.", REPORT, "explore");
+    expect(read()).toEqual({ events: [], runs: [], links: [] });
+  });
+
+  test("a report with no closing Verdict line is a review with no count (v29, E3)", () => {
+    session("ses_rev", "ses_root", "/repo/app");
+    task("ses_root", T0, "ses_rev", BRIEF, "## Findings\n1. a\n2. b\n3. c");
+    expect(read().runs.map((r) => [r.findingsCount, r.verdictQuote])).toEqual([[null, "3. c"]]);
   });
 
   test("a non-review task launches nothing and links nothing", () => {
@@ -630,8 +642,8 @@ describe("migration 17 (pipeline-event-provider, markers v23)", () => {
     try {
       expect(
         (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
-      ).toBe(17);
-      expect(SqliteStore.latestVersion()).toBe(17);
+      ).toBe(SqliteStore.latestVersion());
+      expect(SqliteStore.migrationNames()[16]).toBe("pipeline-event-provider");
       expect(s.db.query("SELECT provider FROM pipeline_merge_event").all()).toEqual([{ provider: "claude" }]);
       expect(s.pipelineLedgerInput("2026-09-20T00:00:00.000Z").merges.map((m) => m.provider)).toEqual(["claude"]);
     } finally {

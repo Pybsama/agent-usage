@@ -42,7 +42,7 @@ import {
   SqliteStore,
   type SqliteStoreOptions,
 } from "./store";
-import { formatConfirmLine, MergeConfirmRefresher } from "./merge-confirm";
+import { formatConfirmLine, formatHeadFailures, MergeConfirmRefresher } from "./merge-confirm";
 import {
   CONFIRM_EXPORT_DEFAULT_OWNERS,
   defaultExportSince,
@@ -868,6 +868,9 @@ async function pipelineReport(
         // of GitHub about these, and only these.
         repoUrls: cfg?.repoUrls,
         unconfirmed: store.pipelineUnconfirmedPrs(sinceIso, repoAliasMap(cfg?.repoPaths)),
+        // The head-ref half (migration 18): landed PRs, and the heads stored.
+        merged: store.pipelineMergedPrs(sinceIso, repoAliasMap(cfg?.repoPaths)),
+        knownHeads: store.answeredHeadAsks(),
         sinceIso,
         // The confirm exports pushed into the remote trees, and the
         // owners `gh` may ask — the serve tick's inputs, read the same way.
@@ -877,6 +880,14 @@ async function pipelineReport(
       true,
     );
     const lines = report.repos.map(formatConfirmLine);
+    if (report.heads) {
+      lines.push(
+        `PR head refs (gh, ghConfirmOwners only): ${report.heads.asked} asked, ` +
+          `${report.heads.recorded} recorded, ${report.heads.notMerged ?? 0} answered not merged, ` +
+          `${report.heads.deferred} deferred to a later refresh`,
+      );
+      if (report.heads.failed) lines.push(formatHeadFailures(report.heads));
+    }
     for (const err of exports.errors) lines.push(`remote export unreadable: ${err}`);
     const nowMs = Date.parse(report.ranAt);
     for (const e of exports.exports) if (exportIsStale(e, nowMs)) lines.push(staleExportLine(e, nowMs));

@@ -474,6 +474,30 @@ CREATE TABLE IF NOT EXISTS session_jira (
 CREATE INDEX IF NOT EXISTS idx_session_jira_key ON session_jira(key, session_id);
 `;
 
+/**
+ * A merged PR's head branch as GitHub records it (`headRefName`), asked once
+ * per PR by the merge-confirm `gh` path for an owner in `ghConfirmOwners`
+ * (migration 18, round-14 R14-3). Keyed by the GitHub slug, as the confirm
+ * export's heads are; a branch-target review is credited through it
+ * (`prHeadRefs`). Not a derived table: `backfill-pipeline --rebuild` keeps it.
+ *
+ * `state` is GitHub's answer (fix round 1): `MERGED` with its head, or a
+ * definitive no — `CLOSED`, `NOT_FOUND` — with both columns NULL, so a PR
+ * GitHub says did not merge is asked once, not once an hour. `OPEN` is not
+ * written (fix round 2): an open PR may still merge.
+ */
+const PR_HEAD_REF_SQL = `
+CREATE TABLE IF NOT EXISTS pr_head_ref (
+  slug        TEXT    NOT NULL,
+  pr_number   INTEGER NOT NULL,
+  head_ref    TEXT,
+  merged_at   TEXT,
+  state       TEXT    NOT NULL DEFAULT 'MERGED',
+  recorded_at TEXT    NOT NULL,
+  PRIMARY KEY (slug, pr_number)
+);
+`;
+
 // NO BACKTICKS ANYWHERE IN `SCHEMA`, comments included: it is a template
 // literal and one closes it. The failure is a wall of TS1005s pointing at the
 // next statement rather than at the offending comment.
@@ -787,14 +811,15 @@ CREATE INDEX IF NOT EXISTS idx_pipeline_event_tool_use ON pipeline_event(tool_us
 -- pipeline_event) and this table can only meet at query time, through
 -- agent_links.
 --
--- LATEST-TIMESTAMP-WINS, not the per-field merge agent_types uses: a forward-only
--- scanner cannot know which prose entry is the closing one, so every
--- verdict-shaped entry writes and a later one supersedes it as a unit. The
--- guard makes a re-offered entry a no-op rather than a dirtied row.
+-- LATEST-TIMESTAMP-WINS, not the per-field merge agent_types uses: since v29
+-- only the report writes -- a SubagentHandback entry, or the transcript's last
+-- assistant entry -- and a later one supersedes it as a unit. The guard makes
+-- a re-offered entry a no-op rather than a dirtied row.
 --
--- findings_count 0 means a review that stated a CLEAN verdict; NULL means the
--- prose was verdict-shaped with nothing countable in it. The two must not be
--- read as the same thing -- NULL is the "we cannot tell" state.
+-- findings_count is the count on the report's closing "Verdict: N findings"
+-- line, so 0 is a review that stated a CLEAN verdict. NULL (v29, ruling E3) is
+-- a report with no closing line: still a review, counted verdict-missing, its
+-- findings unknown. The two must not be read as the same thing.
 --
 -- markers_version is PIPELINE_MARKERS_VERSION as of extraction, exactly as on
 -- pipeline_event. It is on BOTH tables because the verdict rules move with the
@@ -865,6 +890,8 @@ CREATE TABLE IF NOT EXISTS merge_confirm (
 );
 
 ${SESSION_FILES_SQL}
+
+${PR_HEAD_REF_SQL}
 
 -- The two shipping-pipeline ledger views. They are THIN on purpose: everything
 -- relational that SQL can express lives here, and the one rule it cannot --
@@ -2093,6 +2120,8 @@ export class SqliteStore
   private readonly upsertPipelineEventStmt;
   private readonly pendingMergeCommandsStmt;
   private readonly upsertReviewRunStmt;
+  private readonly replaceReviewRunStmt;
+  private readonly deleteReviewRunStmt;
   private readonly fillReviewRunMetaStmt;
   private readonly upsertMergeConfirmStmt;
   private readonly getCursorStmt;
@@ -2432,10 +2461,41 @@ export class SqliteStore
          source = excluded.source,
          parent_agent_id = COALESCE(excluded.parent_agent_id, review_run.parent_agent_id),
          is_fork = COALESCE(excluded.is_fork, review_run.is_fork)
-       WHERE (excluded.source IS 'handback') > (review_run.source IS 'handback')
-          OR ((excluded.source IS 'handback') = (review_run.source IS 'handback')
+       WHERE (excluded.findings_count IS NOT NULL) > (review_run.findings_count IS NOT NULL)
+          OR ((excluded.findings_count IS NOT NULL) = (review_run.findings_count IS NOT NULL)
               AND excluded.timestamp > review_run.timestamp)`,
     ));
+    // The scanner's and the backfill's write (v29 fix round 1): the row IS the
+    // transcript's `reviewRunFromTranscript`, so it replaces whatever is held,
+    // and writes nothing when nothing changed (the backfill counts changes()).
+    this.replaceReviewRunStmt = this.own(this.db.query(
+      `INSERT INTO review_run
+         (agent_id, host, session_id, timestamp, findings_count, empirical,
+          verdict_quote, markers_version, source, parent_agent_id, is_fork)
+       VALUES
+         ($agent_id, $host, $session_id, $timestamp, $findings_count, $empirical,
+          $verdict_quote, $markers_version, $source, $parent_agent_id, $is_fork)
+       ON CONFLICT(agent_id) DO UPDATE SET
+         host = excluded.host,
+         session_id = excluded.session_id,
+         timestamp = excluded.timestamp,
+         findings_count = excluded.findings_count,
+         empirical = excluded.empirical,
+         verdict_quote = excluded.verdict_quote,
+         markers_version = excluded.markers_version,
+         source = excluded.source,
+         parent_agent_id = COALESCE(excluded.parent_agent_id, review_run.parent_agent_id),
+         is_fork = COALESCE(excluded.is_fork, review_run.is_fork)
+       WHERE review_run.host IS NOT excluded.host
+          OR review_run.session_id IS NOT excluded.session_id
+          OR review_run.timestamp IS NOT excluded.timestamp
+          OR review_run.findings_count IS NOT excluded.findings_count
+          OR review_run.empirical IS NOT excluded.empirical
+          OR review_run.verdict_quote IS NOT excluded.verdict_quote
+          OR review_run.markers_version IS NOT excluded.markers_version
+          OR review_run.source IS NOT excluded.source`,
+    ));
+    this.deleteReviewRunStmt = this.own(this.db.query("DELETE FROM review_run WHERE agent_id = ?"));
     this.fillReviewRunMetaStmt = this.own(this.db.query(
       `UPDATE review_run
           SET parent_agent_id = COALESCE(parent_agent_id, $parent_agent_id),
@@ -2624,6 +2684,12 @@ export class SqliteStore
       name: "pipeline-event-provider",
       phase: "post-schema",
       run: (s) => s.migratePipelineEventProvider(),
+    },
+    {
+      version: 18,
+      name: "pr-head-ref",
+      phase: "post-schema",
+      run: (s) => s.migratePrHeadRef(),
     },
   ];
 
@@ -3230,6 +3296,12 @@ export class SqliteStore
    */
   private migrateSessionFiles(): boolean {
     this.db.exec(SESSION_FILES_SQL);
+    return true;
+  }
+
+  /** Eighteenth upgrade: the `pr_head_ref` table (`PR_HEAD_REF_SQL`). */
+  private migratePrHeadRef(): boolean {
+    this.db.exec(PR_HEAD_REF_SQL);
     return true;
   }
 
@@ -4983,11 +5055,21 @@ export class SqliteStore
   }
 
   upsertReviewRun(run: ReviewRun): void {
+    this.writeReviewRun(this.upsertReviewRunStmt, run);
+  }
+
+  /** Set the agent's row to `run`, or delete it for null (`ReviewRunStore.replaceReviewRun`). */
+  replaceReviewRun(agentId: string, run: ReviewRun | null): void {
+    if (run) this.writeReviewRun(this.replaceReviewRunStmt, run);
+    else this.deleteReviewRunStmt.run(agentId);
+  }
+
+  private writeReviewRun(stmt: typeof this.upsertReviewRunStmt, run: ReviewRun): void {
     const isFork = run.isFork == null ? null : run.isFork ? 1 : 0;
     // Run FIRST, so `changes()` after this method is still the verdict
-    // upsert's own, which the backfill counts.
+    // write's own, which the backfill counts.
     this.fillMeta(run.agentId, run.parentAgentId, isFork);
-    this.upsertReviewRunStmt.run({
+    stmt.run({
       $agent_id: run.agentId,
       $host: run.host ?? this.host,
       $session_id: run.sessionId,
@@ -5922,7 +6004,9 @@ export class SqliteStore
     // ...and launches from OTHER sessions whose BRANCH target was the head of
     // a PR these sessions merged (C3), the same reach. Matched on the PR number
     // and the branch only; `branchTargetPr` checks the repo and the uniqueness.
-    const headRefs = opts.headRefs ?? [];
+    // The export's heads (example-org) and the stored ones `gh` recorded (RuneLind,
+    // migration 18), one source to the ledger.
+    const headRefs = [...(opts.headRefs ?? []), ...this.storedHeadRefs()];
     if (earliest && headRefs.length) {
       const mergedPrs = new Set(
         bySession<{ n: number }>(
@@ -6232,6 +6316,26 @@ export class SqliteStore
     sinceIso: string,
     aliases?: ReadonlyMap<string, string>,
   ): { repo: string; prNumber: number }[] {
+    return this.pipelinePrsByConfirmation(sinceIso, aliases, false);
+  }
+
+  /**
+   * The merges in the window that LANDED — a `merge-ok` or a `merge_confirm`
+   * row — keyed as `pipelineRepoKeys` keys them, newest first: the PRs whose
+   * head the refresher's `gh` path records (`pr_head_ref`, migration 18).
+   */
+  pipelineMergedPrs(
+    sinceIso: string,
+    aliases?: ReadonlyMap<string, string>,
+  ): { repo: string; prNumber: number }[] {
+    return this.pipelinePrsByConfirmation(sinceIso, aliases, true);
+  }
+
+  private pipelinePrsByConfirmation(
+    sinceIso: string,
+    aliases: ReadonlyMap<string, string> | undefined,
+    landed: boolean,
+  ): { repo: string; prNumber: number }[] {
     const rows = this.db
       .query(
         `SELECT COALESCE(repo, project) AS r, project, pr_number AS pr,
@@ -6261,7 +6365,7 @@ export class SqliteStore
       } else groups.set(k, { repo, prNumber: row.pr, ok: !!row.ok, ts: row.ts });
     }
     return [...groups.entries()]
-      .filter(([k, g]) => !g.ok && !confirmed.has(k))
+      .filter(([k, g]) => (g.ok || confirmed.has(k)) === landed)
       .map(([, g]) => g)
       .sort((a, b) => b.ts.localeCompare(a.ts))
       .map(({ repo, prNumber }) => ({ repo, prNumber }));
@@ -6894,6 +6998,77 @@ export class SqliteStore
       out.set(r.s, list);
     }
     return out;
+  }
+
+  /**
+   * Record one merged PR's head branch (migration 18). A stored head is never
+   * replaced — a PR's head never changes once it merged — but a stored no
+   * is: a closed PR can be reopened and merged. True when the row is new or
+   * replaced.
+   */
+  upsertPrHeadRef(h: PrHeadRef, recordedAt: string = new Date().toISOString()): boolean {
+    return (
+      this.db
+        .query(
+          `INSERT INTO pr_head_ref (slug, pr_number, head_ref, merged_at, state, recorded_at)
+           VALUES (?, ?, ?, ?, 'MERGED', ?)
+           ON CONFLICT (slug, pr_number) DO UPDATE SET
+             head_ref = excluded.head_ref, merged_at = excluded.merged_at,
+             state = 'MERGED', recorded_at = excluded.recorded_at
+           WHERE pr_head_ref.state <> 'MERGED'`,
+        )
+        .run(h.repo, h.prNumber, h.headRef, h.mergedAt, recordedAt).changes > 0
+    );
+  }
+
+  /**
+   * Record GitHub's definitive no for a landed PR's head ask (`CLOSED`,
+   * `NOT_FOUND`): the row that stops the `gh` path asking again.
+   * Insert-if-absent. True when the row is new.
+   */
+  upsertPrHeadMiss(
+    m: { repo: string; prNumber: number; state: string },
+    recordedAt: string = new Date().toISOString(),
+  ): boolean {
+    return (
+      this.db
+        .query(`INSERT OR IGNORE INTO pr_head_ref (slug, pr_number, state, recorded_at) VALUES (?, ?, ?, ?)`)
+        .run(m.repo, m.prNumber, m.state, recordedAt).changes > 0
+    );
+  }
+
+  /**
+   * Whether `pr_head_ref` exists, asked once per store. A read-only open runs
+   * no migrations, so a pre-18 backup has no table: it reads as no heads.
+   */
+  private prHeadRefTable?: boolean;
+  private hasPrHeadRefTable(): boolean {
+    this.prHeadRefTable ??= !!this.db
+      .query(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pr_head_ref'`)
+      .get();
+    return this.prHeadRefTable;
+  }
+
+  /** Every stored head (`pr_head_ref`, `MERGED` rows), slugs as GitHub spells them. */
+  storedHeadRefs(): PrHeadRef[] {
+    if (!this.hasPrHeadRefTable()) return [];
+    return this.db
+      .query(
+        `SELECT slug AS repo, pr_number AS prNumber, head_ref AS headRef, merged_at AS mergedAt
+           FROM pr_head_ref WHERE state = 'MERGED' ORDER BY slug, pr_number`,
+      )
+      .all() as PrHeadRef[];
+  }
+
+  /**
+   * Every PR GitHub answered a head ask for, head or definitive no: never
+   * asked again. An `OPEN` row an earlier build wrote is not an answer.
+   */
+  answeredHeadAsks(): { repo: string; prNumber: number }[] {
+    if (!this.hasPrHeadRefTable()) return [];
+    return this.db
+      .query(`SELECT slug AS repo, pr_number AS prNumber FROM pr_head_ref WHERE state <> 'OPEN' ORDER BY slug, pr_number`)
+      .all() as { repo: string; prNumber: number }[];
   }
 
   /**

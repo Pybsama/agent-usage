@@ -204,6 +204,7 @@ for (const m of ledger.merges) {
     unreviewed: m.unreviewed,
     silentUnreviewed: m.silentUnreviewed,
     findings: m.review.findings,
+    verdictMissing: m.review.verdictMissing,
     empirical: m.review.empirical,
     indexInSession: m.indexInSession,
     campaignIndex: m.campaignIndex,

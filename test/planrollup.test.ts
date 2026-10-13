@@ -772,3 +772,52 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
     expect(impl.models).toEqual(["constructor", "claude-normal-1"]);
   });
 });
+
+describe("verdict-missing reviews ride the rollup beside the findings (ruling E3)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-vm-"));
+  let store: SqliteStore;
+  let payload: PlansPayload;
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    // Two reviews of #41 (09:45): one counted, one with no closing line.
+    for (const [agentId, findingsCount] of [
+      ["vm-counted", 2],
+      ["vm-missing", null],
+    ] as const) {
+      store.upsertReviewRun({
+        agentId,
+        host: "mini",
+        sessionId: EXEC,
+        timestamp: "2026-08-14T09:40:00.000Z",
+        findingsCount,
+        empirical: true,
+        verdictQuote: findingsCount === null ? "Looks fine overall." : `Verdict: ${findingsCount} findings`,
+        source: "text",
+        markersVersion: 5,
+      });
+    }
+    const planDir = writePlanDir(dir);
+    const index = new LivePlanIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
+    const rollup = new PlanRollupIndex({ planDir, muninnUrl: "http://muninn.test:3010" });
+    index.refresh(store);
+    rollup.refresh(store, index.corpus());
+    payload = rollup.payload();
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("the PR, its plan row and the totals each carry the verdict-missing count", () => {
+    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
+    const pr41 = row.prs.find((p) => p.prNumber === 41)!;
+    expect(pr41.findings).toBe(2);
+    expect(pr41.verdictMissing).toBe(1);
+    expect(row.verdictMissing).toBe(1);
+    expect(payload.totals.verdictMissing).toBe(1);
+  });
+});

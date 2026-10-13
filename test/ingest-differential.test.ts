@@ -295,10 +295,10 @@ describe("Map* sinks and SQLite sinks agree field for field", () => {
     expect(replayed.text).toBe(FIXTURE_TITLE);
     expect(replayed.text).not.toBe(FIXTURE_REPLAYED_TEXT);
     // The review sink's own across-writes rule, and the only place it is really
-    // decided: the head carries an interim verdict ("2 findings so far"), the
-    // appended tail the closing one. Latest-timestamp-wins has to take the tail
-    // on both sides — one scan would never ask, because the closing entry is the
-    // only one the file has.
+    // decided: the head carries interim prose ("2 findings so far"), the
+    // appended tail the handback and a line-less closer. The row is the whole
+    // file's report on both sides (`reviewRunFromTranscript`), whatever
+    // increment the scanner read it in.
     expect(d.reviewRuns).toEqual([
       {
         agentId: FIXTURE_AGENT_ID,

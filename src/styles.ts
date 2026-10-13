@@ -3618,7 +3618,8 @@ export const stylesheet = `
   .pl-m-l { font-size: 9.5px; color: var(--muted); text-transform: uppercase;
     letter-spacing: .04em; }
   .pl-m.pl-hot .pl-m-v { color: var(--warn); }
-  /* The second number on the rounds cell (+6 extra waves). SMALLER AND MUTED so
+  /* The second number on a metric cell or tile: the rounds cell's extra waves
+     (+6), or a findings count's verdict-missing reviews. SMALLER AND MUTED so
      the cell still reads as one figure at a glance: the pair is "4, and there
      were 6 more waves besides", not two equal numbers competing for the eye.
      It stays muted under .pl-hot too — the heat belongs to the worst merge,

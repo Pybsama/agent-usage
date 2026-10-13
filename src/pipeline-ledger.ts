@@ -475,7 +475,18 @@ export interface LedgerReview {
   quote?: string | null;
   /** `review_run.is_fork` (fix round 1): an orphan fork's verdict credits nothing. */
   isFork?: boolean;
+  /** How `associateReviews` placed this launch on its row (v29) — see `ReviewPlacement`. */
+  placedBy?: ReviewPlacement;
 }
+
+/**
+ * How a review launch reached the merge row it credits (v29, round-14 R14-3):
+ * `url` a declared PR target (`Review target:` URL or slug, a `/code-review`
+ * argument); `head` a declared branch target, through the PR whose GitHub head
+ * it was; `clock` the order fallback; `ref` a PR the brief's prose named, with
+ * no target line; `inherited` a forked `/code-review`'s clock row.
+ */
+export type ReviewPlacement = "url" | "head" | "clock" | "ref" | "inherited";
 
 /** A `merge_confirm` row, keyed the same way the table is. */
 export interface LedgerConfirm {
@@ -785,6 +796,8 @@ export function landedUnledgeredRows(
         verdicts: 0,
         launchedNoVerdict: 0,
         findings: 0,
+        verdictMissing: 0,
+        placedBy: {},
         empirical: false,
         typed: false,
         typedDeltaSec: null,
@@ -897,8 +910,19 @@ export interface ReviewState {
   verdicts: number;
   /** Launches with no verdict: crashed, 529'd, or still running. NOT reviewed. */
   launchedNoVerdict: number;
-  /** Total findings across the verdicts (null-count verdicts contribute 0). */
+  /** Total findings across the verdicts' closing `Verdict: N findings` lines (v29). */
   findings: number;
+  /**
+   * Verdicts whose report has no closing `Verdict: N findings` line (v29,
+   * ruling E3): reviews, counted in `verdicts`, whose count is not guessed.
+   */
+  verdictMissing: number;
+  /**
+   * Every credit placed on this row, by how (`ReviewPlacement`, v29): its
+   * review launches, and its typed and model-run `/code-review` runs — one
+   * per run placed by its arguments, `clock` for a clock pick.
+   */
+  placedBy: Partial<Record<ReviewPlacement, number>>;
   /** Whether any verdict claimed the mandated empirical pass. */
   empirical: boolean;
   /**
@@ -1225,6 +1249,8 @@ export interface CampaignCard {
    * "nobody reviewed" — `reviewed` is the field that answers that.
    */
   findings: number;
+  /** Verdicts with no closing `Verdict: N findings` line (v29) — see `ReviewState.verdictMissing`. */
+  verdictMissing: number;
   closingGate: boolean;
   /**
    * Whether this campaign ran entirely BEFORE the compressed campaign line was
@@ -4515,16 +4541,17 @@ function associateReviews(
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
   const placed = new Set<string>();
-  const place = (sessionKey: string, i: number, r: LedgerReview, group: string) => {
+  const place = (sessionKey: string, i: number, r: LedgerReview, group: string, how: ReviewPlacement) => {
     // One launch, several refs resolving to one row: counted once there.
     const k = `${group}\x1f${sessionKey}\x1f${i}`;
     if (placed.has(k)) return;
     placed.add(k);
     let byRow = out.get(sessionKey);
     if (!byRow) out.set(sessionKey, (byRow = new Map()));
+    const placedR = { ...r, placedBy: how };
     const list = byRow.get(i);
-    if (list) list.push(r);
-    else byRow.set(i, [r]);
+    if (list) list.push(placedR);
+    else byRow.set(i, [placedR]);
   };
   const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
   const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
@@ -4570,7 +4597,13 @@ function associateReviews(
    * Place one named ref; true when it reached a row, reported or not. `named`
    * is the canonical repo it names, undefined for none.
    */
-  const placeRef = (r: LedgerReview, named: string | undefined, at: number, group: string): boolean => {
+  const placeRef = (
+    r: LedgerReview,
+    named: string | undefined,
+    at: number,
+    group: string,
+    how: ReviewPlacement,
+  ): boolean => {
     const sessionKey = r.sessionId ?? "";
     const cands = (byNumber.get(r.prNumber!) ?? []).filter((c) => inReach(c, at));
     const project = r.project ? canon(r.project) : null;
@@ -4586,7 +4619,7 @@ function associateReviews(
     // under another key (`cd …/claude-usage-wt-r10 && gh pr merge 209`, keyed
     // muninn). A (repo, PR) row that exists elsewhere always wins.
     if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
-    if (hit && hit.i >= 0) place(hit.key, hit.i, r, group);
+    if (hit && hit.i >= 0) place(hit.key, hit.i, r, group, how);
     return hit !== null;
   };
 
@@ -4611,7 +4644,7 @@ function associateReviews(
       i = last;
     }
     if (accept && !accept(rows[i]!)) return;
-    place(sessionKey, i, r, group);
+    place(sessionKey, i, r, group, "clock");
   };
 
   for (const [group, launched] of groups) {
@@ -4631,7 +4664,7 @@ function associateReviews(
       : ((first.parentAgentId ? inherited.get(first.parentAgentId) : undefined) ??
         (first.agentId ? inherited.get(first.agentId) : undefined));
     if (from?.kind === "row") {
-      place(from.sessionKey, from.i, first, group);
+      place(from.sessionKey, from.i, first, group, "inherited");
       continue;
     }
     if (from?.kind === "clock") {
@@ -4662,7 +4695,7 @@ function associateReviews(
           // was. A branch no head names (the heads come from the example-org export
           // only) falls to the clock, onto a merge of the target's repo alone.
           const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
-          if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group);
+          if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
           else if (hit) placeByClock(t.r, at, group, (row) => canon(row.repo) === hit.repo);
           continue;
         }
@@ -4670,7 +4703,7 @@ function associateReviews(
         // A declared repo the corpus does not know reaches nothing; a HINT
         // word that resolves to none is no repo at all (`the diff for #632`).
         if (t.word !== null && named === undefined && !t.hint) continue;
-        placeRef(t.r, named, at, group);
+        placeRef(t.r, named, at, group, "url");
       }
       continue;
     }
@@ -4709,7 +4742,7 @@ function associateReviews(
       .filter((x) => !x.slug || x.named !== undefined);
 
     let reached = false;
-    for (const { r, named } of refs) reached = placeRef(r, named, at, group) || reached;
+    for (const { r, named } of refs) reached = placeRef(r, named, at, group, "ref") || reached;
     // THE WEAK-TARGET FALLBACK (v22): a target that is only a guess — a bare
     // `#N` whose word resolves to no repo and that no `PR` mark backs — and
     // that reached no row at all was no PR of this work. Such a launch is
@@ -5807,12 +5840,26 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         ];
         return ds.length ? Math.round(Math.max(...ds)) : null;
       };
-      const typedDelta = nearest(typedPick, typedBySession.get(sessionKey)?.get(i));
-      const modelRunDelta = nearest(modelRunPick, skillBySession.get(sessionKey)?.get(i));
+      const typedDeclared = typedBySession.get(sessionKey)?.get(i);
+      const modelRunDeclared = skillBySession.get(sessionKey)?.get(i);
+      const typedDelta = nearest(typedPick, typedDeclared);
+      const modelRunDelta = nearest(modelRunPick, modelRunDeclared);
+      // Every credit is labelled (fix round 1): the launches, the `/code-review`
+      // runs placed by their arguments, and a clock pick of either pool.
+      const placed: (ReviewPlacement | undefined)[] = [
+        ...[...rs, ...(typedDeclared ?? []), ...(modelRunDeclared ?? [])].map((r) => r.placedBy),
+        ...(typedPick ? ["clock" as const] : []),
+        ...(modelRunPick ? ["clock" as const] : []),
+      ];
       const review: ReviewState = {
         verdicts: rs.filter((r) => r.hasVerdict).length,
         launchedNoVerdict: rs.filter((r) => !r.hasVerdict).length,
         findings: rs.reduce((n, r) => n + (r.hasVerdict ? (r.findingsCount ?? 0) : 0), 0),
+        verdictMissing: rs.filter((r) => r.hasVerdict && r.findingsCount === null).length,
+        placedBy: placed.reduce<Partial<Record<ReviewPlacement, number>>>((m, how) => {
+          if (how) m[how] = (m[how] ?? 0) + 1;
+          return m;
+        }, {}),
         empirical: rs.some((r) => r.hasVerdict && r.empirical),
         typed: typedDelta !== null,
         typedDeltaSec: typedDelta,
@@ -6263,6 +6310,7 @@ function campaignCards(
       reviewed: sorted.filter((m) => m.reviewed).length,
       silentUnreviewed: sorted.filter((m) => m.silentUnreviewed).length,
       findings: sorted.reduce((n, m) => n + m.review.findings, 0),
+      verdictMissing: sorted.reduce((n, m) => n + m.review.verdictMissing, 0),
       closingGate: closingBySession.has(sessionId),
       // Wholly before the boundary — its LAST merge is still earlier than the
       // day the phrase was standardized. A campaign straddling the boundary is
@@ -7326,6 +7374,7 @@ export function renderPipelineMarkdown(
       : m.review.verdicts || m.review.launchedNoVerdict || !builtin.length
         ? `${m.review.verdicts} verdict${m.review.verdicts === 1 ? "" : "s"}` +
           (m.review.launchedNoVerdict ? `, ${m.review.launchedNoVerdict} no verdict` : "") +
+          (m.review.verdictMissing ? `, ${m.review.verdictMissing} verdict-missing` : "") +
           (m.review.verdicts && m.review.empirical ? ", empirical" : "") +
           (m.review.typed ? ", /code-review typed" : "") +
           (m.review.modelRun ? ", /code-review model-run" : "")
@@ -7378,7 +7427,12 @@ export function renderPipelineMarkdown(
           `reviewed ${card.reviewed}/${card.merges}` +
           (card.silentUnreviewed ? `, **${card.silentUnreviewed} silently unreviewed**` : ""),
       );
-      out.push(`- findings across the reviews: ${card.findings}`);
+      // Same suffix as the card's `verdictMissingSuffix` (ruling E3): a bare count
+      // would read the reports with no `Verdict:` line as clean.
+      out.push(
+        `- findings across the reviews: ${card.findings}` +
+          (card.verdictMissing ? ` · ${card.verdictMissing} verdict-missing` : ""),
+      );
       // NO DATA, not a violation, for a campaign that ran before the compressed
       // line existed — see `PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED`.
       out.push(

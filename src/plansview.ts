@@ -34,7 +34,7 @@
 // the payload's own per-row flag for it and this page reads it before it colours
 // anything red.
 
-import { renderCampaignCard } from "./campaigncard";
+import { renderCampaignCard, verdictMissingSuffix } from "./campaigncard";
 import { formatDurationMinutes, formatRelative, formatTokens, formatUsd, ymd } from "./format";
 import { el, projectLabel } from "./liveview";
 import type { PlanLeg, PlanRollupPr, PlanRollupRow, PlansPayload } from "./plans";
@@ -333,7 +333,7 @@ export function planTimeline(row: PlanRollupRow): PlanTimeline {
       title:
         `${pr.prNumber === null ? "a numberless merge" : `#${pr.prNumber}`} · ` +
         `${pr.rounds} review round${pr.rounds === 1 ? "" : "s"}${pr.roundsSource === "inferred" ? " (inferred)" : ""} · ` +
-        `${pr.findings} findings` +
+        `${pr.findings} findings${verdictMissingSuffix(pr.verdictMissing)}` +
         (pr.silentUnreviewed
           ? row.preStandard
             ? " · no review line stated, and none was standardized yet — no data"
@@ -410,7 +410,9 @@ export function isPlanSortKey(value: string): value is PlanSortKey {
  * `findings`, `cost` and `active` ask their own version of the same "can this
  * row be ranked" question, and the answer is never the row's zero: a plan that
  * merged and had nothing found is KNOWN CLEAN and belongs above the backlog,
- * while a plan nothing has executed has no findings to have found.
+ * while a plan nothing has executed has no findings to have found. One
+ * exception the key does not see: a merged row whose zero comes only from
+ * verdict-missing reviews (ruling E3) is NOT known clean, yet still ranks 0.
  *
  * That is ALMOST the rule the metric cells print a `—` for, and where it differs
  * is worth naming, because NO cell keys off exactly what its sort key does:
@@ -418,7 +420,7 @@ export function isPlanSortKey(value: string): value is PlanSortKey {
  *  - `findings`: the cell prints `—` for a zero (`row.findings ? … : "—"`), this
  *    key ranks on `row.merges` and so gives a merged row's zero a real 0 — 18
  *    corpus rows on 2026-08-17 have findings 0 with merges above 0. Known clean
- *    is a measurement and the cell has no glyph for it; the ladder does, and it
+ *    (absent verdict-missing reviews) is a measurement and the cell has no glyph for it; the ladder does, and it
  *    is above the plans nothing has executed.
  *  - `cost` and `active`: both cells key off `legs.length`, the same gate this
  *    does, so their `—` and this key's null agree row for row.
@@ -1095,8 +1097,10 @@ export function planGlossary(
       "or waived still counts; (2) not deduped across finders — a five-finder fan-out that " +
       "all flag one bug reports it five times, so this grows with the width of the fan-out " +
       "as much as with the state of the code; (3) not a cleanliness signal when low — a " +
-      "verdict with no parseable count contributes 0, so 0 means 'found little OR did not " +
-      "say'. To ask whether it was reviewed at all, read the review marks instead.",
+      "verdict with no closing count contributes 0, so 0 means 'found little OR did not " +
+      "say' — reviews that reported with no closing count are counted beside it as 'N " +
+      "verdict-missing' (a launch that never reported is in neither). To ask whether it " +
+      "was reviewed at all, read the review marks instead.",
     cost:
       "The full token cost of every session attributed to this plan — main loop and every " +
       "subagent, priced from the static table. Not just the implementation: planning and " +
@@ -1669,7 +1673,14 @@ function prsTable(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
                 ? "Reviewed, but nothing named a round — so this is a floor of one, not a count."
                 : "No reviewer evidence at all.",
         ),
-        define(el("td", { class: "pl-r" }, pr.findings ? String(pr.findings) : "—"), g.findings),
+        define(
+          el(
+            "td",
+            { class: "pl-r" },
+            (pr.findings ? String(pr.findings) : "—") + verdictMissingSuffix(pr.verdictMissing),
+          ),
+          g.findings,
+        ),
         el("td", {}, ...(flags.length ? interleave(flags) : ["—"])),
       ),
     );
@@ -2127,7 +2138,16 @@ function planRowNode(row: PlanRollupRow, ctx: PlanCtx): HTMLElement {
       row.reworkRounds > 0 ? `+${row.reworkRounds}` : "",
       roundsMark || row.reworkRounds > 0 ? roundsAria(row, roundsMark) : "",
     ),
-    metric(row.findings ? String(row.findings) : "—", "findings", g.findings),
+    // A count over verdicts with no closing line says so in the same `.pl-m-sup`
+    // slot as the rounds cell, so `—` never reads as clean when nothing was counted.
+    metric(
+      row.findings ? String(row.findings) : "—",
+      "findings",
+      g.findings,
+      "",
+      row.verdictMissing ? `${row.verdictMissing} verdict-missing` : "",
+      row.verdictMissing ? `${row.findings} findings, ${row.verdictMissing} verdict-missing` : "",
+    ),
     // THE REWORK CELL IS THE ROUNDS CELL'S QUESTION ASKED OF THE MONEY, and it
     // is a sixth cell rather than a second number on `cost` because it is not a
     // qualification of the cost: a plan can be cheap and mostly rework. The warn
@@ -2178,6 +2198,7 @@ export function planTileTotals(rows: readonly PlanRollupRow[]): {
   handovers: number;
   landed: number;
   findings: number;
+  verdictMissing: number;
   costUSD: number;
 } {
   const sum = (f: (r: PlanRollupRow) => number): number => rows.reduce((a, r) => a + f(r), 0);
@@ -2189,19 +2210,30 @@ export function planTileTotals(rows: readonly PlanRollupRow[]): {
     handovers: sum((r) => r.handovers),
     landed: sum((r) => r.landed),
     findings: sum((r) => r.findings),
+    verdictMissing: sum((r) => r.verdictMissing),
     costUSD: sum((r) => r.costUSD),
   };
 }
 
 function tilesNode(rows: readonly PlanRollupRow[], g: Record<PlanTerm, string>): HTMLElement {
   const t = planTileTotals(rows);
-  const tile = (label: string, value: string, definition: string): HTMLElement =>
+  // A tile with a superscript follows `metric()`: the label says the pair in
+  // words and every glyph under it is hidden. The ` · ` keeps copied text from
+  // gluing the two numbers into one ("1671335").
+  const tile = (label: string, value: string, definition: string, sup = "", aria = ""): HTMLElement =>
     define(
       el(
         "div",
         { class: "pl-tile" },
         el("div", { class: "pl-tile-l" }, label),
-        el("div", { class: "pl-tile-v" }, value),
+        sup
+          ? el(
+              "div",
+              { class: "pl-tile-v", role: "img", "aria-label": aria },
+              el("span", { "aria-hidden": "true" }, value),
+              el("span", { class: "pl-m-sup", "aria-hidden": "true" }, ` · ${sup}`),
+            )
+          : el("div", { class: "pl-tile-v" }, value),
       ),
       definition,
     );
@@ -2214,7 +2246,13 @@ function tilesNode(rows: readonly PlanRollupRow[], g: Record<PlanTerm, string>):
     tile("legs", String(t.legs), g.legs),
     tile("handovers", String(t.handovers), g.handovers),
     tile("PRs landed", String(t.landed), g.landed),
-    tile("findings", String(t.findings), g.findings),
+    tile(
+      "findings",
+      String(t.findings),
+      g.findings,
+      t.verdictMissing ? `${t.verdictMissing} verdict-missing` : "",
+      `${t.findings} findings, ${t.verdictMissing} verdict-missing`,
+    ),
     tile("cost", formatUsd(t.costUSD), g.cost),
   );
 }

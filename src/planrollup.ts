@@ -462,6 +462,7 @@ function toRollupRow(
     otherPlanLegs: row.otherPlanLegs,
     buildLegs: row.buildLegs,
     findings: row.findings,
+    verdictMissing: row.verdictMissing,
     maxRounds: row.maxRounds,
     rework: reworkSplit(dispatched, mainLoopUSD),
     // Σ (rounds − 1) over the merges whose rounds were readable: the review waves
@@ -497,6 +498,7 @@ function summarize(
     landed: 0,
     mergeUnconfirmed: 0,
     findings: 0,
+    verdictMissing: 0,
     costUSD: 0,
     totalTokens: 0,
     unlinkedPrs: 0,
@@ -511,6 +513,7 @@ function summarize(
     totals.landed += p.landed;
     totals.mergeUnconfirmed += p.mergeUnconfirmed;
     totals.findings += p.findings;
+    totals.verdictMissing += p.verdictMissing;
     totals.costUSD += p.costUSD;
     totals.totalTokens += p.totalTokens;
     for (const pr of p.prs) {
@@ -1021,6 +1024,7 @@ function toPlanMerge(m: PipelineMerge): PlanMerge {
     unreviewed: m.unreviewed,
     silentUnreviewed: m.silentUnreviewed,
     findings: m.review.findings,
+    verdictMissing: m.review.verdictMissing,
     empirical: m.review.empirical,
     indexInSession: m.indexInSession,
     campaignIndex: m.campaignIndex,

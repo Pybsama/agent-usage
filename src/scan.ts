@@ -42,13 +42,12 @@ import {
   isReviewerTranscriptHead,
   newPipelineScanState,
   pipelineEventsFromEntry,
-  reviewRunFromEntry,
+  mayChangeReviewRow,
+  reviewRunFromTranscript,
   type PendingMergeCommand,
   reviewRunSupersedes,
   subagentMeta,
   NO_SUBAGENT_META,
-  reviewerActivityOf,
-  type ReviewerActivity,
   type PipelineEvent,
   type ReviewRun,
   type SubagentMeta,
@@ -253,16 +252,20 @@ export interface PipelineEventStore {
 }
 
 /**
- * Pluggable sink for reviewer verdicts (`ReviewRun`). Keyed on the AGENT id,
- * with LATEST-TIMESTAMP-WINS: a forward-only scanner cannot know which prose
- * entry of a review is the closing one, so every verdict-shaped entry writes and
- * a later one overwrites. Same policy as the row store's dedup, and for the same
- * reason (the last statement of a fact is the complete one) — not the
- * per-field merge `AgentTypeStore` uses, whose fields are each first-observed
- * facts about a whole life. The default is in-memory; the SQLite store persists.
+ * Pluggable sink for reviewer verdicts (`ReviewRun`), keyed on the AGENT id.
+ * The scanner writes through `replaceReviewRun` (the whole file's row, v29 fix
+ * round 1); `upsertReviewRun` keeps `reviewRunSupersedes` for opencode's
+ * per-task writes. The default is in-memory; the SQLite store persists.
  */
 export interface ReviewRunStore {
   upsertReviewRun(run: ReviewRun): void;
+  /**
+   * Make the agent's row exactly `run` — or delete it, for null (v29 fix
+   * round 1). The scanner's write: `run` is `reviewRunFromTranscript` over
+   * the whole file, so an increment that shows an earlier report was interim
+   * prose removes it, and a backfill of the same bytes holds the same row.
+   */
+  replaceReviewRun(agentId: string, run: ReviewRun | null): void;
   /**
    * The runs whose `isFork` is still unknown (v26): a fork's meta file can be
    * born after its last verdict, and nothing in the transcript changes then.
@@ -569,6 +572,16 @@ class MapReviewRunStore implements ReviewRunStore {
     if (!existing || reviewRunSupersedes(existing, run)) this.map.set(run.agentId, meta(run, existing));
     else this.map.set(run.agentId, meta(existing, run));
   }
+  replaceReviewRun(agentId: string, run: ReviewRun | null) {
+    const existing = this.map.get(agentId);
+    if (!run) this.map.delete(agentId);
+    else
+      this.map.set(agentId, {
+        ...run,
+        parentAgentId: run.parentAgentId ?? existing?.parentAgentId ?? null,
+        ...(run.isFork !== undefined || existing?.isFork !== undefined ? { isFork: run.isFork ?? existing?.isFork } : {}),
+      });
+  }
 }
 
 export class UsageScanner {
@@ -826,8 +839,14 @@ export class UsageScanner {
     // many ran code — the `empirical` bit. Over the WHOLE file for the same
     // reason, and only once a verdict needs it: a resumed read that lands on the
     // report never sees the Bash calls that came before it.
-    let activity: ReviewerActivity | undefined;
-    const activityOf = () => (activity ??= reviewerActivityOf(buf.toString("utf8")));
+    //
+    // Its review row is a fact about the WHOLE file (v29 fix round 1): which
+    // entries end a turn, and which report carries the closing line. So an
+    // increment with an entry that may change it (`mayChangeReviewRow`, fix
+    // round 2) re-reads the file after the loop and replaces the
+    // row with `reviewRunFromTranscript`'s — the backfill's answer for the
+    // same bytes, including none.
+    let reviewAgent: string | null = null;
 
     // The pipeline extractors split on the SAME file-level line, in opposite
     // directions. Marker events are a MAIN-transcript fact — the session that
@@ -933,8 +952,10 @@ export class UsageScanner {
       // the extractors gate on entry type and block type before any phrase regex
       // touches content that can be megabytes (see `MAX_MARKER_TEXT_LEN`).
       if (subagentFile) {
-        const run = reviewRunFromEntry(entry, ctx, file, launchedAsReviewer, activityOf, agentMeta);
-        if (run) this.reviewRunStore.upsertReviewRun(run);
+        if (!reviewAgent && mayChangeReviewRow(entry, launchedAsReviewer)) {
+          const id = (entry as { agentId?: unknown }).agentId;
+          reviewAgent = typeof id === "string" && id ? id : agentIdFromPath(file);
+        }
       } else {
         for (const event of pipelineEventsFromEntry(entry, ctx, pipeline)) {
           this.pipelineEventStore.upsertPipelineEvent(event);
@@ -981,6 +1002,17 @@ export class UsageScanner {
           link.agentType && innermostSkill ? { ...link, skill: innermostSkill } : link,
         );
       }
+    }
+
+    // The review row, over the whole file (see `reviewAgent` above).
+    if (reviewAgent) {
+      const entries: unknown[] = [];
+      for (const line of buf.toString("utf8").split("\n")) {
+        const entry = line ? parseEntry(line) : null;
+        if (entry) entries.push(entry);
+      }
+      const run = reviewRunFromTranscript(entries, ctx, file, launchedAsReviewer, agentMeta);
+      this.reviewRunStore.replaceReviewRun(run?.agentId ?? reviewAgent, run);
     }
 
     // BEFORE the cursor, like every other sink's write in this loop: a crash

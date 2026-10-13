@@ -34,6 +34,7 @@ export function campaignCard(over: Partial<CampaignCardData> = {}): CampaignCard
     reviewed: 2,
     silentUnreviewed: 0,
     findings: 7,
+    verdictMissing: 0,
     closingGate: true,
     preStandardPhrase: false,
     ciPaused: true,

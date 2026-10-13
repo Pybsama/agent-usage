@@ -532,7 +532,7 @@
     {
       "name": "verify-brief verdict (one D and one I; an inert or partial remedy counts in I)",
       "file": "review-floor/SKILL.md",
-      "text": "one-line verdict: count; D, the number of those that are a production defect, an inert fix or a partial remedy; I, how many of those D this fix round itself introduced, where an inert or partial remedy counts in I, including one for an older defect; ONE number for D and ONE for I, never a conditional alternative (\"if you count it as …, it becomes …\"); the tallies as YOU re-derived them; and what you executed."
+      "text": "End the report with ONE closing line in exactly this shape: `Verdict: X findings, D defects (I injected) — what you executed`, where you, the reviewer, fill in X, D, I and what you executed (a dispatcher leaves them as written): X is the finding count; D, the number of those that are a production defect, an inert fix or a partial remedy; I, how many of those D this fix round itself introduced, where an inert or partial remedy counts in I, including one for an older defect; ONE number for D and ONE for I, never a conditional alternative (\"if you count it as …, it becomes …\").\""
     },
     {
       "name": "fix-round cap (global: at most 3 findings, N counts finding sets)",
@@ -642,7 +642,7 @@
     {
       "name": "code-reviewer: verdict line the ledger reads the count from",
       "file": "agents/code-reviewer.md",
-      "text": "End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line; without it, it guesses from the report and has read a quoted \"797 findings\" or a checked-clean \"0 findings\" as the count (round-14 audit, 8 reports)."
+      "text": "End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`), never a count guessed from the prose, which once read a quoted \"797 findings\" or a checked-clean \"0 findings\" as the count (round-14 audit, 8 reports)."
     },
     {
       "name": "opus-finder: a batch's verify pass covers that batch only",
@@ -652,7 +652,7 @@
     {
       "name": "opus-finder: verdict line the ledger reads the count from",
       "file": "agents/opus-finder.md",
-      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line; without it, it guesses from the report and has read a quoted \"797 findings\" as the count (round-14 audit, 8 reports)."
+      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed>` (`N` = 0 when clean; a verify pass adds its slots: `Verdict: N findings, D defects (I injected) — …`). The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`), never a count guessed from the prose, which once read a quoted \"797 findings\" as the count (round-14 audit, 8 reports)."
     },
     {
       "name": "documentation stop rule: a round-2 verify pass (global)",

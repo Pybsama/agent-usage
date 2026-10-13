@@ -470,14 +470,14 @@ const SUBAGENT_TAIL = [
     message: {
       id: "im_sub2",
       role: "assistant",
-      content: [{ type: "text", text: FIXTURE_REVIEW_QUOTE }],
+      // The report as a handback (v29: only a handback or the transcript's LAST
+      // assistant entry is a report, so the closing verdict travels this way).
+      content: [{ type: "tool_use", id: "toolu_hb", name: "SubagentHandback", input: { message: FIXTURE_REVIEW_QUOTE } }],
     },
   }),
-  // A TIE: same instant, different verdict. Latest-wins has to break it the same
-  // way on both sides or the two sink families would disagree on a real
-  // transcript (a reviewer writing two entries inside one second is not exotic).
-  // Both compare with a strict `>`, so the FIRST observation at an instant
-  // stands — which also makes a rescan-from-0 a no-op instead of a rewrite.
+  // The transcript's LAST entry, at the same instant: a final-text report with
+  // no closing `Verdict:` line. The handback's line beats it on every sink
+  // (v29 fix round 1: a report with the line beats one without).
   line({
     ...base,
     uuid: "u-sub3",
@@ -489,7 +489,7 @@ const SUBAGENT_TAIL = [
     message: {
       id: "im_sub3",
       role: "assistant",
-      content: [{ type: "text", text: "**Verdict: 99 findings** — the tie-breaker loser." }],
+      content: [{ type: "text", text: "Report delivered: 99 findings, the closer that loses." }],
     },
   }),
 ].join("");

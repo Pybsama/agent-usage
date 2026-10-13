@@ -173,6 +173,8 @@ export interface PlanMerge {
   unreviewed: boolean;
   silentUnreviewed: boolean;
   findings: number;
+  /** Verdicts with no closing `Verdict:` line — `ReviewState.verdictMissing`. */
+  verdictMissing: number;
   empirical: boolean;
   indexInSession: number;
   campaignIndex: number | null;
@@ -302,6 +304,8 @@ export interface PlanPr {
   unreviewed: boolean;
   silentUnreviewed: boolean;
   findings: number;
+  /** Verdicts with no closing `Verdict:` line: their findings are unknown, not 0. */
+  verdictMissing: number;
   empirical: boolean;
   rounds: number;
   roundsSource: RoundSource;
@@ -337,6 +341,7 @@ export interface PlanRow {
   otherPlanLegs: number;
   buildLegs: number;
   findings: number;
+  verdictMissing: number;
   maxRounds: number;
   /** Nothing has executed this plan — the backlog. */
   backlog: boolean;
@@ -451,6 +456,7 @@ export interface PlanRollupRow {
   otherPlanLegs: number;
   buildLegs: number;
   findings: number;
+  verdictMissing: number;
   maxRounds: number;
   /**
    * What this plan's dispatches were spent DOING — building against
@@ -583,6 +589,7 @@ export interface PlansPayload {
     landed: number;
     mergeUnconfirmed: number;
     findings: number;
+    verdictMissing: number;
     costUSD: number;
     totalTokens: number;
     /**
@@ -1668,6 +1675,7 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
           unreviewed: m.unreviewed,
           silentUnreviewed: m.silentUnreviewed,
           findings: m.findings,
+          verdictMissing: m.verdictMissing,
           empirical: m.empirical,
           rounds: assumed ? 1 : rr.rounds,
           roundsSource: assumed ? "assumed" : rr.source,
@@ -1699,6 +1707,7 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
       otherPlanLegs: legs.filter((l) => l.otherPlans.length > 0).length,
       buildLegs: legs.filter((l) => l.role === "build").length,
       findings: prs.reduce((a, p) => a + p.findings, 0),
+      verdictMissing: prs.reduce((a, p) => a + p.verdictMissing, 0),
       maxRounds: prs.reduce((a, p) => Math.max(a, p.rounds), 0),
       backlog: legs.length === 0,
       preStandard: prs.length > 0 && prs.every((p) => p.mergedAt < PIPELINE_RULES_STANDARDIZED),

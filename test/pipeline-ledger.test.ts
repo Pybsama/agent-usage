@@ -969,6 +969,8 @@ describe("mode, campaigns and compliance", () => {
     // The floor line carries the caveat too: on a pre-phrase card the compressed
     // line IS the floor statement, so "0/1" and "no data" are the same absence.
     expect(md).toContain("review floor stated 0/1 (campaign-line channel: no data before");
+    // Control for the E3 suffix: no uncounted verdict, bare count.
+    expect(md).toContain("\n- findings across the reviews: 0\n");
     // The boundary is an INSTANT in Europe/Oslo, not a bare UTC date: a campaign
     // that ended at 00:30 Oslo on the 7th (22:30Z on the 6th) HAD the phrase.
     const evening = ledger({
@@ -1063,6 +1065,10 @@ describe("mode, campaigns and compliance", () => {
     expect(l.campaigns[0]!.merges).toBe(2);
     expect(l.campaigns[0]!.findings).toBe(3);
     expect(l.campaigns[0]!.reviewed).toBe(2);
+    // The pasted markdown names the uncounted verdict as the card does (E3).
+    expect(l.campaigns[0]!.verdictMissing).toBe(1);
+    const md = renderPipelineMarkdown(l, { generatedAt: at(0), sinceIso: at(-3600) });
+    expect(md).toContain("\n- findings across the reviews: 3 · 1 verdict-missing\n");
   });
 
   test("`since` reports only the newer merges but keeps the older ones' indices", () => {
@@ -7725,7 +7731,7 @@ describe("v22: placement by the declared target (round-12 R12-4)", () => {
         timestamp: at(-1500),
         message: {
           role: "assistant",
-          content: [{ type: "tool_use", id: "tu_l", name: "Agent", input: { subagent_type: "general-purpose", prompt } }],
+          content: [{ type: "tool_use", id: "tu_l", name: "Agent", input: { subagent_type: "code-reviewer", prompt } }],
         },
       },
       { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/repo", host: "h" },
