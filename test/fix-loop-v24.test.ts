@@ -335,9 +335,10 @@ describe("v24: silence flags", () => {
     quote: brief(target),
     ...over,
   });
+  // Scoped to the launch's PR (v30): an unscoped line pairs as unmatched.
   const sv = (sec: number, sessionId = "s1") => ({
     sessionId,
-    quote: "verify pass (fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok",
+    quote: "verify pass (#12 fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok",
     timestamp: at(sec),
   });
   const URL_A = "https://github.com/RuneLind/x/pull/12";
@@ -361,7 +362,8 @@ describe("v24: silence flags", () => {
     expect(flags([review("a", 0, URL_A), review("b", 200, URL_A)], [sv(300)])).toEqual([["verify-unstated", at(0)]]);
   });
   test("...a launch on another target does not", () => {
-    expect(flags([review("a", 0, URL_A), review("b", 200, URL_B)], [sv(300)])).toEqual([]);
+    // #13's launch is not answered by #12's line, and does not close #12's window.
+    expect(flags([review("a", 0, URL_A), review("b", 200, URL_B)], [sv(300)])).toEqual([["verify-unstated", at(200)]]);
   });
   test("a review brief that is not the verify template is not a verify launch", () => {
     expect(flags([review("a", 0, URL_A, { quote: `Review target: ${URL_A}\n\nReview this PR.` })], [])).toEqual([]);
@@ -378,10 +380,11 @@ describe("v24: silence flags", () => {
     ev("gate-campaign", sec - 5, { prNumber: idx, quote: `campaign gate PR ${idx}/3: reviewed` }),
   ];
   const fx = (quote: string, sec: number) => ({ sessionId: "s1", kind: "rebuild-check" as const, quote, timestamp: at(sec) });
-  // Each PR had a fix round (fix round 1: the flag reads only those).
-  const fixRounds = [50, 150].map((sec) => ({
+  // Each PR had a fix round (fix round 1: the flag reads only those), scoped
+  // to its campaign index (v30: an unscoped line is unmatched evidence).
+  const fixRounds = [50, 150].map((sec, i) => ({
     sessionId: "s1",
-    quote: "verify pass (fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok",
+    quote: `verify pass (P${i + 1} fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok`,
     timestamp: at(sec),
   }));
   const missing = (rebuild: ReturnType<typeof fx>[], ...m: LedgerEvent[][]) => {

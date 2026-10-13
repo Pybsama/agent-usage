@@ -40,6 +40,7 @@ import {
   coverageBig,
   coverageCount,
   coverageWindowGates,
+  campaignGateSkipped,
   GATE_MARKS,
   PIPELINE_DEFAULT_DAYS,
   PIPELINE_MAX_DAYS,
@@ -375,17 +376,22 @@ function floorCell(m: PipelineMerge): HTMLElement {
   // The campaign line carries its distance like every other gate cell on the row.
   // It was the one cell printing a bare word, which read as a weaker fact than
   // the "yes (-30s)" beside it when it is the same fact stated in one line.
-  const byCampaign = m.floorStatedBy === "campaign";
+  // A campaign gate that opens on `review skipped:` (v30) is both statements in
+  // one line: it reads `campaign + skip`, beside a floor line when there is one.
+  const campaignSkip = campaignGateSkipped(m);
+  const byCampaign = m.floorStatedBy === "campaign" || campaignSkip;
+  const floor = m.floorStatedBy === "campaign" ? undefined : gate;
+  if (floor) parts.push(`${GATE_MARKS.present} (${signed(floor.deltaSec)})`);
   if (byCampaign) parts.push(campaign ? `campaign (${signed(campaign.deltaSec)})` : "campaign");
-  else if (gate) parts.push(`${GATE_MARKS.present} (${signed(gate.deltaSec)})`);
   // A stated triviality is the floor's own exemption and a separate statement —
   // a merge can carry both, and the report prints both.
-  if (trivial) parts.push(GATE_MARKS.exempt);
+  if (trivial || campaignSkip) parts.push(GATE_MARKS.exempt);
   const cell = el("td", {}, parts.length ? parts.join(" + ") : GATE_MARKS.absent);
-  // The tooltip quotes THE LINE THIS CELL NAMES. Falling through to the triviality
+  // The tooltip quotes THE LINES THIS CELL NAMES. Falling through to the triviality
   // quote under a "campaign" label would put one gate's words behind another's,
   // which is the one thing a cell whose whole job is evidence must not do.
-  const quote = byCampaign ? campaign?.quote : (gate?.quote ?? trivial?.quote);
+  const named = [floor?.quote, byCampaign ? campaign?.quote : undefined].filter(Boolean);
+  const quote = named.length ? named.join("\n") : trivial?.quote;
   if (quote) cell.title = quote;
   return cell;
 }

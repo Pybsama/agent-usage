@@ -190,6 +190,10 @@ export function renderCampaignCard(c: CampaignCardData, phraseDate: string): HTM
     stat("PRs landed", String(c.merges)),
     stat("Reviewed", `${c.reviewed}/${c.merges}`),
     stat("Floor stated", `${c.reviewFloorStated}/${c.merges}`, false, noPhrase),
+    // The floor's exemption, counted apart as the window's tile row counts it.
+    ...(c.reviewFloorSkipped
+      ? [stat("Review skipped", `${c.reviewFloorSkipped}/${c.merges}`, false, "Stated triviality: the floor's exemption, not the floor met.")]
+      : []),
     stat("Split check", `${c.splitCheckStated}/${c.merges}`),
     stat("Findings", String(c.findings) + verdictMissingSuffix(c.verdictMissing)),
     c.preStandardPhrase

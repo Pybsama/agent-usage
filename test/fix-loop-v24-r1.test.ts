@@ -329,7 +329,8 @@ describe("item 12: rebuild-check-missing", () => {
     const [m, g] = campaignMerge(iso, 40, 1);
     return ledger({ merges: [m!], gates: [g!], verifyEvents: verify }).merges.filter((x) => x.rebuildCheckMissing).length;
   };
-  const vl = sv("verify pass (fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok", -600);
+  // Scoped to the merge's campaign index (v30: an unscoped line is unmatched).
+  const vl = sv("verify pass (P1 fix round 1): 1 finding, 0 defects (0 injected) — red→green 1/1 — ok", -600);
   test("a merge before 2026-09-03 is not read", () => {
     const early = { ...vl, timestamp: "2026-09-01T11:00:00.000Z" };
     expect(missing("2026-09-01T12:00:05.000Z", [early])).toBe(0);

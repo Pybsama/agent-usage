@@ -130,26 +130,33 @@ describe("item 3: rebuild-check-missing counts only this PR's fix rounds", () =>
     campaignIndex: idx,
     gates: { "gate-campaign": {} } as unknown as M["gates"],
   });
-  const flagged = (merges: M[], verify: ReturnType<typeof sv>[], pr = 40) =>
-    lg.silenceFlags(merges, [], verify, []).filter((f) => f.kind === "rebuild-check-missing" && f.target === `#${pr}`).length;
+  // v30 (issue #251): [missing, unmatched] for #40 — a weak or unscoped line is
+  // reported unmatched, never read as #40's fix round.
+  const both = (merges: M[], reviews: LedgerReview[], verify: ReturnType<typeof sv>[]) => {
+    const f = lg.silenceFlags(merges, reviews, verify, []).filter((x) => x.target === "#40");
+    return [f.filter((x) => x.kind === "rebuild-check-missing").length, f.filter((x) => x.kind === "rebuild-unmatched").length];
+  };
   const m40 = merge(0, 40, 1);
 
   test.each([
-    ["P2 ", 0],
-    ["P1 ", 1],
-    ["#41 ", 0],
-    ["#40 ", 1],
-    ["follow-up ", 1],
-    ["", 1],
-  ])("a fix round scoped %p before merge #40 (PR 1/3): %p flag", (scope, n) => {
-    expect(flagged([m40], [sv(line(scope), -600)])).toBe(n);
+    ["P2 ", [0, 0]],
+    ["P1 ", [1, 0]],
+    ["#41 ", [0, 0]],
+    ["#40 ", [1, 0]],
+    ["follow-up ", [0, 1]],
+    ["", [0, 1]],
+  ])("a fix round scoped %p before merge #40 (PR 1/3): [missing, unmatched] %p", (scope, want) => {
+    expect(both([m40], [], [sv(line(scope), -600)])).toEqual(want);
   });
   test("an unscoped round before the session's previous campaign merge is not #40's", () => {
-    expect(flagged([merge(-300, 39, 1), merge(0, 40, 2)], [sv(line(""), -600)])).toBe(0);
-    expect(flagged([merge(-300, 39, 1), merge(0, 40, 2)], [sv(line(""), -100)])).toBe(1);
+    expect(both([merge(-300, 39, 1), merge(0, 40, 2)], [], [sv(line(""), -600)])).toEqual([0, 0]);
+    expect(both([merge(-300, 39, 1), merge(0, 40, 2)], [], [sv(line(""), -100)])).toEqual([0, 1]);
   });
-  test("an unscoped round with another PR in flight is not #40's", () => {
-    expect(flagged([m40], [sv(line(""), -600), sv(line("#41 "), -500)])).toBe(0);
+  // v30 retired the "another PR in flight" premise: an unscoped round is
+  // unmatched for #40 with or without one, never #40's own fix round.
+  test("an unscoped round reads unmatched for #40, with or without another PR's round in flight", () => {
+    expect(both([m40], [], [sv(line(""), -600)])).toEqual([0, 1]);
+    expect(both([m40], [], [sv(line(""), -600), sv(line("#41 "), -500)])).toEqual([0, 1]);
   });
   const launch = (sec: number, target: string): LedgerReview => ({
     toolUseId: `l${sec}`,
@@ -163,16 +170,15 @@ describe("item 3: rebuild-check-missing counts only this PR's fix rounds", () =>
     hasVerdict: false,
     quote: `${target}Adversarial verify of fix round 1. Scope: ONLY the fix diff.`,
   });
-  const flaggedL = (merges: M[], reviews: LedgerReview[], verify: ReturnType<typeof sv>[]) =>
-    lg.silenceFlags(merges, reviews, verify, []).filter((f) => f.kind === "rebuild-check-missing" && f.target === "#40").length;
-  test("...and a verify launch on another PR puts it in flight", () => {
+  test("...and a verify launch on another PR beside it changes nothing", () => {
     const other = launch(-500, "Review target: https://github.com/RuneLind/x/pull/41\n\n");
-    expect(flaggedL([m40], [other], [sv(line(""), -600)])).toBe(0);
+    expect(both([m40], [], [sv(line(""), -600)])).toEqual([0, 1]);
+    expect(both([m40], [other], [sv(line(""), -600)])).toEqual([0, 1]);
   });
-  test("a targetless verify launch is #40's fix round only after the previous campaign merge", () => {
+  test("a targetless verify launch is unmatched evidence, and only after the previous campaign merge", () => {
     const two = [merge(-300, 39, 1), merge(0, 40, 2)];
-    expect(flaggedL(two, [launch(-600, "")], [])).toBe(0);
-    expect(flaggedL(two, [launch(-100, "")], [])).toBe(1);
+    expect(both(two, [launch(-600, "")], [])).toEqual([0, 0]);
+    expect(both(two, [launch(-100, "")], [])).toEqual([0, 1]);
   });
 });
 
@@ -249,13 +255,13 @@ describe("cleanup: the flags read from the rule's landing commit", () => {
       campaignIndex: 1,
       gates: { "gate-campaign": {} } as unknown as Parameters<typeof lg.silenceFlags>[0][number]["gates"],
     };
-    const v = { sessionId: "s1", timestamp: "2026-09-03T10:00:00.000Z", quote: line("") };
+    const v = { sessionId: "s1", timestamp: "2026-09-03T10:00:00.000Z", quote: line("P1 ") };
     expect(lg.silenceFlags([m], [], [v], []).length).toBe(n);
   });
 });
 
 describe("mutant pins the round-1 verify pass left alive", () => {
-  test("a launch with no target is answered by any statement", () => {
+  test("a launch with no target is paired by no statement: unmatched (v30)", () => {
     const r: LedgerReview = {
       toolUseId: "a",
       sessionId: "s1",
@@ -268,7 +274,7 @@ describe("mutant pins the round-1 verify pass left alive", () => {
       hasVerdict: false,
       quote: "Adversarial verify of fix round 1. Scope: ONLY the fix diff.",
     };
-    expect(lg.silenceFlags([], [r], [sv(line("x #13 "), 100)], [])).toEqual([]);
+    expect(lg.silenceFlags([], [r], [sv(line("x #13 "), 100)], []).map((f) => f.kind)).toEqual(["verify-unmatched"]);
   });
 
   test("the stored quote is the raw line when it re-reads alike", () => {

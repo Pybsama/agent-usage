@@ -404,14 +404,21 @@ describe("B4: a batch's verify launch waits for its own batch line", () => {
     expect([m?.[1], m?.[2] ? Number(/\d+/.exec(m[2])![0]) : null]).toEqual([round, batch]);
   });
 
-  test("a batchless launch still closes at the next launch on its target", () => {
-    const reviews = [
+  // v30 fix round 2: a later launch takes only the lines both read, so a
+  // round-2 launch leaves round 1's line to round 1.
+  test("a batchless launch closes at the next launch of its round on its target", () => {
+    const one = "verify pass (#12 fix round 1): 1 finding, 0 defects — ok";
+    const two = "verify pass (#12 fix round 2): 1 finding, 0 defects — ok";
+    const again = [
+      launch("a", 0, "Adversarial verify of fix round 1 on #12."),
+      launch("b", 600, "Adversarial verify of fix round 1 on #12."),
+    ];
+    expect(flagged(again, [sv(one, 900)])).toEqual([at(0)]);
+    const next = [
       launch("a", 0, "Adversarial verify of fix round 1 on #12."),
       launch("b", 600, "Adversarial verify of fix round 2 on #12."),
     ];
-    const one = "verify pass (#12 fix round 1): 1 finding, 0 defects — ok";
-    const two = "verify pass (#12 fix round 2): 1 finding, 0 defects — ok";
-    expect(flagged(reviews, [sv(one, 900), sv(two, 1200)])).toEqual([at(0)]);
+    expect(flagged(next, [sv(one, 900), sv(two, 1200)])).toEqual([]);
   });
 });
 

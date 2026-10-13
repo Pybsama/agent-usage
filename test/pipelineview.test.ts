@@ -120,6 +120,7 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
     unreviewed: false,
     silentUnreviewed: false,
     rebuildCheckMissing: false,
+    rebuildUnmatched: false,
     indexInSession: 1,
     ...over,
   };
@@ -184,6 +185,8 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       verifyWithItems: 0,
       verifyUnstated: 0,
       rebuildCheckMissing: 0,
+      verifyUnmatched: 0,
+      rebuildUnmatched: 0,
     },
     campaigns: [campaign()],
     merges: [
@@ -804,6 +807,82 @@ describe("the page", () => {
     expect(cell.textContent).toContain("campaign (-12s)");
     expect(cell.getAttribute("title")).toContain("campaign gate PR 2/4");
     expect(cell.getAttribute("title")).not.toContain("docs-only");
+  });
+
+  test("red: a campaign gate opening on `review skipped:` reads `campaign + skip`, not —", async () => {
+    // v30 sets `floorStatedBy: "skip"` with no `gates.triviality` row; the cell
+    // printed GATE_MARKS.absent with no tooltip.
+    const { mount } = await mountPage(
+      payload({
+        merges: [
+          merge({
+            floorStatedBy: "skip",
+            gates: {
+              "gate-campaign": {
+                kind: "gate-campaign",
+                quote: "campaign gate PR 4/4: review skipped: config-only; split check: 4 PRs",
+                deltaSec: -5,
+                channel: "command",
+                campaignIndex: 4,
+              },
+            },
+          }),
+        ],
+        campaigns: [],
+      }),
+    );
+    const cell = [...mount.querySelectorAll("td")].find((td) =>
+      (td.textContent ?? "").startsWith("campaign ("),
+    );
+    expect(cell?.textContent).toBe("campaign (-5s) + skip");
+    expect(cell?.getAttribute("title")).toContain("review skipped: config-only");
+  });
+
+  // Fix round 2 batch 3 (G5): the cell shows every fact it has.
+  describe("G5: the floor cell beside a campaign gate", () => {
+    const CAMPAIGN_SKIP = {
+      kind: "gate-campaign",
+      quote: "campaign gate PR 4/4: review skipped: config-only; split check: 4 PRs",
+      deltaSec: -5,
+      channel: "command",
+      campaignIndex: 4,
+    } as const;
+    const PLAIN = { ...CAMPAIGN_SKIP, quote: "campaign gate PR 4/4: reviewed by code-reviewer" };
+    const FLOOR = {
+      kind: "gate-review-floor",
+      quote: "review floor: reviewed by code-reviewer, incl. empirical",
+      deltaSec: -30,
+      channel: "prose",
+      campaignIndex: null,
+    } as const;
+    const TRIVIAL = { kind: "triviality", quote: "review skipped: docs-only", deltaSec: -40, channel: "prose", campaignIndex: null } as const;
+    const floorCellOf = async (over: Partial<PipelineMerge>) => {
+      const { mount } = await mountPage(payload({ merges: [merge(over)], campaigns: [] }));
+      return mount.querySelector("table.pipe-table tbody tr")!.children[5]!;
+    };
+    test("red: a skip-form campaign gate beside a floor line keeps the floor's `yes (δ)`", async () => {
+      const cell = await floorCellOf({ floorStatedBy: "skip", gates: { "gate-campaign": CAMPAIGN_SKIP, "gate-review-floor": FLOOR } });
+      expect(cell.textContent).toBe("yes (-30s) + campaign (-5s) + skip");
+      expect(cell.getAttribute("title")).toBe(`${FLOOR.quote}\n${CAMPAIGN_SKIP.quote}`);
+    });
+    test("pin: a plain campaign row reads `campaign (δ)` alone (mutant: `trivial || byCampaign`)", async () => {
+      const cell = await floorCellOf({ floorStatedBy: "campaign", gates: { "gate-campaign": PLAIN } });
+      expect(cell.textContent).toBe("campaign (-5s)");
+    });
+    test("pin: under a campaign-stated floor the campaign line stands alone (mutant: floor mark shown under `campaign`)", async () => {
+      // `campaign` means no floor line counted; one on the row is uncredited.
+      const cell = await floorCellOf({ floorStatedBy: "campaign", gates: { "gate-campaign": PLAIN, "gate-review-floor": FLOOR } });
+      expect(cell.textContent).toBe("campaign (-5s)");
+    });
+    test("pin: a standalone triviality beside a plain campaign gate reads `skip` (mutant: no skip-form test)", async () => {
+      const cell = await floorCellOf({ floorStatedBy: "skip", gates: { "gate-campaign": PLAIN, triviality: TRIVIAL } });
+      expect(cell.textContent).toBe("skip");
+      expect(cell.getAttribute("title")).toBe(TRIVIAL.quote);
+    });
+    test("pin: a skip-form campaign gate the floor did not count reads — (mutant: no `floorStatedBy` guard)", async () => {
+      const cell = await floorCellOf({ floorStatedBy: null, gates: { "gate-campaign": CAMPAIGN_SKIP } });
+      expect(cell.textContent).toBe("—");
+    });
   });
 
   test("a merge reviewed only by a model-started /code-review says model-run", async () => {

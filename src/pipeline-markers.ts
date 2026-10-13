@@ -55,6 +55,7 @@ import {
   SIBLING_WORKTREE_RE,
   WORKTREES_DIR_RE,
   VERIFY_NOT_PROMISED,
+  VERIFY_SKIP_TERMINATED,
   VERIFY_ROUND_SCOPE,
   VERIFY_ROUND_PHRASE,
   VERIFY_TERMINATED_BY_COUNT,
@@ -632,8 +633,27 @@ import { dirname, join } from "node:path";
  * owners (`pr_head_ref`, store migration 18), and each placement is stated
  * (`ReviewPlacement`).
  * Needs `--force --rebuild`.
+ *
+ * 30 — THE LEDGER'S COUNT GAPS (round-14 R14-4, issues #251 and #260,
+ * 2026-10-13). Follows v29 (review credit).
+ * (a) `<repo>@<sha>` is a strong verify scope (`VERIFY_REV_TARGET`, keyed
+ * `rev:`), on both ends: e4966355's three kode-wiki rounds mint.
+ * (b) The skip branch mints only behind the parser's terminator
+ * (`VERIFY_SKIP_TERMINATED`): `verify pass skipped because … were skipped`
+ * minted a row the parser read as `[]`.
+ * (c) A class check reads a count of rounds in the phrase's own sentence
+ * (`three rounds`), and replacing the patch is a rebuild; a rebuild check
+ * reads `0 of them change what the slice asked for` as S = 0. Both mint.
+ * (d) Ledger only: a campaign gate opening on `review skipped:` is the
+ * exemption; the silence flags pair strong to strong and report the rest as
+ * `verify-unmatched` / `rebuild-unmatched`; a gate's `plan PR N` names the
+ * merge for its rebuild check; a mixed fan-out keeps its batches; the hedge
+ * sentence boundary skips `e.g.`, `i.e.`, `vs.`, `etc.`.
+ * On the mini's corpus at 3b08dbb, (a)–(c) newly mint 3 `gate-verify`, 1
+ * `class-check` and 1 `rebuild-check` row and refuse none. Needs
+ * `--force --rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 29;
+export const PIPELINE_MARKERS_VERSION = 30;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -2138,7 +2158,7 @@ const TRIVIALITY_PHRASE = String.raw`review\s+skipped|triviality(?:\s+line)?`;
 const VERIFY_PASS_PHRASE =
   String.raw`verify\s+pass\s+(?:` +
   String.raw`\(${VERIFY_ROUND_SCOPE}${VERIFY_ROUND_PHRASE}(?:(?<=round)[ \t]*(?:\d{1,4})?)?${VERIFY_TERMINATED_BY_COUNT}${VERIFY_RUN}` +
-  String.raw`|skipped\b${VERIFY_NOT_PROMISED}${VERIFY_RUN})`;
+  String.raw`|skipped\b${VERIFY_SKIP_TERMINATED}${VERIFY_NOT_PROMISED}${VERIFY_RUN})`;
 
 /**
  * A PROMISE IS NOT A FACT (v12), and the rule that says so is the mandate's own

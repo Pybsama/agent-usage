@@ -543,8 +543,13 @@ kept its own copy that dropped the third, so five PR-per-session campaigns read
 `Floor stated 0/1` while the compliance tile counted those same merges as stated. A
 multi-merge session reads `N/N` when its closing gate enumerates each PR with a
 mechanism, and `0/N` when one closing gate covers them all without saying which is
-which — that line cannot say which of its merges it covers. A stated triviality is
-counted as the floor's *exemption* instead. A card carries **no
+which — that line cannot say which of its merges it covers. A stated triviality — standalone, or
+opening a campaign gate (`campaign gate PR 4/4: review skipped: …`, markers v30) — is
+counted as the floor's *exemption* instead, in its own **Review skipped** stat
+(`reviewFloorSkipped`), drawn only when non-zero. The merge's floor cell reads `skip` for
+a standalone triviality (the report: `— + skip`, or `yes + skip` beside a floor line) and
+`campaign (δ) + skip` for the campaign-gate form, after `yes (δ)` when a floor line is
+also stated. A card carries **no
 "whole-session numbers" note at all** any more: that sentence existed for the Pipeline
 page's host/repo/mode filters, which narrowed the table under a card without narrowing
 the card, and that page draws no cards now. Here a card sits under the plan row whose

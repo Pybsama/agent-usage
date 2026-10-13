@@ -70,3 +70,4 @@ console.log(`classChecks:   ${c.classChecks}`);
 console.log(`rebuildChecks: ${c.rebuildChecks}`);
 console.log(`verifyScoped:  ${c.verifyScoped}  withItems: ${c.verifyWithItems}`);
 console.log(`verifyUnstated: ${c.verifyUnstated}  rebuildCheckMissing: ${c.rebuildCheckMissing}`);
+console.log(`verifyUnmatched: ${c.verifyUnmatched}  rebuildUnmatched: ${c.rebuildUnmatched}`);

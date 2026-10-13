@@ -30,6 +30,7 @@ export function campaignCard(over: Partial<CampaignCardData> = {}): CampaignCard
     campaignIndex: 2,
     campaignTotal: 4,
     reviewFloorStated: 2,
+    reviewFloorSkipped: 0,
     splitCheckStated: 1,
     reviewed: 2,
     silentUnreviewed: 0,

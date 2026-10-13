@@ -44,6 +44,14 @@ const PHRASE_DATE = "2026-08-07";
 const card = (over: Partial<CampaignCardData> = {}): HTMLElement =>
   renderCampaignCard(campaign(over), PHRASE_DATE);
 
+describe("the floor's exemption on the card", () => {
+  test("red: a skipped merge prints `Review skipped N/M` beside the floor; none prints nothing", () => {
+    const text = card({ reviewFloorStated: 1, reviewFloorSkipped: 1 }).textContent ?? "";
+    expect(text).toContain("Review skipped1/2");
+    expect(card().textContent ?? "").not.toContain("Review skipped");
+  });
+});
+
 describe("the card's own class and shape", () => {
   test("the panel keeps `.pipe-camp`, which the phone sheet's full-bleed rule names", () => {
     // NOT decoration: `main .panel:not(.live-panel):not(.pipe-camp):not(…)` is
