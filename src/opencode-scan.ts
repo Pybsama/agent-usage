@@ -101,6 +101,8 @@ export interface OpencodeIngestOptions {
   host: string;
   /** Injected for testability; see `OpencodeReadOptions.isProjectRoot`. */
   isProjectRoot?: OpencodeReadOptions["isProjectRoot"];
+  /** `ParseContext.repoKeyOf` for the pipeline read — `repoKeyResolver` of the derived `repoPaths`. */
+  repoKeyOf?: (repo: string) => string;
   /** Where a soft failure is reported. Defaults to `console.warn`. */
   warn?: (line: string) => void;
 }
@@ -240,6 +242,7 @@ export function ingestOpencode(
       host: opts.host,
       ...(since === null ? {} : { sinceTimeUpdated: since }),
       ...(opts.isProjectRoot ? { isProjectRoot: opts.isProjectRoot } : {}),
+      ...(opts.repoKeyOf ? { repoKeyOf: opts.repoKeyOf } : {}),
     });
   } catch (err) {
     const reason = (err instanceof Error ? err.message : String(err)) || "unknown error";

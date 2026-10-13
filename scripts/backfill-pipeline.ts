@@ -101,7 +101,7 @@ import {
   type ReviewRun,
 } from "../src/pipeline-markers";
 import { type RootConfig } from "../src/scan";
-import { openStore, opencodeSource } from "../src/main";
+import { openStore, opencodeRepoKeys, opencodeSource } from "../src/main";
 import { SqliteStore } from "../src/store";
 import {
   checkCursors,
@@ -353,6 +353,7 @@ export type OpencodeBackfillRead =
 export function readOpencodeBackfill(
   source: { path: string; host: string } | null,
   isProjectRoot?: IsProjectRoot,
+  repoKeyOf?: (repo: string) => string,
 ): OpencodeBackfillRead {
   if (!source) return null;
   if (!existsSync(source.path)) return { source, skipped: `no opencode database at ${source.path}` };
@@ -362,6 +363,7 @@ export function readOpencodeBackfill(
       read: readOpencodePipeline(source.path, {
         host: source.host,
         ...(isProjectRoot ? { isProjectRoot } : {}),
+        ...(repoKeyOf ? { repoKeyOf } : {}),
       }),
     };
   } catch (err) {
@@ -579,7 +581,7 @@ function run(): void {
 
     // The opencode database is read BEFORE any delete, so a `--rebuild` can
     // refuse when it cannot re-derive what it would delete.
-    const opencodeRead = readOpencodeBackfill(cfg ? opencodeSource(cfg) : null);
+    const opencodeRead = readOpencodeBackfill(cfg ? opencodeSource(cfg) : null, undefined, opencodeRepoKeys(cfg).opencodeRepoKeyOf);
 
     if (rebuild) {
       assertRebuildScope(args);

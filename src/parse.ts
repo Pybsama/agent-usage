@@ -155,6 +155,13 @@ export interface ParseContext {
    */
   isKnownRepo?: (path: string) => boolean;
   /**
+   * A path or `owner/repo` slug to its canonical checkout under the derived
+   * `repoPaths` (`repoKeyResolver`) — how the extractor tells a renamed
+   * clone (`~/.claude/skills` for `RuneLind/claude-skills`) from another
+   * repo. Absent, only directory names are compared.
+   */
+  repoKeyOf?: (repo: string) => string;
+  /**
    * Project to attribute to when an entry has no `cwd` (subagent files inherit
    * from their parent session, and a missing cwd falls back to the dir name).
    */

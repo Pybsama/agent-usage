@@ -90,6 +90,8 @@ export interface RootConfig {
    * `withDerivedRepoPaths`). See `knownRepoTest`.
    */
   knownRepos?: ReadonlySet<string>;
+  /** `ParseContext.repoKeyOf` for this root — `repoKeyResolver` of the derived `repoPaths`. */
+  repoKeyOf?: (repo: string) => string;
 }
 
 /**
@@ -716,7 +718,7 @@ export class UsageScanner {
       }
       const isKnownRepo = knownRepoTest(cfg, isProjectRoot, ledgerKeys);
       for (const file of files) {
-        this.scanFile(file, cfg.dir, isProjectRoot, cfg.host, isKnownRepo);
+        this.scanFile(file, cfg.dir, isProjectRoot, cfg.host, isKnownRepo, cfg.repoKeyOf);
       }
     }
   }
@@ -765,6 +767,7 @@ export class UsageScanner {
     isProjectRoot: IsProjectRoot,
     host: string | undefined,
     isKnownRepo?: (path: string) => boolean,
+    repoKeyOf?: (repo: string) => string,
   ): void {
     let st;
     try {
@@ -799,6 +802,7 @@ export class UsageScanner {
       sourceFile: file,
       isProjectRoot,
       isKnownRepo,
+      ...(repoKeyOf ? { repoKeyOf } : {}),
       fallbackProject,
       host,
     };

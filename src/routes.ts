@@ -185,6 +185,7 @@ import {
   markersVersionCaveat,
   parsePipelineSince,
   type LedgerExportedMerge,
+  type LedgerPrNodeId,
   type PrHeadRef,
   type PipelineMerge,
   PIPELINE_CAMPAIGN_PHRASE_STANDARDIZED,
@@ -662,12 +663,16 @@ export interface ServerContext {
    */
   readonly repoUrls?: Record<string, string>;
   /**
-   * The pushed confirm exports, read per `GET /api/pipeline` — one small JSON
-   * file per remote: the merges by their user (`exportedMergesByUser`, R13-3)
+   * The pushed confirm exports, parsed once per file change
+   * (`cachedConfirmExports`) — one small JSON file per remote: the merges by their user (`exportedMergesByUser`, R13-3)
    * for its `landed-unledgered` rows, and every exported PR's head ref
    * (`indexHeadRefs`) for branch-target review credit. Absent: neither.
    */
-  readonly pipelineExports?: () => { exportedMerges: LedgerExportedMerge[]; headRefs: PrHeadRef[] };
+  readonly pipelineExports?: () => {
+    exportedMerges: LedgerExportedMerge[];
+    headRefs: PrHeadRef[];
+    prNodeIds?: LedgerPrNodeId[];
+  };
   /**
    * The warm plan index (`config.planDir`), refreshed on the ingest tick and
    * read once per live session. Always present as an OBJECT — a server with no
@@ -1904,18 +1909,34 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    * cover its sole merge), so reusing that input is the only way to get the
    * verdict `/api/pipeline` shows rather than a second, disagreeing assignment.
    */
-  const gateJoin = (sessionIds: readonly string[]) => {
+  /** The export's node ids and merges for one `/api/merges` request — the cached view, not a re-parse. */
+  type MergeExports = { prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
+  const mergeExports = (): MergeExports => {
+    const view = ctx.pipelineExports?.();
+    return view ? { prNodeIds: view.prNodeIds, exportedMerges: view.exportedMerges } : {};
+  };
+  const exportedFor = (exports: MergeExports) =>
+    exports.exportedMerges?.length ? { merges: exports.exportedMerges, repoUrls: ctx.repoUrls } : undefined;
+  const gateJoin = (sessionIds: readonly string[], exports: MergeExports) => {
     const ledgerMerges = sessionIds.length
       ? buildPipelineLedger(
           // The alias map this route already built, not a fourth rebuild of it:
           // `repoAliasMap` is a pure function of `repoPaths`, which does not
           // change under a running server.
-          store.ledgerInputForSessions(sessionIds, {
+          {
+            ...store.ledgerInputForSessions(sessionIds, {
             repoPaths: ctx.repoPaths,
             repoAliases: mergeRepoAliases,
             repoUrls: ctx.repoUrls,
-          }),
-        ).merges
+            // ...and the export's node ids (v31), so a numberless enqueue is
+            // numbered here as on `/api/pipeline` — and its merges, which
+            // confirm that enqueue there (fix round 2). The `landed-unledgered`
+            // rows they also raise belong to no session, and are dropped.
+            ...(exports.prNodeIds ? { prNodeIds: exports.prNodeIds } : {}),
+            }),
+            ...(exports.exportedMerges?.length ? { exportedMerges: exports.exportedMerges } : {}),
+          },
+        ).merges.filter((m) => m.state !== "landed-unledgered")
       : [];
     const byPr = new Map<string, PipelineMerge[]>();
     for (const m of ledgerMerges) {
@@ -1978,8 +1999,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
 
   /** `?sessions=`: every merge of the sessions asked for, each with its gate. */
   const mergesForSessions = (ids: string[]) => {
-    const rows = store.mergesForSessions(ids, mergeRepoAliases);
-    const { twin } = gateJoin([...new Set(rows.map((r) => r.sessionId))]);
+    const exports = mergeExports();
+    const rows = store.mergesForSessions(ids, mergeRepoAliases, exports.prNodeIds, exportedFor(exports));
+    const { twin } = gateJoin([...new Set(rows.map((r) => r.sessionId))], exports);
     return rows.map((m) => mergeRow(m, twin(m)));
   };
 
@@ -2033,7 +2055,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     wanted: ReadonlyArray<{ raw: string; coordinate: string; prNumber: number }>,
   ) => {
     const sessionIds = store.sessionsMergingPrs(wanted.map((w) => w.prNumber));
-    const { ledgerMerges, twin } = gateJoin(sessionIds);
+    const exports = mergeExports();
+    const { ledgerMerges, twin } = gateJoin(sessionIds, exports);
     const asked = new Set(
       wanted.map((w) => `${w.coordinate.toLowerCase()}\u0000${w.prNumber}`),
     );
@@ -2054,7 +2077,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       }
     }
     const best = new Map<string, { row: SessionMergeRow; hit: PipelineMerge }>();
-    for (const row of store.mergesForSessions(sessionIds, mergeRepoAliases)) {
+    for (const row of store.mergesForSessions(sessionIds, mergeRepoAliases, exports.prNodeIds, exportedFor(exports))) {
       const hit = twin(row);
       if (!hit) continue;
       const coordinate = matched.get(hit);

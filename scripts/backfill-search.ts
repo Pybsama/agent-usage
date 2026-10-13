@@ -109,6 +109,8 @@ export interface PendingFile {
   isProjectRoot: IsProjectRoot;
   /** `ParseContext.isKnownRepo` — the scanner's `knownRepoTest`, per root. */
   isKnownRepo?: (path: string) => boolean;
+  /** `ParseContext.repoKeyOf` — the root's `repoKeyOf`. */
+  repoKeyOf?: (repo: string) => string;
   /** Root dir, for the no-cwd project fallback (`projectDirName`'s job). */
   root: string;
 }
@@ -182,7 +184,7 @@ export function collectFiles(roots: RootConfig[], opts: CollectOptions = {}): Pe
       } catch {
         continue; // vanished between walk and stat
       }
-      out.push({ file, mtimeMs, host: root.host, isProjectRoot, isKnownRepo, root: root.dir });
+      out.push({ file, mtimeMs, host: root.host, isProjectRoot, isKnownRepo, ...(root.repoKeyOf ? { repoKeyOf: root.repoKeyOf } : {}), root: root.dir });
     }
   }
   // Ties broken by path so a re-run visits an unchanged tree in the same order.
@@ -231,6 +233,7 @@ export function readEntries(f: PendingFile): FileEntries | null {
     sourceFile: f.file,
     isProjectRoot: f.isProjectRoot,
     isKnownRepo: f.isKnownRepo,
+    ...(f.repoKeyOf ? { repoKeyOf: f.repoKeyOf } : {}),
     fallbackProject: projectDirName(f.file, f.root),
     host: f.host,
   };

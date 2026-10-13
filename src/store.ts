@@ -44,6 +44,7 @@ import {
   type LedgerInput,
   type LedgerReview,
   type LedgerExportedMerge,
+  type LedgerPrNodeId,
   type LedgerFixLoopEvent,
   type LedgerVerifyEvent,
   type PrHeadRef,
@@ -52,10 +53,12 @@ import {
   buildConfirmIndex,
   canonRepoKey,
   confirmFor,
+  exportConfirmLookup,
   mergeSubjectArg,
   prTitleAgrees,
   repoAliasMap,
   repoFoldRoots,
+  resolveNodeIdMerges,
   slugRepoKey,
   solePrKey,
   soleRepoPrs,
@@ -1265,6 +1268,16 @@ export interface SessionFacts {
 }
 
 /** One merge a session performed, folded per (session, repo, pr_number). */
+/**
+ * A numberless `merge-cmd`'s `verb-flags` quote — the PR node ids its whole
+ * command named (v31) — selected beside a `pipeline_merge_event e` row for
+ * `resolveNodeIdMerges`. NULL on every other row, so the subquery runs only
+ * where it can matter.
+ */
+const NUMBERLESS_FLAGS_COL = `CASE WHEN e.pr_number IS NULL AND e.kind = 'merge-cmd' AND e.tool_use_id <> ''
+              THEN (SELECT f.quote FROM pipeline_event f
+                     WHERE f.kind = 'verb-flags' AND f.tool_use_id = e.tool_use_id LIMIT 1) END AS flags`;
+
 export interface SessionMergeRow {
   sessionId: string;
   repo: string;
@@ -4713,16 +4726,22 @@ export class SqliteStore
   mergesForSessions(
     ids: readonly string[],
     aliases?: ReadonlyMap<string, string>,
+    prNodeIds?: readonly LedgerPrNodeId[],
+    /** The export's merges, confirming a node-id-resolved row as the ledger does (`exportConfirmLookup`). */
+    exported?: { merges: readonly LedgerExportedMerge[]; repoUrls?: Record<string, string> },
   ): SessionMergeRow[] {
     if (!ids.length) return [];
     const holes = ids.map(() => "?").join(", ");
-    const rows = this.db
+    // A numberless enqueue that names its PR by node id takes that PR here as
+    // in the ledger (`resolveNodeIdMerges`), so the row joins its ledger twin.
+    const raw = this.db
       .query(
         `SELECT e.session_id AS sessionId, e.repo AS repo, e.project AS project,
                 e.pr_number AS prNumber,
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
                 e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk,
-                e.merge_queued AS mergeQueued, e.kind AS kind, e.quote AS quote
+                e.merge_queued AS mergeQueued, e.kind AS kind, e.quote AS quote,
+                ${NUMBERLESS_FLAGS_COL}
            FROM pipeline_merge_event e
           WHERE e.session_id IN (${holes})
           ORDER BY e.timestamp`,
@@ -4740,8 +4759,10 @@ export class SqliteStore
       mergeQueued: number;
       kind: string;
       quote: string;
+      flags: string | null;
     }>;
-    if (!rows.length) return [];
+    if (!raw.length) return [];
+    const rows = resolveNodeIdMerges(raw, prNodeIds);
     const foldRoots = repoFoldRoots(
       aliases,
       rows.map((r) => r.project),
@@ -4791,7 +4812,9 @@ export class SqliteStore
     const byKey = new Map<string, SessionMergeRow>();
     // The earliest QUEUED attempt per group: the ledger's `queuedMs` (fix round 1).
     const queuedMs = new Map<string, number>();
-    for (const r of rows) {
+    // The earliest node-id-resolved command per group: the ledger's `resolvedMsOf`.
+    const resolvedMs = new Map<string, number>();
+    for (const [i, r] of rows.entries()) {
       const repo = canon(r.repo);
       // The BLOCK key `dedupeMerges` falls back to when a merge carries no PR
       // number, so two unrelated bare merges in one session cannot collapse into
@@ -4810,6 +4833,11 @@ export class SqliteStore
         const ms = Date.parse(r.mergedAt);
         const was = queuedMs.get(key);
         if (!Number.isNaN(ms) && (was === undefined || ms < was)) queuedMs.set(key, ms);
+      }
+      if (r !== raw[i] && r.toolUseId) {
+        const ms = Date.parse(r.mergedAt);
+        const was = resolvedMs.get(key);
+        if (!Number.isNaN(ms) && (was === undefined || ms < was)) resolvedMs.set(key, ms);
       }
       const prev = byKey.get(key);
       if (!prev) {
@@ -4875,6 +4903,16 @@ export class SqliteStore
       row.subject =
         confirmFor(fallbackIndex(), { repo: row.repo, prNumber: row.prNumber, subject }, sole)
           ?.subject ?? null;
+    }
+    // ...and a resolved row nothing above confirmed takes the export's merge.
+    if (resolvedMs.size && exported?.merges.length) {
+      const lookup = exportConfirmLookup(exported.merges, canon, exported.repoUrls);
+      for (const [key, row] of byKey) {
+        const at = resolvedMs.get(key);
+        if (row.subject === null && row.prNumber !== null && at !== undefined) {
+          row.subject = lookup(row.repo, row.prNumber, at)?.subject ?? null;
+        }
+      }
     }
     return [...byKey.values()];
   }
@@ -5756,6 +5794,8 @@ export class SqliteStore
       exportedMerges?: LedgerExportedMerge[];
       /** The pushed export's head refs (`indexHeadRefs`), slugs as exported. */
       headRefs?: PrHeadRef[];
+      /** The pushed export's PR node ids (`indexPrNodeIds`, v31). */
+      prNodeIds?: LedgerPrNodeId[];
     } = {},
   ): LedgerInput {
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
@@ -5822,6 +5862,16 @@ export class SqliteStore
           ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerFixLoopEvent[];
+    // ...and the verify-brief launches of EVERY session (v31) — see
+    // `LedgerInput.verifyLaunches`. Prefiltered on the word; `silenceFlags`
+    // applies the template itself.
+    const verifyLaunches = this.db
+      .query(
+        `SELECT tool_use_id AS toolUseId, session_id AS sessionId, timestamp, quote FROM pipeline_event
+          WHERE kind = 'review-launch' AND timestamp >= ?1 AND quote LIKE '%verif%'
+          ORDER BY timestamp, seq, rowid`,
+      )
+      .all(sinceIso) as NonNullable<LedgerInput["verifyLaunches"]>;
 
     // The age of the rows this report is about to be built from — see
     // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
@@ -5860,6 +5910,7 @@ export class SqliteStore
       ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges, ledgeredPrs } : {}),
       verifyEvents,
       fixLoopEvents,
+      verifyLaunches,
       markersVersion: {
         events: floor("pipeline_event"),
         runs: floor("review_run"),
@@ -5901,6 +5952,8 @@ export class SqliteStore
       repoUrls?: Record<string, string>;
       /** GitHub head refs, slugs as exported — see `prHeadRefs`. */
       headRefs?: PrHeadRef[];
+      /** The pushed export's PR node ids (`indexPrNodeIds`, v31). */
+      prNodeIds?: LedgerPrNodeId[];
     } = {},
   ): LedgerInput {
     const evCols =
@@ -5913,7 +5966,8 @@ export class SqliteStore
         : [];
 
     const merges = bySession<LedgerEvent>(
-      `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued FROM pipeline_merge_event
+      `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued, ${NUMBERLESS_FLAGS_COL}
+         FROM pipeline_merge_event e
         WHERE session_id IN (${holes}) ORDER BY timestamp`,
     );
     const gates = bySession<LedgerEvent>(
@@ -6302,6 +6356,7 @@ export class SqliteStore
       // `LedgerInput.repoUrls`.
       repoUrls: opts.repoUrls,
       sessionTitles,
+      ...(opts.prNodeIds?.length ? { prNodeIds: opts.prNodeIds } : {}),
     };
   }
 

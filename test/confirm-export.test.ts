@@ -480,7 +480,7 @@ describe("confirm-export fix round 1", () => {
       expect(r.ghCalls).toHaveLength(5);
       expect(r.ghCalls[0]).toBe("api user --jq .login");
       for (const call of lists) {
-        expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName /);
+        expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id /);
       }
       // ...and the file carries this host's checkout of each repo (round-13 R13-2).
       expect((JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile).paths).toEqual([

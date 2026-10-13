@@ -210,7 +210,10 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
       const index = new LivePlanIndex({ planDir, muninnUrl: null });
       index.refresh(store);
       const plan41 = (headRefs?: () => PrHeadRef[]) => {
-        const rollup = new PlanRollupIndex({ planDir, ...(headRefs ? { headRefs } : {}) });
+        const rollup = new PlanRollupIndex({
+          planDir,
+          ...(headRefs ? { pipelineExports: () => ({ headRefs: headRefs() }) } : {}),
+        });
         rollup.refresh(store, index.corpus());
         return rollup.payload().plans.find((p) => p.slug === SLATED_SLUG)!.prs.find((pr) => pr.prNumber === 41)!.reviewed;
       };

@@ -11,6 +11,7 @@
 import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { repoKeyResolver } from "./pipeline-ledger";
 import type { RootConfig } from "./scan";
 import { shortHostname } from "./store";
 
@@ -979,7 +980,8 @@ export function rootsFromConfig(cfg: SyncConfig): RootConfig[] {
       .flat()
       .filter((p) => p.startsWith("/")),
   );
-  const known = knownRepos.size ? { knownRepos } : {};
+  const repoKeyOf = repoKeyResolver(cfg.repoPaths);
+  const known = { ...(knownRepos.size ? { knownRepos } : {}), ...(repoKeyOf ? { repoKeyOf } : {}) };
   const roots: RootConfig[] = [
     { dir: localRootDir(cfg), host: cfg.localHost ?? shortHostname(), ...known },
   ];

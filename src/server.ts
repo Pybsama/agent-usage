@@ -85,7 +85,7 @@ import {
 import { CodexRolloutScanner } from "./codex-ingest";
 import { ingestOpencode } from "./opencode-scan";
 import { MergeConfirmRefresher, refreshFromServe } from "./merge-confirm";
-import { exportedMergesByUser, indexHeadRefs, readRemoteConfirmExports } from "./confirm-export";
+import { cachedConfirmExports, readRemoteConfirmExports } from "./confirm-export";
 
 // ── Re-export shims ──────────────────────────────────────────────────────────
 // Import-invisible moves. `src/main.ts` reads `DEFAULT_CALIBRATION_PATH` from
@@ -208,6 +208,8 @@ export interface StartServerOptions {
   opencodeDbPath?: string | null;
   /** Host label for opencode rows (the config's `localHost`). */
   opencodeHost?: string;
+  /** `ParseContext.repoKeyOf` for opencode's pipeline read — see `IngestSources`. */
+  opencodeRepoKeyOf?: (repo: string) => string;
   /**
    * Calibration for the estimated Fable-5 weekly gauge (see
    * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
@@ -387,6 +389,8 @@ export interface IngestSources {
    * because the two fields cannot be paired in this type without splitting it.
    */
   opencodeHost?: string;
+  /** `ParseContext.repoKeyOf` for opencode's pipeline read — see `repoKeyResolver`. */
+  opencodeRepoKeyOf?: (repo: string) => string;
   /**
    * Where a soft opencode failure is reported. Absent, `ingestOpencode` writes
    * it to `console.warn`, which is right for the one-shot CLI verbs.
@@ -523,6 +527,7 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
   }
   const oc = ingestOpencode(store, sources.opencodeDbPath, {
     host: sources.opencodeHost,
+    ...(sources.opencodeRepoKeyOf ? { repoKeyOf: sources.opencodeRepoKeyOf } : {}),
     ...(sources.opencodeWarn ? { warn: sources.opencodeWarn } : {}),
   });
   return {
@@ -707,16 +712,21 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // tick off the same attribution — see `LivePlanIndex.corpus`. Inert on the same
   // condition: no `planDir` means no corpus, which means no rollup and a payload
   // that says `configured: false` rather than an error.
+  // The pushed confirm exports, parsed once per file change and shared by the
+  // plan rollup, `/api/pipeline` and `/api/merges`. Called after `remoteRoots`
+  // exists.
+  const confirmExports = cachedConfirmExports(() =>
+    remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir })),
+  );
   const planRollup = new PlanRollupIndex({
     planDir: opts.planDir,
     muninnUrl: opts.muninnUrl,
     ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
     ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
-    // The head refs `/api/pipeline` reads (`pipelineExports` below), so a
-    // branch-target review credits the same PR on both surfaces. Called on the
-    // tick, after `remoteRoots` exists.
-    headRefs: () =>
-      indexHeadRefs(readRemoteConfirmExports(remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir })))),
+    // What `/api/pipeline` reads (`pipelineExports` below): head refs, node
+    // ids and the export's merges, so a branch-target review and a node-id
+    // enqueue the export confirms read the same on both surfaces.
+    pipelineExports: confirmExports,
   });
 
   // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
@@ -1215,12 +1225,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // ...and the coordinate map beside it: `/api/merges` resolves PR links
     // server-side through the same pair the plan surfaces use.
     ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
-    // The pushed exports, read once per `/api/pipeline` request: their merges
-    // for the `landed-unledgered` rows, their head refs for branch targets.
-    pipelineExports: () => {
-      const index = readRemoteConfirmExports(remoteRoots.map((r) => ({ host: r.host ?? r.dir, dir: r.dir })));
-      return { exportedMerges: exportedMergesByUser(index), headRefs: indexHeadRefs(index) };
-    },
+    // The pushed exports, cached per file change: their merges for the
+    // `landed-unledgered` rows, their head refs for branch targets.
+    pipelineExports: confirmExports,
     planIndex,
     planRollup,
     applyDerived,
@@ -1444,6 +1451,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           // `IngestSources.primeStartCwds`.
           primeStartCwds: true,
           ...(opencodeHost ? { opencodeHost } : {}),
+          ...(opts.opencodeRepoKeyOf ? { opencodeRepoKeyOf: opts.opencodeRepoKeyOf } : {}),
           // Only when there IS a tick logger to carry the reason instead; with
           // no `onIngest` the default `console.warn` is the only channel there
           // is, and silence would be worse than repetition.

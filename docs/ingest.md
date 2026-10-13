@@ -1708,8 +1708,23 @@ therefore the Claude ones, unchanged.
   read, under the fork. An opencode fork copies every part into a new root
   session with the same `callID` and `state.time`, so a part whose call started
   before its session was created is a fork's copy, and only the original
-  session's part mints rows.
+  session's part mints rows. A copied `bash` part still feeds the fork's repo
+  hints (below), as a Claude fork's copied lines do.
 - The repo key is the command's own `cd`/`-R`, else the message's `path.cwd`.
+  A composition also reads the session's repo hints (since v31): one scan
+  state per session, whose head is the session's bash calls before the read's
+  window, so `gh pr view 372 -R example-org/meadow-e2e-tests` keys a later
+  `pbcopy` of `… (#372)` from another checkout. On both providers a hint is
+  any `gh pr <verb> <N>` that names its repo by `-R` or a URL, or a `gh pr
+  view <N>` after a `cd` that is not into a temp directory (`/tmp`,
+  `/var/tmp`, `/var/folders`, each also under `/private`). Only a `view` hint
+  moves a composition made in a checkout to another repo: a `merge`,
+  `checks`, `comment`, `diff`, `checkout` or `edit` hint applies when the cwd
+  is no repository, or when the cwd is in the slug's repo: its directory name
+  after the worktree folds (`<repo>-wt-x`, `<repo>-worktrees/<name>`,
+  `.claude/worktrees/…`), its checkout under the derived `repoPaths` (a
+  renamed clone such as `~/.claude/skills`), or a parent directory up to the
+  first known repository (a remote session that started in a subdirectory).
 - A `task` part with a reviewer brief — a reviewer type, or any type whose
   brief passes `isReviewLaunchPrompt` (since v29 a leading `Review target:`
   line alone does not; an implementer type never does) — mints `review-launch`, writes an `agent_links` row to its child session,
@@ -1719,7 +1734,29 @@ therefore the Claude ones, unchanged.
   opencode child session is never a Claude fork.
 - Rows carry `provider = 'opencode'` (store migration 17), opencode's own
   `ses_…` session id and the opencode database's host label.
-- Prose is not read: an opencode gate counts in the command channel only.
+- Prose is read since v31: a main session's finished assistant `text` part
+  (`time.end` set, not `synthetic`) is the assistant entry holding that reply,
+  keyed on the part id, so gate, verify, class-check, rebuild-check and
+  ceremony lines mint from opencode. Reasoning parts, user text, a fork's
+  copied parts and a compaction summary (a message with `summary: true` or
+  `mode: "compaction"`) are not read.
+- In the ledger (v31): verify launches are read from every session in the
+  window, so `verify-unstated` sees a fix loop whose PRs merged elsewhere; and
+  a numberless enqueue that names its PR by node id
+  (`enqueuePullRequest(input:{pullRequestId:"PR_kw…"})`) takes that PR's
+  number and repo from the confirm export, which lists `id` since v31. The
+  ids are read from the whole command, not only the 512-byte quote: the
+  `verb-flags` row of an API verb carries every `PR_…` id the command names.
+  `/api/merges` (the session drill-down) and the plan rollup resolve them
+  too. The confirm refresh never asks about such a row (its stored event has
+  no number), so the export's own merge of that PR, no earlier than a minute
+  before the enqueue, confirms it on all three surfaces; one it cannot confirm leaves the PR's
+  `landed-unledgered` row standing. An export without ids still reads; such a row then stays
+  numberless.
+- Enforcement is the skills repo's opencode plugin
+  (`hooks/opencode-merge-gate.js`): it pipes each `bash` call that mentions
+  `gh`, `pbcopy` or `clip.sh` through `merge-gate-deny.sh` with no transcript,
+  so only a leading `# gate:` line passes, and it denies when the hook fails.
 
 `ingestOpencode` reads them on the usage watermark and overlap, and
 `scripts/backfill-pipeline.ts` reads the whole configured `opencodeDb`. The

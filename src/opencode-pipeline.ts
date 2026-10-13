@@ -23,6 +23,12 @@
 // stripped). Neither carries a per-call cwd; the message's `path.cwd` stands
 // in for it.
 //
+// PROSE TOO, since v31: a finished assistant `text` part is shaped into the
+// assistant entry holding that reply's text, so the prose gate, verify,
+// class-check, rebuild-check and ceremony lines are read as on the Claude side.
+// One scan state per session (not per part) carries the repo hints a later
+// composition reads.
+//
 // MAIN SESSIONS ONLY, like the Claude side's main-transcripts-only rule: an
 // event is minted from a ROOT session's part. A child session is a subagent,
 // and its bash calls feed only its reviewer activity (`empirical`).
@@ -32,7 +38,10 @@
 // same `callID` and `state.time`, and with `time_updated` bumped so a windowed
 // read sees the copy. The identity of a call is therefore `callID` + start, and
 // the copy to keep is the one in the earliest session: a part whose call
-// STARTED BEFORE ITS SESSION WAS CREATED is a fork's copy, and is skipped.
+// STARTED BEFORE ITS SESSION WAS CREATED is a fork's copy, and mints nothing.
+// A copied bash part still feeds the fork's repo hints (`repoHintsFromEntry`),
+// as a Claude fork's copied lines do: a fork composing `… (#372)` reads the
+// `gh pr view 372 -R …` its parent ran before the fork.
 // Measured on the laptop's database 2026-10-03: 114 such parts (112 bash, 2
 // task), exactly the 114 duplicated (callID, start) groups, each group holding
 // one part that passes. The test is per part, so the tick and the backfill
@@ -45,8 +54,10 @@ import {
   addReviewerActivity,
   newPipelineScanState,
   pipelineEventsFromEntry,
+  repoHintsFromEntry,
   reviewRunFromEntry,
   type PipelineEvent,
+  type PipelineScanState,
   type ReviewerActivity,
   type ReviewRun,
 } from "./pipeline-markers";
@@ -67,11 +78,33 @@ export interface OpencodePipeline {
  */
 export const OPENCODE_PIPELINE_SQL = `SELECT p.id, p.session_id, p.data,
               json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
-                           '$.path.cwd') AS cwd
+                           '$.path.cwd') AS cwd,
+              json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                           '$.summary') AS summary,
+              json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                           '$.mode') AS mode
          FROM message m CROSS JOIN part p ON p.message_id = m.id
         WHERE m.time_updated > ?
-          AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
-                           '$.tool') IN ('bash', 'task')
+          AND (json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
+                            '$.tool') IN ('bash', 'task')
+               OR (json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END,
+                                '$.type') = 'text'
+                   AND json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                                    '$.role') = 'assistant'))
+        ORDER BY p.id`;
+
+/**
+ * A session's bash calls that can carry a repo hint, in messages the windowed
+ * read does NOT reach (v31): the head `composedRepo` reads hints from
+ * (`PipelineScanState.priorText`), as the Claude side reads a file's head on
+ * an append-resume read. `part` leads here, on its session index.
+ */
+const OPENCODE_PRIOR_HINTS_SQL = `SELECT p.id, p.data,
+              json_extract(CASE WHEN json_valid(m.data) THEN m.data ELSE '{}' END,
+                           '$.path.cwd') AS cwd
+         FROM part p JOIN message m ON m.id = p.message_id
+        WHERE p.session_id = ? AND m.time_updated <= ?
+          AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END, '$.tool') = 'bash'
         ORDER BY p.id`;
 
 interface SessionRow {
@@ -121,6 +154,56 @@ function bashFailed(state: any): boolean {
   return typeof state?.output === "string" && KILLED_TRAILER.test(state.output);
 }
 
+/** A message's cwd, else its session's directory; `/` is no cwd. */
+function cwdOf(messageCwd: string | null | undefined, sessionDir: string | undefined): string | undefined {
+  const raw = messageCwd && messageCwd !== "/" ? messageCwd : sessionDir;
+  return raw && raw !== "/" ? raw : undefined;
+}
+
+/**
+ * The head of one session for `PipelineScanState.priorText`: its bash calls
+ * the windowed read does not reach, as the JSONL lines of the assistant
+ * entries `readOpencodePipeline` shapes them into, so `seedRepoHints` reads
+ * them exactly as it reads a Claude file's head. A fork's copies are read
+ * too: the head only ever feeds hints, never rows.
+ */
+function priorHintText(
+  db: Database,
+  sid: string,
+  effectiveSince: number,
+  byId: Map<string, SessionRow>,
+): string {
+  const lines: string[] = [];
+  const rows = db.query(OPENCODE_PRIOR_HINTS_SQL).all(sid, effectiveSince) as {
+    id: string;
+    data: string;
+    cwd: string | null;
+  }[];
+  for (const r of rows) {
+    let data: any;
+    try {
+      data = JSON.parse(r.data);
+    } catch {
+      continue;
+    }
+    const command = data?.state?.input?.command;
+    const start = timestampMs(data?.state?.time?.start);
+    if (typeof command !== "string" || !command || start === null) continue;
+    const cwd = cwdOf(r.cwd, byId.get(sid)?.directory);
+    lines.push(
+      JSON.stringify({
+        sessionId: sid,
+        ...(cwd ? { cwd } : {}),
+        type: "assistant",
+        uuid: r.id,
+        timestamp: iso(start),
+        message: { role: "assistant", content: [{ type: "tool_use", id: r.id, name: "Bash", input: { command } }] },
+      }),
+    );
+  }
+  return lines.join("\n");
+}
+
 /** The tool calls a child session made, as `ReviewerActivity`. */
 function childActivity(db: Database, childId: string): ReviewerActivity {
   const acc: ReviewerActivity = { toolUses: 0, executing: 0 };
@@ -161,13 +244,14 @@ function childActivity(db: Database, childId: string): ReviewerActivity {
  */
 export function readOpencodePipeline(
   dbPath: string,
-  opts: { host: string; sinceTimeUpdated?: number; isProjectRoot?: IsProjectRoot },
+  opts: { host: string; sinceTimeUpdated?: number; isProjectRoot?: IsProjectRoot; repoKeyOf?: (repo: string) => string },
 ): OpencodePipeline {
   const since = opts.sinceTimeUpdated ?? 0;
   const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
   const ctx: ParseContext = {
     sourceFile: dbPath,
     isProjectRoot: opts.isProjectRoot ?? gitProjectRoot,
+    ...(opts.repoKeyOf ? { repoKeyOf: opts.repoKeyOf } : {}),
     fallbackProject: OPENCODE_UNATTRIBUTED_PROJECT,
     host: opts.host,
   };
@@ -183,50 +267,101 @@ export function readOpencodePipeline(
       session_id: string;
       data: string;
       cwd: string | null;
+      summary: unknown;
+      mode: unknown;
     }[];
+    // ONE SCAN STATE PER SESSION (v31), as the Claude side keeps one per
+    // file: a composition reads the repo hints the session's earlier `gh pr`
+    // calls left (`composedRepo`), and a state per part saw none — session
+    // ses_ee8ed60a composed meadow-e2e-tests #372 twenty seconds after `gh pr
+    // view 372 -R example-org/meadow-e2e-tests` and was keyed to its cwd,
+    // meadow-console. The calls before the window are its head.
+    const scans = new Map<string, PipelineScanState>();
+    const scanOf = (sid: string): PipelineScanState => {
+      let st = scans.get(sid);
+      if (!st) {
+        st = newPipelineScanState([], () => priorHintText(db, sid, effectiveSince, byId));
+        scans.set(sid, st);
+      }
+      return st;
+    };
+    const mark = (events: PipelineEvent[]) =>
+      out.events.push(...events.map((e) => ({ ...e, provider: OPENCODE_PROVIDER })));
     for (const r of rows) {
       // Main sessions only — see the header.
       const root = rootOf(r.session_id, byId);
       if (root !== r.session_id) continue;
+      // A compaction summary (`summary: true`, `mode: "compaction"`) restates
+      // the session; read as prose it would mint its lines a second time.
+      // Claude's `isCompactSummary` is never prose either.
+      if (r.summary === 1 || r.summary === true || r.mode === "compaction") continue;
       let data: any;
       try {
         data = JSON.parse(r.data);
       } catch {
         continue;
       }
-      const state = data?.state ?? {};
-      const start = timestampMs(state?.time?.start);
-      if (start === null) continue;
-      // A fork's copy — see the header.
       const created = byId.get(r.session_id)?.time_created;
-      if (typeof created === "number" && start < created) continue;
-      const end = timestampMs(state?.time?.end) ?? start;
-      const cwdRaw = r.cwd && r.cwd !== "/" ? r.cwd : byId.get(r.session_id)?.directory;
-      const cwd = cwdRaw && cwdRaw !== "/" ? cwdRaw : undefined;
+      const cwd = cwdOf(r.cwd, byId.get(r.session_id)?.directory);
       const base = { sessionId: root, ...(cwd ? { cwd } : {}) };
-      const mark = (events: PipelineEvent[]) =>
-        out.events.push(...events.map((e) => ({ ...e, provider: OPENCODE_PROVIDER })));
-      const scan = newPipelineScanState();
+      const scan = scanOf(root);
 
-      if (data.tool === "bash") {
-        const command = state?.input?.command;
-        if (typeof command !== "string" || !command) continue;
+      // THE MAIN SESSION'S PROSE (v31): an assistant `text` part, read as the
+      // assistant entry a Claude transcript holds for the same reply, so gate,
+      // verify, class-check, rebuild-check and ceremony lines mint from
+      // opencode too. Keyed on the part id: opencode updates a streaming part
+      // in place, so a re-read re-offers the same rows. Only a FINISHED part
+      // (`time.end` set) is read, so a half-streamed line never mints; a
+      // fork's copy is skipped on `time.start` as a tool part is. Reasoning
+      // parts are another `type` and never read.
+      if (data.type === "text") {
+        const text = typeof data.text === "string" ? data.text : "";
+        const end = timestampMs(data?.time?.end);
+        if (!text.trim() || end === null || data.synthetic === true) continue;
+        const begun = timestampMs(data?.time?.start) ?? end;
+        if (typeof created === "number" && begun < created) continue;
         mark(
           pipelineEventsFromEntry(
             {
               ...base,
               type: "assistant",
               uuid: r.id,
-              timestamp: iso(start),
-              message: {
-                role: "assistant",
-                content: [{ type: "tool_use", id: r.id, name: "Bash", input: { command } }],
-              },
+              timestamp: iso(end),
+              message: { role: "assistant", content: [{ type: "text", text }] },
             },
             ctx,
             scan,
           ),
         );
+        continue;
+      }
+
+      const state = data?.state ?? {};
+      const start = timestampMs(state?.time?.start);
+      if (start === null) continue;
+      // A fork's copy — see the header: its hints only.
+      const copied = typeof created === "number" && start < created;
+      if (copied && data.tool !== "bash") continue;
+      const end = timestampMs(state?.time?.end) ?? start;
+
+      if (data.tool === "bash") {
+        const command = state?.input?.command;
+        if (typeof command !== "string" || !command) continue;
+        const call = {
+          ...base,
+          type: "assistant",
+          uuid: r.id,
+          timestamp: iso(start),
+          message: {
+            role: "assistant",
+            content: [{ type: "tool_use", id: r.id, name: "Bash", input: { command } }],
+          },
+        };
+        if (copied) {
+          repoHintsFromEntry(call, ctx, scan);
+          continue;
+        }
+        mark(pipelineEventsFromEntry(call, ctx, scan));
         // The result half, only once the call finished — a running part has
         // no result yet, and the next pass re-reads it when it does.
         if (state.status !== "completed" && state.status !== "error") continue;

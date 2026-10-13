@@ -702,7 +702,7 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
        --out ~/.claude/projects/.claude-usage-confirm-export.json
    ```
    Two `gh pr list` calls per repo: a reachability probe without `--search`, then
-   `gh pr list -R <slug> --state merged --search "merged:>=<since>" --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName`,
+   `gh pr list -R <slug> --state merged --search "merged:>=<since>" --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id`,
    for every `repoPaths` key (configured or derived from a checkout's remote,
    see `repoPaths` above) or `repoUrls` value whose owner is in
    `confirmExportOwners` (default `example-org`), plus every `confirmExportRepos`
@@ -713,9 +713,11 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    colleague's own merge never leaves the laptop, while a Dependabot PR you
    merged is in the file (the `author:@me` search before R13-3 missed
    meadow-api #3535). A failed login lookup writes nothing. The file is
-   `{generatedAt, host, owners, user, repos: {<slug>: [{pr, sha, subject, mergedAt, author, mergedBy, headRef}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`;
+   `{generatedAt, host, owners, user, repos: {<slug>: [{pr, sha, subject, mergedAt, author, mergedBy, headRef, nodeId}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`;
    `user`, `author`, `mergedBy` and `headRef` are absent in a file from an
-   older build, and an older reader ignores them,
+   older build, and so is `nodeId` (GitHub's `PR_kw…` id, since markers v31,
+   which resolves an enqueue that names its PR by node id alone); an older
+   reader ignores them, and a newer one reads a file without them,
    written atomically. `paths` lists the laptop's checkout of every repo it
    knows one of, at any owner, so the mini learns slug ↔ path pairs without a
    `repoPaths` entry; a file without it (an older build) reads as no pairs. A successful call replaces that repo's list with the

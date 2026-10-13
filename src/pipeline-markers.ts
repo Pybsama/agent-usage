@@ -37,8 +37,9 @@ import {
   truncateMessageText,
   type ParseContext,
 } from "./parse";
-// Four shared spellings, from the ledger: the campaign skill's NAME, the quote
-// masker, the `--subject` argument reader, and the QUOTE CAP — one spelling for
+// Shared spellings, from the ledger: the campaign skill's NAME, the quote
+// masker, the `--subject` argument reader, the QUOTE CAP and the PR node-id
+// read (`prNodeIdsIn`, v31) — one spelling for
 // the marker that records an invocation and for the query that reads the skill
 // tags, one rule for which token of a merge command is its subject, and one
 // number for the cap this file APPLIES and `soleNamedPr` has to read a stored
@@ -51,6 +52,7 @@ import {
   CAMPAIGN_SKILL,
   mergeSubjectArg,
   PIPELINE_QUOTE_MAX_BYTES,
+  prNodeIdsIn,
   quoteMayBeTruncated,
   SIBLING_WORKTREE_RE,
   WORKTREES_DIR_RE,
@@ -652,8 +654,27 @@ import { dirname, join } from "node:path";
  * On the mini's corpus at 3b08dbb, (a)–(c) newly mint 3 `gate-verify`, 1
  * `class-check` and 1 `rebuild-check` row and refuse none. Needs
  * `--force --rebuild`.
+ *
+ * 31 — OPENCODE READ LIKE CLAUDE CODE (round-14 R14-2, ruling D2). 30 is the
+ * sibling verify/class/rebuild grammar change (#261).
+ * (a) A main opencode session's finished assistant `text` parts are read as
+ * the assistant entries a Claude transcript holds, so gate, verify,
+ * class-check, rebuild-check and ceremony lines mint from opencode; until
+ * now none did (round-14 audit: 6 opencode verify statements unparsed).
+ * (b) The opencode reader keeps one scan state per session, with the calls
+ * before its window as the head, so a composition reads the session's repo
+ * hints (`composedRepo`).
+ * (c) A `view` repo hint is any `gh pr <verb> <N>` whose own segment names
+ * the repo by `-R` or a URL, on both providers; a `view` still also by its
+ * `cd`. ses_ee8ed60a's compose of meadow-e2e-tests #372 was keyed to its
+ * cwd, meadow-console, 20 s after `gh pr view 372 -R …`.
+ * (d) Ledger-side, no marker change: verify launches are read from every
+ * session in the window (`LedgerInput.verifyLaunches`), and a numberless
+ * enqueue that names a PR by node id resolves through the confirm export
+ * (`resolveNodeIdMerges`; the export gains `id`, older exports still read).
+ * Needs `--force --rebuild`.
  */
-export const PIPELINE_MARKERS_VERSION = 30;
+export const PIPELINE_MARKERS_VERSION = 31;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -4060,7 +4081,8 @@ export interface PipelineScanState {
  *   (`https://github.com/example-org/meadow-api/pull/3523`, session f8bed36a), an
  *   `owner/repo#N`, or an absolute checkout path beside the number.
  * - `view`: a `gh pr view <N>` whose own segment names the repo (`-R`, a URL)
- *   or ran after a `cd <repo>`.
+ *   or ran after a `cd <repo>`; since v31 also any other `gh pr <verb> <N>`
+ *   whose own segment names it (`gh pr edit 372 -R example-org/meadow-e2e-tests`).
  * - `compose`: an earlier composition of the same PR that one of the other
  *   sources keyed (fix round 1) — see `composedRepo`.
  */
@@ -4070,6 +4092,8 @@ export interface RepoHint {
   prs: Set<number>;
   repo: string;
   ms: number;
+  /** A `view` hint's `gh pr` verb: only `view` itself may override a checkout cwd (`composedRepo`). */
+  verb?: string;
 }
 
 /**
@@ -4151,7 +4175,7 @@ export function newPipelineScanState(
       // The persisted flags (fix round 1) when the row has them: a 512-byte
       // window can lose `--auto` past a long `--body`, or start inside a quote.
       ...(m.flags
-        ? { enqueue: /\benqueue\b/.test(m.flags), api: /\bapi\b/.test(m.flags) }
+        ? flagsOfQuote(m.flags)
         : m.quote
           ? verbFlagsFromQuote(m.quote, legacy)
           : {}),
@@ -4191,11 +4215,21 @@ function verbFlagsFromQuote(q: string, legacy: boolean): Pick<PendingMerge, "enq
 /**
  * The `verb-flags` quote for a verb: its non-default flags, space-joined, or
  * `plain` (fix round 2: every v27 merge-cmd has the row, so the seed never
- * re-reads a v27 quote, whose re-read found a `--body` text's verb).
+ * re-reads a v27 quote, whose re-read found a `--body` text's verb). An API
+ * verb's quote also carries every PR node id the WHOLE command names (v31 fix
+ * round 1): the merge-cmd quote is a 512-byte window, and an id past it could
+ * not resolve the row (`resolveNodeIdMerges`).
  */
-function verbFlagsQuote(v: MergeVerb): string {
+function verbFlagsQuote(v: MergeVerb, command: string): string {
   const flags = [v.kind !== "pr-merge" ? "api" : "", v.enqueue ? "enqueue" : ""].filter(Boolean);
-  return flags.length ? flags.join(" ") : "plain";
+  if (v.kind !== "pr-merge") flags.push(...prNodeIdsIn(command));
+  return truncateMessageText(flags.length ? flags.join(" ") : "plain", PIPELINE_QUOTE_MAX_BYTES);
+}
+
+/** A stored `verb-flags` quote, read token by token: a node id may hold `-api-`. */
+function flagsOfQuote(q: string): Pick<PendingMerge, "enqueue" | "api"> {
+  const tokens = new Set(q.split(/\s+/));
+  return { enqueue: tokens.has("enqueue"), api: tokens.has("api") };
 }
 
 /**
@@ -4847,6 +4881,16 @@ function isHomeContainer(path: string): boolean {
 /** The skill whose invocation args name the PR a composition is for. */
 const SQUASH_SKILL = "squash-pr-message";
 
+/** Any `gh pr <verb>` — the prefilter for a `view` repo hint, which every verb gives since v31. */
+const GH_PR_ANY_RE = /gh\s+pr\s+[a-z]/;
+
+/**
+ * A temp directory, which names no repo (v31). Per-session state in the
+ * opencode reader let `cd $TMPDIR/pr2arun && … gh pr view 353` key session
+ * ses_f11bf9db's composition of meadow-e2e-tests #353 to the temp dir.
+ */
+const SCRATCH_DIR_RE = /^\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)(?:\/|$)/;
+
 /** `owner/repo#N`, not inside a path. Global: read with `matchAll`. */
 const SLUG_PR_RE = /(?<![\w./~-])([A-Za-z][\w.-]*\/[\w.-]+)#(\d+)\b/g;
 /**
@@ -4914,7 +4958,7 @@ function repoHintsOfBlock(
   block: any,
   ctx: ParseContext,
   fallback: () => string,
-): { source: RepoHint["source"]; prs: Set<number>; repo: string }[] {
+): { source: RepoHint["source"]; prs: Set<number>; repo: string; verb?: string }[] {
   if (block?.type !== "tool_use") return [];
   if (block.name === "Skill" && block.input?.skill === SQUASH_SKILL) {
     const args = typeof block.input?.args === "string" ? block.input.args : "";
@@ -4922,13 +4966,17 @@ function repoHintsOfBlock(
   }
   if (block.name !== "Bash") return [];
   const raw = block.input?.command;
-  if (typeof raw !== "string" || !/gh\s+pr\s+view/.test(raw)) return [];
+  if (typeof raw !== "string" || !GH_PR_ANY_RE.test(raw)) return [];
   const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
-  const out: { source: RepoHint["source"]; prs: Set<number>; repo: string }[] = [];
+  const out: { source: RepoHint["source"]; prs: Set<number>; repo: string; verb: string }[] = [];
   for (const g of ghPrInvocations(reading)) {
-    if (g.verb !== "view" || g.pr === null) continue;
-    const repo = g.slug ?? cdRepo(reading.code, g.at, ctx, fallback());
-    if (repo) out.push({ source: "view", prs: new Set([g.pr]), repo });
+    if (g.pr === null) continue;
+    // Any `gh pr <verb> <N>` whose own segment names the repo (`-R`, a URL)
+    // since v31; a `view` also by the `cd` before it, as since v19, unless
+    // that `cd` went into a temp directory (`SCRATCH_DIR_RE`).
+    const cd = g.slug || g.verb !== "view" ? null : cdRepo(reading.code, g.at, ctx, fallback());
+    const repo = g.slug ?? (cd && !SCRATCH_DIR_RE.test(cd) ? cd : null);
+    if (repo) out.push({ source: "view", prs: new Set([g.pr]), repo, verb: g.verb });
   }
   return out;
 }
@@ -4958,26 +5006,37 @@ function noteRepoHints(
 export function seedRepoHints(text: string, ctx: ParseContext, state: PipelineScanState): void {
   for (const line of text.split("\n")) {
     const composes = line.includes("pbcopy") || line.includes("clip.sh");
-    if (!composes && !line.includes(SQUASH_SKILL) && !/gh\s+pr\s+view/.test(line)) continue;
+    if (!composes && !line.includes(SQUASH_SKILL) && !GH_PR_ANY_RE.test(line)) continue;
     let obj: any;
     try {
       obj = JSON.parse(line);
     } catch {
       continue;
     }
-    if (obj?.type !== "assistant") continue;
-    const project = () => projectOf(obj, ctx);
-    const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
-    const timestamp = typeof obj?.timestamp === "string" ? obj.timestamp : "";
-    for (const block of Array.isArray(obj?.message?.content) ? obj.message.content : []) {
-      noteRepoHints(obj, ctx, state, project, block);
-      // ...and the head's compositions, which are `compose` hints in turn.
-      const raw = block?.type === "tool_use" && block.name === "Bash" ? block.input?.command : null;
-      if (!composes || typeof raw !== "string") continue;
-      const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
-      const subject = composedSubjectOf(reading);
-      if (subject) composedRepo(reading, subject.pr, ctx, state, sessionId, timestamp, project);
-    }
+    repoHintsFromEntry(obj, ctx, state);
+  }
+}
+
+/**
+ * The repo hints ONE assistant entry states, and nothing else: no event is
+ * minted. `seedRepoHints` reads a file's head through it, and the opencode
+ * reader a fork's copied bash parts, whose rows the original session owns but
+ * whose hints the fork's later compositions read — a Claude fork's copied
+ * lines are read in full, hints included.
+ */
+export function repoHintsFromEntry(obj: any, ctx: ParseContext, state: PipelineScanState): void {
+  if (obj?.type !== "assistant") return;
+  const project = () => projectOf(obj, ctx);
+  const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
+  const timestamp = typeof obj?.timestamp === "string" ? obj.timestamp : "";
+  for (const block of Array.isArray(obj?.message?.content) ? obj.message.content : []) {
+    noteRepoHints(obj, ctx, state, project, block);
+    // ...and the entry's compositions, which are `compose` hints in turn.
+    const raw = block?.type === "tool_use" && block.name === "Bash" ? block.input?.command : null;
+    if (typeof raw !== "string" || !(raw.includes("pbcopy") || raw.includes("clip.sh"))) continue;
+    const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+    const subject = composedSubjectOf(reading);
+    if (subject) composedRepo(reading, subject.pr, ctx, state, sessionId, timestamp, project);
   }
 }
 
@@ -4998,7 +5057,10 @@ function composedSubjectOf(reading: ShellReading): { line: string; pr: number } 
  * 3. the last `cd` of the composing command (fix round 1: it used to rank
  *    below step 4, so a `gh pr view` of another repo's same-numbered PR
  *    outranked the block's own explicit `cd`);
- * 4. a `gh pr view <this PR>` earlier in the session that named its repo;
+ * 4. a `gh pr view <this PR>` earlier in the session that named its repo,
+ *    or since v31 any `gh pr <verb> <this PR>` that named it by `-R` or a URL
+ *    — a verb other than `view` only where it does not move the composition
+ *    off the checkout the session stands in (`overridesCheckout`);
  * 5. an earlier composition of this PR in the session that steps 1–4 keyed
  *    (fix round 1, no window — see below);
  * 6. the entry's own project — which until v19 was the answer whenever the
@@ -5040,6 +5102,7 @@ function composedRepo(
     for (const h of state.repoHints) {
       if (h.source !== source || h.sessionId !== sessionId || !h.prs.has(pr) || h.ms > ms) continue;
       if (ms - h.ms > HINT_WINDOW_MS) continue;
+      if (h.verb && h.verb !== "view" && overridesCheckout(h.repo, fallback(), ctx)) continue;
       if (!best || h.ms >= best.ms) best = h;
     }
     return best?.repo;
@@ -5062,6 +5125,45 @@ function composedRepo(
     if (!chained || h.ms >= chained.ms) chained = h;
   }
   return chained?.repo ?? fallback();
+}
+
+/**
+ * Whether a hint naming `slug` would move a composition off the checkout the
+ * session stands in (fix round 1 of v31's hints): `fallback` is a repository
+ * (`pathRepo`'s test) whose directory name is not the slug's repo name. Only a
+ * `gh pr view` may do that — the v19 shape, a look at another repo's PR right
+ * before composing its message. Any other verb (`merge`, `checks`, `comment`,
+ * `diff`, `checkout`, `edit`) of a same-numbered PR in another repo is no
+ * evidence against the cwd: `gh pr merge 12 -R acme/b` keyed a later compose of
+ * muninn #12, made from the muninn checkout, to `acme/b`. A cwd that is no
+ * repository (a home container, a scratch directory, an unattributed opencode
+ * session) leaves every hint standing.
+ */
+function overridesCheckout(slug: string, fallback: string, ctx: ParseContext): boolean {
+  const checkout = ctx.isKnownRepo?.(fallback) || (ctx.isProjectRoot(fallback) && !isHomeContainer(fallback));
+  if (!checkout) return false;
+  // THE REPO THE CWD IS IN, not its directory name (fix round 2): a
+  // `<repo>-wt-x` sibling, a renamed clone `repoPaths` maps to the slug, or a
+  // subdirectory a remote tree's session started in. Walked up from the cwd
+  // to the first repository known here; a cwd under none is judged by its
+  // own name, as before.
+  const name = slug.slice(slug.lastIndexOf("/") + 1).toLowerCase();
+  const want = ctx.repoKeyOf?.(slug);
+  const leaf = (p: string) => p.slice(p.lastIndexOf("/") + 1).toLowerCase();
+  const same = (p: string) => {
+    const key = ctx.repoKeyOf?.(p) ?? p;
+    if (want !== undefined && want !== slug && key === want) return true;
+    const dir = stripWorktree(key);
+    const folded = SIBLING_WORKTREE_RE.exec(dir)?.[1] ?? WORKTREES_DIR_RE.exec(dir)?.[1] ?? dir;
+    return leaf(dir) === name || leaf(folded) === name;
+  };
+  const known = (p: string) => ctx.isKnownRepo?.(p) || (ctx.repoKeyOf !== undefined && ctx.repoKeyOf(p) !== p);
+  for (let p = stripWorktree(fallback); !known(p); ) {
+    p = p.slice(0, p.lastIndexOf("/"));
+    if (!p || isHomeContainer(p)) break;
+    if (same(p)) return false;
+  }
+  return !same(fallback);
 }
 
 /**
@@ -5713,7 +5815,7 @@ export function pipelineEventsFromEntry(
       // The verb's flags, PERSISTED (fix round 1) for the increment seed, which
       // otherwise re-derives them off the 512-byte quote window above; on
       // every merge-cmd since fix round 2, `plain` included.
-      if (id) push("verb-flags", seq, verbFlagsQuote(merge), { toolUseId: id, prNumber, repo });
+      if (id) push("verb-flags", seq, verbFlagsQuote(merge, outside), { toolUseId: id, prNumber, repo });
       // THE GATE ON THE COMMAND (round-10 R10-1). The comment is the channel
       // the R9-1 deny hook reads, and the practice uses it (the round-10 audit
       // measured 43 of 43 merge invocations carrying it across both hosts). It

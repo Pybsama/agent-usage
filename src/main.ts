@@ -50,6 +50,7 @@ import {
   exportSlugs,
   formatExportLog,
   exportedMergesByUser,
+  indexPrNodeIds,
   indexHeadRefs,
   readRemoteConfirmExports,
   runConfirmExport,
@@ -62,6 +63,7 @@ import {
   parsePipelineSince,
   renderPipelineMarkdown,
   repoAliasMap,
+  repoKeyResolver,
 } from "./pipeline-ledger";
 import {
   DEFAULT_CALIBRATION_PATH,
@@ -803,6 +805,12 @@ export function assertOpencodeSource(
   }
 }
 
+/** The derived `repoPaths` as opencode's `repoKeyOf` (`repoKeyResolver`), or nothing. */
+export function opencodeRepoKeys(cfg: SyncConfig | null): { opencodeRepoKeyOf?: (repo: string) => string } {
+  const repoKeyOf = repoKeyResolver(cfg?.repoPaths);
+  return repoKeyOf ? { opencodeRepoKeyOf: repoKeyOf } : {};
+}
+
 /**
  * The sources one ingest pass reads, built from ONE config — so `ingest`,
  * `sync` and `serve` cannot disagree about what a source is.
@@ -817,6 +825,7 @@ function ingestSources(
     codexSessionsDir: codexRootDir(cfg),
     opencodeDbPath: opencode?.path ?? null,
     opencodeHost: opencode?.host,
+    ...opencodeRepoKeys(cfg),
   };
 }
 
@@ -899,6 +908,7 @@ async function pipelineReport(
       repoUrls: cfg?.repoUrls,
       exportedMerges: exportedMergesByUser(exports),
       headRefs: indexHeadRefs(exports),
+      prNodeIds: indexPrNodeIds(exports),
     }),
   );
   console.log(
@@ -1294,6 +1304,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // pushed from another machine would otherwise be filed under the mini.
     opencodeDbPath: opencodeSourceForServe?.path ?? null,
     ...(opencodeSourceForServe ? { opencodeHost: opencodeSourceForServe.host } : {}),
+    ...opencodeRepoKeys(cfg),
     // Maps the raw `hostname -s` each live heartbeat carries onto this
     // dashboard's host labels; without it every machine shows up under its own
     // real hostname in the live panel (see `SyncConfig.hostAliases`).

@@ -61,6 +61,8 @@ import {
   repoAliasMap,
   type CampaignCard,
   type PipelineMerge,
+  type LedgerPrNodeId,
+  type LedgerExportedMerge,
   type PrHeadRef,
 } from "./pipeline-ledger";
 import { reworkSplit, type ReworkInput } from "./rework";
@@ -684,8 +686,12 @@ export interface PlanRollupOptions {
   repoUrls?: Record<string, string>;
   /** `config.repoPaths`, for canonicalizing both the ledger and `repoUrls`. */
   repoPaths?: Record<string, string>;
-  /** The pushed exports' head refs, read per refresh: the source `/api/pipeline` reads. */
-  headRefs?: () => PrHeadRef[];
+  /**
+   * The pushed exports' head refs, (v31) PR node ids and merges, the source
+   * `/api/pipeline` reads — ONE read of the exports per refresh. The merges
+   * confirm a node-id-resolved enqueue as `/api/pipeline` does (v31 fix round 2).
+   */
+  pipelineExports?: () => { headRefs: PrHeadRef[]; prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
 }
 
 /**
@@ -704,7 +710,7 @@ export class PlanRollupIndex {
   private readonly muninnUrl: string | null;
   private readonly repoUrls: Map<string, string>;
   private readonly repoPaths?: Record<string, string>;
-  private readonly headRefs?: () => PrHeadRef[];
+  private readonly pipelineExports?: () => { headRefs: PrHeadRef[]; prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
   private warm: PlansPayload | null = null;
 
   /**
@@ -735,7 +741,7 @@ export class PlanRollupIndex {
     this.muninnUrl = opts.muninnUrl || null;
     this.repoUrls = canonicalRepoUrls(opts.repoUrls, opts.repoPaths);
     if (opts.repoPaths) this.repoPaths = opts.repoPaths;
-    if (opts.headRefs) this.headRefs = opts.headRefs;
+    if (opts.pipelineExports) this.pipelineExports = opts.pipelineExports;
   }
 
   /**
@@ -770,8 +776,8 @@ export class PlanRollupIndex {
           // and the plan counts it twice.
           ...(this.repoPaths ? { repoPaths: this.repoPaths } : {}),
           // ...and its head refs, so a branch-target review credits the same
-          // PR here as on `/api/pipeline`.
-          ...(this.headRefs ? { headRefs: this.headRefs() } : {}),
+          // PR here as on `/api/pipeline`, and its node ids.
+          ...(this.pipelineExports?.() ?? {}),
           refreshedAt: new Date(startedMs).toISOString(),
           refreshMs: 0,
         }),
@@ -827,8 +833,12 @@ export function readPlansRollupInput(
     muninnUrl: string | null;
     repoUrls: ReadonlyMap<string, string>;
     repoPaths?: Record<string, string>;
-    /** The pushed exports' head refs — see `PlanRollupOptions.headRefs`. */
+    /** The pushed exports' head refs — see `PlanRollupOptions.pipelineExports`. */
     headRefs?: PrHeadRef[];
+    /** The pushed exports' PR node ids — see `PlanRollupOptions.pipelineExports`. */
+    prNodeIds?: LedgerPrNodeId[];
+    /** The pushed exports' merges by their user — see `PlanRollupOptions.pipelineExports`. */
+    exportedMerges?: LedgerExportedMerge[];
     /** `config.planDir` is set — see `PlansPayload.configured`. */
     configured?: boolean;
     refreshedAt: string;
@@ -842,6 +852,8 @@ export function readPlansRollupInput(
     store.pipelineLedgerInput(sinceIso, {
       ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
       ...(opts.headRefs?.length ? { headRefs: opts.headRefs } : {}),
+      ...(opts.prNodeIds?.length ? { prNodeIds: opts.prNodeIds } : {}),
+      ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges } : {}),
     }),
   );
 

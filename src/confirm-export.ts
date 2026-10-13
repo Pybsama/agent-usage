@@ -30,11 +30,11 @@
 // running possibly different builds, so the reader validates every field and
 // drops what does not fit rather than trusting it.
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeJsonAtomic } from "./jsonfile";
 import { resolveGhBinary, GH_FALLBACK_PATHS } from "./merge-confirm";
-import { PIPELINE_MAX_DAYS } from "./pipeline-ledger";
+import { PIPELINE_MAX_DAYS, PR_NODE_ID_RE } from "./pipeline-ledger";
 
 /** The export's file name, inside a pushed tree (`~/.claude/projects/` on the laptop). */
 export const CONFIRM_EXPORT_FILE = ".claude-usage-confirm-export.json";
@@ -84,6 +84,11 @@ export interface ExportedPr {
   mergedBy?: string;
   /** The PR's head branch (`headRefName`) — absent before R13-3. */
   headRef?: string;
+  /**
+   * GitHub's GraphQL node id (`PR_kw…`), absent before v31: what resolves a
+   * merge-queue enqueue that names the PR by id alone (`indexPrNodeIds`).
+   */
+  nodeId?: string;
 }
 
 export interface ConfirmExportFile {
@@ -175,7 +180,7 @@ async function spawnGh(argv: string[]): ReturnType<GhListRunner> {
 }
 
 /** The fields one list asks for; `parseGhPrList` reads them. */
-export const CONFIRM_EXPORT_GH_FIELDS = "number,title,mergedAt,mergeCommit,mergedBy,author,headRefName";
+export const CONFIRM_EXPORT_GH_FIELDS = "number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id";
 
 /**
  * `gh pr list` of one repo's PRs merged since a date — EVERY author, one call
@@ -250,6 +255,7 @@ export function parseGhPrListCounted(out: string, user?: string): { prs: Exporte
     }
     const title = typeof p.title === "string" ? p.title.trim() : "";
     const headRef = typeof p.headRefName === "string" && p.headRefName ? p.headRefName : undefined;
+    const nodeId = typeof p.id === "string" && PR_NODE_ID_RE.test(p.id) ? p.id : undefined;
     prs.push({
       pr: p.number,
       sha: oid,
@@ -258,6 +264,7 @@ export function parseGhPrListCounted(out: string, user?: string): { prs: Exporte
       ...(author ? { author } : {}),
       ...(mergedBy ? { mergedBy } : {}),
       ...(headRef ? { headRef } : {}),
+      ...(nodeId ? { nodeId } : {}),
     });
   }
   return { prs: prs.sort((a, b) => b.pr - a.pr), listed: j.length };
@@ -468,6 +475,8 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
         for (const k of ["author", "mergedBy", "headRef"] as const) {
           if (typeof p[k] === "string" && p[k]) pr[k] = p[k];
         }
+        // v31; an export without it (an older laptop build) reads as before.
+        if (typeof p.nodeId === "string" && PR_NODE_ID_RE.test(p.nodeId)) pr.nodeId = p.nodeId;
         return pr;
       });
     // Missing or unparseable (a file from before the field): the file's own time.
@@ -669,4 +678,77 @@ export function indexHeadRefs(index: RemoteConfirmIndex | undefined): PrHeadRef[
     }
   }
   return out;
+}
+
+/** A PR's GraphQL node id and the PR it names — the ledger's `prNodeIds` input (v31). */
+export interface PrNodeId {
+  nodeId: string;
+  repo: string;
+  prNumber: number;
+}
+
+/**
+ * Every exported PR's node id, by the export's slug — every PR, not only the
+ * user's merges, as `indexHeadRefs`. An export from before v31 carries none.
+ */
+export function indexPrNodeIds(index: RemoteConfirmIndex | undefined): PrNodeId[] {
+  const out: PrNodeId[] = [];
+  for (const [key, e] of index?.bySlug ?? []) {
+    for (const p of e.prs.values()) if (p.nodeId) out.push({ nodeId: p.nodeId, repo: e.slug ?? key, prNumber: p.pr });
+  }
+  return out;
+}
+
+/** The pushed exports as the dashboard reads them, each list built on first read. */
+export interface ConfirmExportsView {
+  readonly exportedMerges: ExportedMerge[];
+  readonly headRefs: PrHeadRef[];
+  readonly prNodeIds: PrNodeId[];
+}
+
+/**
+ * `readRemoteConfirmExports` behind a cache keyed on each export file's mtime
+ * and size: a request re-parses only after a push replaced a file, and builds
+ * only the lists it reads (v31 fix round 2 — `/api/merges` parsed every file
+ * and built the merge list per request).
+ */
+export function cachedConfirmExports(remotes: () => { host: string; dir: string }[]): () => ConfirmExportsView {
+  let sig: string | null = null;
+  let view: ConfirmExportsView | null = null;
+  return () => {
+    const rs = remotes();
+    const next = rs
+      .map((r) => {
+        const path = join(r.dir, CONFIRM_EXPORT_FILE);
+        try {
+          const st = statSync(path);
+          return `${r.host}\0${path}\0${st.mtimeMs}\0${st.size}`;
+        } catch {
+          return `${r.host}\0${path}\0-`;
+        }
+      })
+      .join("\n");
+    if (view && next === sig) return view;
+    const index = readRemoteConfirmExports(rs);
+    const memo = <T>(build: () => T) => {
+      let v: T | undefined;
+      return () => (v ??= build());
+    };
+    const merges = memo(() => exportedMergesByUser(index));
+    const heads = memo(() => indexHeadRefs(index));
+    const ids = memo(() => indexPrNodeIds(index));
+    sig = next;
+    view = {
+      get exportedMerges() {
+        return merges();
+      },
+      get headRefs() {
+        return heads();
+      },
+      get prNodeIds() {
+        return ids();
+      },
+    };
+    return view;
+  };
 }

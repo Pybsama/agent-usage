@@ -429,6 +429,12 @@ export interface LedgerEvent {
   /** `pipeline_merge_event.merge_queued` (markers v27) — 0/1. */
   mergeQueued?: number;
   /**
+   * A numberless `merge-cmd`'s `verb-flags` quote, which since v31 carries the
+   * PR node ids the whole command named (`resolveNodeIdMerges`). Absent on
+   * every other row.
+   */
+  flags?: string | null;
+  /**
    * The agent a `review-skill` event's call launched, through `agent_links`
    * (v22): a forked `/code-review`'s own agent id, which its finders name as
    * their `parentAgentId`. Absent on every other kind.
@@ -643,6 +649,21 @@ export interface LedgerInput {
    * decisions, read on the same scope as `verifyEvents` and for the same reason.
    */
   fixLoopEvents?: LedgerFixLoopEvent[];
+  /**
+   * The window's verify-brief launches from EVERY session (v31), on the
+   * `verifyEvents` scope and for its reason: `verify-unstated` asks whether a
+   * verify launch was answered in its own session, and a fix loop whose PRs
+   * merge in another session (or in the UI) has no merge to load it by.
+   * opencode session ses_eed20c89 ran four 8337 verify rounds, merged
+   * nothing, and was never read. `silenceFlags` reads these beside `reviews`.
+   */
+  verifyLaunches?: Pick<LedgerReview, "toolUseId" | "sessionId" | "timestamp" | "quote">[];
+  /**
+   * GitHub node ids → PRs, from the pushed confirm export (`indexPrNodeIds`,
+   * v31): a numberless merge command that names its PR by node id alone
+   * (an `enqueuePullRequest` mutation) takes that PR's number and repo.
+   */
+  prNodeIds?: LedgerPrNodeId[];
   /** Merges before this instant are context only and are not reported. */
   sinceIso?: string;
   /**
@@ -683,6 +704,58 @@ export interface LedgerInput {
   repoProjects?: string[];
 }
 
+/** One PR node id, as the ledger reads it — `confirm-export.ts`'s `PrNodeId`. */
+export interface LedgerPrNodeId {
+  nodeId: string;
+  repo: string;
+  prNumber: number;
+}
+
+/**
+ * A GitHub pull-request node id, as `gh` answers `id` and an enqueue mutation
+ * names it — ONE spelling for the export's check (`PR_NODE_ID_RE`) and the
+ * token read out of a command (`prNodeIdsIn`). Real ids are 19–25 characters
+ * (170 in the confirm export, 2026-10-13).
+ */
+const PR_NODE_ID_SRC = "PR_[A-Za-z0-9_-]{8,64}";
+export const PR_NODE_ID_RE = new RegExp(`^${PR_NODE_ID_SRC}$`);
+const PR_NODE_ID_TOKEN_RE = new RegExp(`(?<![\\w-])${PR_NODE_ID_SRC}(?![\\w-])`, "g");
+
+/** The distinct PR node ids a text names, in order. */
+export function prNodeIdsIn(text: string): string[] {
+  if (!text.includes("PR_")) return [];
+  return [...new Set([...text.matchAll(PR_NODE_ID_TOKEN_RE)].map((m) => m[0]))];
+}
+
+/**
+ * A numberless `merge-cmd` row that names exactly one exported PR by its node
+ * id takes that PR's number and repo (v31). opencode session ses_ee8ed60a
+ * enqueued meadow-e2e-tests #372 as `enqueuePullRequest(input:
+ * {pullRequestId:"PR_kw…"})` from the meadow-console checkout; the row was
+ * keyed to that cwd with no number and could never confirm. Two ids, or an id
+ * no export lists, leave the row as it was.
+ */
+export function resolveNodeIdMerges<E extends Pick<LedgerEvent, "prNumber" | "kind" | "quote" | "repo" | "flags">>(
+  events: E[],
+  nodeIds: readonly LedgerPrNodeId[] | undefined,
+): E[] {
+  if (!nodeIds?.length) return events;
+  const byId = new Map(nodeIds.map((n) => [n.nodeId, n]));
+  return events.map((e) => {
+    if (e.prNumber !== null || e.kind !== "merge-cmd") return e;
+    // The quote is a 512-byte window; the flags row holds every id the whole
+    // command named (v31 fix round 1), so an id past the window still reads.
+    const hits = new Set<LedgerPrNodeId>();
+    for (const id of [...prNodeIdsIn(e.quote), ...prNodeIdsIn(e.flags ?? "")]) {
+      const hit = byId.get(id);
+      if (hit) hits.add(hit);
+    }
+    if (hits.size !== 1) return e;
+    const [hit] = hits;
+    return { ...e, prNumber: hit!.prNumber, repo: hit!.repo };
+  });
+}
+
 /** One exported merge, as the ledger reads it — `confirm-export.ts`'s `ExportedMerge`. */
 export interface LedgerExportedMerge {
   slug: string;
@@ -707,6 +780,54 @@ export interface LedgerExportedMerge {
  */
 export const NUMBERLESS_MERGE_REACH_BEFORE_MS = 15 * 60_000;
 export const NUMBERLESS_MERGE_REACH_AFTER_MS = 60_000;
+
+/** `repoUrls` read backwards: a lower-cased slug → the checkout keys that name it. */
+function slugsToUrlKeys(repoUrls: Record<string, string> | undefined): Map<string, string[]> {
+  const urlKeys = new Map<string, string[]>();
+  for (const [k, v] of Object.entries(repoUrls ?? {})) {
+    const list = urlKeys.get(v.toLowerCase()) ?? [];
+    list.push(k);
+    urlKeys.set(v.toLowerCase(), list);
+  }
+  return urlKeys;
+}
+
+/**
+ * The export's confirmation of a node-id-resolved row (v31 fix round 1):
+ * the export lists `(repo, prNumber)` merged no earlier than the enqueue at
+ * `atMs`, less `NUMBERLESS_MERGE_REACH_AFTER_MS` of clock skew. One lookup
+ * for the ledger and `store.mergesForSessions`, so `/api/merges` agrees.
+ */
+export function exportConfirmLookup(
+  exported: readonly LedgerExportedMerge[],
+  canon: (repo: string) => string,
+  repoUrls?: Record<string, string>,
+): (repo: string, prNumber: number, atMs: number) => LedgerConfirm | null {
+  const byKey = new Map<string, LedgerExportedMerge>();
+  const urlKeys = slugsToUrlKeys(repoUrls);
+  for (const x of exported) {
+    for (const k of [x.slug, ...(urlKeys.get(x.slug.toLowerCase()) ?? [])]) {
+      byKey.set(`${canon(k).toLowerCase()}\x1f${x.prNumber}`, x);
+    }
+  }
+  return (repo, prNumber, atMs) => {
+    const x = byKey.get(`${repo.toLowerCase()}\x1f${prNumber}`);
+    if (!x || !(Date.parse(x.mergedAt) >= atMs - NUMBERLESS_MERGE_REACH_AFTER_MS)) return null;
+    return { project: repo, prNumber, sha: x.sha, subject: x.subject, confirmedAt: x.listedAt, source: "remote-gh" };
+  };
+}
+
+/**
+ * `repoPaths` as the extractor's `ParseContext.repoKeyOf`: a path or slug to
+ * its canonical checkout, worktree folds and aliases applied — the ledger's
+ * own `canonRepoKey`. Undefined with no `repoPaths`.
+ */
+export function repoKeyResolver(repoPaths?: Record<string, string>): ((repo: string) => string) | undefined {
+  if (!repoPaths || !Object.keys(repoPaths).length) return undefined;
+  const aliases = repoAliasMap(repoPaths);
+  const roots = repoFoldRoots(aliases, []);
+  return (repo) => canonRepoKey(repo, aliases, roots);
+}
 
 /**
  * The `landed-unledgered` rows (R13-3): every exported merge in the window
@@ -745,12 +866,7 @@ export function landedUnledgeredRows(
     (numberless.get(canon(repo).toLowerCase()) ?? []).some(
       (ms) => ms >= atMs - NUMBERLESS_MERGE_REACH_BEFORE_MS && ms <= atMs + NUMBERLESS_MERGE_REACH_AFTER_MS,
     );
-  const urlKeys = new Map<string, string[]>();
-  for (const [k, v] of Object.entries(opts.repoUrls ?? {})) {
-    const list = urlKeys.get(v.toLowerCase()) ?? [];
-    list.push(k);
-    urlKeys.set(v.toLowerCase(), list);
-  }
+  const urlKeys = slugsToUrlKeys(opts.repoUrls);
   const out: PipelineMerge[] = [];
   const seen = new Set<string>();
   for (const x of exported) {
@@ -4932,7 +5048,6 @@ function checkoutOfPath(
  */
 export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   const {
-    merges: mergeEvents,
     gates,
     reviewTyped,
     reviewSkill = [],
@@ -4944,6 +5059,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     sessionTitles,
     sinceIso,
   } = input;
+  const mergeEvents = resolveNodeIdMerges(input.merges, input.prNodeIds);
 
   // The canonical repo key — `canonRepoKey`: a `/.claude/worktrees/<id>` copy
   // folded onto the checkout it belongs to (the same rule project attribution
@@ -4976,12 +5092,32 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     repoAliases,
   );
   const soleRepo = soleRepoPrs([...mergeEvents, ...(input.reachMerges ?? [])], canon);
+  // A row with a node-id-resolved block is never asked about by the confirm
+  // refresh: the stored event has no number (`pipelineUnconfirmedPrs`). The
+  // export that resolved it also lists the PR merged with its sha, so that
+  // merge confirms the row (fix round 1, opencode ses_f189e4a6, #348), unless
+  // GitHub's `mergedAt` is before the enqueue.
+  const resolvedAt = new Map<string, number>();
+  mergeEvents.forEach((e, i) => {
+    if (e !== input.merges[i] && e.toolUseId) resolvedAt.set(e.toolUseId, msOf(e.timestamp));
+  });
+  const exportConfirm = resolvedAt.size ? exportConfirmLookup(input.exportedMerges ?? [], canon, repoUrls) : null;
+  const resolvedMsOf = (row: MergeRow): number | null =>
+    minMs([...row.mergeCmdToolUseIds].map((id) => resolvedAt.get(id) ?? null));
+  const exportConfirmOf = (row: MergeRow): LedgerConfirm | null => {
+    const at = resolvedMsOf(row);
+    if (at === null || row.prNumber === null || !exportConfirm) return null;
+    return exportConfirm(row.repo, row.prNumber, at);
+  };
   const confirmOf = (row: MergeRow) =>
     confirmFor(
       confirmIndex,
       row,
       row.prNumber !== null && soleRepo.has(solePrKey(row.ev.sessionId, row.prNumber)),
-    );
+    ) ?? exportConfirmOf(row);
+  // ...and a resolved row the export did not confirm holds no exported merge:
+  // without the id that merge read as `landed-unledgered`, and must still.
+  const unheld = new Set<PipelineMerge>();
 
   const sessions = new Map<
     string,
@@ -6056,6 +6192,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         rebuildUnmatched: false,
         indexInSession: i + 1,
       });
+      if (state !== "merged" && resolvedMsOf(row) !== null) unheld.add(out[out.length - 1]!);
     }
   }
 
@@ -6063,7 +6200,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   const reported = sinceIso ? out.filter((m) => m.timestamp >= sinceIso) : out;
   const silences = silenceFlags(
     out,
-    input.reviews.filter((r) => !sinceIso || r.timestamp >= sinceIso),
+    [...input.reviews, ...(input.verifyLaunches ?? [])].filter((r) => !sinceIso || r.timestamp >= sinceIso),
     input.verifyEvents ?? [],
     input.fixLoopEvents ?? [],
   ).filter((f) => !sinceIso || f.timestamp >= sinceIso);
@@ -6083,7 +6220,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   // count above is taken from the ledgered rows, so no existing number moves.
   const unledgered = landedUnledgeredRows(
     input.exportedMerges ?? [],
-    [...out, ...(input.ledgeredPrs ?? [])],
+    [...out.filter((m) => !unheld.has(m)), ...(input.ledgeredPrs ?? [])],
     canon,
     { sinceIso, repoUrls, repoAliases },
   );
