@@ -14,7 +14,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, parseConfig, type SyncConfig } from "../src/config";
 import { opencodeLine, opencodeSource, serve } from "../src/main";
@@ -2833,6 +2833,317 @@ const RAW_ROOT_SNAPSHOT =
 // good writes, a bash-only sweep never counting as one, three mutations that
 // survived, and the refusals the raw form makes that this one did not.
 // ---------------------------------------------------------------------------
+// PR 2 of the wiki work-threads campaign: `?root=&sessions=1`, the sessions that
+// edited anything under a root in a window, with the tokens of their first
+// prompt; and `until=` on the summary form, for replaying it as of an instant.
+
+describe("GET /api/files?root=&sessions=1 — sessions, their files and their prompt tokens", () => {
+  const ROOT = "/wiki";
+  const SINCE = Date.parse("2026-10-07T08:15:00.000Z");
+  const UNTIL = Date.parse("2026-10-15T08:15:00.000Z");
+  let s: SqliteStore;
+  let running: RunningServer;
+  let base: string;
+
+  const touch = (
+    sessionId: string,
+    path: string,
+    op: "read" | "write" | "bash",
+    firstTs: string,
+    lastTs = firstTs,
+    n = 1,
+    provider = "claude",
+  ) =>
+    s.upsertSessionFile({
+      sessionId,
+      provider,
+      host: "macpro",
+      agentId: null,
+      path: path.startsWith("/") ? path : `${ROOT}/${path}`,
+      op,
+      firstTs,
+      lastTs,
+      n,
+    });
+  let uuid = 0;
+  const prompt = (sessionId: string, timestamp: string, text: string) =>
+    s.upsertText({
+      sessionId,
+      uuid: `u${++uuid}`,
+      kind: "user",
+      project: "/repo",
+      timestamp,
+      text,
+    });
+
+  beforeEach(async () => {
+    s = store("sessions-form.db");
+
+    // An authoring session: a page, its CSV data, a read that is not work.
+    touch("author", "plans/x.mdx", "write", "2026-10-10T09:00:00.000Z", "2026-10-10T10:00:00.000Z", 3);
+    touch("author", "plans/x.mdx", "bash", "2026-10-10T09:30:00.000Z", "2026-10-10T09:30:00.000Z", 1);
+    touch("author", "plans/q/Q1.csv", "write", "2026-10-10T09:10:00.000Z", "2026-10-10T09:10:00.000Z", 1);
+    touch("author", "plans/q/Q2.sql", "bash", "2026-10-10T09:20:00.000Z", "2026-10-10T09:20:00.000Z", 2);
+    touch("author", "notes/r.md", "read", "2026-10-10T08:00:00.000Z");
+    // A path outside the root is not this answer's business.
+    touch("author", "/elsewhere/z.md", "write", "2026-10-10T09:00:00.000Z");
+    prompt(
+      "author",
+      "2026-10-10T08:59:00.000Z",
+      "Update ~/source/x/plans/a.mdx and plans/2026-10-03-b.mdx (see src/routes.ts:1537, " +
+        "`README.md`, /abs/c.yaml). Reader: http://localhost:3010/wiki?wiki=mimir&relPath=plans%2F2026-10-03-a.mdx, " +
+        "legacy http://localhost:3010/wiki?bot=jarvis&relPath=x%2Fy.md and " +
+        "http://localhost:3010/wiki?relPath=z.md. Version 3.5, e.g. this.",
+    );
+    // A LATER prompt: not the first, so its tokens are not read.
+    prompt("author", "2026-10-10T09:59:00.000Z", "now later/ignored.md");
+    s.upsertSessionMeta({ sessionId: "author", title: "title/unused.md", createdAt: "2026-10-10T08:59:00.000Z" });
+
+    // Ten pages: the bulk threshold. Title only — no prompt row.
+    for (let i = 0; i < 10; i++) {
+      touch("sweep", `sweep/p${i}.md`, "write", `2026-10-11T12:0${i}:00.000Z`);
+    }
+    s.upsertSessionMeta({ sessionId: "sweep", title: "Sweep notes/c.mdx and index.md", createdAt: "2026-10-11T12:00:00.000Z" });
+
+    // Nine pages and five data files: under the line, because only pages count.
+    for (let i = 0; i < 9; i++) touch("nine", `edge/q${i}.md`, "write", `2026-10-12T12:0${i}:00.000Z`);
+    for (let i = 0; i < 5; i++) touch("nine", `edge/d${i}.csv`, "write", `2026-10-12T13:0${i}:00.000Z`);
+
+    // Spans `until`: the row after it is dropped, the session's span is not.
+    touch("spans", "a.md", "write", "2026-10-14T10:00:00.000Z");
+    touch("spans", "b.md", "write", "2026-10-16T10:00:00.000Z");
+    // Only after `until`, only before `since`, only reads: all absent.
+    touch("late", "a.md", "write", "2026-10-16T11:00:00.000Z");
+    touch("old", "a.md", "write", "2026-10-01T11:00:00.000Z");
+    touch("reader", "a.md", "read", "2026-10-10T11:00:00.000Z");
+    // Started before `since`, last row inside the window: present, first before since.
+    touch("straddle", "s.md", "write", "2026-10-05T10:00:00.000Z", "2026-10-08T10:00:00.000Z");
+    // An opencode session: no prompt and no title.
+    touch("oc", "o.md", "write", "2026-10-09T10:00:00.000Z", "2026-10-09T10:00:00.000Z", 1, "opencode");
+
+    running = await startServer({
+      store: s,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      heartbeatPath: null,
+      intervalMinutes: 0,
+    });
+    base = `http://127.0.0.1:${running.port}`;
+  });
+  afterEach(() => {
+    running.stop();
+    s.close();
+  });
+
+  const get = async (path: string) => {
+    const res = await fetch(`${base}${path}`);
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const sessions = async (qs = `&since=${SINCE}&until=${UNTIL}`) =>
+    (await get(`/api/files?root=${encodeURIComponent(ROOT)}&sessions=1${qs}`)).body;
+  const byId = (body: any) => new Map<string, any>(body.sessions.map((r: any) => [r.id, r]));
+
+  test("the envelope, and only sessions with a kept edit inside the window, newest last first", async () => {
+    const body = await sessions();
+    expect(body.form).toBe("sessions");
+    expect(body.root).toBe(ROOT);
+    expect(body.since).toBe(SINCE);
+    expect(body.until).toBe(UNTIL);
+    expect(body.limit).toBe(200);
+    expect(body.truncated).toBe(false);
+    expect(body.sessions.map((r: any) => r.id)).toEqual([
+      "spans",
+      "nine",
+      "sweep",
+      "author",
+      "oc",
+      "straddle",
+    ]);
+  });
+
+  test("files: any extension, write + bash summed, reads and other roots out, most edits first", async () => {
+    const author = byId(await sessions()).get("author");
+    expect(author.provider).toBe("claude");
+    expect(author.files).toEqual([
+      {
+        p: "plans/x.mdx",
+        edits: 4,
+        firstMs: Date.parse("2026-10-10T09:00:00.000Z"),
+        lastMs: Date.parse("2026-10-10T10:00:00.000Z"),
+      },
+      {
+        p: "plans/q/Q2.sql",
+        edits: 2,
+        firstMs: Date.parse("2026-10-10T09:20:00.000Z"),
+        lastMs: Date.parse("2026-10-10T09:20:00.000Z"),
+      },
+      {
+        p: "plans/q/Q1.csv",
+        edits: 1,
+        firstMs: Date.parse("2026-10-10T09:10:00.000Z"),
+        lastMs: Date.parse("2026-10-10T09:10:00.000Z"),
+      },
+    ]);
+    expect(author.first).toBe(Date.parse("2026-10-10T09:00:00.000Z"));
+    expect(author.last).toBe(Date.parse("2026-10-10T10:00:00.000Z"));
+    expect(author.bulk).toBe(false);
+  });
+
+  test("bulk: ten pages is a sweep, nine pages plus data files is not; bulk= overrides", async () => {
+    const m = byId(await sessions());
+    expect(m.get("sweep").bulk).toBe(true);
+    expect(m.get("nine").bulk).toBe(false);
+    expect(m.get("nine").files).toHaveLength(14);
+    const loose = byId(await sessions(`&since=${SINCE}&until=${UNTIL}&bulk=999`));
+    expect(loose.get("sweep").bulk).toBe(false);
+    const tight = byId(await sessions(`&since=${SINCE}&until=${UNTIL}&bulk=9`));
+    expect(tight.get("nine").bulk).toBe(true);
+  });
+
+  test("a row after until is dropped; the session span still reaches past it", async () => {
+    const m = byId(await sessions());
+    const spans = m.get("spans");
+    expect(spans.files.map((f: any) => f.p)).toEqual(["a.md"]);
+    expect(spans.last).toBe(Date.parse("2026-10-16T10:00:00.000Z"));
+    expect(m.has("late")).toBe(false);
+    expect(m.has("old")).toBe(false);
+    expect(m.has("reader")).toBe(false);
+    expect(m.get("straddle").first).toBe(Date.parse("2026-10-05T10:00:00.000Z"));
+    // A later until brings the dropped row and the late session back.
+    const later = byId(await sessions(`&since=${SINCE}&until=${Date.parse("2026-10-17T00:00:00.000Z")}`));
+    expect(later.get("spans").files.map((f: any) => f.p).sort()).toEqual(["a.md", "b.md"]);
+    expect(later.has("late")).toBe(true);
+  });
+
+  test("text from the FIRST prompt: paths, decoded reader links, bare file names", async () => {
+    const author = byId(await sessions()).get("author");
+    expect(author.title).toBe("title/unused.md");
+    expect(author.text.from).toBe("prompt");
+    expect(author.text.paths).toEqual([
+      `${homedir()}/source/x/plans/a.mdx`,
+      "plans/2026-10-03-b.mdx",
+      "src/routes.ts",
+      "/abs/c.yaml",
+    ]);
+    expect(author.text.links).toEqual([
+      { wiki: "mimir", relPath: "plans/2026-10-03-a.mdx" },
+      { wiki: "jarvis", relPath: "x/y.md" },
+      { wiki: null, relPath: "z.md" },
+    ]);
+    expect(author.text.files).toEqual(["README.md"]);
+  });
+
+  test("text from the title when the session has no prompt row; empty when it has neither", async () => {
+    const m = byId(await sessions());
+    expect(m.get("sweep").text).toEqual({
+      from: "title",
+      paths: ["notes/c.mdx"],
+      links: [],
+      files: ["index.md"],
+    });
+    expect(m.get("oc").title).toBeNull();
+    expect(m.get("oc").provider).toBe("opencode");
+    expect(m.get("oc").text).toEqual({ from: "title", paths: [], links: [], files: [] });
+  });
+
+  test("an empty or whitespace-only first prompt falls back to the title", async () => {
+    touch("blank", "t.md", "write", "2026-10-09T11:00:00.000Z");
+    prompt("blank", "2026-10-09T10:59:00.000Z", "");
+    s.upsertSessionMeta({ sessionId: "blank", title: "Edit plans/t.md", createdAt: "2026-10-09T10:59:00.000Z" });
+    touch("spaces", "u.md", "write", "2026-10-09T11:00:00.000Z");
+    prompt("spaces", "2026-10-09T10:59:00.000Z", " \n\t ");
+    s.upsertSessionMeta({ sessionId: "spaces", title: "Edit plans/u.md", createdAt: "2026-10-09T10:59:00.000Z" });
+    const m = byId(await sessions());
+    expect(m.get("blank").text).toEqual({ from: "title", paths: ["plans/t.md"], links: [], files: [] });
+    expect(m.get("spaces").text).toEqual({ from: "title", paths: ["plans/u.md"], links: [], files: [] });
+  });
+
+  test("caps: 200 sessions newest first with truncated, 200 files most edits first", async () => {
+    for (let i = 0; i < 201; i++) {
+      const t = new Date(Date.parse("2026-10-13T00:00:00.000Z") + i * 60_000).toISOString();
+      touch(`many${String(i).padStart(3, "0")}`, "m.md", "write", t);
+    }
+    for (let i = 0; i < 201; i++) {
+      touch("wide", `w/f${String(i).padStart(3, "0")}.csv`, "write", "2026-10-09T00:00:00.000Z", "2026-10-09T00:00:00.000Z", i + 1);
+    }
+    const body = await sessions();
+    expect(body.truncated).toBe(true);
+    expect(body.sessions).toHaveLength(200);
+    // `spans` (10-16) sorts first; then the newest of the 201.
+    expect(body.sessions[1].id).toBe("many200");
+    const capped = await sessions(`&since=${Date.parse("2026-10-08T00:00:00.000Z")}&until=${Date.parse("2026-10-09T12:00:00.000Z")}`);
+    const wide = byId(capped).get("wide");
+    expect(wide.files).toHaveLength(200);
+    expect(wide.files[0]).toMatchObject({ p: "w/f200.csv", edits: 201 });
+    expect(wide.files.at(-1)).toMatchObject({ p: "w/f001.csv", edits: 2 });
+  });
+
+  test("until defaults to now", async () => {
+    const before = Date.now();
+    const body = await sessions(`&since=${before - 86_400_000}`);
+    expect(body.until).toBeGreaterThanOrEqual(before);
+    expect(body.until).toBeLessThanOrEqual(Date.now());
+  });
+
+  test("an old since with no until: the 400 says until defaulted to now", async () => {
+    const old = Date.now() - 40 * 86_400_000;
+    const res = await get(`/api/files?root=${encodeURIComponent(ROOT)}&sessions=1&since=${old}`);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toBe("until - since may be at most 31 days (until defaults to now)");
+    const explicit = await get(
+      `/api/files?root=${encodeURIComponent(ROOT)}&sessions=1&since=${SINCE}&until=${SINCE + 32 * 86_400_000}`,
+    );
+    expect(explicit.body.error).toBe("until - since may be at most 31 days");
+  });
+
+  test("refusals", async () => {
+    const r = encodeURIComponent(ROOT);
+    const bad = async (qs: string) => (await fetch(`${base}/api/files?${qs}`)).status;
+    const w = `since=${SINCE}&until=${UNTIL}`;
+    expect(await bad(`root=${r}&sessions=1`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&since=abc`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&since=${SINCE}&until=${SINCE - 1}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&since=${SINCE}&until=${SINCE + 31 * 86_400_000 + 1}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&since=${SINCE}&until=${SINCE + 31 * 86_400_000}`)).toBe(200);
+    expect(await bad(`root=${r}&sessions=1&summary=1&${w}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=2&${w}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&sessions=1&${w}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&${w}&since=${SINCE}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&${w}&until=${UNTIL}`)).toBe(400);
+    expect(await bad(`path=${r}/a.md&sessions=1&${w}`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&${w}&offset=1`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&${w}&limit=1`)).toBe(400);
+    expect(await bad(`root=${r}&sessions=1&${w}&bulk=1`)).toBe(400);
+    expect(await bad(`root=wiki&sessions=1&${w}`)).toBe(400);
+    // since/until belong to the forms that read them.
+    expect(await bad(`root=${r}&since=${SINCE}`)).toBe(400);
+    expect(await bad(`root=${r}&until=${UNTIL}`)).toBe(400);
+    expect(await bad(`root=${r}&summary=1&since=${SINCE}`)).toBe(400);
+    expect(await bad(`path=${r}/a.md&until=${UNTIL}`)).toBe(400);
+  });
+
+  test("summary form: until= drops later rows and is echoed; without it there is no until key", async () => {
+    const summary = async (qs = "") =>
+      (await get(`/api/files?root=${encodeURIComponent(ROOT)}&summary=1${qs}`)).body;
+    const open = await summary();
+    expect("until" in open).toBe(false);
+    expect(open.pages.map((p: any) => p.p)).toContain("b.md");
+    const at = Date.parse("2026-10-15T08:15:00.000Z");
+    const bounded = await summary(`&until=${at}`);
+    expect(bounded.until).toBe(at);
+    const pages = new Map<string, any>(bounded.pages.map((p: any) => [p.p, p]));
+    expect(pages.has("b.md")).toBe(false);
+    // a.md: `spans` 10-14 survives, `late` 10-16 is cut, `old` 10-01 is older.
+    expect(pages.get("a.md").w).toBe(Date.parse("2026-10-14T10:00:00.000Z"));
+    expect(pages.get("a.md").s).toBe(2);
+    // Before the sweep, its pages are not discounted — they are absent because unwritten.
+    const early = await summary(`&until=${Date.parse("2026-10-11T12:04:30.000Z")}`);
+    expect(early.pages.filter((p: any) => p.p.startsWith("sweep/"))).toHaveLength(5);
+    expect(await (await fetch(`${base}/api/files?root=${ROOT}&summary=1&until=x`)).status).toBe(400);
+  });
+});
+
 describe("fix round 2 — the summary form's timestamps, sweeps, refusals and roots", () => {
   const ROOT = "/wiki";
   let s: SqliteStore;
@@ -4387,5 +4698,100 @@ describe("backfill --replace: a session's rows become exactly its replay", () =>
     const s = store("replace.db");
     expect(fileRows(s)).toEqual([]);
     s.close();
+  });
+});
+
+describe("fix round 1 — promptTokens keeps the tokens a page match needs", () => {
+  // Imported here so the block stays self-contained; the module has no side effects.
+  const { promptTokens } = require("../src/prompt-tokens") as typeof import("../src/prompt-tokens");
+  const tok = (s: string) => promptTokens(s, "/home/u");
+
+  test("a #heading anchor or a :12-20 line range after a path is stripped, not fatal", () => {
+    expect(tok("open plans/x.mdx#heading and src/a.ts:12-20").paths).toEqual(["plans/x.mdx", "src/a.ts"]);
+    expect(tok("see plans/y.mdx#L5-L9 and src/b.ts:3:7").paths).toEqual(["plans/y.mdx", "src/b.ts"]);
+  });
+
+  test("an ellipsis, dash or arrow glued to a path ends the token", () => {
+    expect(tok("read plans/a.mdx… then").paths).toEqual(["plans/a.mdx"]);
+    expect(tok("move a/a.md→b/b.md now").paths).toEqual(["a/a.md", "b/b.md"]);
+    expect(tok("rename a.md→b.md").files).toEqual(["a.md", "b.md"]);
+    expect(tok("x/one.ts—x/two.ts").paths).toEqual(["x/one.ts", "x/two.ts"]);
+    // `a/…/b/c.md` elides the middle: the tail is a relative path, not an absolute one.
+    expect(tok("see service/…/plans/x.mdx").paths).toEqual(["plans/x.mdx"]);
+  });
+
+  test("markdown emphasis and quotes around a path are stripped", () => {
+    expect(tok("_plans/x.mdx_ and __docs/y.md__ and ~~z/q.ts~~").paths).toEqual([
+      "plans/x.mdx",
+      "docs/y.md",
+      "z/q.ts",
+    ]);
+  });
+
+  test("a reader link keeps neither markdown wrappers nor a link's closing paren, and balances its own", () => {
+    expect(tok("**http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fx.mdx**").links).toEqual([
+      { wiki: "mimir", relPath: "plans/x.mdx" },
+    ]);
+    expect(tok("_http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fu.mdx_").links).toEqual([
+      { wiki: "mimir", relPath: "plans/u.mdx" },
+    ]);
+    expect(tok("see http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fa(b).mdx now").links).toEqual([
+      { wiki: "mimir", relPath: "plans/a(b).mdx" },
+    ]);
+    expect(tok("[t](http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fa(b).mdx).").links).toEqual([
+      { wiki: "mimir", relPath: "plans/a(b).mdx" },
+    ]);
+    expect(tok("[t](http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fc.mdx)").links).toEqual([
+      { wiki: "mimir", relPath: "plans/c.mdx" },
+    ]);
+  });
+
+  test("an HTML-escaped &amp; between the parameters keeps the link", () => {
+    expect(tok("http://localhost:3010/wiki?wiki=mimir&amp;relPath=plans%2Fx.mdx").links).toEqual([
+      { wiki: "mimir", relPath: "plans/x.mdx" },
+    ]);
+  });
+
+  test("a file:// URL is a decoded absolute path", () => {
+    expect(tok("open file:///Users/rune/source/My%20Docs/x.html please").paths).toEqual([
+      "/Users/rune/source/My Docs/x.html",
+    ]);
+  });
+
+  test("an empty wiki= falls back to bot=, else null", () => {
+    expect(tok("http://localhost:3010/wiki?wiki=&bot=jarvis&relPath=x.md").links).toEqual([
+      { wiki: "jarvis", relPath: "x.md" },
+    ]);
+    expect(tok("http://localhost:3010/wiki?wiki=&relPath=y.md").links).toEqual([{ wiki: null, relPath: "y.md" }]);
+    expect(tok("http://localhost:3010/wiki?wiki=&bot=&relPath=z.md").links).toEqual([{ wiki: null, relPath: "z.md" }]);
+  });
+});
+
+describe("fix round 2 — promptTokens stays linear and keeps ~/ and Unicode-wrapped links", () => {
+  const { promptTokens } = require("../src/prompt-tokens") as typeof import("../src/prompt-tokens");
+  const tok = (s: string) => promptTokens(s, "/home/u");
+  const ms = (s: string) => {
+    const t0 = performance.now();
+    promptTokens(s, "/home/u");
+    return performance.now() - t0;
+  };
+
+  test("a long run of _ or ~ before another character is linear, not a backtracking stall", () => {
+    expect(ms("_".repeat(8192) + "a")).toBeLessThan(50);
+    expect(ms("~".repeat(8192) + "a")).toBeLessThan(50);
+  });
+
+  test("unwrapping keeps the ~ of a ~/ home path", () => {
+    expect(tok("_~/source/x.md_").paths).toEqual(["/home/u/source/x.md"]);
+    expect(tok("~~~/x/y.md~~").paths).toEqual(["/home/u/x/y.md"]);
+    expect(tok("~/x/y.md~").paths).toEqual(["/home/u/x/y.md"]);
+  });
+
+  test("Unicode quotes, ellipsis and dashes glued to a reader link end it", () => {
+    const want = [{ wiki: "mimir", relPath: "plans/x.mdx" }];
+    const link = "http://localhost:3010/wiki?wiki=mimir&relPath=plans%2Fx.mdx";
+    expect(tok(`«${link}»`).links).toEqual(want);
+    for (const end of ["…", "—", "’", "”", "→"]) expect(tok(`see ${link}${end} now`).links).toEqual(want);
+    expect(tok(`“${link}”`).links).toEqual(want);
   });
 });

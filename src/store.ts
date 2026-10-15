@@ -1186,6 +1186,25 @@ const CANONICAL_TS_MILLIS_GLOB =
   "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9].[0-9][0-9][0-9]Z";
 
 /**
+ * The sessions that TOUCHED `bulk` or more distinct pages (`.md`/`.mdx`) through
+ * a write or a bash command, over a CTE of `session_files` rows named `from` —
+ * the fan-out discount's one definition, shared by the summary and sessions
+ * forms of `/api/files`. Takes one `?` parameter: the threshold.
+ *
+ * DISTINCT is load-bearing: the primary key is (session_id, path, op), so one
+ * session writing AND bashing one page is two rows and would otherwise count as
+ * two pages. The extension filter is `substr`, not `LIKE`, which folds ASCII
+ * case (see `sessionPagesUnderRoot`).
+ */
+const BULKY_SESSIONS_SQL = (from: string): string =>
+  `SELECT session_id
+     FROM ${from}
+    WHERE op IN ('write', 'bash')
+      AND (substr(path, -3) = '.md' OR substr(path, -4) = '.mdx')
+    GROUP BY session_id
+   HAVING COUNT(DISTINCT path) >= ?`;
+
+/**
  * One PAGE of `sessionPagesUnderRoot` — a path with the newest touch of each op
  * that survived the fan-out discount, and how many sessions wrote it.
  *
@@ -1201,6 +1220,27 @@ export interface SessionPageRow {
   bashTs: string | null;
   /** Distinct qualifying sessions that WROTE the page (reads and bash do not count). */
   sessions: number;
+}
+
+/** One file a session edited, for `sessionsUnderRoot` (ISO timestamps, as stored). */
+export interface SessionWorkFile {
+  path: string;
+  /** Summed `n` of the session's `write` and `bash` rows on this path. */
+  edits: number;
+  firstTs: string;
+  lastTs: string;
+}
+
+/** One session of `sessionsUnderRoot`. */
+export interface SessionWorkRow {
+  sessionId: string;
+  provider: string;
+  /** Span over ALL the session's write/bash rows under the prefix, before the `until` cut. */
+  firstTs: string;
+  lastTs: string;
+  /** The session crossed the fan-out threshold (`BULKY_SESSIONS_SQL`). */
+  bulk: boolean;
+  files: SessionWorkFile[];
 }
 
 /** One `session_files` row as SQLite hands it back (snake_case columns). */
@@ -4423,8 +4463,16 @@ export class SqliteStore
     prefix: string,
     bulk: number,
     limit: number,
+    /**
+     * Optional upper bound on `last_ts` (inclusive), for replaying the answer
+     * as of an instant. It drops whole (session, path, op) rows, so a session
+     * that spans the bound loses that row and can fall under `bulk`.
+     */
+    untilIso: string | null = null,
   ): { pages: SessionPageRow[]; truncated: boolean } {
     const [lo, hi] = SqliteStore.prefixRange(prefix);
+    const untilSql = untilIso === null ? "" : "AND last_ts <= ?";
+    const untilArgs = untilIso === null ? [] : [untilIso];
     const rows = this.db
       .query(
         `WITH touches AS (
@@ -4437,16 +4485,8 @@ export class SqliteStore
               -- -> 141 ms on an 82k-row root).
               AND (last_ts GLOB '${CANONICAL_TS_MILLIS_GLOB}'
                 OR last_ts GLOB '${CANONICAL_TS_GLOB}')
-         ), bulky AS (
-           -- DISTINCT is load-bearing HERE: the primary key is
-           -- (session_id, path, op), so one session writing AND bashing one page
-           -- is two rows and would otherwise count as two pages.
-           SELECT session_id
-             FROM touches
-            WHERE op IN ('write', 'bash')
-            GROUP BY session_id
-           HAVING COUNT(DISTINCT path) >= ?
-         )
+              ${untilSql}
+         ), bulky AS (${BULKY_SESSIONS_SQL("touches")})
          SELECT path,
                 MAX(CASE WHEN op = 'write' THEN last_ts END) AS w,
                 MAX(CASE WHEN op = 'bash'  THEN last_ts END) AS b,
@@ -4461,7 +4501,7 @@ export class SqliteStore
           ORDER BY w DESC, path
           LIMIT ?`,
       )
-      .all(lo, hi, bulk, limit + 1) as Array<{
+      .all(lo, hi, ...untilArgs, bulk, limit + 1) as Array<{
       path: string;
       w: string;
       b: string | null;
@@ -4476,6 +4516,139 @@ export class SqliteStore
       })),
       truncated: rows.length > limit,
     };
+  }
+
+  /**
+   * The SESSIONS that edited anything under a directory prefix inside
+   * `[sinceIso, untilIso]`, with the files each one edited — the `?sessions=1`
+   * form of `/api/files`.
+   *
+   * ANY EXTENSION, unlike the summary form: a session's work includes the
+   * `.csv`/`.sql`/`.yaml` beside a page. Only `write` and `bash` rows count; a
+   * `read` is not work. Rows outside the canonical timestamp shape are ignored,
+   * as on the summary form, because the bounds below are TEXT comparisons.
+   *
+   * A (session, path, op) row whose `last_ts` is after `untilIso` is DROPPED
+   * before anything else is computed from it except the session span: `first`
+   * and `last` are over all the session's rows under the prefix, so a caller can
+   * see a session that runs past `until`. A session qualifies when a kept row
+   * has `last_ts >= sinceIso`. `bulky` is `BULKY_SESSIONS_SQL` over the kept
+   * rows — the summary form's rule under the same `until`, except that a row
+   * with a non-canonical `first_ts` is ignored here (this form reports that
+   * column) and counted there, which checks `last_ts` only.
+   *
+   * Up to `sessionLimit` sessions, newest `last` first (`limit + 1` read, so
+   * `truncated` is a fact), and up to `fileLimit` files each, most edits first.
+   */
+  sessionsUnderRoot(
+    prefix: string,
+    sinceIso: string,
+    untilIso: string,
+    bulk: number,
+    sessionLimit: number,
+    fileLimit: number,
+  ): { sessions: SessionWorkRow[]; truncated: boolean } {
+    const [lo, hi] = SqliteStore.prefixRange(prefix);
+    const canonical = (col: string) =>
+      `(${col} GLOB '${CANONICAL_TS_MILLIS_GLOB}' OR ${col} GLOB '${CANONICAL_TS_GLOB}')`;
+    const touches = `touches AS (
+           SELECT session_id, provider, path, op, first_ts, last_ts, n
+             FROM session_files
+            WHERE path >= ? AND path < ?
+              AND op IN ('write', 'bash')
+              AND ${canonical("last_ts")} AND ${canonical("first_ts")}
+         ), kept AS (
+           SELECT * FROM touches WHERE last_ts <= ?
+         )`;
+    const picked = this.db
+      .query(
+        `WITH ${touches}, picked AS (
+           SELECT session_id FROM kept GROUP BY session_id HAVING MAX(last_ts) >= ?
+         ), bulky AS (${BULKY_SESSIONS_SQL("kept")})
+         SELECT t.session_id AS id,
+                MIN(t.provider) AS provider,
+                MIN(t.first_ts) AS f,
+                MAX(t.last_ts) AS l,
+                t.session_id IN (SELECT session_id FROM bulky) AS bulk
+           FROM touches t
+          WHERE t.session_id IN (SELECT session_id FROM picked)
+          GROUP BY t.session_id
+          ORDER BY l DESC, t.session_id
+          LIMIT ?`,
+      )
+      .all(lo, hi, untilIso, sinceIso, bulk, sessionLimit + 1) as Array<{
+      id: string;
+      provider: string;
+      f: string;
+      l: string;
+      bulk: number;
+    }>;
+    const head = picked.slice(0, sessionLimit);
+    const files = new Map<string, SessionWorkFile[]>();
+    if (head.length) {
+      const holes = head.map(() => "?").join(", ");
+      const rows = this.db
+        .query(
+          `WITH ${touches}
+           SELECT session_id AS s, path, SUM(n) AS edits,
+                  MIN(first_ts) AS f, MAX(last_ts) AS l
+             FROM kept
+            WHERE session_id IN (${holes})
+            GROUP BY session_id, path
+            ORDER BY session_id, edits DESC, l DESC, path`,
+        )
+        .all(lo, hi, untilIso, ...(head.map((r) => r.id) as never[])) as Array<{
+        s: string;
+        path: string;
+        edits: number;
+        f: string;
+        l: string;
+      }>;
+      for (const r of rows) {
+        let list = files.get(r.s);
+        if (!list) files.set(r.s, (list = []));
+        if (list.length < fileLimit) {
+          list.push({ path: r.path, edits: r.edits, firstTs: r.f, lastTs: r.l });
+        }
+      }
+    }
+    return {
+      sessions: head.map((r) => ({
+        sessionId: r.id,
+        provider: r.provider,
+        firstTs: r.f,
+        lastTs: r.l,
+        bulk: r.bulk === 1,
+        files: files.get(r.id) ?? [],
+      })),
+      truncated: picked.length > sessionLimit,
+    };
+  }
+
+  /**
+   * The text of each session's FIRST typed prompt (`kind = 'user'`, earliest
+   * `timestamp`, then lowest id), as stored — already capped at 8 KB by the
+   * extractor. Sessions with no prompt row are absent: every opencode session,
+   * and Claude sessions ingested before `message_text` existed.
+   */
+  sessionsFirstPrompt(sessionIds: string[]): Map<string, string> {
+    const out = new Map<string, string>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(",");
+    const rows = this.db
+      .query(
+        `SELECT m.session_id AS s, m.text AS text
+           FROM message_text m
+           JOIN (
+             SELECT CAST(substr(MIN(printf('%s!%019d', timestamp, id)), -19) AS INTEGER) AS id
+               FROM message_text
+              WHERE session_id IN (${holes}) AND kind = 'user'
+              GROUP BY session_id
+           ) w ON w.id = m.id`,
+      )
+      .all(...(sessionIds as never[])) as { s: string; text: string }[];
+    for (const r of rows) out.set(r.s, r.text);
+    return out;
   }
 
   private readSessionFileRows(sql: string, params: unknown[]): SessionFileRow[] {

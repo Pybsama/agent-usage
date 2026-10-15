@@ -36,6 +36,7 @@ import {
   SENTENCE_MAX_CHARS,
 } from "./agent-prose";
 import { clampInt, json, positiveIntParam, readBoundedJson } from "./http";
+import { promptTokens } from "./prompt-tokens";
 import {
   buildLimits,
   FABLE_MODEL_LIKE,
@@ -423,6 +424,12 @@ export const FILES_SUMMARY_LIMIT = 5_000;
  * parameter so a caller can tune it without an upstream release.
  */
 export const FILES_SUMMARY_BULK = 10;
+/** Sessions one `?root=&sessions=1` answer may return (newest `last` first). */
+export const FILES_SESSIONS_LIMIT = 200;
+/** Files per session in a `?sessions=1` answer (most edits first). */
+export const FILES_SESSIONS_FILE_LIMIT = 200;
+/** The widest `until - since` a `?sessions=1` read may span: 31 days. */
+export const FILES_SESSIONS_WINDOW_MS = 31 * 86_400_000;
 /**
  * Sessions one `/api/jira` answer may name.
  *
@@ -1488,6 +1495,15 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     return sum;
   };
 
+  /**
+   * An epoch-ms query value: digits only, and no later than 9999-12-31 so
+   * `toISOString` keeps the four-digit year the stored timestamps compare against.
+   */
+  const epochMsParam = (raw: string): number | null => {
+    const n = positiveIntParam(raw);
+    return n !== null && n <= 253_402_300_799_999 ? n : null;
+  };
+
   /** A `?root=` value as a directory prefix — always one trailing slash. */
   const rootPrefix = (root: string): string => (root.endsWith("/") ? root : `${root}/`);
 
@@ -1534,6 +1550,87 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     return sec === null ? null : Math.round(sec * 1000);
   };
 
+  /**
+   * `?root=&sessions=1&since=<ms>[&until=<ms>]` — the sessions that edited
+   * anything under a root in a window, each with the files it edited and the
+   * path/link/file-name tokens of its first prompt (else its title). See
+   * `store.sessionsUnderRoot` for the row rules and `promptTokens` for the
+   * tokens; muninn matches them, this service does not.
+   */
+  const filesSessionsForm = (q: URLSearchParams, root: string | null): Response => {
+    if (!root) return json({ error: "sessions=1 is the root= form only" }, 400);
+    for (const name of ["offset", "limit"]) {
+      if (q.get(name) !== null) {
+        return json({ error: `sessions=1 sets its own limits — ${name}= is refused` }, 400);
+      }
+    }
+    const canonical = canonicalRoot(root);
+    if (canonical === null) {
+      return json({ error: "root must be an absolute, normalized path" }, 400);
+    }
+    const rawSince = q.get("since");
+    if (rawSince === null) return json({ error: "sessions=1 requires since=" }, 400);
+    const since = epochMsParam(rawSince);
+    if (since === null) return json({ error: "since must be epoch milliseconds" }, 400);
+    const rawUntil = q.get("until");
+    const until = rawUntil === null ? Date.now() : epochMsParam(rawUntil);
+    if (until === null) return json({ error: "until must be epoch milliseconds" }, 400);
+    if (until < since) return json({ error: "until must not be before since" }, 400);
+    if (until - since > FILES_SESSIONS_WINDOW_MS) {
+      const defaulted = rawUntil === null ? " (until defaults to now)" : "";
+      return json({ error: `until - since may be at most 31 days${defaulted}` }, 400);
+    }
+    const rawBulk = q.get("bulk");
+    const bulk = rawBulk === null ? FILES_SUMMARY_BULK : positiveIntParam(rawBulk, 2);
+    if (bulk === null) return json({ error: "bulk must be an integer of at least 2" }, 400);
+
+    const prefix = rootPrefix(canonical);
+    const found = store.sessionsUnderRoot(
+      prefix,
+      new Date(since).toISOString(),
+      new Date(until).toISOString(),
+      bulk,
+      FILES_SESSIONS_LIMIT,
+      FILES_SESSIONS_FILE_LIMIT,
+    );
+    const ids = found.sessions.map((r) => r.sessionId);
+    const prompts = store.sessionsFirstPrompt(ids);
+    const titles = store.sessionTitles(ids);
+    const sessions = found.sessions.map((r) => {
+      // An empty or whitespace-only prompt names nothing: the title stands in.
+      const raw = prompts.get(r.sessionId);
+      const prompt = raw?.trim() ? raw : undefined;
+      const title = titles.get(r.sessionId) ?? null;
+      return {
+        id: r.sessionId,
+        provider: r.provider,
+        title,
+        first: touchMs(r.firstTs),
+        last: touchMs(r.lastTs),
+        bulk: r.bulk,
+        text: {
+          from: prompt === undefined ? "title" : "prompt",
+          ...promptTokens(prompt ?? title ?? ""),
+        },
+        files: r.files.map((f) => ({
+          p: f.path.slice(prefix.length),
+          edits: f.edits,
+          firstMs: touchMs(f.firstTs),
+          lastMs: touchMs(f.lastTs),
+        })),
+      };
+    });
+    return json({
+      form: "sessions",
+      root: canonical,
+      since,
+      until,
+      limit: FILES_SESSIONS_LIMIT,
+      truncated: found.truncated,
+      sessions,
+    });
+  };
+
   table.set("/api/files", {
     GET: async (req, q) => {
       // TWO FORMS ON ONE ROUTE because they answer one question at two
@@ -1567,7 +1664,22 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       if (q.getAll("summary").length > 1) {
         return json({ error: "summary may be given once" }, 400);
       }
+      for (const name of ["sessions", "since", "until"]) {
+        if (q.getAll(name).length > 1) return json({ error: `${name} may be given once` }, 400);
+      }
       const summary = q.get("summary");
+      const sessionsForm = q.get("sessions");
+      if (sessionsForm !== null) {
+        if (sessionsForm !== "1") return json({ error: "sessions must be 1" }, 400);
+        if (summary !== null) return json({ error: "sessions=1 and summary=1 are two forms" }, 400);
+        return filesSessionsForm(q, root);
+      }
+      if (q.get("since") !== null) return json({ error: "since= is the sessions=1 form only" }, 400);
+      // `until=` on the summary form replays its answer as of that instant.
+      const rawUntil = q.get("until");
+      if (rawUntil !== null && summary === null) {
+        return json({ error: "until= is the summary=1 or sessions=1 form only" }, 400);
+      }
       if (summary !== null) {
         if (summary !== "1") return json({ error: "summary must be 1" }, 400);
         if (path) return json({ error: "summary=1 is the root= form only" }, 400);
@@ -1588,8 +1700,17 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         if (canonical === null) {
           return json({ error: "root must be an absolute, normalized path" }, 400);
         }
+        const until = rawUntil === null ? null : epochMsParam(rawUntil);
+        if (rawUntil !== null && until === null) {
+          return json({ error: "until must be epoch milliseconds" }, 400);
+        }
         const prefix = rootPrefix(canonical);
-        const grouped = store.sessionPagesUnderRoot(prefix, bulk, FILES_SUMMARY_LIMIT);
+        const grouped = store.sessionPagesUnderRoot(
+          prefix,
+          bulk,
+          FILES_SUMMARY_LIMIT,
+          until === null ? null : new Date(until).toISOString(),
+        );
         // WIKI-RELATIVE, so the caller matches rows against its own page paths
         // without re-deriving the prefix: the range bound guarantees every path
         // starts with it (nothing sorts between `<root>/` and `<root>0`).
@@ -1610,10 +1731,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           bulk,
           limit: FILES_SUMMARY_LIMIT,
           truncated: grouped.truncated,
+          // Present only when asked for, so the unbounded answer is unchanged.
+          ...(until === null ? {} : { until }),
         });
       }
       if (q.get("bulk") !== null) {
-        return json({ error: "bulk= is the summary=1 form only" }, 400);
+        return json({ error: "bulk= is the summary=1 or sessions=1 form only" }, 400);
       }
       const offset = clampInt(q.get("offset"), 0, 0, 10_000_000);
       // HONOURED ON BOTH FORMS. `?path=` parsed `offset` and then ignored it,
