@@ -618,6 +618,12 @@ export interface ServerContext {
    */
   readonly opencodeDbPath?: string | null;
   /**
+   * Providers `/api/summary`'s `providersPresent` leaves out
+   * (`SyncConfig.hiddenProviders`). Presentation only: every `?provider=` read
+   * still answers.
+   */
+  readonly hiddenProviders?: readonly string[];
+  /**
    * The opencode monthly allowance the budget gauge divides by, in list-price
    * dollars (`SyncConfig.opencodeMonthlyBudgetUSD`). Absent on every host but
    * the one running opencode, where `buildOpencodeBudget` returns null and
@@ -905,6 +911,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     rateLimitsDirs,
     codexSessionsDir,
     opencodeDbPath,
+    hiddenProviders = [],
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,
     fableWeeklyBudgetUSD,
@@ -1147,8 +1154,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         // every existing field is untouched. The dashboard reads it to decide
         // whether to OFFER the switch: on a host with no opencode rows (the
         // mini, permanently, by ruling) the control was one click to an all-zero
-        // page that survived a reload with no explanation.
-        providersPresent: store.providersPresent(),
+        // page that survived a reload with no explanation. A provider the config
+        // hides (`hiddenProviders`) reads as absent, so the client hides the
+        // switch and resets a stored preference for it.
+        providersPresent: store
+          .providersPresent()
+          .filter((p) => !hiddenProviders.includes(p)),
       });
     },
   });

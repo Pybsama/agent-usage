@@ -300,6 +300,12 @@ export interface StartServerOptions {
    */
   muninnUrl?: string;
   /**
+   * `config.hiddenProviders` — providers `/api/summary`'s `providersPresent`
+   * leaves out, which hides the header's provider switch (see
+   * `SyncConfig.hiddenProviders`). Absent, every provider the database holds.
+   */
+  hiddenProviders?: readonly string[];
+  /**
    * Mirror file for the live heartbeat store, so a restart doesn't blank the
    * panel. Defaults to `DEFAULT_HEARTBEAT_PATH`; `null` disables persistence
    * (the tests, which must not read or write the repo's real `data/`).
@@ -1207,6 +1213,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // The same path the ingest tick reads, handed to the routes as the
     // drill-down's second transcript source (`ServerContext.opencodeDbPath`).
     opencodeDbPath,
+    hiddenProviders: opts.hiddenProviders ?? [],
     fableWeeklyBudgetUSD,
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,

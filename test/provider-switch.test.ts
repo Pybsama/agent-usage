@@ -18,6 +18,7 @@ import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { serve } from "../src/main";
 import { startServer, type RunningServer } from "../src/server";
 import { SqliteStore } from "../src/store";
 import { resolveWindow } from "../src/limits";
@@ -653,4 +654,54 @@ test("/api/summary re-points EVERY field, not just the ones a diff would notice"
     (b.unknownModel as { model: string }[]).map((m) => m.model);
   expect(names((await get("/api/summary?provider=opencode")).body)).toEqual([OPENCODE_MODEL]);
   expect(names((await get("/api/summary?provider=claude")).body)).toEqual([]);
+});
+
+test("`hiddenProviders` drops a provider from providersPresent and from nothing else", async () => {
+  // Same store as every test above (it holds both corpora), served by a second
+  // server whose config hides opencode — the mini's deployment.
+  const hidden = await startServer({
+    heartbeatPath: null,
+    store,
+    port: 0,
+    host: "127.0.0.1",
+    roots: [],
+    rateLimitsDir: join(dir, "no-ratelimits"),
+    hiddenProviders: ["opencode"],
+  });
+  try {
+    const at = (path: string) =>
+      fetch(`http://127.0.0.1:${hidden.port}${path}`).then(
+        async (r) => ({ status: r.status, body: (await r.json()) as Record<string, unknown> }),
+      );
+    expect((await at("/api/summary")).body.providersPresent).toEqual(["claude"]);
+    // A direct `?provider=opencode` read still answers the opencode corpus.
+    const oc = await at("/api/summary?provider=opencode");
+    expect(oc.status).toBe(200);
+    expect(oc.body.providersPresent).toEqual(["claude"]);
+    expect((oc.body.allTime as { totalTokens: number }).totalTokens).toBe(tokensOf("opencode"));
+  } finally {
+    hidden.stop();
+  }
+});
+
+test("`serve` hands the config's hiddenProviders to startServer", async () => {
+  const cfgPath = join(dir, "hidden.json");
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({ db: join(dir, "wiring.db"), localRoot: join(dir, "no-roots"), remotes: [], hiddenProviders: ["opencode"] }),
+  );
+  const seen: Array<Record<string, unknown>> = [];
+  const fake = (async (o: Record<string, unknown>) => {
+    seen.push(o);
+    (o.store as SqliteStore).close();
+    return { url: "http://127.0.0.1:0", port: 0, stop: () => {} };
+  }) as never;
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    await serve(["--config", cfgPath, "--port", "0", "--interval", "0"], { startServer: fake });
+  } finally {
+    console.log = realLog;
+  }
+  expect(seen[0]!.hiddenProviders).toEqual(["opencode"]);
 });

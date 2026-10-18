@@ -1327,6 +1327,9 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // config file's own directory by `absolutizeConfig`.
     planDir: cfg?.planDir,
     muninnUrl: cfg?.muninnUrl,
+    // Providers the header's switch does not offer on this host (see
+    // `SyncConfig.hiddenProviders`). Ingest is not affected.
+    hiddenProviders: cfg?.hiddenProviders,
     // Off unless the config asks for it: forwards "needs a human" and "probably
     // finished" to a user command (see `SyncConfig.notifyCommand`).
     notifyCommand: cfg?.notifyCommand,

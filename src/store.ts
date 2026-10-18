@@ -7568,9 +7568,8 @@ export class SqliteStore
    * A CORPUS FACT, NOT A PROVIDER-SCOPED ONE: it takes no provider argument
    * because it is the question "which corpora exist here", and its one consumer
    * (`/api/summary`) answers it identically whichever provider the request asked
-   * about. On the mini this is permanently `["claude"]` — opencode lives on
-   * macpro by ruling and nothing rsyncs a non-Claude row — and a switch offered
-   * there is one click to an all-zero dashboard that survives a reload with no
+   * about. The route, not this method, removes a host's `hiddenProviders`. On a
+   * host with no opencode rows a switch offered there would be one click to an all-zero dashboard that survives a reload with no
    * explanation.
    *
    * ONE `EXISTS` PROBE PER KNOWN PROVIDER rather than `SELECT DISTINCT provider`,

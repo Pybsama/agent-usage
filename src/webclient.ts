@@ -516,8 +516,9 @@ interface Summary {
   thisMonth: Totals;
   unknownModel: { model: string; tokens: number }[];
   /**
-   * Which of the known providers this database holds rows for, in vocabulary
-   * order — a fact about the MACHINE, identical on both arms of the switch.
+   * Which of the known providers this database holds rows for, minus the
+   * host's `hiddenProviders`, in vocabulary order — a fact about the MACHINE and
+   * its config, identical on both arms of the switch.
    *
    * OPTIONAL, and the absent case means "assume both": a cached `app.js` against
    * a server older than the field would otherwise hide the switch on the very
@@ -2040,9 +2041,9 @@ let overviewMetric: OverviewMetric = loadOverviewMetric();
  * the switch is drawn at all.
  *
  * Answered off `/api/summary`'s `providersPresent`, which is a fact about the
- * database rather than about the provider the request asked for. On a host with
- * no opencode rows — the mini, permanently, since opencode lives on macpro by
- * ruling and nothing rsyncs a non-Claude row — the control was one click to a
+ * database and the host's `hiddenProviders` rather than about the provider the
+ * request asked for. On a host with no opencode rows, or one that hides them,
+ * the control was one click to a
  * dashboard of zeroes that survived a reload, with nothing on the page saying
  * why. Not offering it is the honest shape: there is nothing to switch to.
  *

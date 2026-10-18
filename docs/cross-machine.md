@@ -79,6 +79,15 @@ cp claude-usage.example.json claude-usage.json
   dashboard shows the **local** Claude rows only, so it is the opencode view
   while the dashboard host stays the Claude view — do not read its Claude totals
   as the account total.
+- `hiddenProviders` (optional, default `[]`) — providers this host's dashboard
+  does not offer in the header's provider switch, though its database holds
+  them: `["opencode"]` on a dashboard host that ingests another machine's
+  opencode snapshot but has no use for the switch. It removes the provider from
+  `/api/summary`'s `providersPresent` and nothing else: ingest, the opencode
+  drill-down and a direct `?provider=opencode` request all still work. An
+  unknown provider, a non-array or hiding `claude` is a config error, and
+  every verb that reads the config refuses it, `ingest` and `push` included. See
+  [the provider switch](./dashboard.md#the-provider-switch).
 - `fableWeeklyBudgetUSD` (optional) — calibration for the **estimated Fable
   weekly gauge** (see [rate limits](./rate-limits.md#the-separate-fable-weekly-limit)): `$` at Anthropic's 100%. Omit to hide that gauge.
 - `fableWeeklyOffsetUSD` (optional) — two-point calibration offset: `$` our model

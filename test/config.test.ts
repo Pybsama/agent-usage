@@ -681,3 +681,28 @@ describe("opencodeMonthlyBudgetUSD", () => {
     expect(cfg(Number.MIN_VALUE).opencodeMonthlyBudgetUSD).toBe(Number.MIN_VALUE);
   });
 });
+
+describe("parseConfig: hiddenProviders", () => {
+  const parse = (v: unknown) => parseConfig(JSON.stringify({ hiddenProviders: v }));
+
+  test("a known non-default provider parses; absent stays absent", () => {
+    expect(parse(["opencode"]).hiddenProviders).toEqual(["opencode"]);
+    expect(parse([]).hiddenProviders).toEqual([]);
+    expect(parseConfig("{}").hiddenProviders).toBeUndefined();
+  });
+
+  test("an unknown provider is a config error, not ignored", () => {
+    expect(() => parse(["codex"])).toThrow(/hiddenProviders\[0\] must be one of: opencode/);
+    expect(() => parse(["opencode", 7])).toThrow(/hiddenProviders\[1\] must be one of/);
+  });
+
+  test("hiding the default provider is a config error", () => {
+    expect(() => parse(["claude"])).toThrow(/cannot hide the default provider "claude"/);
+  });
+
+  test("a non-array is a config error", () => {
+    for (const bad of ["opencode", { opencode: true }, null, 1]) {
+      expect(() => parse(bad)).toThrow(/hiddenProviders must be an array/);
+    }
+  });
+});

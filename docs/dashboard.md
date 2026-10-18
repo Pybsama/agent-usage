@@ -1184,8 +1184,9 @@ not there. At and below 560px the bar is a chip and a sheet and none of this
 applies; the phone header is unchanged at 90px.
 
 **It is only offered where there is a second corpus.** `/api/summary` reports
-`providersPresent` — which providers this database actually holds rows for, a
-fact about the machine rather than about the request — and the switch is drawn
+`providersPresent` — which providers this database actually holds rows for,
+minus any `hiddenProviders` hides, a fact about the machine rather than about
+the request — and the switch is drawn
 only when it names something other than `claude`, in the header bar and in the
 phone sheet alike. On a host that holds only Claude rows the control was one click to an all-zero
 dashboard that survived a reload with nothing on the page saying why. (The
@@ -1207,6 +1208,14 @@ preference. That request is skipped entirely while the preference is `claude`.
 A client that finds no `providersPresent`
 at all (a cached `app.js` against an older server) assumes both are available:
 hiding the control on a host that does have two corpora is the worse failure.
+
+**A host can hide a corpus it holds.** `config.hiddenProviders` (for example
+`["opencode"]`; see [cross-machine config](./cross-machine.md#config)) drops
+those providers from `providersPresent`, so the switch is not drawn and a stored
+`opencode` preference falls back to `claude` exactly as on a host without the
+rows. Only the offer moves: ingest keeps writing the rows, the opencode
+drill-down still opens, and a direct `?provider=opencode` request still answers
+the opencode corpus.
 
 **The state is a sticky preference, not a URL.** `overviewProvider` in
 `localStorage`, read and written through `src/pref.ts` exactly as

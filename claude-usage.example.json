@@ -7,6 +7,7 @@
   "opencodeMonthlyBudgetUSD": 400,
   "opencodeReportedUSD": { "2026-09": { "usd": 214, "at": "2026-09-24T14:00" } },
   "fableWeeklyOffsetUSD": 1098,
+  "hiddenProviders": [],
   "hostAliases": {
     "example-mini": "mac",
     "example-laptop": "macpro"

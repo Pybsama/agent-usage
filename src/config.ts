@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { repoKeyResolver } from "./pipeline-ledger";
+import { DEFAULT_PROVIDER, isProvider, PROVIDERS } from "./providers";
 import type { RootConfig } from "./scan";
 import { shortHostname } from "./store";
 
@@ -418,6 +419,20 @@ export interface SyncConfig {
    * control characters — because it ends up in an `href`.
    */
   muninnUrl?: string;
+  /**
+   * Providers this host's dashboard does not OFFER, though it may hold them.
+   *
+   *   "hiddenProviders": ["opencode"]
+   *
+   * The mini ingests a mirror of the macpro's opencode database, so its corpus
+   * holds opencode rows and the header would show the provider switch; the
+   * switch is only wanted on the machine that runs opencode. Hiding is a
+   * PRESENTATION fact: `/api/summary`'s `providersPresent` drops these, and
+   * ingest, the drill-down and an explicit `?provider=` request are untouched.
+   * Absent means `[]`. Values must be in `PROVIDERS`, and the default provider
+   * cannot be hidden — a dashboard with no provider to show is a config error.
+   */
+  hiddenProviders?: string[];
 }
 
 /**
@@ -775,6 +790,26 @@ export function parseConfig(text: string): SyncConfig {
     }
   }
 
+  let hiddenProviders: string[] | undefined;
+  if (o.hiddenProviders !== undefined) {
+    const v = o.hiddenProviders;
+    if (!Array.isArray(v)) {
+      throw new Error(`config.hiddenProviders must be an array of providers (e.g. ["opencode"])`);
+    }
+    for (const [i, p] of (v as unknown[]).entries()) {
+      if (p === DEFAULT_PROVIDER) {
+        throw new Error(`config.hiddenProviders cannot hide the default provider "${DEFAULT_PROVIDER}"`);
+      }
+      if (typeof p !== "string" || !isProvider(p)) {
+        throw new Error(
+          `config.hiddenProviders[${i}] must be one of: ` +
+            PROVIDERS.filter((x) => x !== DEFAULT_PROVIDER).join(", "),
+        );
+      }
+    }
+    hiddenProviders = [...(v as string[])];
+  }
+
   const ownerList = (field: "ghConfirmOwners" | "confirmExportOwners"): string[] | undefined => {
     const v = o[field];
     if (v === undefined) return undefined;
@@ -871,6 +906,7 @@ export function parseConfig(text: string): SyncConfig {
     ...(confirmExportRepos ? { confirmExportRepos } : {}),
     planDir: o.planDir as string | undefined,
     muninnUrl,
+    ...(hiddenProviders ? { hiddenProviders } : {}),
   };
 }
 
