@@ -75,6 +75,25 @@ describe("localSlugPaths and transcriptCwds", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("transcriptCwds skips a cwd inside an api-request line", () => {
+    // 311 of 515 recent transcripts with api lines carry `"cwd":"…"` inside one:
+    // a replayed tool_use input, unescaped because the blob nests it as JSON.
+    const dir = mkdtempSync(join(tmpdir(), "repo-derive-"));
+    try {
+      mkdirSync(join(dir, "-a"));
+      const blob = {
+        type: "api-request-blob",
+        sessionId: "s1",
+        hash: "ab",
+        message: { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "mcp__x__run", input: { cwd: "/src/replayed" } }] },
+      };
+      writeFileSync(join(dir, "-a", "s.jsonl"), `${JSON.stringify(blob)}\n{"type":"user","cwd":"/src/real"}\n`);
+      expect(transcriptCwds(dir)).toEqual(["/src/real"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("derivedRepoPaths and mergeRepoPaths", () => {

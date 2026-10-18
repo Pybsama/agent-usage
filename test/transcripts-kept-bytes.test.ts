@@ -7,7 +7,11 @@ import { closeSync, ftruncateSync, mkdtempSync, openSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  AGENT_EFFORT_BUDGET,
+  AGENT_EFFORT_RAW_CEILING,
   API_REQUEST_LINE_PREFIX,
+  collectSessionEfforts,
+  effortReadComplete,
   MAIN_LOOP_RAW_FACTOR,
   MAIN_LOOP_RAW_CEILING,
   collectAgentDetail,
@@ -479,5 +483,96 @@ describe("fix round 2: the raw ceiling's value and the newline charge", () => {
     const short = await collectMainLoopFeed([f], "kn1", { byteBudget: exact - 1 });
     expect(short.truncation).toEqual({ byBytes: true });
     expect(short.steps.map((s) => s.text)).toEqual(["step 1", "step 2"]);
+  });
+});
+
+describe("tailScan: kept-bytes widening", () => {
+  // A prose line, then `api` bytes of api-request lines, then a short kept tail.
+  const prose = (text: string) => asst("tw", "p1", "2026-10-17T10:00:00.000Z", text);
+  const tool = jl({ type: "assistant", sessionId: "tw", uuid: "t1", message: { role: "assistant", content: [] } });
+  const isProse = (l: string) => l.includes('"uuid":"p1"');
+  const write = (name: string, body: string) => {
+    const f = join(dir, name);
+    writeFileSync(f, body);
+    return f;
+  };
+
+  // The window holds the two api lines, the tool line and 200 bytes of the
+  // ~1 KB prose line, which it drops as a fragment.
+  const behind = () => prose("behind the blobs ".repeat(60)) + apiLine("tw", 3000) + apiLine("tw", 3000) + tool;
+  const behindWindow = () => bytes(apiLine("tw", 3000) + apiLine("tw", 3000) + tool) + 200;
+
+  test("api lines in the window push it back by their size", async () => {
+    const f = write("tw1.jsonl", behind());
+    const window = behindWindow();
+    expect((await tailScan(f, window, isProse)).found).toBe(false);
+    const wide = await tailScan(f, window, isProse, { rawCeiling: 4 * window });
+    expect(wide.found).toBe(true);
+    expect(wide.wholeFile).toBe(true);
+  });
+
+  test("the raw ceiling bounds the widening", async () => {
+    const f = write("tw2.jsonl", behind());
+    const window = behindWindow();
+    const capped = await tailScan(f, window, isProse, { rawCeiling: window + 100 });
+    expect(capped.found).toBe(false);
+    expect(capped.wholeFile).toBe(false);
+  });
+
+  test("a window with no api lines never widens", async () => {
+    const pad = Array.from({ length: 20 }, () => tool).join("");
+    const f = write("tw3.jsonl", prose("out of reach") + pad);
+    const window = bytes(pad);
+    const plain = await tailScan(f, window, isProse);
+    const wide = await tailScan(f, window, isProse, { rawCeiling: 1 << 20 });
+    expect(wide).toEqual(plain);
+    expect(wide.found).toBe(false);
+  });
+
+  test("a line the window cut in half, multi-byte text included, is re-read whole", async () => {
+    const text = "æøå ".repeat(200);
+    const p = prose(text);
+    const f = write("tw4.jsonl", tool + p + apiLine("tw", 3000) + tool);
+    // The window starts inside the prose line's æøå run: the byte in front of
+    // it (the probe byte) is a UTF-8 continuation byte, 0xA5 of "å".
+    const window = bytes(apiLine("tw", 3000) + tool) + 301;
+    let seen = "";
+    const r = await tailScan(f, window, (l) => (isProse(l) ? ((seen = l), true) : false), { rawCeiling: 1 << 20 });
+    expect(r.found).toBe(true);
+    expect(seen).toBe(p.slice(0, -1));
+    expect(JSON.parse(seen).message.content[0].text).toBe(text);
+  });
+});
+
+describe("agent effort read: kept bytes", () => {
+  const eff = (sid: string, uuid: string, effort: string) =>
+    jl({ type: "assistant", sessionId: sid, uuid, effort, message: { role: "assistant", content: [] } });
+
+  test("api lines are free under the kept budget; the raw ceiling still refuses", async () => {
+    const f = join(dir, "ke1.jsonl");
+    const body = eff("ke1", "e1", "high") + apiLine("ke1", 2000) + eff("ke1", "e2", "high");
+    writeFileSync(f, body);
+    const kept = bytes(eff("ke1", "e1", "high") + eff("ke1", "e2", "high"));
+    const read = await collectSessionEfforts([f], null, { byteBudget: kept, rawCeiling: bytes(body) });
+    expect(effortReadComplete(read)).toBe(true);
+    expect(read.efforts).toEqual({ high: 2 });
+    // Whole-file mode, the old charge, refuses the same file at the same budget.
+    expect(effortReadComplete(await collectSessionEfforts([f], null, { byteBudget: kept }))).toBe(false);
+    const refused = await collectSessionEfforts([f], null, { byteBudget: kept, rawCeiling: bytes(body) - 1 });
+    expect(refused.byBytes).toBe(true);
+    expect(refused.filesRead).toBe(0);
+  });
+
+  test("kept bytes over the budget withhold the map", async () => {
+    const f = join(dir, "ke2.jsonl");
+    const body = eff("ke2", "e1", "high") + eff("ke2", "e2", "low");
+    writeFileSync(f, body);
+    const read = await collectSessionEfforts([f], null, { byteBudget: bytes(body) - 1, rawCeiling: 4 * bytes(body) });
+    expect(read.byBytes).toBe(true);
+    expect(effortReadComplete(read)).toBe(false);
+  });
+
+  test("the route's raw ceiling is four times its kept budget", () => {
+    expect(AGENT_EFFORT_RAW_CEILING).toBe(4 * AGENT_EFFORT_BUDGET);
   });
 });

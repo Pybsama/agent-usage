@@ -16,6 +16,12 @@
   are stripped and subdirectory cwds are mapped to the nearest ancestor project
   root (a directory containing `.git`, by default). Falls back to the directory
   name only when `cwd` is absent.
+- **`api-request*` lines are skipped unparsed** (`parseEntry` returns null for
+  them). Claude Code 2.1.300+ writes `api-request`, `api-request-blob` and
+  `api-request-shape` lines; a blob replays whole request messages, and before
+  the skip the Jira-key and skill-span extractors read those as new turns.
+  `make backup && make rederive-api-request ARGS=--dry-run` (then without
+  `ARGS`) removes the rows that read left behind.
 - **Dedup** of the repeated streaming writes of the same `(message.id,
   requestId)` pair. **Policy: latest occurrence wins** (see the deviation note
   below).

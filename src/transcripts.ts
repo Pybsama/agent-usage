@@ -13,7 +13,9 @@
 
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
+  API_REQUEST_LINE_PREFIX,
   assistantTextFromEntry,
+  isApiRequestLine,
   isAssistantProseEntry,
   messageContentText as messageText,
   parseEntry,
@@ -37,22 +39,8 @@ export const PROMPT_LIST_MAX = 500;
  * a single request's IO while guaranteeing what is lost is the oldest history.
  */
 const PROMPT_BYTE_BUDGET = 256 * 1024 * 1024;
-/**
- * How every `api-request*` line begins. Claude Code 2.1.300+ writes three such
- * types (`api-request`, `api-request-blob`, `api-request-shape`) — the raw API
- * payloads, and nothing a reader here uses. Measured 2026-10-18 over the 232
- * main transcripts that carry them: 57.5% of their bytes (byte-weighted), 34.7%
- * in the median file. The writer serialises `type` first, so a `startsWith`
- * drops them unparsed. The four line readers in this file apply it; ingest
- * (`scan.ts`), `repo-derive.ts`'s `headCwd` and the backfill scripts still
- * parse them (plan slice P5).
- */
-export const API_REQUEST_LINE_PREFIX = '{"type":"api-request';
-
-/** A line every reader skips before `JSON.parse` — see `API_REQUEST_LINE_PREFIX`. */
-export function isApiRequestLine(line: string): boolean {
-  return line.startsWith(API_REQUEST_LINE_PREFIX);
-}
+/** Defined in `parse.ts` beside `parseEntry`, which drops the same lines. */
+export { API_REQUEST_LINE_PREFIX, isApiRequestLine };
 /**
  * Longest reply carried per prompt. Far tighter than `PROMPT_TEXT_MAX`: this is
  * the model's CLOSING message, which is normally a short summary, and 500 of
@@ -577,12 +565,19 @@ const EFFORT_KEY = '"effort":"';
  * PER FILE, deliberately not a shared pool: the pool would be spent by whichever
  * agents happened to be read first, and the 363-agent session on this corpus
  * would then report an arbitrary subset of its rows as unreadable. It charges
- * raw file size, api-request lines included, so it DOES refuse real files: 16
- * agent transcripts here and in the macpro mirror are over 8 MiB on disk
- * (measured 2026-10-18). Charging kept bytes there is plan slice P5; until
- * then this is a ceiling, not a rationing scheme.
+ * KEPT bytes (`streamTranscriptFiles`'s kept-prefix mode), so api-request lines
+ * are free; raw size is bounded by `AGENT_EFFORT_RAW_CEILING`. Measured
+ * 2026-10-18, here and in the macpro mirror: 17 agent transcripts are over
+ * 8 MiB on disk, and 9 of them (8.0-24.5 MiB raw) are under 8 MiB kept and now
+ * read; the other 8 carry no api lines and are still refused — but no longer
+ * by `stat`: a file up to `AGENT_EFFORT_RAW_CEILING` raw is streamed until its
+ * kept bytes pass 8 MiB, so each such file costs ~8 MiB of IO (before: none) on
+ * every uncached `/api/session-extras` load.
  */
 export const AGENT_EFFORT_BUDGET = 8 * 1024 * 1024;
+
+/** Raw on-disk bytes one agent effort read may stream — the IO bound behind the kept budget. */
+export const AGENT_EFFORT_RAW_CEILING = 4 * AGENT_EFFORT_BUDGET;
 
 /**
  * Is a `collectSessionEfforts` read complete enough to publish its map?
@@ -651,8 +646,9 @@ export async function collectSessionEfforts(
   files: string[],
   sessionId: string | null,
   // Overridable only so tests can exercise the budget without writing 256 MB of
-  // fixtures; the endpoint always uses a constant.
-  opts: { byteBudget?: number; sourceBase?: string } = {},
+  // fixtures; the endpoint always uses a constant. `rawCeiling` selects
+  // `streamTranscriptFiles`'s kept-prefix mode (the per-agent read passes it).
+  opts: { byteBudget?: number; sourceBase?: string; rawCeiling?: number } = {},
 ): Promise<CollectedEfforts> {
   const out: CollectedEfforts = {
     // Prototype-less for the same reason the tool histogram is: the keys come
@@ -705,6 +701,7 @@ export async function collectSessionEfforts(
       fileTitle = null;
     },
     opts.sourceBase,
+    opts.rawCeiling ?? null,
   );
 
   out.byBytes = read.byBytes;
@@ -2399,12 +2396,21 @@ export interface TailScanResult {
  * render "nothing to show". A FAILED read is distinguished from an empty one by
  * `errored`; see `TailScanResult` for why a caller that conflates them caches a
  * transient blip forever.
+ *
+ * `rawCeiling` makes `bytes` a window of KEPT bytes: on a miss, the bytes of
+ * the complete `isApiRequestLine` lines the walk skipped are read further back,
+ * repeatedly, until the window starts at byte 0, holds no more api lines, or
+ * spans `rawCeiling`. An api line that the window START cuts is a fragment and
+ * is not counted, so a window inside one big blob does not widen; the caller's
+ * next rung covers it. Measured 2026-10-18 over 274 agent files with api lines,
+ * against a whole-file walk: 137 of the 139 sentences within 512 KiB of kept
+ * bytes are found (94 before), and a file with no api lines reads what it read.
  */
 export async function tailScan(
   file: string,
   bytes: number,
   onLine: (line: string) => boolean,
-  opts: { sourceBase?: string } = {},
+  opts: { sourceBase?: string; rawCeiling?: number } = {},
 ): Promise<TailScanResult> {
   const path = resolveSourceFile(opts.sourceBase, file);
   // Unresolvable relative key — the same "nothing to show" as a missing file,
@@ -2415,23 +2421,50 @@ export async function tailScan(
     if (!(await handle.exists())) {
       return { found: false, wholeFile: true, errored: false, linesOffered: 0 };
     }
-    const start = Math.max(0, handle.size - Math.max(0, bytes));
+    const size = handle.size;
+    let start = Math.max(0, size - Math.max(0, bytes));
     // The probe byte, per the note above: one before the window, or nothing to
     // probe when the window already begins at byte 0.
-    const text = await handle.slice(start > 0 ? start - 1 : 0).text();
-    const parts = text.split("\n");
-    // With the probe byte in front, this drops the leading EMPTY string when the
-    // boundary was a line start and the leading FRAGMENT when it was not.
-    if (start > 0) parts.shift();
+    let seg = new Uint8Array(await handle.slice(start > 0 ? start - 1 : 0).arrayBuffer());
+    const decoder = new TextDecoder();
     let linesOffered = 0;
-    for (let i = parts.length - 1; i >= 0; i--) {
-      const line = parts[i]!;
-      // Blank tail line of a file that ends in a newline, and blank lines
-      // generally: nothing to parse, and not evidence of anything. Nor is an
-      // `isApiRequestLine` line.
-      if (!line || isApiRequestLine(line)) continue;
-      linesOffered++;
-      if (onLine(line)) return { found: true, wholeFile: start === 0, errored: false, linesOffered };
+    for (;;) {
+      const parts = decoder.decode(seg).split("\n");
+      // With the probe byte in front, this drops the leading EMPTY string when the
+      // boundary was a line start and the leading FRAGMENT when it was not.
+      if (start > 0) parts.shift();
+      let skipped = 0;
+      for (let i = parts.length - 1; i >= 0; i--) {
+        const line = parts[i]!;
+        // Blank tail line of a file that ends in a newline, and blank lines
+        // generally: nothing to parse, and not evidence of anything.
+        if (!line) continue;
+        // Nor is an `isApiRequestLine` line — but its bytes are counted, for
+        // the widening below.
+        if (isApiRequestLine(line)) {
+          skipped += Buffer.byteLength(line, "utf8") + 1;
+          continue;
+        }
+        linesOffered++;
+        if (onLine(line)) return { found: true, wholeFile: start === 0, errored: false, linesOffered };
+      }
+      // KEPT-BYTES WIDENING, only with `rawCeiling`: api-request lines filled
+      // part of the window, so read that many bytes further back and walk only
+      // the lines that adds — the window then holds `bytes` of kept text, up to
+      // `rawCeiling` raw. A window with no api lines never widens.
+      const raw = size - start;
+      if (opts.rawCeiling === undefined || start === 0 || skipped === 0 || raw >= opts.rawCeiling) break;
+      const next = Math.max(0, start - Math.min(skipped, opts.rawCeiling - raw));
+      // The dropped leading fragment (probe byte included) completes against
+      // the bytes in front of it, so it is re-decoded with them.
+      const nl = seg.indexOf(10);
+      const frag = nl >= 0 ? seg.subarray(0, nl) : seg;
+      const ext = new Uint8Array(await handle.slice(next > 0 ? next - 1 : 0, start - 1).arrayBuffer());
+      const joined = new Uint8Array(ext.length + frag.length);
+      joined.set(ext, 0);
+      joined.set(frag, ext.length);
+      seg = joined;
+      start = next;
     }
     return { found: false, wholeFile: start === 0, errored: false, linesOffered };
   } catch {
@@ -2676,8 +2709,23 @@ export interface CollectedHandoff {
  *     169.1 ms; 33 MB — 14.6 ms vs 49.2 ms; 27 MB — 13.1 ms vs 20.8 ms. The
  *     window is what buys that, and it is why the client can put this in the
  *     blocking fan-out (see the route) without it ever being the slow one.
+ *   - These numbers predate `HANDOFF_RAW_FACTOR` (2026-10-18). On a file
+ *     carrying api-request lines a miss now reads up to 4 + 64 = 68 MiB raw,
+ *     per file of the session; re-measured warm on the mini: ba8515e4 9.8-17.6
+ *     ms, f9041559 10.2-15.3 ms, a synthetic 95 MiB file at 83% api bytes
+ *     21-36 ms. Files without api lines read what they read before.
  */
 export const HANDOFF_WINDOW_LADDER = [1 * 1024 * 1024, 16 * 1024 * 1024] as const;
+
+/**
+ * Each rung is a window of KEPT bytes, read up to this many times the rung raw
+ * (`tailScan`'s `rawCeiling`): in the main transcripts that carry them,
+ * api-request lines are ~60% of the bytes (59.8% over 246 files, 2026-10-18;
+ * single files reach 83%), so a raw 16 MiB rung held ~7 MiB of turns. A file
+ * with no api lines reads what it read before. IO bound per file: 4 + 64 =
+ * 68 MiB on a miss of both rungs.
+ */
+export const HANDOFF_RAW_FACTOR = 4;
 
 /**
  * The session's own handoff prompt: the newest `handoff` fence any of its
@@ -2766,7 +2814,7 @@ export async function collectSessionHandoff(
 
     let read: TailScanResult | null = null;
     for (const bytes of ladder) {
-      read = await tailScan(path, bytes, onLine);
+      read = await tailScan(path, bytes, onLine, { rawCeiling: bytes * HANDOFF_RAW_FACTOR });
       // Found it, or saw the whole file — a wider window answers neither.
       // An ERRORED pass deliberately does NOT stop the ladder: `TailScanResult`
       // spells that out ("never let it suppress a retry", and it returns

@@ -28,6 +28,7 @@ import { closeSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { localRootDir, remoteRootDir, type SyncConfig } from "./config";
 import { readRemoteConfirmExports } from "./confirm-export";
+import { isApiRequestLine } from "./parse";
 import { normalizeProject } from "./project";
 import { gitProjectRoot } from "./projectroot";
 
@@ -105,9 +106,16 @@ function headCwd(file: string): string | null {
     fd = openSync(file, "r");
     const buf = Buffer.alloc(CWD_HEAD_BYTES);
     const n = readSync(fd, buf, 0, CWD_HEAD_BYTES, 0);
-    const m = /"cwd":("(?:[^"\\]|\\.)*")/.exec(buf.subarray(0, n).toString("utf8"));
-    const cwd = m ? (JSON.parse(m[1]!) as string) : null;
-    return cwd && cwd.startsWith("/") ? cwd : null;
+    // Line by line, so a `cwd` nested inside an api-request line (a replayed
+    // tool_use input) is never taken for the transcript's own.
+    for (const line of buf.subarray(0, n).toString("utf8").split("\n")) {
+      if (isApiRequestLine(line)) continue;
+      const m = /"cwd":("(?:[^"\\]|\\.)*")/.exec(line);
+      if (!m) continue;
+      const cwd = JSON.parse(m[1]!) as string;
+      return cwd && cwd.startsWith("/") ? cwd : null;
+    }
+    return null;
   } catch {
     return null;
   } finally {

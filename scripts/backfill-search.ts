@@ -435,8 +435,12 @@ export function assertSchemaCurrent(snap: CursorSnapshot, dbPath: string): void 
  * error that already happened), and a guard that throws cannot be used from a
  * `catch`.
  */
-export function checkCursors(before: CursorSnapshot, db: Database): { ok: boolean; line: string } {
-  const verdict = verifyCursors(before, db);
+export function checkCursors(
+  before: CursorSnapshot,
+  db: Database,
+  openSkillsReset: ReadonlyMap<string, string | null> = new Map(),
+): { ok: boolean; line: string } {
+  const verdict = verifyCursors(withOpenSkills(before, openSkillsReset), db);
   if (verdict.missing.length || verdict.changed.length) {
     return {
       ok: false,
@@ -456,7 +460,12 @@ export function checkCursors(before: CursorSnapshot, db: Database): { ok: boolea
     ? `; ${verdict.advanced.length} advanced by concurrent ingest (benign): ` +
       verdict.advanced.slice(0, 3).join(", ")
     : "";
-  const held = before.rows.size - verdict.advanced.length;
+  // A reset row reads as unchanged through `withOpenSkills`, so it is taken out
+  // of `held` here: "N of N unchanged; 1 reset" contradicted itself.
+  const advanced = new Set(verdict.advanced);
+  const resetHeld = [...openSkillsReset.keys()].filter((f) => before.rows.has(f) && !advanced.has(f)).length;
+  const reset = openSkillsReset.size ? `; ${openSkillsReset.size} open_skills reset by this run (allowed)` : "";
+  const held = before.rows.size - verdict.advanced.length - resetHeld;
   // "all 0 snapshotted rows unchanged, as required" was the line a run against a
   // FRESH or mistyped `--db` printed, which reads as a verified claim and is in
   // fact the guard having nothing to compare. And "0 of 1 ... unchanged, as
@@ -468,9 +477,28 @@ export function checkCursors(before: CursorSnapshot, db: Database): { ok: boolea
     line: !before.rows.size
       ? `Cursors: none to verify — this database had no cursor rows before the run${added}`
       : held
-        ? `Cursors: ${held} of ${before.rows.size} snapshotted rows unchanged, as required${added}${moved}`
-        : `Cursors: none of the ${before.rows.size} snapshotted rows was modified${added}${moved}`,
+        ? `Cursors: ${held} of ${before.rows.size} snapshotted rows unchanged, as required${added}${moved}${reset}`
+        : `Cursors: none of the ${before.rows.size} snapshotted rows was ${resetHeld ? "otherwise " : ""}modified${added}${moved}${reset}`,
   };
+}
+
+/**
+ * The snapshot with `open_skills` replaced for the files a script reset on
+ * purpose (`scripts/rederive-api-request.ts`), so exactly that column change on
+ * exactly those files reads as unchanged and any other change still counts.
+ */
+function withOpenSkills(before: CursorSnapshot, reset: ReadonlyMap<string, string | null>): CursorSnapshot {
+  const at = before.columns.indexOf("open_skills");
+  if (!reset.size || at < 0) return before;
+  const rows = new Map(before.rows);
+  for (const [file, value] of reset) {
+    const was = rows.get(file);
+    if (was === undefined) continue;
+    const cols = JSON.parse(was) as unknown[];
+    cols[at] = value;
+    rows.set(file, JSON.stringify(cols));
+  }
+  return { ...before, rows };
 }
 
 /** `file` -> the row's `columns` serialized, for whole-row comparison. */

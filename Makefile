@@ -740,3 +740,13 @@ backfill-pipeline: ## Populate pipeline_event + review_run from the transcript t
 backfill-session-files: ## Populate session_files + session_jira from the transcript trees and the opencode DB (`make backup` first; ARGS="--limit 200" to bound a first run; ARGS="--replace --dry-run" to plan a replace)
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-session-files.ts --config $(REPO)/claude-usage.json $(ARGS)
+
+# One-shot: remove the session_jira / message_tags / agent_links.skill rows the
+# pre-fix ingest took from api-request-blob lines. Deploy the fix first, then
+# `make stop && make backup && make rederive-api-request ARGS=--dry-run`, then
+# without ARGS, then `make start`. The script refuses while serve holds the DB.
+# A re-run changes nothing. The script's header has the rules.
+.PHONY: rederive-api-request
+rederive-api-request: ## Remove rows ingest took from api-request-blob lines (`make backup` first; ARGS=--dry-run to print the plan)
+	$(require-bun)
+	@$(BUN) run $(REPO)/scripts/rederive-api-request.ts --config $(REPO)/claude-usage.json $(ARGS)

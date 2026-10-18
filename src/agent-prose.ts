@@ -970,15 +970,27 @@ export const TAIL_RETRY_BYTES = 128 * 1024;
 export const TAIL_FINAL_BYTES = 512 * 1024;
 
 /**
+ * Each rung is a window of KEPT bytes: when api-request lines fill part of it,
+ * `tailScan` reads that much further back, up to this many times the rung raw.
+ * Those lines fill 33-52% of a window in the agent files that carry them
+ * (measured 2026-10-18), so 4x covers the typical file twice over.
+ */
+export const TAIL_RAW_FACTOR = 4;
+
+/**
  * How many agents one poll may read for, before the cap sheds.
  *
  * A ceiling on a pathological fan-out rather than a routine limit: the panel
  * draws a handful of agents at a time (4 live on this machine as this was
  * written), and the busiest minute in the whole corpus had 27 distinct agents
  * writing at once — so 32 covers the worst thing that has actually happened
- * here. At the measured 0.64 ms per 32 KB read, a full cap of cold reads is
- * ~20 ms of I/O spread over `PREVIEW_CONCURRENCY` lanes; a poll where nothing
- * moved costs one `stat` per agent (0.0022 ms) and no reads at all.
+ * here. A full cap of cache misses reads at most 32 x (32+128+512) KiB x
+ * `TAIL_RAW_FACTOR` = 84 MiB. Measured 2026-10-18 on the 32 largest agent
+ * transcripts with api lines (276 MiB), page cache warm, fresh reader per pass:
+ * real ids 21-23 ms (29-34 ms on a process's first pass; 8-11 ms before the
+ * widening, which found 11 sentences to its 18); every agent missing on every
+ * rung 35-39 ms (42-44 ms first). A poll where nothing moved costs one `stat`
+ * per agent (0.0022 ms) and no reads at all.
  */
 export const MAX_AGENTS_PER_POLL = 32;
 
@@ -1445,7 +1457,7 @@ export class AgentProseReader {
       }
       out.sentence = found;
       return true;
-    });
+    }, { rawCeiling: bytes * TAIL_RAW_FACTOR });
     return {
       sentence: out.sentence,
       blob: out.blob,

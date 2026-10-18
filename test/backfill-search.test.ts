@@ -449,6 +449,26 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     expect(() => assertSchemaCurrent(snapshotCursors(fresh), fresh)).not.toThrow();
   });
 
+  test("an open_skills reset is counted apart from the unchanged rows", () => {
+    const path = join(dir, "reset.db");
+    const store = new SqliteStore(path, { host: "mini" });
+    store.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1, openSkills: ["commit"] });
+    store.set("/b.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
+    const before = snapshotCursors(path);
+    store.db.query("UPDATE cursors SET open_skills = NULL WHERE file = '/a.jsonl'").run();
+    const reset = new Map([["/a.jsonl", null]]);
+    expect(checkCursors(before, store.db, reset)).toEqual({
+      ok: true,
+      line: "Cursors: 1 of 2 snapshotted rows unchanged, as required; 1 open_skills reset by this run (allowed)",
+    });
+    store.db.exec("DELETE FROM cursors WHERE file = '/b.jsonl'");
+    const onlyReset = { ...before, rows: new Map([...before.rows].filter(([f]) => f === "/a.jsonl")) };
+    expect(checkCursors(onlyReset, store.db, reset).line).toBe(
+      "Cursors: none of the 1 snapshotted rows was otherwise modified; 1 open_skills reset by this run (allowed)",
+    );
+    store.close();
+  });
+
   test("with no cursors to compare, the line says so instead of claiming a check", () => {
     // "all 0 snapshotted rows unchanged, as required" is what a run against a
     // fresh or mistyped `--db` printed: a verified-sounding claim about nothing.

@@ -25,6 +25,7 @@ import {
   agentIdFromPath,
   customTitleFromEntry,
   firstUserTextFromEntry,
+  isApiRequestLine,
   isSubagentTranscript,
   isUserTurnBoundary,
   mcpServersFromEntry,
@@ -1351,7 +1352,7 @@ function firstCwd(file: string): FirstCwdRead {
       const lines = pending.split("\n");
       pending = lines.pop()!; // last piece may be incomplete
       for (const line of lines) {
-        if (!line) continue;
+        if (!line || isApiRequestLine(line)) continue;
         let cwd: unknown;
         try {
           cwd = JSON.parse(line)?.cwd;
@@ -1364,7 +1365,7 @@ function firstCwd(file: string): FirstCwdRead {
     // Trailing newline-less final line, plus whatever bytes the decoder is
     // still holding (a truncated character at EOF becomes U+FFFD here).
     pending += decoder.end();
-    if (pending) {
+    if (pending && !isApiRequestLine(pending)) {
       try {
         const cwd = JSON.parse(pending)?.cwd;
         if (typeof cwd === "string" && cwd) return { ok: true, cwd };

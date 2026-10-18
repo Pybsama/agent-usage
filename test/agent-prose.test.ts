@@ -1209,6 +1209,22 @@ describe("AgentProseReader", () => {
     expect(ladder.retries).toBe(1);
   });
 
+  test("a sentence past 512 KB raw but inside 512 KB of kept bytes is found", async () => {
+    // 600 KB of api-request-blob lines between the closing report and 150 KB
+    // of tool traffic: the shape 45 of 274 agent files with api lines have.
+    const blob = (i: number) =>
+      JSON.stringify({ type: "api-request-blob", sessionId: SESSION, hash: `h${i}`,
+        message: { role: "user", content: [{ type: "text", text: "x".repeat(100 * 1024) }] } });
+    const lines = [
+      ...fixtureLines(),
+      ...Array.from({ length: 6 }, (_, i) => blob(i)),
+      ...Array.from({ length: 75 }, (_, i) => filler(2048, i)),
+    ];
+    const file = transcript("behind-blobs.jsonl", lines);
+    const s = (await new AgentProseReader().read([target({ file })])).sentences.get(agentProseKey(SESSION, AGENT));
+    expect(s?.text.startsWith(LAST_SENTENCE_START)).toBe(true);
+  });
+
   test("a sentence past 128 KB is found on the THIRD rung, and only there", async () => {
     // THE RUNG LIVE-ROW V3 PR 4 ADDED, with the panel open: on a real fan-out
     // the 32+128 ladder found 0 of 2 sentences and 32+512 found 1 of 2, because

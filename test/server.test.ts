@@ -3375,6 +3375,25 @@ describe("GET /api/session-extras", () => {
       xrow({ messageId: "xbg2", sessionId: "x-bigagent", sourceFile: bigAgent, agentId: "huge" }),
     );
 
+    // An agent transcript over 8 MiB on disk only because of api-request-blob
+    // lines: the budget charges kept bytes, so it reads.
+    const apiMain = join(xdir, "x-apiagent.jsonl");
+    writeFileSync(apiMain, easst("x-apiagent", "ap1", "high"));
+    xstore.upsert(xrow({ messageId: "xap", sessionId: "x-apiagent", sourceFile: apiMain }));
+    const apiAgent = join(xdir, "agent-apiheavy.jsonl");
+    const blob = (i: number) =>
+      JSON.stringify({ type: "api-request-blob", sessionId: "x-apiagent", hash: `h${i}`,
+        message: { role: "user", content: [{ type: "text", text: "x".repeat(1024 * 1024) }] } }) + "\n";
+    writeFileSync(
+      apiAgent,
+      easst("x-apiagent", "ap2", "medium") + Array.from({ length: 9 }, (_, i) => blob(i)).join("") +
+        easst("x-apiagent", "ap3", "medium"),
+    );
+    expect(statSync(apiAgent).size).toBeGreaterThan(8 * 1024 * 1024);
+    xstore.upsert(
+      xrow({ messageId: "xap2", sessionId: "x-apiagent", sourceFile: apiAgent, agentId: "apiheavy" }),
+    );
+
     // Every main-loop row is a SUBAGENT row, so `sessionTranscriptFiles` returns
     // no files — but `<sessionId>.jsonl` is on disk one directory up.
     mkdirSync(join(xdir, "fb", "subagents"), { recursive: true });
@@ -3561,6 +3580,12 @@ describe("GET /api/session-extras", () => {
     // Again scoped: the oversized agent file says nothing about the main read.
     expect(body.main).toEqual({ high: 1 });
     expect(body.mainByBytes).toBe(false);
+  });
+
+  test("an agent over 8 MiB on disk but not in kept bytes keeps its effort map", async () => {
+    const { body } = await xget("/api/session-extras?id=x-apiagent");
+    expect(body.agents.apiheavy).toEqual({ medium: 2 });
+    expect(body.truncation).toEqual({ byBytes: false });
   });
 
   test("a budget-exceeded read is flagged by the collector itself", async () => {

@@ -293,6 +293,21 @@ describe("collectSessionHandoff", () => {
     expect(got.truncated).toBe(true);
   });
 
+  // A rung is a window of KEPT bytes: api-request lines after the fence fill
+  // the raw 1000-byte window, but what is kept behind the fence fits in it.
+  test("api-request lines behind the fence do not push it out of the rung", async () => {
+    const api = (i: number) => JSON.stringify({ type: "api-request", sessionId: SESSION, id: `r${i}`, pad: "x".repeat(100) });
+    const f = transcript("api-tail.jsonl", [
+      said("older prose that pushes the fence off byte 0"),
+      said(fence("past the api lines")),
+      ...Array.from({ length: 8 }, (_, i) => api(i)),
+      said("ok"),
+    ]);
+    const got = await collectSessionHandoff([f], SESSION, { ladder: [1000] });
+    expect(got.text).toBe("past the api lines");
+    expect(got.truncated).toBe(false);
+  });
+
   test("the ladder widens until it reaches the fence", async () => {
     const f = transcript("deep2.jsonl", [said(fence("buried")), ...Array.from({ length: 40 }, (_, i) => said(`filler ${i}`))]);
     const got = await collectSessionHandoff([f], SESSION, { ladder: [200, 1 << 20] });

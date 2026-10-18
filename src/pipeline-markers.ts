@@ -31,6 +31,7 @@ import {
   MAX_NOTIFICATION_LEN,
   agentIdFromPath,
   assistantTextFromEntry,
+  isApiRequestLine,
   isAssistantProseEntry,
   messageContentText,
   projectOf,
@@ -4106,7 +4107,7 @@ export function addReviewerActivity(acc: ReviewerActivity, entry: unknown): void
 export function reviewerActivityOf(text: string): ReviewerActivity {
   const acc: ReviewerActivity = { toolUses: 0, executing: 0 };
   for (const line of text.split("\n")) {
-    if (!line.includes('"tool_use"')) continue;
+    if (!line.includes('"tool_use"') || isApiRequestLine(line)) continue;
     try {
       addReviewerActivity(acc, JSON.parse(line));
     } catch {
@@ -4403,6 +4404,7 @@ const readsTask = (input: string, task: string) => input.includes(`${task}.outpu
 /** `outputReads` for the tool calls in `text` (a transcript head) that read one of `tasks`. */
 function seedOutputReads(text: string, tasks: string[], out: Map<string, string>): void {
   for (const line of text.split("\n")) {
+    if (isApiRequestLine(line)) continue;
     if (!line.includes('"tool_use"') || !tasks.some((t) => line.includes(t))) continue;
     let obj: any;
     try {
@@ -5145,6 +5147,7 @@ function noteRepoHints(
  */
 export function seedRepoHints(text: string, ctx: ParseContext, state: PipelineScanState): void {
   for (const line of text.split("\n")) {
+    if (isApiRequestLine(line)) continue;
     const composes = line.includes("pbcopy") || line.includes("clip.sh");
     if (!composes && !line.includes(SQUASH_SKILL) && !GH_PR_ANY_RE.test(line)) continue;
     let obj: any;

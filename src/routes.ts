@@ -48,6 +48,7 @@ import {
 } from "./limits";
 import {
   AGENT_EFFORT_BUDGET,
+  AGENT_EFFORT_RAW_CEILING,
   bucketPromptCosts,
   type CollectedEfforts,
   collectAgentDescriptions,
@@ -3280,6 +3281,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         try {
           read = await collectSessionEfforts([a.file], null, {
             byteBudget: AGENT_EFFORT_BUDGET,
+            rawCeiling: AGENT_EFFORT_RAW_CEILING,
             sourceBase,
           });
         } catch {

@@ -170,10 +170,35 @@ export interface ParseContext {
   host?: string;
 }
 
-/** Parse one raw JSONL line to its entry object, or null when unparseable. */
+/**
+ * How every `api-request*` line begins. Claude Code 2.1.300+ writes three such
+ * types (`api-request`, `api-request-blob`, `api-request-shape`) — the raw API
+ * payloads, and nothing a reader here uses. Measured 2026-10-18 over the 232
+ * main transcripts that carry them: 57.5% of their bytes (byte-weighted), 34.7%
+ * in the median file. The writer serialises `type` first, so a `startsWith`
+ * drops them unparsed.
+ *
+ * Not only dead weight: an `api-request-blob` replays whole request messages
+ * (`{type, sessionId, hash, message: {role, content}}`), and an extractor that
+ * reads `message.content` without checking `type` takes a replayed message for
+ * a new one — the Jira-key and skill-span extractors did. `parseEntry` drops
+ * them, which covers ingest and every backfill; readers that `JSON.parse`
+ * lines themselves call `isApiRequestLine`.
+ */
+export const API_REQUEST_LINE_PREFIX = '{"type":"api-request';
+
+/** A line every reader skips before `JSON.parse` — see `API_REQUEST_LINE_PREFIX`. */
+export function isApiRequestLine(line: string): boolean {
+  return line.startsWith(API_REQUEST_LINE_PREFIX);
+}
+
+/**
+ * Parse one raw JSONL line to its entry object, or null when unparseable or an
+ * `isApiRequestLine` line.
+ */
 export function parseEntry(line: string): unknown | null {
   const trimmed = line.trim();
-  if (!trimmed) return null;
+  if (!trimmed || isApiRequestLine(trimmed)) return null;
   try {
     return JSON.parse(trimmed);
   } catch {
