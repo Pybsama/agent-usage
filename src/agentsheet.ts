@@ -142,9 +142,11 @@ export interface AgentDetail {
    * The main-loop read hit its byte budget partway.
    *
    * A squeezed read always leaves a chronological PREFIX of the session (reading
-   * stops at the first over-budget file), so `true` means "what is here is real,
-   * and it stops early" — `available` stays true and no `stepsReason` is set,
+   * stops at the first line that would overrun the budget, mid-file), so `true`
+   * means "what is here is real, and it stops early" — `available` stays true,
    * which is exactly why the client must not read a full-looking feed as whole.
+   * A cut that stopped before the first step also carries `stepsReason:
+   * "file-too-large"`, since there is nothing to show.
    */
   truncation?: { byBytes: boolean };
   /** Main transcripts on the session's file list that were not there. */
@@ -801,9 +803,10 @@ const PREVIEWS_CUT = "step previews stop partway down";
  * The MAIN LOOP's two admissions, in the same slot and the same voice as the one
  * above — one line, muted, directly under the head of the feed.
  *
- * `FEED_CUT` is `truncation.byBytes`: the read stopped at the first over-budget
- * file, so what is on screen is a chronological PREFIX of the session and the
- * counts beside it are the prefix's. It is deliberately NOT a `stepsReason` on
+ * `FEED_CUT` is `truncation.byBytes`: the read stopped partway through a file,
+ * so what is on screen is a chronological PREFIX of the session and the counts
+ * beside it are the prefix's. The note names the last step's clock, and the
+ * Story marks every prompt typed after it as not read (`feedCutAt`). It is deliberately NOT a `stepsReason` on
  * the wire — the response stays `available` and ships what it read — so this
  * sentence is the only thing that can say so.
  *
@@ -812,7 +815,11 @@ const PREVIEWS_CUT = "step previews stop partway down";
  * subagent gets. Said out loud because the difference is otherwise invisible —
  * the same feed, chaptered a different way.
  */
-const FEED_CUT = "this session's transcript was too large to read whole — the feed stops partway";
+const FEED_CUT = "this session's transcript was too large to read whole — the feed stops";
+/** What a prompt chapter past the cut says instead of its (absent) work and reply. */
+const PROMPT_UNREAD = "not read — the feed stops before this prompt";
+/** What the chapter holding the cut's last step says in place of its whole-turn reply. */
+const PROMPT_PARTIAL = "partly read — the feed stops inside this turn";
 const PROMPTS_UNCHAPTERED =
   "the prompt list is incomplete — showing the main loop's own narration instead of prompt chapters";
 
@@ -829,9 +836,22 @@ function previewsCutNote(d: AgentDetail): HTMLElement | null {
  * which sheet happened to be open.
  */
 function feedCutNote(d: AgentDetail): HTMLElement | null {
-  return d.truncation?.byBytes === true
-    ? el("div", { class: "muted previews-cut" }, FEED_CUT)
-    : null;
+  if (d.truncation?.byBytes !== true) return null;
+  const at = feedCutAt(d);
+  const where =
+    at === null ? " partway" : ` at ${timelineTimeLabel(new Date(at), SHEET_CLOCK_WITH_DATE)}`;
+  return el("div", { class: "muted previews-cut" }, FEED_CUT + where);
+}
+
+/**
+ * The last returned step's time (ms) on a CUT feed, else null. A prompt typed
+ * after it has no steps here only because the read stopped — while
+ * `/api/session-prompts` read the whole file and still carries its reply.
+ */
+function feedCutAt(d: AgentDetail): number | null {
+  if (d.truncation?.byBytes !== true || !d.steps?.length) return null;
+  const at = Date.parse(d.steps[d.steps.length - 1]!.ts);
+  return Number.isFinite(at) ? at : null;
 }
 
 /**
@@ -1747,12 +1767,26 @@ function renderStory(
     feed.append(el("div", { class: "muted previews-cut" }, PROMPTS_UNCHAPTERED));
 
   if (prompts) {
-    for (const w of windows) {
+    const cutAt = feedCutAt(d);
+    // The window holding the cut's last step: the last one with any chapter.
+    let cutWindow = -1;
+    if (cutAt !== null)
+      for (const [wi, w] of windows.entries()) if (w.toCi > w.fromCi) cutWindow = wi;
+    for (const [wi, w] of windows.entries()) {
       const p = w.prompt === null ? undefined : prompts[w.prompt];
       if (w.prompt !== null && p) {
         const run: ChapterStep[] = [];
         for (let ci = w.fromCi; ci < w.toCi; ci++) run.push(...(sheetChapters[ci]?.steps ?? []));
-        feed.append(renderPromptHead(w.prompt, p, run));
+        const head = renderPromptHead(w.prompt, p, run);
+        // PAST THE CUT: no steps by construction, and its reply would read as an
+        // answer to work this feed has no record of — say so instead.
+        const at = Date.parse(p.timestamp);
+        if (cutAt !== null && Number.isFinite(at) && at > cutAt) {
+          head.append(el("div", { class: "muted pc-unread" }, PROMPT_UNREAD));
+          feed.append(head);
+          continue;
+        }
+        feed.append(head);
       }
       // THE SIGN-OFF IS THE CHAPTER, NOT A CARD, whenever the two hold the same
       // prose — which is the ordinary case. See `replyEchoesTail`.
@@ -1770,6 +1804,12 @@ function renderStory(
               reply: echoed && ci === w.toCi - 1,
             }),
           );
+      }
+      // CUT INSIDE THIS TURN: the reply is the end of the whole turn, and the
+      // feed holds only its start — so the marker stands where the card would.
+      if (wi === cutWindow) {
+        feed.append(el("div", { class: "muted pc-unread pc-partial" }, PROMPT_PARTIAL));
+        continue;
       }
       const reply = p && !echoed ? renderReplyCard(p) : null;
       if (reply) feed.append(reply);

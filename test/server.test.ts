@@ -5302,9 +5302,9 @@ describe("GET /api/session-agent?agent=main", () => {
       host: "127.0.0.1",
       roots: [],
       rateLimitsDir: join(mdir, "no-ratelimits"),
-      // Bigger than `k2`'s second file, smaller than the two together: the
-      // budget is SHARED across the list, so the first file is read and the
-      // second is skipped whole.
+      // Bigger than `k2`'s first file, smaller than the two together: the
+      // budget is SHARED across the list and charged per kept line, so the
+      // first file is read and the read stops in the second.
       mainLoopByteBudget: statSync(k2a).size + 1,
     });
     tinyBase = `http://127.0.0.1:${tinyRunning.port}`;
@@ -5544,7 +5544,9 @@ describe("GET /api/session-agent?agent=main", () => {
     // Earliest-first order means the budget drops the newest history — but only
     // if the read STOPS. Stepping over the big file and reading the small one
     // behind it would ship a feed with a silent hole in the middle of it, and
-    // say `available: true` with nothing to mark the gap.
+    // say `available: true` with nothing to mark the gap. (`k7-big` is over
+    // the raw ceiling, four budgets; the kept-bytes cut is in
+    // test/transcripts-kept-bytes.test.ts.)
     const files = ["k7-a.jsonl", "k7-big.jsonl", "k7-c.jsonl"].map((f) => join(mdir, f));
     const budget = statSync(files[0]!).size + statSync(files[2]!).size;
     const read = await collectMainLoopFeed(files, "k7", { byteBudget: budget });

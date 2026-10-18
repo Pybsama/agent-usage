@@ -162,8 +162,8 @@ export interface StartServerOptions {
    */
   sourceBase?: string;
   /**
-   * Bytes one `agent=main` feed request may read, overriding
-   * `MAIN_LOOP_BYTE_BUDGET`.
+   * Kept bytes one `agent=main` feed request may read, overriding
+   * `MAIN_LOOP_BYTE_BUDGET` (the raw ceiling follows it, at four times).
    *
    * TEST-ONLY, and the reason it has to exist at the server rather than at the
    * collector: no real session is both multi-file and over the 16 MiB cap, so

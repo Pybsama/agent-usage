@@ -711,6 +711,8 @@ export const stylesheet = `
      so .run-errs and .run-dur inside it keep their treatment. */
   .pc-chip { display: block; margin-top: 7px; font-size: 11.5px; color: var(--muted);
     overflow-wrap: anywhere; }
+  /* A prompt typed after a byte-cut feed's last step: in the chip's slot. */
+  .pc-unread { margin-top: 7px; font-size: 11.5px; font-style: italic; }
   /* The main loop's answer, closing the chapter — a .card with the report card's
      own .card-head bar and no expand button in it (the reply is capped at 4k on
      the wire, so there is nothing to expand to). */

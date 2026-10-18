@@ -38,6 +38,22 @@ export const PROMPT_LIST_MAX = 500;
  */
 const PROMPT_BYTE_BUDGET = 256 * 1024 * 1024;
 /**
+ * How every `api-request*` line begins. Claude Code 2.1.300+ writes three such
+ * types (`api-request`, `api-request-blob`, `api-request-shape`) — the raw API
+ * payloads, and nothing a reader here uses. Measured 2026-10-18 over the 232
+ * main transcripts that carry them: 57.5% of their bytes (byte-weighted), 34.7%
+ * in the median file. The writer serialises `type` first, so a `startsWith`
+ * drops them unparsed. The four line readers in this file apply it; ingest
+ * (`scan.ts`), `repo-derive.ts`'s `headCwd` and the backfill scripts still
+ * parse them (plan slice P5).
+ */
+export const API_REQUEST_LINE_PREFIX = '{"type":"api-request';
+
+/** A line every reader skips before `JSON.parse` — see `API_REQUEST_LINE_PREFIX`. */
+export function isApiRequestLine(line: string): boolean {
+  return line.startsWith(API_REQUEST_LINE_PREFIX);
+}
+/**
  * Longest reply carried per prompt. Far tighter than `PROMPT_TEXT_MAX`: this is
  * the model's CLOSING message, which is normally a short summary, and 500 of
  * them ride along in one response — an uncapped field would let a handful of
@@ -60,8 +76,9 @@ export function capPromptText(text: string, max = PROMPT_TEXT_MAX): string {
 interface StreamedFiles {
   /**
    * Part of the history was never seen: a file did not fit the byte budget and
-   * was skipped whole, or a file failed PART-WAY through (decode error, rotated
-   * under us) and only what was parsed before the failure is in the accumulator.
+   * was skipped or cut off (see `rawCeiling`), or a file failed PART-WAY
+   * through (decode error, rotated under us) and only what was parsed before
+   * the failure is in the accumulator.
    */
   byBytes: boolean;
   /** Files that could not be opened/read (aged out, unmounted remote, …). */
@@ -115,16 +132,26 @@ export function resolveSourceFile(
  * "right" order — a prompt list wants its newest entries, a feed has to start
  * at the beginning to be readable at all.
  *
- * The budget has WHOLE-FILE granularity: a file either fits and is read in
- * full, or is skipped entirely and flagged `byBytes`. Nothing is ever cut
- * mid-stream, so what a budget costs is always whole files.
+ * By default the budget has WHOLE-FILE granularity: a file either fits and is
+ * read in full, or is skipped entirely and flagged `byBytes`, and the read
+ * steps over it to the smaller files behind it — which a histogram or a prompt
+ * list is happy to do.
  *
- * `stopAtOversize` is the second half of that choice, and only the feed sets
- * it: a squeeze must leave the read a PREFIX of the history, so the first file
- * that does not fit ends the read instead of being stepped over. Off by
- * default, because a histogram or a prompt list is happy to step over one big
- * file and keep collecting from the smaller ones behind it — where a feed
- * stepping over one would open mid-session or carry a silent hole.
+ * Passing `rawCeiling` selects the other mode (kept-prefix), and only the
+ * main-loop feed passes it, because
+ * a feed must stay a PREFIX of the history (one that steps over a file opens
+ * mid-session or carries a silent hole):
+ *  - the budget is charged with KEPT bytes, counted per line as it is read —
+ *    an `isApiRequestLine` line is free — so a file over the budget on disk
+ *    still reads when what the reader keeps of it fits;
+ *  - running out mid-file STOPS at that line, flags `byBytes`, and reads no
+ *    later file;
+ *  - raw size still bounds the IO: `rawCeiling`, shared across the list,
+ *    refuses up front a file that would pass it, and that refusal also ends
+ *    the read.
+ * A file stopped before it handed on a single line does not count as read.
+ *
+ * Both modes drop `isApiRequestLine` lines before `onLine`.
  *
  * `onFileEnd` (optional) runs after every file, including the ones skipped or
  * failed, so a collector holding per-file state can flush it exactly once per
@@ -136,12 +163,16 @@ async function streamTranscriptFiles(
   onLine: (line: string) => void,
   onFileEnd?: () => void,
   sourceBase?: string,
-  stopAtOversize = false,
+  rawCeiling: number | null = null,
 ): Promise<StreamedFiles> {
   const out: StreamedFiles = { byBytes: false, filesMissing: 0, filesRead: 0 };
+  const keptPrefix = rawCeiling !== null;
   let budget = byteBudget;
+  let rawLeft = rawCeiling ?? 0;
+  let stopped = false;
 
   for (const file of files) {
+    if (stopped) break;
     const path = resolveSourceFile(sourceBase, file);
     if (path === null) {
       // Unresolvable — a relative key with no base to resolve it against. Counted
@@ -152,44 +183,64 @@ async function streamTranscriptFiles(
       continue;
     }
     let opened = false;
+    let linesKept = 0;
     try {
       const handle = Bun.file(path);
       if (!(await handle.exists())) {
         out.filesMissing++;
         continue;
       }
-      if (handle.size > budget) {
+      if (handle.size > (keptPrefix ? rawLeft : budget)) {
         out.byBytes = true;
-        // Doesn't fit. Skip it whole and keep going — an older, smaller file
-        // may still fit inside what is left — unless the caller needs a
-        // PREFIX, in which case this is where the history it can vouch for
-        // ends. (`break` still runs the `finally` below, so `onFileEnd` fires
-        // for this file exactly as the `continue` would have.)
-        if (stopAtOversize) break;
+        // Doesn't fit. Whole-file mode skips it and keeps going — an older,
+        // smaller file may still fit inside what is left. Kept-prefix mode
+        // ends the read here. (`break` still runs the `finally` below, so
+        // `onFileEnd` fires for this file exactly as `continue` would have.)
+        if (keptPrefix) break;
         continue;
       }
-      budget -= handle.size;
+      if (keptPrefix) rawLeft -= handle.size;
+      else budget -= handle.size;
       opened = true;
       const reader = handle.stream().getReader();
       const decoder = new TextDecoder();
       let rest = "";
+      // False when a kept-prefix read has just run out of budget on `line`.
+      // `newline`: false only for a last line with no final "\n", which is
+      // charged the bytes it has.
+      const take = (line: string, newline = true): boolean => {
+        if (isApiRequestLine(line)) return true;
+        if (keptPrefix) {
+          const bytes = Buffer.byteLength(line, "utf8") + (newline ? 1 : 0);
+          if (bytes > budget) return false;
+          budget -= bytes;
+        }
+        linesKept++;
+        onLine(line);
+        return true;
+      };
       try {
-        for (;;) {
+        reading: for (;;) {
           const { done, value } = await reader.read();
           if (done || !value) break;
           rest += decoder.decode(value, { stream: true });
           let nl: number;
           while ((nl = rest.indexOf("\n")) >= 0) {
-            onLine(rest.slice(0, nl));
+            const line = rest.slice(0, nl);
             rest = rest.slice(nl + 1);
+            if (!take(line)) {
+              stopped = true;
+              break reading;
+            }
           }
         }
       } finally {
         await reader.cancel().catch(() => {});
       }
       // Trailing line of a file with no final newline.
-      if (rest) onLine(rest);
-      out.filesRead++;
+      if (!stopped && rest && !take(rest, false)) stopped = true;
+      if (stopped) out.byBytes = true;
+      if (!stopped || linesKept > 0) out.filesRead++;
     } catch {
       if (opened) {
         // Failed PART-WAY through a file we had already started parsing (decode
@@ -521,10 +572,11 @@ const EFFORT_KEY = '"effort":"';
  *
  * PER FILE, deliberately not a shared pool: the pool would be spent by whichever
  * agents happened to be read first, and the 363-agent session on this corpus
- * would then report an arbitrary subset of its rows as unreadable. Measured over
- * all 8,341 agent transcripts on this box the largest is under 8 MB, so this
- * refuses nothing that exists — it is a ceiling against a pathological file, not
- * a rationing scheme.
+ * would then report an arbitrary subset of its rows as unreadable. It charges
+ * raw file size, api-request lines included, so it DOES refuse real files: 16
+ * agent transcripts here and in the macpro mirror are over 8 MiB on disk
+ * (measured 2026-10-18). Charging kept bytes there is plan slice P5; until
+ * then this is a ceiling, not a rationing scheme.
  */
 export const AGENT_EFFORT_BUDGET = 8 * 1024 * 1024;
 
@@ -844,8 +896,13 @@ type TranscriptRead = "ok" | "file-missing" | "file-too-large";
  *
  * `isAgentFile` selects the size rule, not the parse: an `agent-<id>.jsonl` is
  * small and always read, while the main-transcript FALLBACK path can point at a
- * ~100 MB session file that is not worth streaming for one agent's slice, so it
- * is refused above `byteBudget`.
+ * ~100 MB session file that is not worth streaming for one agent's slice. That
+ * path is refused up front (`"file-too-large"`) when the file is over
+ * `byteBudget` on disk — a RAW ceiling, the IO bound this click route had
+ * before api-request lines were dropped. Kept bytes are never above raw bytes,
+ * so no kept-bytes cut can follow, and a read that starts reads the whole file.
+ *
+ * Every `isApiRequestLine` line is dropped before `onLine`.
  *
  * Deliberately NOT `streamTranscriptFiles`: that one spends a budget across a
  * LIST of files newest-first and reports per-file counts, which is the session
@@ -863,6 +920,9 @@ async function readTranscriptLines(
     if (!(await handle.exists())) return "file-missing";
     if (!isAgentFile && handle.size > byteBudget) return "file-too-large";
     opened = true;
+    const take = (line: string): void => {
+      if (!isApiRequestLine(line)) onLine(line);
+    };
     const reader = handle.stream().getReader();
     const decoder = new TextDecoder();
     let rest = "";
@@ -873,14 +933,16 @@ async function readTranscriptLines(
         rest += decoder.decode(value, { stream: true });
         let nl: number;
         while ((nl = rest.indexOf("\n")) >= 0) {
-          onLine(rest.slice(0, nl));
+          const line = rest.slice(0, nl);
           rest = rest.slice(nl + 1);
+          take(line);
         }
       }
     } finally {
       await reader.cancel().catch(() => {});
     }
-    if (rest) onLine(rest); // trailing line of a file with no final newline
+    // Trailing line of a file with no final newline.
+    if (rest) take(rest);
   } catch {
     // Failed part-way through: the caller keeps what `onLine` already saw.
     // Never got a byte => the file is unreadable, same answer as absent.
@@ -922,7 +984,8 @@ export async function collectAgentDetail(
   // writing 256 MB of fixtures; the endpoint always uses the constant.
   opts: { byteBudget?: number; sourceBase?: string } = {},
 ): Promise<AgentDetail> {
-  const out: AgentDetail = {
+  // Built fresh twice: once to fold into, once for a refusal after a cut.
+  const empty = (): AgentDetail => ({
     prompt: null,
     result: null,
     // Prototype-less: tool names are third-party strings (MCP servers name their
@@ -932,7 +995,8 @@ export async function collectAgentDetail(
     available: false,
     promptTruncated: false,
     resultTruncated: false,
-  };
+  });
+  const out = empty();
   const path = resolveSourceFile(opts.sourceBase, file);
   // Unresolvable relative key: `available: false`, the same answer a file that
   // has aged off disk gets. Never a throw — see `resolveSourceFile`.
@@ -990,7 +1054,8 @@ export async function collectAgentDetail(
     opts.byteBudget ?? PROMPT_BYTE_BUDGET,
     handleLine,
   );
-  if (read !== "ok") return { ...out, reason: read };
+  // A refusal ships a fresh empty envelope, never what `out` holds.
+  if (read !== "ok") return { ...empty(), reason: read };
 
   out.available = true;
   // Prompt and result are capped INDEPENDENTLY (either can be the long one), and
@@ -1107,9 +1172,11 @@ export const STEP_TEXT_BUDGET = 1024 * 1024;
 export { MAIN_AGENT as MAIN_LOOP_AGENT } from "./webshared";
 
 /**
- * Bytes one main-loop feed request may read, SHARED across the session's files
- * (`streamTranscriptFiles` spends it in list order; a file that does not fit is
- * skipped whole and costs nothing).
+ * KEPT bytes one main-loop feed request may read, SHARED across the session's
+ * files: `streamTranscriptFiles`'s kept-prefix mode charges it per line, and
+ * `isApiRequestLine` lines cost nothing. Raw size is bounded separately, by
+ * `MAIN_LOOP_RAW_CEILING`. The measurements below predate the split, when a
+ * file's whole size was charged.
  *
  * Its own constant and far below `PROMPT_BYTE_BUDGET`'s 256 MB, because this
  * read is on the click path: the sheet opens on it. Measured on this box
@@ -1126,10 +1193,29 @@ export { MAIN_AGENT as MAIN_LOOP_AGENT } from "./webshared";
  * does not degrade the next click.
  *
  * What it costs: 6 of the 17,599 main transcripts on disk (0.034%, the smallest
- * of them 19.0 MiB) get no feed at all and answer `file-too-large`. The
+ * of them 19.0 MiB) got no feed at all and answered `file-too-large`. The
  * corpus's p99 is 3.2 MiB, so the cap is nowhere near the ordinary session.
+ * Measured 2026-10-18 over the 28,405 main transcripts here and in the macpro
+ * mirror: charging whole files refused 18; charging kept bytes refuses 2 (67.8
+ * and 98.5 MiB, past the raw ceiling) and cuts 10 to a prefix.
  */
 export const MAIN_LOOP_BYTE_BUDGET = 16 * 1024 * 1024;
+
+/**
+ * The main-loop feed's raw ceiling as a multiple of its kept budget — what a
+ * test-only `byteBudget` override scales the ceiling by.
+ */
+export const MAIN_LOOP_RAW_FACTOR = 4;
+
+/**
+ * Raw on-disk bytes one main-loop feed request may stream, shared across its
+ * files — the bound on IO behind a click once api-request lines stopped being
+ * charged. A file that would pass it is refused before a line is read. It is
+ * one of three ways the main feed answers `file-too-large`: the other two are a
+ * first kept line over the whole budget, and a kept-bytes cut that lands before
+ * the first main-loop step.
+ */
+export const MAIN_LOOP_RAW_CEILING = MAIN_LOOP_RAW_FACTOR * MAIN_LOOP_BYTE_BUDGET;
 
 /**
  * `12345` as `12,345` — thousands-grouped, and the SAME string on every host.
@@ -1526,14 +1612,14 @@ export async function collectAgentSteps(
  *    second file, so an undeduped read of 77e08c31 would ship 871 steps for the
  *    537 that happened.
  *  - **`files` are passed EARLIEST-STARTING first**, the opposite of the order
- *    the prompt/tools readers pass, with `stopAtOversize` so a squeeze leaves a
+ *    the prompt/tools readers pass, in kept-prefix mode so a squeeze leaves a
  *    PREFIX of the session rather than a feed with a hole in it. See the call
  *    site.
  *
  * `prompt` has no counterpart for the main loop and is the caller's `null`; the
  * `result` and `toolCounts` the agent route gets from `collectAgentDetail` fall
- * out of this pass instead, so the main loop's sheet costs ONE read of a file
- * that reaches 16 MiB rather than two.
+ * out of this pass instead, so the main loop's sheet costs ONE read of the
+ * session's files (up to `MAIN_LOOP_RAW_CEILING` raw) rather than two.
  */
 export async function collectMainLoopFeed(
   files: string[],
@@ -1550,7 +1636,8 @@ async function collectFeed(
   sessionId: string,
   opts: FeedOpts = {},
 ): Promise<AgentSteps> {
-  const out: AgentSteps = {
+  // Built fresh twice: once to fold into, once for a refusal after a cut.
+  const empty = (): AgentSteps => ({
     available: false,
     steps: [],
     files: [],
@@ -1560,7 +1647,8 @@ async function collectFeed(
     toolCounts: Object.create(null),
     errors: 0,
     thinkTurns: 0,
-  };
+  });
+  const out = empty();
   const mainLoop = source.kind === "main";
   let path: string | null = null;
   let isAgentFile = false;
@@ -1927,15 +2015,16 @@ async function collectFeed(
     // this way, a squeeze drops the NEWEST part of a session — deliberate, since
     // a feed that starts in the middle of a session is unreadable.
     //
-    // `stopAtOversize` is the other half of that, and it is what keeps the
-    // dropped part a TAIL. Without it the helper steps over the file that did
-    // not fit and reads the ones behind it, which on an earliest-first list is
-    // either a feed that opens mid-session (first file skipped) or one with a
-    // silent hole in it (a middle file skipped) — both shipped `available: true`
-    // with nothing in the payload saying so. With it, whatever came back is a
-    // PREFIX of the session: an over-budget first file leaves `filesRead === 0`
-    // and answers `file-too-large` below, and a later one leaves a truncated
-    // tail flagged `truncation.byBytes`.
+    // Kept-prefix mode (the raw-ceiling argument) is the other half of that,
+    // and it is what keeps the dropped part a TAIL. Without it the helper steps over the file that did not fit
+    // and reads the ones behind it, which on an earliest-first list is either a
+    // feed that opens mid-session (first file skipped) or one with a silent
+    // hole in it (a middle file skipped) — both shipped `available: true` with
+    // nothing in the payload saying so. With it, whatever came back is a PREFIX
+    // of the session: a first file refused at the raw ceiling leaves
+    // `filesRead === 0` and answers `file-too-large` below, and a budget that
+    // runs out later — mid-file included — leaves a truncated tail flagged
+    // `truncation.byBytes`.
     //
     // No `onFileEnd`: the per-file state a collector would flush there
     // (`pending`, the turn accumulator) must SURVIVE a file boundary here. A
@@ -1948,7 +2037,7 @@ async function collectFeed(
       handleLine,
       undefined,
       opts.sourceBase,
-      true,
+      opts.byteBudget === undefined ? MAIN_LOOP_RAW_CEILING : opts.byteBudget * MAIN_LOOP_RAW_FACTOR,
     );
     out.truncation = { byBytes: read.byBytes };
     out.filesMissing = read.filesMissing;
@@ -1971,7 +2060,8 @@ async function collectFeed(
       opts.byteBudget ?? PROMPT_BYTE_BUDGET,
       handleLine,
     );
-    if (read !== "ok") return { ...out, reason: read };
+    // A refusal ships a fresh empty envelope, never what `out` holds.
+    if (read !== "ok") return { ...empty(), reason: read };
     out.available = true;
   }
 
@@ -2063,9 +2153,13 @@ async function collectFeed(
   // Without it the route answers `available: true` with no steps, no result and
   // nothing to say why, and the sheet paints an empty panel that reads as a bug.
   // Gated on the WHOLE feed being empty, so it can never contradict a step or a
-  // report that was found.
+  // report that was found. A kept-bytes cut that stopped before the first step
+  // read only PART of the session, so it says `file-too-large` instead — the
+  // opencode feed's answer to the same squeeze. `byBytes` is also set by a read
+  // that failed part-way, which then reads as too large too: rare, and still
+  // true that the feed is incomplete.
   if (mainLoop && out.available && out.steps.length === 0 && lastSaid.text === null)
-    out.reason = "no-main-loop-lines-in-transcript";
+    out.reason = out.truncation?.byBytes ? "file-too-large" : "no-main-loop-lines-in-transcript";
   return out;
 }
 
@@ -2151,6 +2245,9 @@ const HEAD_SCAN_LINE_CAP = 4 * 1024 * 1024;
  * MINUS the trailing-line branch, so a single-line file with no final newline
  * silently yielded nothing.
  *
+ * `isApiRequestLine` lines are never offered, though they still count toward
+ * the budget, which bounds the IO.
+ *
  * Returns whether `onLine` ever returned true. Fail-soft: a missing or
  * unreadable file is `false`, not a throw — every caller treats "no result" as
  * simply nothing to show.
@@ -2187,7 +2284,7 @@ export async function headScan(
           const line = rest.slice(0, nl);
           rest = rest.slice(nl + 1);
           scanned += line.length + 1;
-          if (onLine(line)) {
+          if (!isApiRequestLine(line) && onLine(line)) {
             found = true;
             break outer;
           }
@@ -2205,7 +2302,7 @@ export async function headScan(
       await reader.cancel().catch(() => {});
     }
     // Trailing line of a file with no final newline.
-    if (!found && !abandoned && rest && scanned < budget) found = onLine(rest);
+    if (!found && !abandoned && rest && scanned < budget && !isApiRequestLine(rest)) found = onLine(rest);
     return found;
   } catch {
     return false;
@@ -2326,8 +2423,9 @@ export async function tailScan(
     for (let i = parts.length - 1; i >= 0; i--) {
       const line = parts[i]!;
       // Blank tail line of a file that ends in a newline, and blank lines
-      // generally: nothing to parse, and not evidence of anything.
-      if (!line) continue;
+      // generally: nothing to parse, and not evidence of anything. Nor is an
+      // `isApiRequestLine` line.
+      if (!line || isApiRequestLine(line)) continue;
       linesOffered++;
       if (onLine(line)) return { found: true, wholeFile: start === 0, errored: false, linesOffered };
     }

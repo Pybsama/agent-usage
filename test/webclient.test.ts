@@ -65,7 +65,7 @@ import {
   type Pace,
   type Projection,
 } from "../src/liveview";
-import { localHm, MD_TABLE } from "../src/format";
+import { localHm, MD_TABLE, timelineTimeLabel } from "../src/format";
 // The one server-side value this file pins a client constant against: the Fable
 // card filters the shared weekly series by model, and its prefix has to be the
 // same claim as the server's SQL `LIKE`. The client cannot import it (this
@@ -12933,6 +12933,88 @@ describe("the subagent sheet", () => {
       const node = await openMain(FEED, null, { result: "Halfway there" });
       expect(node.querySelector(".prompt-chapter")).toBeNull();
       expect(node.textContent).toContain("the prompt list is incomplete");
+    });
+
+    test("a CUT feed marks the prompts it never reached, and says where it stopped", async () => {
+      // `truncation.byBytes`: the feed is a chronological prefix ending at 4 s,
+      // while `/api/session-prompts` read the whole file — so prompts 1 and 2
+      // (10 s, 20 s) arrive with replies and no steps, and used to render as
+      // answered prompts that did no work.
+      const cut = FEED.slice(0, 3);
+      const node = await openMain(cut, PROMPTS, { truncation: { byBytes: true } });
+      const heads = [...node.querySelectorAll<HTMLElement>(".prompt-chapter")];
+      expect(heads.map((h) => h.dataset.prompt)).toEqual(["0", "1", "2"]);
+      const unread = (h: HTMLElement): string | undefined =>
+        h.querySelector(".pc-unread")?.textContent ?? undefined;
+      expect(unread(heads[0]!)).toBeUndefined();
+      expect(unread(heads[1]!)).toBe("not read — the feed stops before this prompt");
+      expect(unread(heads[2]!)).toBe("not read — the feed stops before this prompt");
+      // The past-the-cut reply is not shown as an answer to work the sheet has
+      // no record of.
+      expect(node.textContent).not.toContain("Wrote it up in docs/.");
+      // The note names the clock of the last step it returned.
+      const label = timelineTimeLabel(new Date(Date.parse(cut[2]!.ts)), true);
+      const note = [...node.querySelectorAll(".previews-cut")].map((n) => n.textContent).join("|");
+      expect(note).toContain(`the feed stops at ${label}`);
+    });
+
+    test("the cut boundary: the LAST step's clock, and a prompt at that clock is read", async () => {
+      // Steps at 2 s, 3 s and 4 s; the cut is at 4 s. A prompt at 3 s sits
+      // between the first and the last step (read), one at exactly 4 s owns the
+      // last step (read, partly), one 1 ms later is past the cut (not read).
+      const cut = FEED.slice(0, 3);
+      const prompts = [
+        prompt({ reply: null }),
+        prompt({ timestamp: ts(3000), text: "between", reply: "Reply to between." }),
+        prompt({ timestamp: ts(4000), text: "at the cut", reply: "Reply to at the cut." }),
+        prompt({ timestamp: ts(4001), text: "just after", reply: "Reply to just after." }),
+      ];
+      const node = await openMain(cut, prompts, { truncation: { byBytes: true } });
+      const heads = [...node.querySelectorAll<HTMLElement>(".prompt-chapter")];
+      expect(heads.map((h) => h.dataset.prompt)).toEqual(["0", "1", "2", "3"]);
+      const unread = (h: HTMLElement): boolean => h.querySelector(".pc-unread") !== null;
+      expect(heads.map(unread)).toEqual([false, false, false, true]);
+      expect(node.textContent).toContain("Reply to between.");
+      expect(node.textContent).not.toContain("Reply to just after.");
+    });
+
+    test("the chapter the cut lands IN says it is partly read and drops its reply", async () => {
+      // `/api/session-prompts` read the whole file, so prompt 2's reply is the
+      // END of a turn this feed holds only the start of.
+      const cut = FEED.slice(0, 3);
+      const prompts = [
+        prompt({ reply: null }),
+        prompt({ timestamp: ts(2500), text: "the cut turn", reply: "Reply to the whole turn." }),
+        prompt({ timestamp: ts(10000), text: "after", reply: "Reply to after." }),
+      ];
+      const node = await openMain(cut, prompts, { truncation: { byBytes: true } });
+      const partial = [...node.querySelectorAll<HTMLElement>(".pc-partial")];
+      expect(partial.map((n) => n.textContent)).toEqual([
+        "partly read — the feed stops inside this turn",
+      ]);
+      // After the turn's last step, before the next prompt's heading.
+      expect(partial[0]!.previousElementSibling!.classList.contains("chapter")).toBe(true);
+      expect((partial[0]!.nextElementSibling as HTMLElement).dataset.prompt).toBe("2");
+      expect(node.textContent).not.toContain("Reply to the whole turn.");
+      expect(node.querySelector(".reply-card")).toBeNull();
+    });
+
+    test("uncut, the same chapter is whole: no marker, and its reply is shown", async () => {
+      const prompts = [
+        prompt({ reply: null }),
+        prompt({ timestamp: ts(2500), text: "the cut turn", reply: "Reply to the whole turn." }),
+        prompt({ timestamp: ts(10000), text: "after", reply: "Reply to after." }),
+      ];
+      const node = await openMain(FEED.slice(0, 3), prompts, { truncation: { byBytes: false } });
+      expect(node.querySelector(".pc-partial") !== null).toBe(false);
+      expect(node.textContent).toContain("Reply to the whole turn.");
+    });
+
+    test("an UNCUT feed marks nothing, whatever its prompts hold", async () => {
+      const node = await openMain(FEED.slice(0, 3), PROMPTS, { truncation: { byBytes: false } });
+      expect(node.querySelector(".pc-unread")).toBeNull();
+      expect(node.textContent).toContain("Wrote it up in docs/.");
+      expect(node.textContent).not.toContain("the feed stops");
     });
 
     test("a subagent is untouched by any of it, whatever the host is holding", async () => {

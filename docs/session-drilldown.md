@@ -233,6 +233,15 @@ built over that layer, so it reads `11 chapters` for eleven prompts rather than
 heading itself, not to a chapter index — an empty window has no chapter of its
 own to scroll to.
 
+**A cut feed says where it stops.** When the main-loop read runs out of its
+kept-bytes budget (`truncation.byBytes`, see [api.md](./api.md)), the note at
+the top names the last step's time. The prompt window that holds that step ends
+with *partly read — the feed stops inside this turn*, and its reply card is
+hidden. Every later prompt keeps its heading but shows *not read — the feed
+stops before this prompt* instead of steps or a reply: the prompts come from a
+read of the whole file, the steps do not, so an unmarked heading there would
+read as a turn that did no work.
+
 The fold runs **per prompt window and is concatenated**, which is not an
 implementation detail: a turn ends with the main loop speaking and the next
 prompt arrives after that, so one fold over the whole feed gives the previous
