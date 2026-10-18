@@ -1230,15 +1230,19 @@ export interface LivePlanStrip {
   total: number | null;
   /** The review round the latest dispatch label states, or null. */
   round: number | null;
-  /** This session's ordinal among the plan's legs, oldest first. */
-  leg: number;
+  /**
+   * This session's ordinal among the plan's legs, oldest first. Null (with
+   * `legs` and `handovers`) for a session identified only by its first prompt
+   * that the corpus attribution does not hold, which `/api/plans` never counts.
+   */
+  leg: number | null;
   /** How many legs the plan has had, this one included. */
-  legs: number;
+  legs: number | null;
   /** How many of those legs began after everything before them had ended. */
-  handovers: number;
+  handovers: number | null;
   // NO `via` FIELD, and its absence is a decision rather than an omission: the
   // shipped identification rule requires the title and the path match to name
-  // the SAME plan (see `LivePlanIndex.planFor` and the skip trigger it records),
+  // the SAME plan (see `LivePlanIndex.agreedSlug` and the skip trigger it records),
   // so a signal field could only ever say "both". If the rule is ever widened
   // back to "title else path", this is where the discriminator goes.
 }

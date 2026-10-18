@@ -137,7 +137,7 @@ function row(over: Partial<UsageRow>): UsageRow {
 }
 
 /** One session: a usage span, a harvested title, and N references to a plan. */
-function seedSession(
+export function seedSession(
   store: SqliteStore,
   opts: {
     sessionId: string;
@@ -175,7 +175,7 @@ function seedSession(
 }
 
 /** One dispatch: an agent's own usage row, its resolved type, and its label. */
-function seedDispatch(
+export function seedDispatch(
   store: SqliteStore,
   opts: { sessionId: string; agentId: string; at: string; type: string; description: string },
 ): void {

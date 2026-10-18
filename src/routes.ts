@@ -4726,7 +4726,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           said,
           // WHICH PLAN THIS SESSION IS EXECUTING, and where it has got to —
           // `{ slug, title, url, step, total, round, leg, legs, handovers }` or
-          // null (see `LivePlanStrip` and `LivePlanIndex.observeLive`). NO `via`:
+          // null, with leg/legs/handovers null for a first-prompt-only session
+          // (see `LivePlanStrip` and `LivePlanIndex.observeLive`). NO `via`:
           // under the agreement gate it could only ever say "both", and it is
           // where the discriminator goes if the rule is ever widened.
           //

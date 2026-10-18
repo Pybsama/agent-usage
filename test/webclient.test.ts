@@ -97,12 +97,15 @@ import {
   EXEC,
   NOSTEP,
   OVERSTEP,
+  OVERSTEP_SLUG,
   LATE,
   READER,
   SLATED_SLUG,
   SLATELESS,
   STALEROUND,
+  seedDispatch,
   seedPlanStore,
+  seedSession,
   titleTheLateSession,
   writePlanDir,
 } from "./plan-fixture";
@@ -13993,6 +13996,49 @@ describe("the live panel's plan strip", () => {
       ]),
     );
     expect(document.querySelector(".live-plan")).toBeNull();
+  });
+
+  test("a strip with no leg (first-prompt only, not in the corpus) renders no leg", () => {
+    // Two path refs and a title naming no plan: identified live through the
+    // first prompt, never counted by `/api/plans`, so the server sends null legs.
+    const own = new SqliteStore(join(dir, "legless.db"), { host: "mini" });
+    try {
+      seedPlanStore(own);
+      for (const [id, label] of [["legless-step-00001", "Implement PR 1: the thing"], ["legless-bare-00001", "Implement the thing"]]) {
+        seedSession(own, {
+          sessionId: id, slug: OVERSTEP_SLUG, refs: 2, title: "keep going",
+          startedAt: "2026-08-14T12:00:00.000Z", endedAt: "2026-08-14T13:00:00.000Z",
+        });
+        own.upsertText({
+          sessionId: id, uuid: `${id}-u0`, kind: "user", project: "/Users/rune/source/private/claude-usage",
+          timestamp: "2026-08-14T12:00:00.000Z", text: `execute plans/${OVERSTEP_SLUG}.mdx`,
+        });
+        seedDispatch(own, {
+          sessionId: id, agentId: `${id}-a1`, at: "2026-08-14T12:10:00.000Z",
+          type: "opus-implementer", description: label,
+        });
+      }
+      const idx = new LivePlanIndex({ planDir: join(dir, "plans") });
+      idx.refresh(own);
+      const poll = idx.observeLive(own, ["legless-step-00001", "legless-bare-00001"]);
+      const render = (sessionId: string) => {
+        const plan = poll.strip(own, sessionId);
+        expect(plan).toMatchObject({ slug: OVERSTEP_SLUG, leg: null, legs: null, handovers: null });
+        paint(live([session({ sessionId, plan })]));
+        return block(sessionId).querySelector<HTMLElement>(".live-plan")!;
+      };
+      const stepped = render("legless-step-00001");
+      expect(stepped.querySelector<HTMLElement>(".live-plan-coord")!.textContent).toBe("PR 1 of 2");
+      expect(stepped.title).toBe(
+        "The third slated plan. Identified by this session's own opening prompt and the plan files it read, one ingest tick behind (a minute).",
+      );
+      // Nothing to coordinate: no coord cell, so no dangling `· ` separator.
+      const bare = render("legless-bare-00001");
+      expect(bare.querySelector(".live-plan-name")!.textContent).toBe(OVERSTEP_SLUG);
+      expect(bare.querySelector(".live-plan-coord")).toBeNull();
+    } finally {
+      own.close();
+    }
   });
 });
 

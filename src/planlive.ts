@@ -59,6 +59,7 @@ export type PlanLiveStore = Pick<
   SqliteStore,
   | "planPathRows"
   | "sessionPromptTitles"
+  | "sessionsFirstPrompt"
   | "planSessionAggregates"
   | "planDispatches"
   | "sessionsWithImplementerDispatch"
@@ -314,7 +315,7 @@ export class LivePlanIndex {
    *
    * NO PLAN FILES MEANS NO CORPUS QUERY. A configured directory that is missing
    * or empty used to scan all 281k text rows once a minute for as long as the
-   * dashboard ran, to build an attribution against zero slugs that `planFor`
+   * dashboard ran, to build an attribution against zero slugs that `agreedSlug`
    * could only ever answer null from. It is not the "off" case — that is
    * `planDir` absent — it is the one a fresh checkout, a renamed wiki or an
    * unmounted volume puts the host in, silently and for as long as nobody looks.
@@ -337,7 +338,7 @@ export class LivePlanIndex {
       // stored titles to find the 83 that name a slug (2026-08-14) would be a
       // table scan per tick. What it can miss is a session that named a plan in its
       // opening prompt and then never opened the file — and the LIVE case
-      // recovers exactly that, per session, in `planFor`. What it must not miss
+      // recovers exactly that, per session, in `observeLive`. What it must not miss
       // is the conflict resolution (title vs. a stronger path argmax), and it
       // does not: any session with path rows is in this map.
       const titles = store.sessionPromptTitles([...refs.keys()]);
@@ -437,25 +438,35 @@ export class LivePlanIndex {
     const beating = new Set(sessionIds);
     for (const id of [...this.gate.keys()]) if (!beating.has(id)) this.gate.delete(id);
     const liveSlug = new Map<string, string | null>();
+    const legless = new Set<string>();
     if (this.planDir && this.plans.length && sessionIds.length) {
-      // TWO BATCHED QUERIES FOR THE WHOLE PAYLOAD, in the order the rule asks
-      // its questions in and for the same reason: the title is one indexed
-      // lookup and the gate is a walk of the session's agent rows, so the gate
-      // is asked only about sessions the two cheap signals already agree on.
+      // AT MOST THREE BATCHED QUERIES, cheapest first, so the gate is asked
+      // only about sessions the title-or-first-prompt and path signals agree on.
+      // The first prompt is read only where the title names no plan and a path
+      // ref exists (rule 2 rejects every other session without it).
       const titles = store.sessionPromptTitles([...sessionIds]);
-      const candidates = sessionIds.filter(
-        (id) => this.agreedSlug(titles.get(id) ?? null, id) !== null,
+      const titleSlug = new Map(
+        sessionIds.map((id) => [id, planSlugFromTitle(titles.get(id), this.slugs)] as const),
       );
+      const prompts = store.sessionsFirstPrompt(
+        sessionIds.filter((id) => this.refs.has(id) && titleSlug.get(id) === null),
+      );
+      const agreed = (id: string) =>
+        this.agreedSlug(titleSlug.get(id) ?? null, prompts.get(id) ?? null, id);
+      const candidates = sessionIds.filter((id) => agreed(id) !== null);
       const unlatched = candidates.filter((id) => this.gate.get(id) === undefined);
       if (unlatched.length) {
         const yes = store.sessionsWithImplementerDispatch([...unlatched]);
         for (const id of unlatched) this.gate.set(id, yes.has(id));
       }
       for (const id of sessionIds) {
-        liveSlug.set(
-          id,
-          this.gate.get(id) ? this.agreedSlug(titles.get(id) ?? null, id) : null,
-        );
+        const slug = this.gate.get(id) ? agreed(id) : null;
+        liveSlug.set(id, slug);
+        // Found through the first prompt and absent from the corpus under this
+        // slug: `/api/plans` never counts it, so neither may the strip.
+        if (slug !== null && titleSlug.get(id) === null && this.attribution.get(id)?.slug !== slug) {
+          legless.add(id);
+        }
       }
     }
     this.snapshot = new PlanPollSnapshot({
@@ -465,6 +476,7 @@ export class LivePlanIndex {
       attribution: this.attribution,
       sessionsBySlug: this.sessionsBySlug,
       liveSlug,
+      legless,
     });
     this.liveKey = key;
     return this.snapshot;
@@ -501,6 +513,9 @@ export class LivePlanIndex {
    *    `/api/live`'s composite `title`, which puts Claude Code's auto-generated
    *    `sessionName` first. This is the half that says the session was STARTED to
    *    work this plan, and it is the half the misidentifying session lacked.
+   *    A title that names no plan falls back to the session's FIRST PROMPT
+   *    (`sessionsFirstPrompt`), live only — `refresh` does not read it. Why, and
+   *    what it measured: docs/live-sessions.md, "first-prompt fallback".
    * 2. ...and the strongest ANCHORED `paths` match names the same one — the half
    *    that says the session actually opened the file.
    * 3. ...and the session has dispatched an implementation-class subagent
@@ -521,8 +536,12 @@ export class LivePlanIndex {
    * evidence gained. The threshold still governs the corpus attribution that the
    * leg grouping is built from (`refresh`), which is where it belongs.
    */
-  private agreedSlug(title: string | null, sessionId: string): string | null {
-    const fromTitle = planSlugFromTitle(title, this.slugs);
+  private agreedSlug(
+    titleSlug: string | null,
+    firstPrompt: string | null,
+    sessionId: string,
+  ): string | null {
+    const fromTitle = titleSlug ?? planSlugFromTitle(firstPrompt, this.slugs);
     if (fromTitle === null) return null;
     const fromPath = this.refs.get(sessionId)?.[0] ?? null;
     if (fromPath === null || fromPath.slug !== fromTitle) return null;
@@ -571,10 +590,18 @@ class PlanPollSnapshot implements LivePlanSnapshot {
   private readonly sessionsBySlug: ReadonlyMap<string, readonly string[]>;
   /** Every observed session's answer: a slug, or an explicit null. */
   private readonly liveSlug: ReadonlyMap<string, string | null>;
+  /** Strip sessions the corpus attribution does not count as a leg — see `liveBySlug`. */
+  private readonly legless: ReadonlySet<string>;
   /**
    * The same thing inverted — the extra legs a plan has that the warm corpus
    * attribution has not seen yet, because their titles were harvested between
-   * two ticks.
+   * two ticks: the next refresh reads that title and counts the leg too.
+   *
+   * `legless` SESSIONS ARE NOT IN HERE. A session found only through its first
+   * prompt is one the corpus never reads that way, so no later tick counts it
+   * (c5000e3d on 2026-10-18: two path refs, under `PLAN_MIN_PATH_REFS`).
+   * Folding it in made its siblings say `leg 2 of 5` while `/api/plans` said
+   * 4 legs, for good; its own strip shows no leg instead.
    *
    * FOLDED GHOSTS ARE IN HERE, DELIBERATELY. `/api/live` names its whole live
    * set, ghosts included, and the row loop then throws a folded row's strip away
@@ -613,6 +640,7 @@ class PlanPollSnapshot implements LivePlanSnapshot {
     attribution: ReadonlyMap<string, PlanAttribution>;
     sessionsBySlug: ReadonlyMap<string, readonly string[]>;
     liveSlug: ReadonlyMap<string, string | null>;
+    legless: ReadonlySet<string>;
   }) {
     this.key = o.key;
     this.muninnUrl = o.muninnUrl;
@@ -620,8 +648,9 @@ class PlanPollSnapshot implements LivePlanSnapshot {
     this.attribution = o.attribution;
     this.sessionsBySlug = o.sessionsBySlug;
     this.liveSlug = o.liveSlug;
+    this.legless = o.legless;
     for (const [sessionId, slug] of o.liveSlug) {
-      if (slug === null) continue;
+      if (slug === null || o.legless.has(sessionId)) continue;
       this.liveBySlug.set(slug, [...(this.liveBySlug.get(slug) ?? []), sessionId]);
     }
   }
@@ -643,6 +672,16 @@ class PlanPollSnapshot implements LivePlanSnapshot {
     if (slug === null) return null;
     const plan = this.bySlug.get(slug);
     if (!plan) return null;
+    const labels = this.labelsFor(store, sessionId);
+    const head = {
+      slug: plan.slug,
+      title: plan.title,
+      url: muninnPlanUrl(this.muninnUrl, plan.slug),
+      step: stepForSession(labels),
+      total: plan.total,
+      round: roundForSession(labels),
+    };
+    if (this.legless.has(sessionId)) return { ...head, leg: null, legs: null, handovers: null };
 
     const legs = this.legsFor(store, slug);
     const at = legs.findIndex((l) => l.sessionId === sessionId);
@@ -656,14 +695,8 @@ class PlanPollSnapshot implements LivePlanSnapshot {
     const leg = at === -1 ? legs.length + 1 : at + 1;
     const legCount = at === -1 ? legs.length + 1 : legs.length;
 
-    const labels = this.labelsFor(store, sessionId);
     return {
-      slug: plan.slug,
-      title: plan.title,
-      url: muninnPlanUrl(this.muninnUrl, plan.slug),
-      step: stepForSession(labels),
-      total: plan.total,
-      round: roundForSession(labels),
+      ...head,
       leg,
       legs: legCount,
       handovers: legs.filter((l) => l.handover).length,

@@ -1230,8 +1230,8 @@ plan's real title, its handover count and how the session was identified are in
 the tooltip, because the line has a 360px phone to fit inside. It is **per
 session, never one strip at the top**: two machines can run campaigns at once.
 
-**Every fragment is optional except the legs, and the nulls are the majority, not
-an error state.** `PR 2 of 3` needs the plan document to carry a slate — 51 of
+**Every fragment is optional except the legs (absent only after the first-prompt
+fallback, below), and the nulls are the majority, not an error state.** `PR 2 of 3` needs the plan document to carry a slate — 51 of
 177 corpus plan files do — and `PR 2` alone is what the other 126 render. A step
 past its slate (`PR 5` against a slate of 2) drops the denominator rather than
 printing `PR 5 of 2`, which reads as a dashboard bug rather than as a plan that
@@ -1264,7 +1264,9 @@ Three conditions, all required — the strip renders for a session that
 
 1. **names the plan in its own DB title** (`session_meta.title`, the harvested
    first prompt — explicitly *not* the panel's `title`, which prefers Claude
-   Code's auto-generated session name), and
+   Code's auto-generated session name) — or, when that title names no plan, in
+   its **first prompt** (the earliest typed or peer-sent prompt, which the
+   120-char title cap and a peer launch never reach), and
 2. **read that same plan file**: the strongest extension-anchored match over that
    session's `message_text(kind='paths')` rows names the same slug, and
 3. **dispatched an implementation-class subagent** (`opus-implementer`) at some
@@ -1287,6 +1289,23 @@ that lose it opened with a prose prompt, or with a prompt long enough that
 
 A session that merely **read** a plan file therefore draws nothing, which is the
 point: a wrong attribution is worse than no strip.
+
+**The first-prompt fallback.** Condition 1 reads the first prompt only when the
+title names no plan. Over a snapshot of the production corpus (2026-10-18), it
+adds 30 sessions that pass all three conditions (72 → 102 of the 659 sessions
+with a plan path ref), each hand-checked as a real execution, and removes none.
+It is **live only**: the corpus attribution behind `/api/plans` and the leg
+grouping reads titles and paths alone. Reading the first prompt there changed 24
+corpus attributions (21 new, 3 reassigned) on the 2026-10-18 snapshot; 11
+hand-judged as sessions that mentioned or read the plan without executing it.
+So a session found through the fallback that the corpus does not hold under the
+same slug (1 of the 30: `c5000e3d`, two path refs, under `PLAN_MIN_PATH_REFS`)
+shows the plan, step and round but **no leg**, and is not counted in its
+siblings' legs: a session found only through its first prompt never adds a
+leg `/api/plans` does not count. Two older gaps remain: the rollup's ledger
+extension counts merge sessions outside the corpus that the strip does not
+(3 strips on the 2026-10-18 snapshot), and a title harvested between two ticks
+is counted on the strip one tick before `/api/plans`.
 
 ### Freshness: one ingest tick, not the poll
 

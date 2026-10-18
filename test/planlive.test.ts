@@ -17,30 +17,43 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LivePlanIndex, type LivePlanSnapshot, type PlanLiveStore } from "../src/planlive";
+import { PlanRollupIndex } from "../src/planrollup";
 import { SqliteStore } from "../src/store";
 import {
   EXEC,
   LATE,
+  NOSTEP_SLUG,
+  OVERSTEP,
+  OVERSTEP_SLUG,
   PRIOR,
   READER,
+  READER_SLUG,
   SLATED_SLUG,
+  seedDispatch,
   seedExtraLeg,
   seedPlanStore,
+  orchestrateTitle,
+  seedSession,
   titleTheLateSession,
   writePlanDir,
 } from "./plan-fixture";
 
 /** A real store wearing a counter per method — the queries, not the answers. */
-type Counted = PlanLiveStore & { counts: Record<string, number> };
+type Counted = PlanLiveStore & { counts: Record<string, number>; promptAsks: string[][] };
 function counting(store: SqliteStore): Counted {
   const counts: Record<string, number> = {};
+  const promptAsks: string[][] = [];
   const bump = (name: string) => {
     counts[name] = (counts[name] ?? 0) + 1;
   };
   return {
     counts,
+    promptAsks,
     planPathRows: (opts) => (bump("planPathRows"), store.planPathRows(opts)),
     sessionPromptTitles: (ids) => (bump("sessionPromptTitles"), store.sessionPromptTitles(ids)),
+    sessionsFirstPrompt: (ids) => (
+      bump("sessionsFirstPrompt"), promptAsks.push([...ids].sort()), store.sessionsFirstPrompt(ids)
+    ),
     planSessionAggregates: (ids) => (
       bump("planSessionAggregates"), store.planSessionAggregates(ids)
     ),
@@ -72,7 +85,7 @@ describe("LivePlanIndex", () => {
    * `session_meta` and the warm index are written by the same tick, so a title
    * can land between two of them while the strip is being read.
    */
-  function warm(opts: { titleLate?: boolean } = {}): {
+  function warm(opts: { titleLate?: boolean; seed?: (store: SqliteStore) => void } = {}): {
     store: SqliteStore;
     s: Counted;
     index: LivePlanIndex;
@@ -80,6 +93,7 @@ describe("LivePlanIndex", () => {
     const store = new SqliteStore(join(dir, `usage-${n++}.db`), { host: "mini" });
     opened.push(store);
     seedPlanStore(store);
+    opts.seed?.(store);
     const index = new LivePlanIndex({ planDir });
     const s = counting(store);
     index.refresh(s);
@@ -281,6 +295,188 @@ describe("LivePlanIndex", () => {
       } finally {
         rmSync(empty, { recursive: true, force: true });
       }
+    });
+  });
+
+  describe("a title that names no plan reads the first prompt — live rule only", () => {
+    // The title is the session's first prompt capped at `SESSION_TITLE_MAX`
+    // (120); here the plan path sits in a peer's launch message past char 120. Two path refs each: under
+    // `PLAN_MIN_PATH_REFS`, so the corpus attribution can only name these
+    // sessions through a title signal.
+    const P_EXEC = "prompt-exec-000001";
+    const P_MISMATCH = "prompt-mismatch-001";
+    const P_NOGATE = "prompt-nogate-00001";
+    const launch = (slug: string) =>
+      `<peer-message from="orchestrator">You are an implementation executor. ${"Read the brief closely and work on the branch it names. ".repeat(2)}` +
+      `The plan: ~/source/private/mimir/plans/${slug}.mdx</peer-message>`;
+    function seedPromptOnly(
+      store: SqliteStore,
+      o: {
+        id: string;
+        promptSlug: string;
+        pathSlug: string;
+        agentType: string;
+        refs?: number;
+        title?: string;
+        /** Hour of 2026-08-14 the session starts; it runs two hours. */
+        hour?: number;
+      },
+    ): void {
+      const h = o.hour ?? 9;
+      const at = (dh: number, m = 0) =>
+        `2026-08-14T${String(h + dh).padStart(2, "0")}:${String(m).padStart(2, "0")}:00.000Z`;
+      seedSession(store, {
+        sessionId: o.id,
+        slug: o.pathSlug,
+        startedAt: at(0),
+        endedAt: at(2),
+        refs: o.refs ?? 2,
+        title: o.title ?? "keep going with the next step",
+      });
+      for (const [i, text, ts] of [
+        [0, launch(o.promptSlug), at(0)],
+        // A LATER prompt naming another plan: the rule reads the FIRST one.
+        [1, `now look at plans/${READER_SLUG}.mdx`, at(1)],
+      ] as const) {
+        store.upsertText({
+          sessionId: o.id,
+          uuid: `${o.id}-u${i}`,
+          kind: "user",
+          project: "/Users/rune/source/private/claude-usage",
+          timestamp: ts,
+          text,
+        });
+      }
+      seedDispatch(store, {
+        sessionId: o.id,
+        agentId: `${o.id}-a1`,
+        at: at(0, 10),
+        type: o.agentType,
+        description: "Implement PR 1: the thing",
+      });
+    }
+    const seed = (store: SqliteStore) => {
+      seedPromptOnly(store, {
+        id: P_EXEC, promptSlug: OVERSTEP_SLUG, pathSlug: OVERSTEP_SLUG, agentType: "opus-implementer",
+      });
+      seedPromptOnly(store, {
+        id: P_MISMATCH, promptSlug: OVERSTEP_SLUG, pathSlug: NOSTEP_SLUG, agentType: "opus-implementer",
+      });
+      seedPromptOnly(store, {
+        id: P_NOGATE, promptSlug: OVERSTEP_SLUG, pathSlug: OVERSTEP_SLUG, agentType: "general-purpose",
+      });
+    };
+
+    test("the fixture's plan path really is past the title cap", () => {
+      expect(launch(OVERSTEP_SLUG).indexOf("plans/")).toBeGreaterThan(120);
+    });
+
+    test("first prompt and paths agree, implementer dispatched: strip", () => {
+      const { s, index } = warm({ seed });
+      const strip = index.observeLive(s, [P_EXEC]).strip(s, P_EXEC);
+      expect(strip?.slug).toBe(OVERSTEP_SLUG);
+    });
+
+    test("title names plan A, first prompt names plan B, paths name A: strip A", () => {
+      const P_TITLED = "prompt-titled-00001";
+      const { s, index } = warm({
+        seed: (store) =>
+          seedPromptOnly(store, {
+            id: P_TITLED, promptSlug: NOSTEP_SLUG, pathSlug: OVERSTEP_SLUG,
+            agentType: "opus-implementer", title: orchestrateTitle(OVERSTEP_SLUG),
+          }),
+      });
+      expect(index.observeLive(s, [P_TITLED]).strip(s, P_TITLED)?.slug).toBe(OVERSTEP_SLUG);
+    });
+
+    describe("legs: a first-prompt-only session never adds a leg /api/plans lacks", () => {
+      // A session found only through the first prompt and NOT in the corpus
+      // attribution (production: c5000e3d, two path refs) never reaches
+      // `/api/plans`, so it must not reach any strip's leg universe either.
+      // `P_LONE` starts after `OVERSTEP` ended, so it would also add a handover;
+      // `P_HELD` has three refs, so the corpus holds it by path.
+      const P_LONE = "prompt-lone-000001";
+      const P_HELD = "prompt-held-000001";
+      const seedLegs = (store: SqliteStore) => {
+        seedPromptOnly(store, {
+          id: P_LONE, promptSlug: OVERSTEP_SLUG, pathSlug: OVERSTEP_SLUG,
+          agentType: "opus-implementer", hour: 12,
+        });
+        seedPromptOnly(store, {
+          id: P_HELD, promptSlug: OVERSTEP_SLUG, pathSlug: OVERSTEP_SLUG,
+          agentType: "opus-implementer", refs: 3,
+        });
+      };
+      function rollupRow(store: SqliteStore, index: LivePlanIndex) {
+        const rollup = new PlanRollupIndex({ planDir });
+        rollup.refresh(store, index.corpus());
+        return rollup.payload().plans.find((p) => p.slug === OVERSTEP_SLUG)!;
+      }
+
+      test("the fixture: the corpus holds P_HELD and not P_LONE", () => {
+        const { index } = warm({ seed: seedLegs });
+        const a = index.corpus()!.attribution;
+        expect(a.get(P_HELD)?.slug).toBe(OVERSTEP_SLUG);
+        expect(a.has(P_LONE)).toBe(false);
+      });
+
+      test("a fallback session the corpus does not hold: plan named, no leg", () => {
+        const { s, index } = warm({ seed: seedLegs });
+        const strip = index.observeLive(s, [P_LONE]).strip(s, P_LONE);
+        expect(strip?.slug).toBe(OVERSTEP_SLUG);
+        expect([strip?.leg, strip?.legs, strip?.handovers]).toEqual([null, null, null]);
+      });
+
+      test("...and its live siblings' legs equal /api/plans'", () => {
+        const { store, s, index } = warm({ seed: seedLegs });
+        const row = rollupRow(store, index);
+        const poll = index.observeLive(s, [OVERSTEP, P_HELD, P_LONE]);
+        for (const id of [OVERSTEP, P_HELD]) {
+          const strip = poll.strip(s, id)!;
+          expect(strip.legs).toBe(row.legs.length);
+          expect(strip.handovers).toBe(row.handovers);
+          expect(strip.leg).toBe(row.legs.findIndex((l) => l.sessionId === id) + 1);
+        }
+        expect(row.legs.length).toBe(2);
+      });
+
+      test("a fallback session the corpus holds keeps its leg", () => {
+        const { store, s, index } = warm({ seed: seedLegs });
+        const row = rollupRow(store, index);
+        const strip = index.observeLive(s, [P_HELD]).strip(s, P_HELD)!;
+        expect(strip.leg).toBe(row.legs.findIndex((l) => l.sessionId === P_HELD) + 1);
+        expect(strip.legs).toBe(2);
+      });
+    });
+
+    test("first prompt names plan A, paths name plan B: no strip", () => {
+      const { s, index } = warm({ seed });
+      expect(index.observeLive(s, [P_MISMATCH]).strip(s, P_MISMATCH)).toBeNull();
+    });
+
+    test("no implementer dispatch: no strip", () => {
+      const { s, index } = warm({ seed });
+      expect(index.observeLive(s, [P_NOGATE]).strip(s, P_NOGATE)).toBeNull();
+    });
+
+    test("the corpus attribution does not read the first prompt", () => {
+      // The live gate is what makes the first prompt safe; the corpus has none.
+      // Production measurement: docs/live-sessions.md, "first-prompt fallback".
+      const { s, index } = warm({ seed });
+      const corpus = index.corpus()!;
+      for (const id of [P_EXEC, P_MISMATCH, P_NOGATE]) expect(corpus.attribution.has(id)).toBe(false);
+      expect(s.counts.sessionsFirstPrompt ?? 0).toBe(0);
+    });
+
+    test("one batched first-prompt read per poll, only for sessions whose title names no plan, with path refs", () => {
+      const { s, index } = warm({ seed });
+      const poll = index.observeLive(s, [EXEC, P_EXEC, P_MISMATCH, P_NOGATE, "no-refs-session-01"]);
+      for (const id of [EXEC, P_EXEC, P_MISMATCH, P_NOGATE]) poll.strip(s, id);
+      expect(s.counts.sessionsFirstPrompt).toBe(1);
+      // EXEC's title names its plan; the last id has no path ref.
+      expect(s.promptAsks).toEqual([[P_EXEC, P_MISMATCH, P_NOGATE].sort()]);
+      expect(poll.strip(s, P_EXEC)?.slug).toBe(OVERSTEP_SLUG);
+      expect(poll.strip(s, EXEC)?.slug).toBe(SLATED_SLUG);
     });
   });
 });

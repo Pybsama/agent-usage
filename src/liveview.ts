@@ -2846,7 +2846,7 @@ function livePlanLine(plan: LivePlanStrip): HTMLElement {
   const coords = [
     livePlanStepText(plan.step, plan.total),
     plan.round === null ? null : `round ${plan.round}`,
-    `leg ${plan.leg} of ${plan.legs}`,
+    plan.leg === null ? null : `leg ${plan.leg} of ${plan.legs}`,
   ].filter((p): p is string => p !== null);
   // WHAT THE STRIP IS DERIVED FROM, said in the tooltip rather than on the line.
   // Every number here is an attribution — the plan's own stop trigger is that a
@@ -2854,7 +2854,8 @@ function livePlanLine(plan: LivePlanStrip): HTMLElement {
   // the session was identified, and the handover count that the leg pair alone
   // does not say.
   strip.title =
-    `${plan.title} — this session is leg ${plan.leg} of ${plan.legs}` +
+    plan.title +
+    (plan.leg === null ? "" : ` — this session is leg ${plan.leg} of ${plan.legs}`) +
     (plan.handovers ? `, ${plan.handovers} of them after a handover` : "") +
     `. Identified by this session's own opening prompt and the plan files it read, ` +
     `one ingest tick behind (a minute).`;
@@ -2869,7 +2870,7 @@ function livePlanLine(plan: LivePlanStrip): HTMLElement {
       )
     : el("span", { class: "live-plan-name" }, plan.slug);
   strip.append(name);
-  strip.append(el("span", { class: "live-plan-coord" }, coords.join(" · ")));
+  if (coords.length) strip.append(el("span", { class: "live-plan-coord" }, coords.join(" · ")));
   return strip;
 }
 
