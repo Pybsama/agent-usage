@@ -39,7 +39,10 @@ type**. The trade-off of hiding all six: content inside a closed `<details>` is
 not printed, and — outside Chrome's find-in-page auto-expansion — is not
 reachable with Ctrl+F.
 
-The page title is a **headline**, in this order: Claude Code's own `aiTitle` for
+The page title is a **headline**, in this order: the session's `/rename` name when
+the server picked it as the display name (`meta.renamed`; a folder name like
+`muninn` never is, see [api](api.md#session-names)) — the user's own choice, so
+the ai-title never replaces it; else Claude Code's own `aiTitle` for
 the session (from `/api/session-extras`, fetched a beat after first paint and
 swapped in place — the ~100 MB read must not delay the page); else the first
 non-empty line of the opening prompt, marked with a `from first prompt` pill so
@@ -48,7 +51,18 @@ the session id. That prompt-path headline is the first non-empty line of the RAW
 text of the very prompt the card below renders — the SAME object, so the pill is
 literally true rather than approximately so, and a session that opens with a
 slash command says so up here with the same `/command` pill its Prompts row
-carries. A cut headline keeps the whole line in its `title`. The opening prompt
+carries. A cut headline keeps the whole line in its `title`.
+
+A **peer prompt** — a message another Claude session sent into this one
+(`kind: "peer"`, sender in `from`) — is a prompt like a typed one: it opens a
+Prompts row, chapters the agent sheet and can be the opening prompt, labelled
+`from <name>` where a slash command says `/command` (the opening card reads
+`Opening prompt · from <name>`). A session launched that way may have no typed
+turn at all. A subagent hand-back arrives in the same `origin.kind` but is not a
+prompt. A peer ping mid-turn opens its own prompt bucket, so the reply and cost
+that follow it are counted under it.
+
+The opening prompt
 itself sits under the H1 in its own card — three mono lines, Show all / Collapse
 (shown only once the clamp is actually hiding something, measured after layout),
 its character count and the cost of the work that followed it — instead of being

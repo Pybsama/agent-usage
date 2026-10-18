@@ -294,7 +294,7 @@ describe("titles", () => {
     const s = store();
     const first = ingest(s);
     expect(first.titles).toBe(EMITTED_TITLES);
-    expect(s.sessionTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe("Example root session");
+    expect(s.sessionPromptTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe("Example root session");
 
     // opencode's model rewrites a title as the conversation develops. With the
     // Claude path's INSERT OR IGNORE this would still read "Example root
@@ -352,7 +352,7 @@ describe("titles", () => {
     const second = ingest(s);
     expect(second.added).toBe(0); // a caught-up pass: nothing new to store...
     expect(second.titles).toBe(1); // ...and exactly one title moved.
-    expect(s.sessionTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe(
+    expect(s.sessionPromptTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe(
       "What the session turned out to be about",
     );
 
@@ -404,7 +404,7 @@ describe("titles", () => {
     // The reader offered five root titles; the writer stored the four it can
     // date.
     expect(res.titles).toBe(EMITTED_TITLES);
-    expect(s.sessionTitle("ses_fixturerootemptyxxxxxxxxxx")).toBeNull();
+    expect(s.sessionPromptTitle("ses_fixturerootemptyxxxxxxxxxx")).toBeNull();
     expect(
       s.db
         .query("SELECT COUNT(*) AS n FROM session_meta")
@@ -425,7 +425,7 @@ describe("titles", () => {
       title: "a later prompt",
       createdAt: "2026-08-10T11:00:00.000Z",
     });
-    expect(s.sessionTitle("claude-session")).toBe("the first prompt");
+    expect(s.sessionPromptTitle("claude-session")).toBe("the first prompt");
     s.close();
   });
 
@@ -446,7 +446,7 @@ describe("titles", () => {
     // No watermark reset: the pass that carries the new title emits no row for
     // this session, which is exactly the pass whose write must not re-date it.
     ingest(s);
-    expect(s.sessionTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe("second thoughts");
+    expect(s.sessionPromptTitle("ses_fixturerootmainxxxxxxxxxxx")).toBe("second thoughts");
     const after = s.db
       .query("SELECT created_at FROM session_meta WHERE session_id = ?")
       .get("ses_fixturerootmainxxxxxxxxxxx") as { created_at: string };

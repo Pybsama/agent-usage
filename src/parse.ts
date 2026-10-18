@@ -100,9 +100,9 @@ export interface MessageTag {
 }
 
 /**
- * A human-readable session title harvested from a transcript's first prose
- * user line. `createdAt` is that line's timestamp. First-non-empty-prose wins,
- * enforced by the INSERT OR IGNORE in the session_meta store.
+ * A human-readable session title harvested from a transcript's first prompt
+ * (typed, or sent by a peer session). `createdAt` is that line's timestamp.
+ * First prompt wins: the session_meta store's upsert only fills a NULL title.
  */
 export interface SessionMeta {
   sessionId: string;
@@ -654,13 +654,17 @@ function unwrapLeadingPastedContent(text: string): string {
 }
 
 /**
- * The text of a REAL typed user turn, in both forms: `raw` keeps the author's
- * newlines (trimmed at the ends only), `collapsed` is the whitespace-collapsed
+ * The text of a REAL user turn (typed, or a peer message), in both forms:
+ * `raw` keeps the author's newlines (trimmed at the ends only), `collapsed` is the whitespace-collapsed
  * form every predicate below is evaluated against. Null when the entry is not
  * such a turn — non-user entries, sidechain/meta lines (subagent + injected
  * system turns), tool-result turns (the model's own loop, not a typed prompt),
  * empty text, and the "[Request interrupted…]" pseudo-user lines the CLI
  * injects when a turn is cancelled.
+ *
+ * One `isMeta` shape IS a turn: a PEER message, which another Claude session
+ * wrote into this one (see `peerMessage`). A session launched that way has no
+ * typed turn at all. `peer` is set on those, and names the sender.
  *
  * The single real-turn predicate shared by the title path
  * (`firstUserTextFromEntry`) and the prompt path (`userPromptFromEntry`); the
@@ -672,10 +676,17 @@ function unwrapLeadingPastedContent(text: string): string {
 function userTurnText(
   entry: unknown,
   opts: { allTextBlocks?: boolean } = {},
-): { raw: string; collapsed: string } | null {
+): { raw: string; collapsed: string; peer?: { from: string | null } } | null {
   const obj = entry as any;
   if (obj?.type !== "user" || obj?.message?.role !== "user") return null;
-  if (obj.isSidechain || obj.isMeta) return null;
+  if (obj.isSidechain) return null;
+  if (obj.isMeta) {
+    const msg = peerMessage(obj);
+    if (!msg) return null;
+    const collapsed = msg.text.replace(/\s+/g, " ").trim();
+    if (!collapsed) return null;
+    return { raw: msg.text.trim(), collapsed, peer: { from: msg.from } };
+  }
 
   const content = obj.message.content;
   let text: string | null = null;
@@ -708,10 +719,74 @@ function userTurnText(
 }
 
 /**
- * The text of a REAL typed user line, whitespace-collapsed and length-capped
- * for use as a session title — or null when the entry is not such a line. The
- * scanner keeps the FIRST such line per session (the session_meta store's
- * INSERT OR IGNORE), so a later prose line never wins.
+ * The tag that wraps a message another Claude session sent. A line holding it
+ * is a peer prompt; `scripts/backfill-peer-prompts.ts` prefilters files on it.
+ */
+export const PEER_MESSAGE_MARKER = "<cross-session-message";
+/** The wrapper of a subagent hand-back, which shares the peer line's shape. */
+const AGENT_MESSAGE_MARKER = "<agent-message";
+const PEER_MESSAGE_RE = /<cross-session-message\b([^>]*)>\n?([\s\S]*?)\n?<\/cross-session-message>/;
+const FROM_NAME_RE = /\bfrom-name="([^"]*)"/;
+
+/**
+ * A peer message's text and sender, or null when `obj` is not one: an `isMeta`
+ * user line with `origin.kind: "peer"` whose content is wrapped in
+ * `<cross-session-message>`. The text is `origin.body`, else the tag's inner
+ * text; the sender is `origin.name`, else the tag's `from-name`.
+ *
+ * Excluded: a subagent hand-back (same `origin.kind`, wrapped in
+ * `<agent-message>`), and the older peer format with no wrapper tag at all. On
+ * the 2026-10-18 corpus that is 38 peer prompts against 1,992 hand-backs and 1
+ * untagged line, with no line carrying both tags. The wrapper is whichever tag
+ * opens FIRST, so a hand-back that quotes a peer tag stays a hand-back.
+ */
+function peerMessage(obj: any): { text: string; from: string | null } | null {
+  if (obj?.origin?.kind !== "peer") return null;
+  const content = messageContentText(obj.message?.content, true);
+  if (content === null) return null;
+  const at = content.indexOf(PEER_MESSAGE_MARKER);
+  if (at === -1) return null;
+  const agentAt = content.indexOf(AGENT_MESSAGE_MARKER);
+  if (agentAt !== -1 && agentAt < at) return null;
+  const tag = PEER_MESSAGE_RE.exec(content.slice(at));
+  const body = obj.origin.body;
+  const text = typeof body === "string" && body.trim() ? body : (tag?.[2] ?? "");
+  const name = obj.origin.name;
+  const from =
+    typeof name === "string" && name.trim()
+      ? name.trim()
+      : FROM_NAME_RE.exec(tag?.[1] ?? "")?.[1]?.trim() || null;
+  return { text, from };
+}
+
+/** The substring every `custom-title` line carries — the backfill's prefilter. */
+export const CUSTOM_TITLE_MARKER = '"type":"custom-title"';
+
+/**
+ * A session's `/rename` name from a `{"type":"custom-title"}` line, or null.
+ * The lines carry no timestamp and the CLI rewrites them every turn, so the
+ * caller keeps the LAST one per session, in file then line order. A blank name
+ * comes back as `""`: a clear, not a name.
+ */
+export function customTitleFromEntry(
+  entry: unknown,
+): { sessionId: string; customTitle: string } | null {
+  const obj = entry as any;
+  if (obj?.type !== "custom-title") return null;
+  if (typeof obj.sessionId !== "string" || !obj.sessionId) return null;
+  if (typeof obj.customTitle !== "string") return null;
+  return { sessionId: obj.sessionId, customTitle: obj.customTitle.trim() };
+}
+
+/**
+ * The text of a REAL user line (typed, or a peer message), whitespace-
+ * collapsed and length-capped for use as a session title — or null when the entry is not such a line. The
+ * scanner keeps the FIRST such line per session (the session_meta store fills a
+ * NULL title only), so a later prose line never wins.
+ *
+ * A PEER message (see `peerMessage`) is a title source like a typed prompt: its
+ * text is plain, so it skips the `<` rule below, and a body that is only an
+ * argless slash command falls through like the typed one (`commandLine`).
  *
  * Two shapes reach it, and they are the two the user actually typed:
  *
@@ -732,35 +807,61 @@ function userTurnText(
  * somewhere wider than the session list's stored `title` column.
  *
  * CHANGING THIS RULE CHANGES TITLES ALREADY ON SCREEN, which is not obvious
- * from the INSERT OR IGNORE that stores them: `/api/session-titles` re-derives
+ * from the first-wins upsert that stores them: `/api/session-titles` re-derives
  * the line from the transcript on every project-page paint and the client takes
  * it whenever it is longer (`webclient.ts`), so a stored title only survives
  * while this function keeps deriving something no longer. Admitting commands
  * here moved 116 sessions' displayed titles from a later prose line to the
  * command they opened with — 80 `/review`, 16 `/fable-orchestrate` (measured
  * 2026-09-22). That is the rule being applied, not a bug, but a backfill's
- * insert-only discipline does NOT bound it.
+ * insert-only discipline does NOT bound it. Admitting peers is the one change
+ * that route refuses to apply over a typed title (`firstUserTitleFromEntry`).
  */
 export function firstUserTextFromEntry(
   entry: unknown,
   max: number = SESSION_TITLE_MAX,
 ): string | null {
-  const turn = userTurnText(entry);
-  if (!turn) return null;
-  // Args carry the author's newlines; a title is one line like every other.
-  const command = envelopeCommand(turn.raw, turn.collapsed, { requireArgs: true });
-  if (command) return capSessionTitle(command.replace(/\s+/g, " ").trim(), max);
-  if (turn.collapsed.startsWith("<")) return null;
-  return capSessionTitle(turn.collapsed, max);
+  return firstUserTitleFromEntry(entry, max)?.text ?? null;
 }
 
-/** One typed user turn as `/api/session-prompts` renders it. */
+/**
+ * `firstUserTextFromEntry`'s line, and whether a PEER message produced it —
+ * what `/api/session-titles` needs to keep a peer line from replacing a title
+ * the user typed.
+ */
+export function firstUserTitleFromEntry(
+  entry: unknown,
+  max: number = SESSION_TITLE_MAX,
+): { text: string; peer: boolean } | null {
+  const turn = userTurnText(entry);
+  if (!turn) return null;
+  if (turn.peer) {
+    const slash = PEER_SLASH_RE.exec(turn.collapsed);
+    if (slash && !commandLine(slash[1]!, slash[2] ?? "", { requireArgs: true })) return null;
+    return { text: capSessionTitle(turn.collapsed, max), peer: true };
+  }
+  // Args carry the author's newlines; a title is one line like every other.
+  const command = envelopeCommand(turn.raw, turn.collapsed, { requireArgs: true });
+  if (command) return { text: capSessionTitle(command.replace(/\s+/g, " ").trim(), max), peer: false };
+  if (turn.collapsed.startsWith("<")) return null;
+  return { text: capSessionTitle(turn.collapsed, max), peer: false };
+}
+
+/** One user turn (typed, or a peer message) as `/api/session-prompts` renders it. */
 export interface UserPrompt {
   /** Raw text — newlines preserved, ends trimmed. Never length-capped here. */
   text: string;
-  /** `"command"` for typed slash commands, `"prompt"` for prose. */
-  kind: "prompt" | "command";
+  /**
+   * `"command"` for typed slash commands, `"prompt"` for prose, `"peer"` for a
+   * message another Claude session sent (`peerMessage`).
+   */
+  kind: "prompt" | "command" | "peer";
+  /** The sending session's name, on `kind: "peer"` only; null when it gave none. */
+  from?: string | null;
 }
+
+/** A peer body that is one slash command: name, then the rest as arguments. */
+const PEER_SLASH_RE = /^\/(\S+)(?:\s+(.*))?$/;
 
 // Non-global twins of COMMAND_NAME_RE for the prompt path: that constant is a
 // /g regex (stateful `lastIndex`), only safe via `matchAll`. `<command-args>`
@@ -810,9 +911,7 @@ function envelopeCommand(
     const name = (COMMAND_NAME_ONE.exec(raw)?.[1] ?? "").trim().replace(/^\//, "");
     // A command envelope with no name is malformed noise, not a typed turn.
     if (!name) return null;
-    const args = (COMMAND_ARGS_ONE.exec(raw)?.[1] ?? "").trim();
-    if (!args) return opts.requireArgs ? null : `/${name}`;
-    return `/${name} ${args}`;
+    return commandLine(name, COMMAND_ARGS_ONE.exec(raw)?.[1] ?? "", opts);
   }
 
   if (collapsed.startsWith("<bash-input>")) {
@@ -828,8 +927,24 @@ function envelopeCommand(
 }
 
 /**
- * One typed user turn in FULL (unlike `firstUserTextFromEntry`, which collapses
- * and truncates for a title), or null when the entry is not a real typed turn.
+ * `/name args` as the user typed it, or null when `requireArgs` drops an
+ * argless one — `envelopeCommand`'s rule, shared with a peer body that is a
+ * plain-text slash command (`firstUserTextFromEntry`).
+ */
+function commandLine(
+  name: string,
+  rawArgs: string,
+  opts: { requireArgs?: boolean } = {},
+): string | null {
+  const args = rawArgs.trim();
+  if (!args) return opts.requireArgs ? null : `/${name}`;
+  return `/${name} ${args}`;
+}
+
+/**
+ * One user turn (typed, or a peer message) in FULL (unlike
+ * `firstUserTextFromEntry`, which collapses and truncates for a title), or null
+ * when the entry is not a real turn.
  * Shares the real-turn predicate above; the differences are deliberate:
  *
  * - **Slash commands** — recognised only when the turn STARTS with one of
@@ -856,12 +971,17 @@ function envelopeCommand(
  *   Filtered HERE and not in `userTurnText`: the title path is differential-
  *   tested against the scanner's historical output, and a resumed session whose
  *   first user line is the summary has that text as its stored title.
+ * - **Peer messages** come back as `kind: "peer"` with the body as sent and
+ *   the sender in `from`, ahead of every rule above.
  */
 export function userPromptFromEntry(entry: unknown): UserPrompt | null {
   if ((entry as any)?.isCompactSummary) return null;
   const turn = userTurnText(entry, { allTextBlocks: true });
   if (!turn) return null;
   const { raw, collapsed } = turn;
+  // Another session's message is a prompt whatever it starts with: none of the
+  // envelope or `<`-noise rules below describe text a peer wrote.
+  if (turn.peer) return { kind: "peer", text: raw, from: turn.peer.from };
 
   const command = envelopeCommand(raw, collapsed);
   if (command) return { kind: "command", text: command };
@@ -979,7 +1099,7 @@ export function projectOf(entry: unknown, ctx: ParseContext): string {
  * `kind` says which extractor produced the text, and each is a DIFFERENT slice
  * of a transcript entry, not three views of one:
  *
- * - `user` — a real typed user turn (`userPromptFromEntry`).
+ * - `user` — a real user turn, typed or a peer message (`userPromptFromEntry`).
  * - `assistant` — the main loop's prose reply (`assistantTextFromEntry`).
  * - `paths` — the file paths and shell commands the entry's own tool_use blocks
  *   ask for (`toolPathsFromEntry`), normalized for snippets.
@@ -1075,8 +1195,9 @@ export function truncateMessageText(
  * user's search results, and the corpus says the two rules together are what it
  * takes to have neither.
  *
- * The FLAG-level exclusion (`isSidechain` / `isMeta`) is belt to this braces —
- * it runs inside `userTurnText` and `assistantTextFromEntry` regardless.
+ * The FLAG-level exclusion (`isSidechain`, and `isMeta` but for peer messages)
+ * is belt to this braces — it runs inside `userTurnText` and
+ * `assistantTextFromEntry` regardless.
  */
 export function isSubagentTranscript(file: string): boolean {
   const base = file.slice(file.lastIndexOf("/") + 1);
@@ -1158,7 +1279,8 @@ export function toolPathsFromEntry(entry: unknown): string | null {
  * - tool RESULTS — file contents, command output, search hits. The bulk of the
  *   bytes and almost none of the recall value.
  * - machine-injected user turns (`isMeta`) and cancelled-turn pseudo-lines,
- *   dropped by `userPromptFromEntry`'s shared predicate.
+ *   dropped by `userPromptFromEntry`'s shared predicate. A peer message is the
+ *   one `isMeta` line kept: it lands as a `user` row like a typed prompt.
  * - `isApiErrorMessage` assistant turns, dropped by `assistantTextFromEntry`.
  *   NOTE what that narrows: "assistant text" here means what the MODEL said,
  *   never what the harness said on its behalf ("API Error: 529 Overloaded"), so

@@ -1025,6 +1025,22 @@ describe("the four provenance routes", () => {
     expect(byId.get("s1").cost).toBeGreaterThan(0);
   });
 
+  test("every provenance route names a session by the display rule", async () => {
+    // s1: a descriptive `/rename` name over its prompt title. s2: no prompt
+    // title, renamed to its own folder's name, which never shows.
+    s.upsertCustomTitle("s1", "page-writer");
+    s.upsertCustomTitle("s2", "example");
+    const titles = (rows: any[]) =>
+      Object.fromEntries(rows.map((x: any) => [x.sessionId, x.title ?? null]));
+    const want = { s1: "page-writer", s2: null };
+    const path = await get(`/api/files?path=${encodeURIComponent(`${CWD}/docs/page.md`)}`);
+    expect(titles(path.body.sessions)).toEqual(want);
+    const jira = await get("/api/jira?key=MEADOW-8045");
+    expect(titles(jira.body.sessions)).toEqual(want);
+    const byIds = await get("/api/sessions-by-id?ids=s1,s2");
+    expect(titles(byIds.body.sessions)).toEqual(want);
+  });
+
   test("GET /api/files?root= sweeps a whole tree and reports its total", async () => {
     const { body } = await get(`/api/files?root=${encodeURIComponent(`${CWD}/docs`)}`);
     expect(body.root).toBe(`${CWD}/docs`);
@@ -3045,6 +3061,24 @@ describe("GET /api/files?root=&sessions=1 — sessions, their files and their pr
     expect(m.get("oc").title).toBeNull();
     expect(m.get("oc").provider).toBe("opencode");
     expect(m.get("oc").text).toEqual({ from: "title", paths: [], links: [], files: [] });
+  });
+
+  test("`title` is the display name; the tokens read the prompt title before it", async () => {
+    // Renamed: shown by its name, tokenized from its prompt title.
+    s.upsertCustomTitle("sweep", "sweep-name plans/never.md");
+    // Named before any prompt: the name is all there is, so it is tokenized.
+    touch("nameonly", "n.md", "write", "2026-10-09T11:00:00.000Z");
+    s.upsertCustomTitle("nameonly", "Edit plans/n.md");
+    const m = byId(await sessions());
+    expect(m.get("sweep").title).toBe("sweep-name plans/never.md");
+    expect(m.get("sweep").text).toEqual({
+      from: "title",
+      paths: ["notes/c.mdx"],
+      links: [],
+      files: ["index.md"],
+    });
+    expect(m.get("nameonly").title).toBe("Edit plans/n.md");
+    expect(m.get("nameonly").text).toEqual({ from: "title", paths: ["plans/n.md"], links: [], files: [] });
   });
 
   test("an empty or whitespace-only first prompt falls back to the title", async () => {

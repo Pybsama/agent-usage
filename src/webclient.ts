@@ -104,6 +104,8 @@ import {
 import {
   closeAgentSheet,
   openAgentSheet,
+  peerLabel,
+  peerPill,
   refreshAgentSheetHeader,
   setAgentSheetHost,
 } from "./agentsheet";
@@ -404,7 +406,9 @@ interface PromptCost {
 interface SessionPrompt {
   timestamp: string;
   text: string;
-  kind: "prompt" | "command";
+  kind: "prompt" | "command" | "peer";
+  /** The sending session's name on `kind: "peer"`; null when it sent none. */
+  from?: string | null;
   /**
    * The text is INCOMPLETE — what the server read is not all of it.
    *
@@ -462,7 +466,7 @@ interface SessionHandoff {
    */
   truncation?: { byBytes: boolean };
   filesMissing?: number;
-  /** The sessions whose typed prompt opens with this handoff, oldest first. */
+  /** The sessions whose prompt (typed or peer) opens with this handoff, oldest first. */
   ranBy?: Array<{ sessionId: string; at: string; host: string }>;
 }
 // Mirrors the /api/session-tools envelope (server.ts). `mainToolCounts` is
@@ -7501,7 +7505,8 @@ function promptCostSplit(cost: PromptCost): string {
 }
 
 /**
- * Every typed prompt of the session, one collapsible row each (first open).
+ * Every prompt of the session (typed, or a peer message), one collapsible row
+ * each (first open).
  *
  * The rows are `details.prompt-row`, NOT `details.panel`: that class carries
  * full panel chrome (own background, border, padding, margin — styles.ts) and
@@ -7637,6 +7642,7 @@ export function renderPromptsPanel(
     }
     if (prompt?.kind === "command")
       summary.append(el("span", { class: "pill" }, "/command"));
+    if (prompt?.kind === "peer") summary.append(peerPill(prompt));
     summary.append(el("span", { class: "prompt-preview" }, preview));
     summary.append(promptCostChip(cost, costUnavailable));
     // Rightmost, past the cost chip's margin-left:auto, so every row offers the
@@ -7815,7 +7821,11 @@ export function openingPromptCard(prompt: SessionPrompt, costUnavailable: boolea
     el(
       "div",
       { class: "opening-head" },
-      el("span", { class: "opening-label" }, `Opening prompt${stamp}`),
+      el(
+        "span",
+        { class: "opening-label" },
+        `Opening prompt${prompt.kind === "peer" ? ` · ${peerLabel(prompt)}` : ""}${stamp}`,
+      ),
       promptCostChip(prompt.cost, costUnavailable),
     ),
     body,
@@ -8384,7 +8394,9 @@ async function renderSessionDetail(
 
   /**
    * The H1, in the order the reader would want it:
-   *   ai-title → the opening prompt's first line → the stored title → the id.
+   *   /rename name → ai-title → the opening prompt's first line → the stored
+   *   title → the id. The name is the user's own choice; `meta.renamed` is set
+   *   only when the server's display rule picked it (`pickDisplayName`).
    *
    * The prompt-path headline is the first non-empty line of the RAW text of the
    * very prompt the card below renders — the same object, not a second scan of
@@ -8410,6 +8422,7 @@ async function renderSessionDetail(
     if (text !== full) h1.title = full;
     if (fromPrompt) {
       if (opening?.kind === "command") h1.append(el("span", { class: "pill" }, "/command"));
+      if (opening?.kind === "peer") h1.append(peerPill(opening));
       h1.append(el("span", { class: "pill" }, "from first prompt"));
     }
   };
@@ -8417,15 +8430,17 @@ async function renderSessionDetail(
   // The RAW text: `headline` splits on newlines, and a pre-collapsed string has
   // none left to split on.
   const promptHeadline = opening ? headline(opening.text) || null : null;
-  const chosen = aiTitle ?? promptHeadline ?? d.meta?.title ?? sessionId.slice(0, 8);
+  const renamed = d.meta?.renamed ? d.meta.title : null;
+  const chosen =
+    renamed ?? aiTitle ?? promptHeadline ?? d.meta?.title ?? sessionId.slice(0, 8);
   paintHeadline(
     chosen,
-    aiTitle !== null
+    renamed === null && aiTitle !== null
       ? (cachedExtras?.aiTitle ?? chosen)
-      : promptHeadline !== null
+      : renamed === null && promptHeadline !== null
         ? firstLine(opening!.text)
         : chosen,
-    aiTitle === null && promptHeadline !== null,
+    renamed === null && aiTitle === null && promptHeadline !== null,
   );
 
   const children: (Node | string)[] = [
@@ -8695,7 +8710,7 @@ async function renderSessionDetail(
       // Upgrade the headline in place, and drop the "from first prompt" pill
       // with it — the reader is no longer looking at a prompt fragment.
       const arrived = x.aiTitle?.trim() ? headline(x.aiTitle) : null;
-      if (arrived) paintHeadline(arrived, x.aiTitle!, false);
+      if (arrived && renamed === null) paintHeadline(arrived, x.aiTitle!, false);
       // Only when the payload changes what the timeline DRAWS — an effort level
       // to print, a row it cannot account for, or a read that failed and has to
       // say so. A session whose transcript predates the effort field re-renders

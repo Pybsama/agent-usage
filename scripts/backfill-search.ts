@@ -221,13 +221,17 @@ export interface FileEntries {
  * `null` (unreadable) is distinct from an empty entry list on purpose: the
  * pipeline backfill counts those files and says so, because a tree it cannot
  * read otherwise reports a green "backfilled 0 rows".
+ *
+ * `text` is the file's contents when the caller already read them (a
+ * prefilter on the raw text), so the file is not read twice.
  */
-export function readEntries(f: PendingFile): FileEntries | null {
-  let text: string;
-  try {
-    text = readFileSync(f.file, "utf8");
-  } catch {
-    return null; // vanished between the walk and the read, or unreadable
+export function readEntries(f: PendingFile, text?: string): FileEntries | null {
+  if (text === undefined) {
+    try {
+      text = readFileSync(f.file, "utf8");
+    } catch {
+      return null; // vanished between the walk and the read, or unreadable
+    }
   }
   const ctx: ParseContext = {
     sourceFile: f.file,

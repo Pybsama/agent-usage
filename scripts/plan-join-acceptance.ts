@@ -132,7 +132,7 @@ const titleIds = new Set<string>();
 for (const r of narrowedRows) titleIds.add(r.sessionId);
 for (const r of fullRows) titleIds.add(r.sessionId);
 for (const m of ledger.merges) if (m.sessionId) titleIds.add(m.sessionId);
-const titles = store.sessionTitles([...titleIds]);
+const titles = store.sessionPromptTitles([...titleIds]);
 
 const t2 = performance.now();
 const narrowed = runJoin(narrowedRows, titles);

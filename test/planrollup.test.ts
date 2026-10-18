@@ -33,6 +33,9 @@ import {
   CENSUS_BIG_MODEL,
   CENSUS_SMALL_MODEL,
   EXEC,
+  LATE,
+  READER_SLUG,
+  titleTheLateSession,
   FACTLESS_CAMPAIGN,
   LINKED_REPO,
   ORPHAN_CAMPAIGN,
@@ -599,9 +602,9 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
       spendCalls: 0,
       pipelineLedgerInput: (...a: Parameters<SqliteStore["pipelineLedgerInput"]>) =>
         store.pipelineLedgerInput(...a),
-      sessionTitles: (ids: string[]) => {
+      sessionNames: (ids: readonly string[]) => {
         spy.titleCalls++;
-        return store.sessionTitles(ids);
+        return store.sessionNames(ids);
       },
       planSessionAggregates: (ids: string[]) => store.planSessionAggregates(ids),
       planDispatchSpend: (ids: string[]) => {
@@ -656,7 +659,7 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
     expect(rollup.payload().refreshError).toBeNull();
   });
 
-  test("`sessionTitles` is asked ONCE per refresh, and `refreshedAt` is stamped when the build ENDS", () => {
+  test("`sessionNames` is asked ONCE per refresh, and `refreshedAt` is stamped when the build ENDS", () => {
     const spy = spyStore({
       // 40 ms of build, so "stamped at the start" and "stamped at the end" are
       // distinguishable instants rather than the same millisecond.
@@ -819,5 +822,88 @@ describe("verdict-missing reviews ride the rollup beside the findings (ruling E3
     expect(pr41.verdictMissing).toBe(1);
     expect(row.verdictMissing).toBe(1);
     expect(payload.totals.verdictMissing).toBe(1);
+  });
+});
+
+describe("a renamed leg: the label is the display name, the join stays on the prompt title", () => {
+  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-names-"));
+  const MERGER = "renamed-merger-0001";
+  let store: SqliteStore;
+
+  beforeAll(() => {
+    store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
+    seedPlanStore(store);
+    seedPlanMerges(store);
+    // LATE is attributed by its prompt TITLE alone (two path references).
+    titleTheLateSession(store);
+    // A name that names ANOTHER plan: a join that read display names would
+    // move the leg there.
+    store.upsertCustomTitle(LATE, `/fable-orchestrate plans/${READER_SLUG}.mdx`);
+    store.upsertCustomTitle(EXEC, "exec-leg-name");
+    // A merge session with NO path references: the rollup's own extension
+    // attributes it by title alone (`readPlansRollupInput`'s `missing`).
+    for (const [messageId, timestamp] of [
+      ["rm-a", "2026-08-14T10:50:00.000Z"],
+      ["rm-b", "2026-08-14T11:10:00.000Z"],
+    ] as const) {
+      store.upsert({
+        dedupKey: `${messageId} r`,
+        requestId: "r",
+        messageId,
+        timestamp,
+        model: "claude-opus-4-8",
+        project: "/Users/rune/source/private/claude-usage",
+        sessionId: MERGER,
+        sourceFile: "/nowhere.jsonl",
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      });
+    }
+    store.upsertSessionMeta({
+      sessionId: MERGER,
+      title: `/fable-orchestrate plans/${SLATED_SLUG}.mdx — merge PR 3`,
+      createdAt: "2026-08-14T10:50:00.000Z",
+    });
+    store.upsertCustomTitle(MERGER, `/fable-orchestrate plans/${READER_SLUG}.mdx`);
+    for (const kind of ["merge-cmd", "merge-ok"] as const) {
+      store.upsertPipelineEvent({
+        sessionId: MERGER,
+        uuid: `tu-77-${kind}`,
+        toolUseId: "tu-77",
+        seq: 0,
+        timestamp: "2026-08-14T11:00:00.000Z",
+        project: LINKED_REPO,
+        kind,
+        prNumber: kind === "merge-cmd" ? 77 : null,
+        repo: LINKED_REPO,
+        quote: "gh pr merge 77 --squash",
+        markersVersion: 5,
+      });
+    }
+  });
+
+  afterAll(() => {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("leg titles are display names and LATE stays on its prompt title's plan", () => {
+    const planDir = writePlanDir(dir);
+    const index = new LivePlanIndex({ planDir, muninnUrl: null });
+    index.refresh(store);
+    const rollup = new PlanRollupIndex({ planDir, muninnUrl: null });
+    rollup.refresh(store, index.corpus());
+    const plans = rollup.payload().plans;
+    const slated = plans.find((p) => p.slug === SLATED_SLUG)!;
+    const legOf = (id: string) => slated.legs.find((l) => l.sessionId === id);
+    expect(legOf(LATE)?.title).toBe(`/fable-orchestrate plans/${READER_SLUG}.mdx`);
+    expect(legOf(EXEC)?.title).toBe("exec-leg-name");
+    expect(legOf(MERGER)?.title).toBe(`/fable-orchestrate plans/${READER_SLUG}.mdx`);
+    const reader = plans.find((p) => p.slug === READER_SLUG)!;
+    expect(reader.legs.some((l) => l.sessionId === LATE || l.sessionId === MERGER)).toBe(false);
   });
 });

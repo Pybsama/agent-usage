@@ -216,7 +216,7 @@ describe("usage ingest", () => {
     const store = new SqliteStore(db, { host: "h" });
     // Fails on pre-factory main.ts: the scan harvested this title into the
     // scanner's discarded in-memory Map instead of the store.
-    expect(store.sessionTitle(FIXTURE_SESSION)).toBe(FIXTURE_TITLE);
+    expect(store.sessionPromptTitle(FIXTURE_SESSION)).toBe(FIXTURE_TITLE);
     store.close();
   });
 
@@ -483,6 +483,22 @@ describe("config + positional roots", () => {
         agentId: null,
       }),
     ).not.toThrow();
+    store.close();
+  });
+
+  test("openStore hands the store the config's repoPaths as folder names", () => {
+    // `blog-skriver` is a configured checkout with no `messages.project` row, so
+    // only the repoPaths seed can make it a folder name.
+    const cfg = absolutizeConfig(
+      parseConfig(
+        JSON.stringify({ localHost: "mini", repoPaths: { "rune/blog-skriver": "/src/blog-skriver" } }),
+      ),
+      dir,
+    );
+    const store = openStore(join(dir, "os-repos.db"), cfg, null, () => {});
+    store.upsertSessionMeta({ sessionId: "s", title: "write the post", createdAt: "t1" });
+    store.upsertCustomTitle("s", "blog-skriver");
+    expect(store.sessionDisplayNames(["s"]).get("s")).toBe("write the post");
     store.close();
   });
 

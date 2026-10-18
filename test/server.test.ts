@@ -27,6 +27,7 @@ import {
   collectSessionPrompts,
   collectSessionTools,
   drainAtMost,
+  forwardFiredEvents,
   headScan,
   MAIN_LOOP_AGENT,
   resolveSourceFile,
@@ -43,11 +44,13 @@ import type { UsageRow } from "../src/parse";
 import { costForTokens } from "../src/pricing";
 import {
   applyHookEvent,
+  emptyLiveState,
+  FINISHED_HINT_WINDOW_MS,
   IN_TOOL_MAX_AGE_MS,
   MAX_SIGNAL_SKEW_MS,
   TOLD_WORKING_TRUST_MS,
 } from "../src/livestate";
-import { HeartbeatStore } from "../src/heartbeat";
+import { HeartbeatStore, type HeartbeatRecord } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
 // The precision gate the /api/pipeline payload echoes: pinned against the
 // constant rather than against `false`, so flipping it does not need this test
@@ -2338,6 +2341,85 @@ describe("GET /api/session-prompts", () => {
     );
     pstore.upsert(prow({ messageId: "cu1", sessionId: "sess-cost-undated", sourceFile: costUndatedFile, timestamp: "2026-07-20T10:05:00.000Z" }));
 
+    // Two sessions INGESTED by the real scanner, not hand-seeded: sess-peer was
+    // launched by another session (two peer messages, a hand-back in the same
+    // `origin.kind: "peer"` shape, then a typed prompt) and renamed twice;
+    // sess-folder carries its project's folder name as its `/rename` name.
+    const peerTree = join(pdir, "peer-tree", "-proj");
+    mkdirSync(peerTree, { recursive: true });
+    const crossMsg = (body: string) =>
+      `Another Claude session sent a message:\n<cross-session-message from="uds:/tmp/x.sock" ` +
+      `from-name="muninn-a6" from-mode="prompting">\n${body}\n</cross-session-message>\n\nThis came from another Claude session.`;
+    const assistantLine = (sessionId: string, id: string, timestamp: string) =>
+      line({
+        type: "assistant",
+        sessionId,
+        uuid: `as-${id}`,
+        timestamp,
+        cwd: "/Users/rune/source/private/torrent-manager",
+        requestId: `req-${id}`,
+        message: {
+          id: `msg-${id}`,
+          role: "assistant",
+          model: "claude-opus-4-8",
+          content: [{ type: "text", text: "ok" }],
+          usage: { input_tokens: 10, output_tokens: 1 },
+        },
+      });
+    const peerUser = (uuid: string, timestamp: string, content: string, origin: Record<string, unknown>) =>
+      userLine({
+        sessionId: "sess-peer",
+        uuid,
+        timestamp,
+        content,
+        extra: { isMeta: true, cwd: "/Users/rune/source/private/torrent-manager", origin: { kind: "peer", ...origin } },
+      });
+    writeFileSync(
+      join(peerTree, "sess-peer.jsonl"),
+      line({ type: "custom-title", customTitle: "first-name", sessionId: "sess-peer" }) +
+        peerUser("pe1", "2026-07-20T10:00:00.000Z", crossMsg("Heads-up: a launch is coming"), {
+          name: "muninn-a6",
+          body: "Heads-up: a launch is coming",
+        }) +
+        assistantLine("sess-peer", "pa1", "2026-07-20T10:00:30.000Z") +
+        peerUser(
+          "pe2",
+          "2026-07-20T10:05:00.000Z",
+          'Another Claude session sent a message:\n<agent-message from="a1">\n[Subagent hand-back] PR open\n</agent-message>',
+          { name: "opus-implementer", body: "[Subagent hand-back] PR open", handback: true },
+        ) +
+        peerUser("pe3", "2026-07-20T10:10:00.000Z", crossMsg("Launch: run /fable-orchestrate plans/x.mdx"), {
+          name: "muninn-a6",
+          body: "Launch: run /fable-orchestrate plans/x.mdx",
+        }) +
+        userLine({
+          sessionId: "sess-peer",
+          uuid: "pe4",
+          timestamp: "2026-07-20T10:20:00.000Z",
+          content: "a typed follow-up",
+        }) +
+        line({ type: "custom-title", customTitle: "build-thing", sessionId: "sess-peer" }),
+    );
+    writeFileSync(
+      join(peerTree, "sess-folder.jsonl"),
+      line({ type: "custom-title", customTitle: "torrent-manager", sessionId: "sess-folder" }) +
+        userLine({
+          sessionId: "sess-folder",
+          uuid: "fo1",
+          timestamp: "2026-07-20T10:00:00.000Z",
+          content: "the descriptive prompt",
+          extra: { cwd: "/Users/rune/source/private/torrent-manager" },
+        }) +
+        assistantLine("sess-folder", "fa1", "2026-07-20T10:00:30.000Z"),
+    );
+    new UsageScanner({
+      isProjectRoot: (p: string) => p === "/Users/rune/source/private/torrent-manager",
+      cursors: pstore,
+      rows: pstore,
+      sessionMeta: pstore,
+      text: pstore,
+    }).scan([join(pdir, "peer-tree")]);
+
     prunning = await startServer({
       heartbeatPath: null,
       store: pstore,
@@ -2382,6 +2464,44 @@ describe("GET /api/session-prompts", () => {
       "2026-07-20T10:03:00.000Z",
       "2026-07-20T10:08:00.000Z",
     ]);
+  });
+
+  test("a peer-launched session: peer messages ship as kind peer with the sender, hand-backs do not", async () => {
+    const { status, body } = await pget("/api/session-prompts?id=sess-peer");
+    expect(status).toBe(200);
+    expect(body.prompts.map((p: any) => [p.kind, p.from ?? null, p.text])).toEqual([
+      ["peer", "muninn-a6", "Heads-up: a launch is coming"],
+      ["peer", "muninn-a6", "Launch: run /fable-orchestrate plans/x.mdx"],
+      ["prompt", null, "a typed follow-up"],
+    ]);
+  });
+
+  test("/api/session meta shows the /rename name, and a folder name yields to the prompt title", async () => {
+    const peer = await pget("/api/session?id=sess-peer");
+    expect(peer.status).toBe(200);
+    expect(peer.body.meta).toEqual({
+      title: "build-thing",
+      renamed: true,
+      createdAt: "2026-07-20T10:00:00.000Z",
+    });
+    const folder = await pget("/api/session?id=sess-folder");
+    expect(folder.body.meta).toEqual({
+      title: "the descriptive prompt",
+      renamed: false,
+      createdAt: "2026-07-20T10:00:00.000Z",
+    });
+  });
+
+  test("/api/sessions-by-id and /api/sessions name sessions by the display rule", async () => {
+    const byId = await pget("/api/sessions-by-id?ids=sess-peer,sess-folder");
+    expect(byId.status).toBe(200);
+    const titleOf = (rows: any[], id: string) => rows.find((r) => (r.id ?? r.sessionId) === id)?.title;
+    expect(titleOf(byId.body.sessions, "sess-peer")).toBe("build-thing");
+    expect(titleOf(byId.body.sessions, "sess-folder")).toBe("the descriptive prompt");
+    const list = await pget("/api/sessions?limit=200");
+    const rows = Array.isArray(list.body) ? list.body : list.body.sessions;
+    expect(titleOf(rows, "sess-peer")).toBe("build-thing");
+    expect(titleOf(rows, "sess-folder")).toBe("the descriptive prompt");
   });
 
   test("session-tools reads a relative key through sourceBase too", async () => {
@@ -5799,6 +5919,43 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(fresh.title).toBe("never-ingested");
   });
 
+  test("/api/live: a folder-named session_name falls through to the stored DISPLAY name", async () => {
+    // The beat carries the raw launch name — here the project's folder name —
+    // and the store has a prompt title plus a descriptive `/rename` name.
+    const seed = (id: string) =>
+      store.upsert({
+        dedupKey: `${id}-row req`,
+        requestId: "req",
+        messageId: `${id}-row`,
+        timestamp: "2026-07-20T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: "/Users/rune/source/private/torrent-manager",
+        sessionId: id,
+        sourceFile: "/nowhere.jsonl",
+        input: 10,
+        output: 5,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      });
+    seed("live-folder");
+    store.upsertSessionMeta({ sessionId: "live-folder", title: "the raw prompt title", createdAt: "t" });
+    store.upsertCustomTitle("live-folder", "the-stored-name");
+    seed("live-named");
+    expect(
+      (await beat(hbBody({ sessionId: "live-folder", sessionName: "torrent-manager" }))).status,
+    ).toBe(200);
+    expect(
+      (await beat(hbBody({ sessionId: "live-named", sessionName: "a-live-rename" }))).status,
+    ).toBe(200);
+    const body = await (await fetch(lbase + "/api/live")).json();
+    const sessions = body.hosts.flatMap((h: any) => h.sessions);
+    expect(sessions.find((s: any) => s.sessionId === "live-folder").title).toBe("the-stored-name");
+    // A descriptive live name still beats the store: it shows before any ingest.
+    expect(sessions.find((s: any) => s.sessionId === "live-named").title).toBe("a-live-rename");
+  });
+
   test("/api/live serves zmxSession per session and attachBase per host", async () => {
     // The two halves of the attach link, from the two places they come from:
     // the beat (the zmx name) and the config (the host's ttyd).
@@ -8717,6 +8874,88 @@ describe("GET /api/session-titles", () => {
     );
     tstore.upsert(trow({ messageId: "z", sessionId: "t-big", sourceFile: bigLine }));
 
+    // Three sessions WITH a stored title, the way the ingest left them.
+    // t-peerfirst: a peer ping sits ahead of the typed prompt the store titled
+    // the session from before peers were a source (34e229d1's shape).
+    const peerFirst = join(tdir, "peer-first.jsonl");
+    writeFileSync(
+      peerFirst,
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        sessionId: "t-peerfirst",
+        uuid: "pf0",
+        timestamp: "2026-07-20T09:59:00.000Z",
+        origin: { kind: "peer", name: "other", body: "a peer ping that came first" },
+        message: {
+          role: "user",
+          content: '<cross-session-message from-name="other">\na peer ping that came first\n</cross-session-message>',
+        },
+      }) +
+        "\n" +
+        userLine({ sessionId: "t-peerfirst", uuid: "pf1", content: "the typed title" }),
+    );
+    tstore.upsert(trow({ messageId: "pf", sessionId: "t-peerfirst", sourceFile: peerFirst }));
+    tstore.upsertSessionMeta({ sessionId: "t-peerfirst", title: "the typed title", createdAt: "t" });
+    // t-cut: a stored title cut at 120 chars, which the head line extends.
+    const cut = join(tdir, "cut.jsonl");
+    writeFileSync(cut, userLine({ sessionId: "t-cut", uuid: "c1", content: LONG_PROMPT }));
+    tstore.upsert(trow({ messageId: "c", sessionId: "t-cut", sourceFile: cut }));
+    tstore.upsertSessionMeta({
+      sessionId: "t-cut",
+      title: LONG_PROMPT.slice(0, 119) + "…",
+      createdAt: "t",
+    });
+    // t-renamed: listed by its `/rename` name, which no head line may replace.
+    const renamed = join(tdir, "renamed.jsonl");
+    writeFileSync(renamed, userLine({ sessionId: "t-renamed", uuid: "rn1", content: "short prompt, then more" }));
+    tstore.upsert(trow({ messageId: "rn", sessionId: "t-renamed", sourceFile: renamed }));
+    tstore.upsertSessionMeta({ sessionId: "t-renamed", title: "short prompt", createdAt: "t" });
+    tstore.upsertCustomTitle("t-renamed", "a-chosen-name");
+    // t-renamed-same: a `/rename` name that equals the prompt title is still
+    // the name the list shows.
+    const renamedSame = join(tdir, "renamed-same.jsonl");
+    writeFileSync(renamedSame, userLine({ sessionId: "t-renamed-same", uuid: "rs1", content: "same words, then more" }));
+    tstore.upsert(trow({ messageId: "rs", sessionId: "t-renamed-same", sourceFile: renamedSame }));
+    tstore.upsertSessionMeta({ sessionId: "t-renamed-same", title: "same words", createdAt: "t" });
+    tstore.upsertCustomTitle("t-renamed-same", "same words");
+    // t-cmdhead: the head opens with a typed `/review` command, the store holds
+    // a later typed line (#213's shape) — the upgrade #213 shipped.
+    const cmdHead = join(tdir, "cmd-head.jsonl");
+    writeFileSync(
+      cmdHead,
+      userLine({
+        sessionId: "t-cmdhead",
+        uuid: "ch1",
+        content: "<command-name>/review</command-name>\n<command-args>PR 213 with care</command-args>",
+      }) + userLine({ sessionId: "t-cmdhead", uuid: "ch2", content: "a later typed line" }),
+    );
+    tstore.upsert(trow({ messageId: "ch", sessionId: "t-cmdhead", sourceFile: cmdHead }));
+    tstore.upsertSessionMeta({ sessionId: "t-cmdhead", title: "a later typed line", createdAt: "t" });
+    // t-peertitled: titled FROM its peer head (cut), which the head extends.
+    const peerTitled = join(tdir, "peer-titled.jsonl");
+    writeFileSync(
+      peerTitled,
+      JSON.stringify({
+        type: "user",
+        isMeta: true,
+        sessionId: "t-peertitled",
+        uuid: "pt0",
+        timestamp: "2026-07-20T09:59:00.000Z",
+        origin: { kind: "peer", name: "other", body: LONG_PROMPT },
+        message: {
+          role: "user",
+          content: `<cross-session-message from-name="other">\n${LONG_PROMPT}\n</cross-session-message>`,
+        },
+      }) + "\n",
+    );
+    tstore.upsert(trow({ messageId: "pt", sessionId: "t-peertitled", sourceFile: peerTitled }));
+    tstore.upsertSessionMeta({
+      sessionId: "t-peertitled",
+      title: LONG_PROMPT.slice(0, 119) + "…",
+      createdAt: "t",
+    });
+
     // A session in ANOTHER project, to exercise ?project= scoping.
     const other = join(tdir, "other.jsonl");
     writeFileSync(other, userLine({ sessionId: "t-other", uuid: "x1", content: "a prompt in another project" }));
@@ -8811,6 +9050,21 @@ describe("GET /api/session-titles", () => {
     const wide = await tget("/api/session-titles?chars=2000");
     expect(wide.body.titles["t-plain"]).toBe(LONG_PROMPT);
     expect(wide.body.titles["t-plain"].endsWith("…")).toBe(false);
+  });
+
+  test("#213's upgrade holds; a peer head never replaces a typed title; a renamed session is skipped", async () => {
+    const { body } = await tget("/api/session-titles");
+    // A cut title the head extends, and a `/command` head over a later typed
+    // line: both upgrade, as on main.
+    expect(body.titles["t-cut"]).toBe(LONG_PROMPT);
+    expect(body.titles["t-cmdhead"]).toBe("/review PR 213 with care");
+    // A peer head upgrades the title it produced...
+    expect(body.titles["t-peertitled"]).toBe(LONG_PROMPT);
+    // ...and never one the user typed: the row keeps it.
+    expect("t-peerfirst" in body.titles).toBe(false);
+    // The list shows these by name, equal to the prompt title or not.
+    expect("t-renamed" in body.titles).toBe(false);
+    expect("t-renamed-same" in body.titles).toBe(false);
   });
 
   test("a transcript whose only line has no final newline still yields a title", async () => {
@@ -9398,4 +9652,153 @@ describe("a tick that throws still fires the merge_confirm refresh (v15 fix roun
       rmSync(sdir, { recursive: true, force: true });
     }
   }, 15_000);
+});
+
+describe("session names on the live side: the notifier and the boot warm", () => {
+  test("the notifier's title drops a folder-named session_name; a real name passes", async () => {
+    const ndir = mkdtempSync(join(tmpdir(), "claude-usage-notify-name-"));
+    const nstore = new SqliteStore(join(ndir, "n.db"), { host: "test-host" });
+    const out = join(ndir, "sent.jsonl");
+    for (const id of ["n-folder", "n-named"]) {
+      nstore.upsert({
+        dedupKey: `${id} req`,
+        requestId: "req",
+        messageId: id,
+        timestamp: "2026-07-20T10:00:00.000Z",
+        model: "claude-opus-4-8",
+        project: "/Users/rune/source/private/torrent-manager",
+        sessionId: id,
+        sourceFile: "/nowhere.jsonl",
+        input: 1,
+        output: 1,
+        cacheRead: 0,
+        cacheWrite5m: 0,
+        cacheWrite1h: 0,
+        agentId: null,
+      });
+    }
+    const srv = await startServer({
+      store: nstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(ndir, "no-ratelimits"),
+      heartbeatPath: null,
+      notifyCommand: ["/bin/sh", "-c", `cat >> '${out}'`],
+    });
+    try {
+      const nbase = `http://127.0.0.1:${srv.port}`;
+      const post = (path: string, body: unknown) =>
+        fetch(nbase + path, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+      const at = () => new Date().toISOString();
+      for (const [id, name] of [
+        ["n-folder", "torrent-manager"],
+        ["n-named", "a-real-name"],
+      ] as const) {
+        const hb = { host: "test-host", sessionId: id, cwd: "/x", sessionName: name, capturedAt: at() };
+        expect((await post("/api/heartbeat", hb)).status).toBe(200);
+        const attn = { host: "test-host", sessionId: id, message: "needs you", capturedAt: at() };
+        expect((await post("/api/attention", attn)).status).toBe(200);
+      }
+      let sent: { sessionId: string; title: string | null }[] = [];
+      const deadline = Date.now() + 3_000;
+      while (Date.now() < deadline) {
+        try {
+          sent = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        } catch {
+          sent = [];
+        }
+        if (sent.length >= 2) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const titleOf = (id: string) => sent.find((s) => s.sessionId === id)?.title;
+      expect(titleOf("n-folder")).toBeNull();
+      expect(titleOf("n-named")).toBe("a-real-name");
+    } finally {
+      srv.stop();
+      nstore.close();
+      rmSync(ndir, { recursive: true, force: true });
+    }
+  });
+
+  test("a fold that fires reads the folder set once, and not at all when the caller holds it", () => {
+    const calls: string[] = [];
+    const sent: { event: string; title: string | null; project: string | null }[] = [];
+    const deps = {
+      notifier: {
+        enabled: true,
+        forward: (p: { event: string; title: string | null; project: string | null }) => (
+          sent.push({ event: p.event, title: p.title, project: p.project }), true
+        ),
+      },
+      store: {
+        sessionOrigin: () => (calls.push("origin"), { project: "/x/muninn", host: null }),
+        folderNameTest: () => (calls.push("folders"), (n: string) => n === "muninn"),
+      },
+    };
+    const T = 1_800_000_000_000;
+    const rec = {
+      host: "mini",
+      sessionId: "s",
+      latest: { sessionName: "muninn" },
+      eventTitle: null,
+    } as unknown as HeartbeatRecord;
+    // Both events at once: a new attention stamp and an armed done hint.
+    const next = {
+      ...emptyLiveState(T),
+      needsAttentionAtMs: T,
+      attentionMessage: "needs you",
+      finishedHintUntilMs: T + FINISHED_HINT_WINDOW_MS,
+    };
+    forwardFiredEvents(deps as never, rec, emptyLiveState(T - 1), next, T);
+    expect(sent.map((s) => s.event)).toEqual(["needs-attention", "done-hint"]);
+    expect(sent.map((s) => s.title)).toEqual([null, null]);
+    expect(calls).toEqual(["origin", "folders"]);
+
+    calls.length = 0;
+    sent.length = 0;
+    forwardFiredEvents(deps as never, rec, emptyLiveState(T - 1), next, T, {
+      project: "/x/held",
+      isFolderName: () => false,
+    });
+    expect(sent.map((s) => [s.project, s.title])).toEqual([
+      ["/x/held", "muninn"],
+      ["/x/held", "muninn"],
+    ]);
+    expect(calls).toEqual([]);
+
+    // A fold that starts nothing touches nothing.
+    forwardFiredEvents(deps as never, rec, next, next, T + 1);
+    expect(calls).toEqual([]);
+  });
+
+  test("serve builds the folder set at boot, before anything reads it", async () => {
+    const wdir = mkdtempSync(join(tmpdir(), "claude-usage-warm-names-"));
+    const wstore = new SqliteStore(join(wdir, "w.db"), { host: "test-host" });
+    const calls: string[] = [];
+    const warm = wstore.warmFolderNames.bind(wstore);
+    const realTest = wstore.folderNameTest.bind(wstore);
+    wstore.warmFolderNames = () => (calls.push("warm"), warm());
+    wstore.folderNameTest = () => (calls.push("test"), realTest());
+    const srv = await startServer({
+      store: wstore,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(wdir, "no-ratelimits"),
+      heartbeatPath: null,
+    });
+    try {
+      expect(calls[0]).toBe("warm");
+      expect(calls.filter((c) => c === "warm").length).toBe(1);
+    } finally {
+      srv.stop();
+      wstore.close();
+      rmSync(wdir, { recursive: true, force: true });
+    }
+  });
 });

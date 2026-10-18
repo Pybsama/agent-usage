@@ -637,6 +637,8 @@ describe("the palette", () => {
     expect(chips).toContain("beta");
     expect(chips).toContain("macpro");
     expect(chips).toContain("assistant");
+    // `user` rows hold peer messages too, and the chip says so.
+    expect(chipNamed("user").title).toBe("Only text you typed, and messages another session sent");
 
     const alpha = [...document.querySelectorAll<HTMLElement>(".sp-chip")].find(
       (c) => c.textContent === "alpha",

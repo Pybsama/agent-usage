@@ -199,7 +199,7 @@ const out: Record<string, unknown> = {
     id,
     origin: store.sessionOrigin(id),
     project: store.sessionProject(id),
-    title: store.sessionTitle(id),
+    title: store.sessionPromptTitle(id),
     usageBetween: store.sessionUsageBetween(id, FROM, TO),
     detail: store.sessionDetail(id),
     transcriptFiles: store.sessionTranscriptFiles(id),

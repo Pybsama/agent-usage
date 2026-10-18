@@ -40,7 +40,7 @@ function counting(store: SqliteStore): Counted {
   return {
     counts,
     planPathRows: (opts) => (bump("planPathRows"), store.planPathRows(opts)),
-    sessionTitles: (ids) => (bump("sessionTitles"), store.sessionTitles(ids)),
+    sessionPromptTitles: (ids) => (bump("sessionPromptTitles"), store.sessionPromptTitles(ids)),
     planSessionAggregates: (ids) => (
       bump("planSessionAggregates"), store.planSessionAggregates(ids)
     ),
@@ -118,7 +118,7 @@ describe("LivePlanIndex", () => {
     expect(snapA.strip(s, EXEC)!.legs).toBe(2);
     const throwing: PlanLiveStore = {
       ...s,
-      sessionTitles: () => {
+      sessionPromptTitles: () => {
         throw new Error("db is locked");
       },
     };

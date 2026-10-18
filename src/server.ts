@@ -30,8 +30,8 @@ import { join } from "node:path";
 import type { OpencodeReportedReading } from "./config";
 import type { AgentTypeRecord } from "./parse";
 import { makeScanner, type RootConfig } from "./scan";
-import type { SqliteStore } from "./store";
-import { shortHostname } from "./store";
+import type { FolderNameTest, SqliteStore } from "./store";
+import { liveSessionTitle, shortHostname } from "./store";
 import { stylesheet } from "./styles";
 import { json } from "./http";
 import {
@@ -642,6 +642,65 @@ export function parseHostList(host: string): string[] {
   return [...new Set(seen)];
 }
 
+/** What a caller already read for a session, so the notify side need not. */
+export interface NotifyKnown {
+  project: string | null;
+  isFolderName?: FolderNameTest;
+}
+
+/**
+ * Forward whatever a fold just started (`startedEvents`) to the notifier.
+ *
+ * Runs inside the heartbeat/attention request path, so it costs at most one
+ * origin point lookup and one folder-set read per fold that fires, shared by
+ * every event in it, and none at all when the caller passes both (`known`).
+ * Rule 1 of notify.ts: never let the notifier hurt what it observes, so the
+ * whole side is wrapped — a throw here would 500 an ingress.
+ */
+export function forwardFiredEvents(
+  deps: {
+    notifier: Pick<Notifier, "enabled" | "forward">;
+    store: Pick<SqliteStore, "sessionOrigin" | "folderNameTest">;
+  },
+  rec: HeartbeatRecord,
+  prev: LiveSessionState | null,
+  next: LiveSessionState,
+  nowMs: number,
+  known?: NotifyKnown,
+): void {
+  const { notifier, store } = deps;
+  if (!notifier.enabled) return;
+  const fired = startedEvents(prev, next, nowMs);
+  if (!fired.length) return;
+  try {
+    const project = (known ?? store.sessionOrigin(rec.sessionId)).project;
+    // Blob title first, then the one an event carried: a `session_name` is the
+    // live user-visible title, and `session_title` only appears on a
+    // `SessionStart` for a session named at launch. A folder name in either
+    // falls through (`liveSessionTitle`) to null.
+    const title = liveSessionTitle(
+      { sessionName: rec.latest?.sessionName, eventTitle: rec.eventTitle },
+      known?.isFolderName ?? store.folderNameTest(),
+    );
+    for (const event of fired) {
+      notifier.forward(
+        {
+          event,
+          host: rec.host,
+          sessionId: rec.sessionId,
+          project,
+          title,
+          message: event === "needs-attention" ? next.attentionMessage : null,
+          at: new Date(nowMs).toISOString(),
+        },
+        nowMs,
+      );
+    }
+  } catch (e) {
+    console.warn(`[live] notify forward failed: ${(e as Error).message}`);
+  }
+}
+
 export async function startServer(opts: StartServerOptions): Promise<RunningServer> {
   const startedAtMs = opts.startedAtMs ?? Date.now();
   const { store } = opts;
@@ -980,47 +1039,15 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     next: LiveSessionState,
     nowMs: number,
     /**
-     * The session's already-fetched attribution, when the caller has one. The
-     * `/api/live` path looks the origin up per session anyway, so passing it in
-     * keeps the notify side off the DB entirely there; the two ingress paths
-     * pass nothing and pay one point lookup on the rare fold that fires.
+     * What the caller already read for this session: the `/api/live` poll has
+     * the origin and the poll's folder test in hand, so passing them in keeps
+     * the notify side off the DB there (`forwardFiredEvents`).
      */
-    origin?: { project: string | null },
+    known?: NotifyKnown,
   ): LiveSessionState => {
     const prev = rec.derived;
     heartbeats.setDerived(rec, next, nowMs);
-    if (!notifier.enabled) return next;
-    const fired = startedEvents(prev, next, nowMs);
-    if (!fired.length) return next;
-    // Rule 1 of notify.ts: never let the notifier hurt what it observes. This
-    // runs inside the heartbeat/attention request path, and the attribution
-    // lookup below touches the DB, so the whole notify side is wrapped — a
-    // throw here would 500 an ingress in order to deliver a push about it.
-    try {
-      // Attribution costs at most one indexed point lookup, and only on the
-      // rare fold that actually fires — never on the ~10s-per-session steady
-      // state, and never at all when the caller already has it.
-      const project = (origin ?? store.sessionOrigin(rec.sessionId)).project;
-      for (const event of fired) {
-        notifier.forward(
-          {
-            event,
-            host: rec.host,
-            sessionId: rec.sessionId,
-            project,
-            // Blob title first, then the one an event carried: a `session_name`
-            // is the live user-visible title, and `session_title` only appears
-            // on a `SessionStart` for a session that was named at launch.
-            title: rec.latest?.sessionName ?? rec.eventTitle,
-            message: event === "needs-attention" ? next.attentionMessage : null,
-            at: new Date(nowMs).toISOString(),
-          },
-          nowMs,
-        );
-      }
-    } catch (e) {
-      console.warn(`[live] notify forward failed: ${(e as Error).message}`);
-    }
+    forwardFiredEvents({ notifier, store }, rec, prev, next, nowMs, known);
     return next;
   };
   const hostResolver = new HostResolver({
@@ -1659,6 +1686,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     mirrorShed();
     if (shedLine) console.log(shedLine);
   };
+  // THE FOLDER-NAME SET, built here and not on its first use: the display-name
+  // rule (`pickDisplayName`) reads it from the tick's plan rollup, the live
+  // panel and the session routes, and its cold build is a full scan of
+  // `messages` (0.35-1.9 s). Outside `tick` so the boot tick's stages do not
+  // carry it; it delays the first request by that once per process.
+  try {
+    const warm = store.warmFolderNames();
+    console.log(`[names] folder set: ${warm.names} names in ${Math.round(warm.ms)} ms (boot)`);
+  } catch (e) {
+    console.warn(`[names] folder set warm failed: ${(e as Error).message}`);
+  }
   tick();
   if (intervalMinutes > 0) {
     // FROM THE END OF THE TICK, not from its start: see `startTickLoop`. With

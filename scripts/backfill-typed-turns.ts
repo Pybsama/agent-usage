@@ -20,7 +20,7 @@
 //   session_meta — the title is derived from the FIRST typed turn, so this only
 //     needs each transcript's head. INSERT-ONLY: a session that already has a
 //     title keeps it, which is the live scanner's own first-seen-wins rule
-//     (INSERT OR IGNORE). Rows whose stored title DIFFERS from what the current
+//     (fill a NULL title only). Rows whose stored title DIFFERS from what the current
 //     reader derives are counted and reported, never rewritten — replacing a
 //     prose title somebody typed with the slash command that preceded it is a
 //     separate decision, and this run is not the place to take it silently.
@@ -165,7 +165,7 @@ function run(store: SqliteStore, files: PendingFile[], opts: { dryRun: boolean }
     c.files++;
 
     for (const [sessionId, { title, createdAt }] of titlesFromHead(text)) {
-      const stored = store.sessionTitle(sessionId);
+      const stored = store.sessionPromptTitle(sessionId);
       if (stored === null) {
         c.titlesNew++;
         batch.push({ meta: { sessionId, title, createdAt } });

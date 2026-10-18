@@ -21,6 +21,7 @@ import {
   SESSIONS_LIMIT_MAX,
   SqliteStore,
   UNATTRIBUTED_PARENT,
+  liveSessionTitle,
   type DelegationRow,
 } from "../src/store";
 import { costForTokens, priceForModel } from "../src/pricing";
@@ -1757,6 +1758,237 @@ describe("SqliteStore session titles and drill-down", () => {
     store.close();
   });
 
+  const metaOf = (store: SqliteStore, id: string) =>
+    store.db
+      .query("SELECT title, created_at, custom_title FROM session_meta WHERE session_id = ?")
+      .get(id);
+
+  test("custom_title is latest-wins; a blank name clears it", () => {
+    const store = new SqliteStore(join(dir, "ct.db"), { host: "h" });
+    store.upsertSessionMeta({ sessionId: "s1", title: "first prompt", createdAt: "t1" });
+    store.upsertCustomTitle("s1", "old-name");
+    store.upsertCustomTitle("s1", "new-name");
+    expect(metaOf(store, "s1")).toEqual({ title: "first prompt", created_at: "t1", custom_title: "new-name" });
+    expect(store.sessionPromptTitle("s1")).toBe("first prompt");
+    expect(store.sessionPromptTitles(["s1"]).get("s1")).toBe("first prompt");
+    expect(store.sessionDisplayNames(["s1"]).get("s1") ?? null).toBe("new-name");
+    store.upsertCustomTitle("s1", "  ");
+    expect(metaOf(store, "s1")).toEqual({ title: "first prompt", created_at: "t1", custom_title: null });
+    expect(store.sessionDisplayNames(["s1"]).get("s1") ?? null).toBe("first prompt");
+    store.close();
+  });
+
+  test("a blank name on a session the store has never seen creates no row", () => {
+    const store = new SqliteStore(join(dir, "ct0.db"), { host: "h" });
+    store.upsertCustomTitle("s9", "");
+    expect(store.db.query("SELECT COUNT(*) AS n FROM session_meta").get()).toEqual({ n: 0 });
+    store.close();
+  });
+
+  test("a name BEFORE the first prompt does not lock the title at NULL (either order lands the same row)", () => {
+    const nameFirst = new SqliteStore(join(dir, "ct1.db"), { host: "h" });
+    nameFirst.upsertCustomTitle("s1", "renamed");
+    expect(nameFirst.sessionPromptTitle("s1")).toBeNull();
+    expect(nameFirst.sessionPromptTitles(["s1"]).size).toBe(0);
+    nameFirst.upsertSessionMeta({ sessionId: "s1", title: "first prompt", createdAt: "t1" });
+    nameFirst.upsertSessionMeta({ sessionId: "s1", title: "second prompt", createdAt: "t2" });
+
+    const titleFirst = new SqliteStore(join(dir, "ct2.db"), { host: "h" });
+    titleFirst.upsertSessionMeta({ sessionId: "s1", title: "first prompt", createdAt: "t1" });
+    titleFirst.upsertCustomTitle("s1", "renamed");
+    titleFirst.upsertSessionMeta({ sessionId: "s1", title: "second prompt", createdAt: "t2" });
+
+    const want = { title: "first prompt", created_at: "t1", custom_title: "renamed" };
+    expect(metaOf(nameFirst, "s1")).toEqual(want);
+    expect(metaOf(titleFirst, "s1")).toEqual(want);
+    nameFirst.close();
+    titleFirst.close();
+  });
+
+  test("the scanner keeps the LAST custom-title line per session, and a blank one clears", () => {
+    const proj = join(dir, "ct-proj", "p");
+    mkdirSync(proj, { recursive: true });
+    const ct = (name: string, sid = "s1") =>
+      JSON.stringify({ type: "custom-title", customTitle: name, sessionId: sid }) + "\n";
+    const file = join(proj, "s1.jsonl");
+    writeFileSync(
+      file,
+      ct("first-name") +
+        JSON.stringify({
+          type: "user",
+          sessionId: "s1",
+          uuid: "u1",
+          timestamp: "2026-07-03T10:00:00.000Z",
+          message: { role: "user", content: "the opening prompt" },
+        }) +
+        "\n" +
+        ct("last-name") +
+        // A blank name for a session with no row: no row appears.
+        ct("", "s-none"),
+    );
+    const store = new SqliteStore(join(dir, "ct3.db"), { host: "h" });
+    const scan = () =>
+      new UsageScanner({ ...scanOpts, cursors: store, rows: store, sessionMeta: store }).scan([
+        join(dir, "ct-proj"),
+      ]);
+    scan();
+    expect(metaOf(store, "s1")).toMatchObject({ title: "the opening prompt", custom_title: "last-name" });
+    expect(metaOf(store, "s-none")).toBeNull();
+    // An append-resume read that sees only a clear.
+    writeFileSync(file, readFileSync(file, "utf8") + ct(""));
+    scan();
+    expect(metaOf(store, "s1")).toMatchObject({ title: "the opening prompt", custom_title: null });
+    store.close();
+  });
+
+  describe("the display-name rule", () => {
+    const named = (store: SqliteStore, id: string, project: string, title: string | null, name: string) => {
+      store.upsert(row({ messageId: `m-${id}`, sessionId: id, project }));
+      if (title !== null) store.upsertSessionMeta({ sessionId: id, title, createdAt: "t" });
+      store.upsertCustomTitle(id, name);
+    };
+    const E2E = "/Users/rune/source/acme/meadow-e2e-tests";
+
+    test("a descriptive name wins; a folder name (own project, another project, a repo key) does not", () => {
+      const store = new SqliteStore(join(dir, "dn.db"), {
+        host: "h",
+        repoPaths: { "example-org/meadow-console": "/elsewhere/console-checkout" },
+      });
+      named(store, "own", E2E, "fix the flaky e2e test", "meadow-e2e-tests");
+      named(store, "case", E2E, "case and spaces", "  Meadow-E2E-Tests ");
+      named(store, "other", E2E, "work on the api from e2e", "meadow-api");
+      store.upsert(row({ messageId: "m-api", sessionId: "api", project: "/Users/rune/source/acme/meadow-api" }));
+      named(store, "repo", E2E, "a console change", "meadow-console");
+      named(store, "repo-path", E2E, "a checkout name", "console-checkout");
+      named(store, "good", E2E, "the prompt title", "build-work-thread-grouping");
+      named(store, "untitled", E2E, null, "meadow-e2e-tests");
+
+      const ids = ["own", "case", "other", "repo", "repo-path", "good", "untitled"];
+      const want = {
+        own: "fix the flaky e2e test",
+        case: "case and spaces",
+        other: "work on the api from e2e",
+        repo: "a console change",
+        "repo-path": "a checkout name",
+        good: "build-work-thread-grouping",
+        // A folder name never shows, not even with no prompt title to show instead.
+        untitled: null,
+      };
+      const wanted = (id: string) => want[id as keyof typeof want];
+      expect(Object.fromEntries(store.sessionDisplayNames(ids)) as Record<string, string | null>).toEqual(
+        Object.fromEntries(Object.entries(want).filter(([, v]) => v !== null)),
+      );
+      for (const id of ids) {
+        expect(store.sessionDisplayNames([id]).get(id) ?? null).toBe(wanted(id));
+        expect(store.sessionFacts([id]).get(id)!.title).toBe(wanted(id));
+      }
+      const listed = new Map(store.sessions().map((s) => [s.sessionId, s.title ?? null]));
+      for (const id of ids) expect(listed.get(id)).toBe(wanted(id));
+      expect(store.sessionDetail("untitled")!.meta).toBeNull();
+      expect(store.sessionDetail("good")!.meta).toEqual({
+        title: "build-work-thread-grouping",
+        renamed: true,
+        createdAt: "t",
+      });
+      expect(store.sessionDetail("own")!.meta).toEqual({
+        title: "fix the flaky e2e test",
+        renamed: false,
+        createdAt: "t",
+      });
+      // The plan join's reader never sees a name.
+      expect(store.sessionPromptTitles(["good"]).get("good")).toBe("the prompt title");
+      store.close();
+    });
+
+    test("`renamed` holds when the name equals the prompt title; a name-only row has no createdAt", () => {
+      const store = new SqliteStore(join(dir, "dn-eq.db"), { host: "h" });
+      named(store, "same", E2E, "same-words", "same-words");
+      expect(store.sessionDetail("same")!.meta).toEqual({
+        title: "same-words",
+        renamed: true,
+        createdAt: "t",
+      });
+      expect(store.sessionNames(["same"]).get("same")).toEqual({
+        name: "same-words",
+        renamed: true,
+        promptTitle: "same-words",
+      });
+      // A `/rename` line before any prompt creates the row with created_at ''.
+      named(store, "name-only", E2E, null, "named-before-prompting");
+      expect(store.sessionDetail("name-only")!.meta).toEqual({
+        title: "named-before-prompting",
+        renamed: true,
+        createdAt: null,
+      });
+      store.close();
+    });
+
+    test("a batch reads the folder set ONCE, not once per row", () => {
+      const store = new SqliteStore(join(dir, "dn-once.db"), { host: "h" });
+      for (let i = 0; i < 5; i++) named(store, `n${i}`, E2E, `prompt ${i}`, `name-${i}`);
+      const ids = [0, 1, 2, 3, 4].map((i) => `n${i}`);
+      let reads = 0;
+      const real = store.folderNameTest.bind(store);
+      store.folderNameTest = () => (reads++, real());
+      for (const read of [
+        () => store.sessions(),
+        () => store.sessionDisplayNames(ids),
+        () => store.sessionFacts(ids),
+        () => store.sessionNames(ids),
+      ]) {
+        reads = 0;
+        read();
+        expect(reads).toBe(1);
+      }
+      store.close();
+    });
+
+    test("warmFolderNames builds the set, and the rows after it are topped up", () => {
+      const store = new SqliteStore(join(dir, "dn-warm.db"), { host: "h" });
+      store.upsert(row({ messageId: "w1", sessionId: "w1", project: "/x/alpha" }));
+      expect(store.warmFolderNames().names).toBe(1);
+      store.upsert(row({ messageId: "w2", sessionId: "w2", project: "/x/beta" }));
+      expect(store.folderNameTest()("Beta")).toBe(true);
+      expect(store.warmFolderNames().names).toBe(2);
+      store.close();
+    });
+
+    test("liveSessionTitle: a folder name in the live sources falls through", () => {
+      const isFolder = (n: string) => n.toLowerCase() === "muninn";
+      expect(liveSessionTitle({ sessionName: "muninn", eventTitle: "launch-name" }, isFolder, "stored")).toBe(
+        "launch-name",
+      );
+      expect(liveSessionTitle({ sessionName: " Muninn ", eventTitle: "muninn" }, isFolder, "stored")).toBe(
+        "stored",
+      );
+      expect(liveSessionTitle({ sessionName: "a-real-name", eventTitle: "x" }, isFolder, "stored")).toBe(
+        "a-real-name",
+      );
+      expect(liveSessionTitle({ sessionName: "muninn" }, isFolder)).toBeNull();
+    });
+
+    test("a project first ingested after the folder set was read still counts", () => {
+      const store = new SqliteStore(join(dir, "dn2.db"), { host: "h" });
+      named(store, "a", "/x/alpha", "alpha work", "beta");
+      expect(store.sessionDisplayNames(["a"]).get("a") ?? null).toBe("beta");
+      store.upsert(row({ messageId: "m-b", sessionId: "b", project: "/x/beta" }));
+      expect(store.sessionDisplayNames(["a"]).get("a") ?? null).toBe("alpha work");
+      store.close();
+    });
+
+    test("the read-only store applies the same rule", () => {
+      const path = join(dir, "dn3.db");
+      const store = new SqliteStore(path, { host: "h" });
+      named(store, "own", E2E, "fix the flaky e2e test", "meadow-e2e-tests");
+      named(store, "good", E2E, "the prompt title", "a real name");
+      store.close();
+      const ro = SqliteStore.openReadOnly(path);
+      expect(ro.sessionDisplayNames(["own"]).get("own") ?? null).toBe("fix the flaky e2e test");
+      expect(ro.sessionDisplayNames(["good"]).get("good") ?? null).toBe("a real name");
+      ro.close();
+    });
+  });
+
   test("sessionDetail folds models, hours, totals, tags and agents", () => {
     const store = new SqliteStore(join(dir, "sd.db"), { host: "h" });
     // Two models across two hours, plus a subagent row + a skill/mcp tag.
@@ -1770,7 +2002,7 @@ describe("SqliteStore session titles and drill-down", () => {
 
     const d = store.sessionDetail("s1")!;
     expect(d).not.toBeNull();
-    expect(d.meta).toEqual({ title: "Drill", createdAt: "2026-07-03T10:00:00.000Z" });
+    expect(d.meta).toEqual({ title: "Drill", renamed: false, createdAt: "2026-07-03T10:00:00.000Z" });
     expect(d.project).toBe("/Users/rune/source/private/torrent-manager");
     expect(d.hosts).toEqual(["h"]);
     expect(d.firstActivity).toBe("2026-07-03T10:10:00.000Z");
@@ -2265,6 +2497,95 @@ describe("session_meta migration (cursor reset only on existing DBs)", () => {
     const c2 = (store2.db.query("SELECT COUNT(*) AS n FROM cursors").get() as { n: number }).n;
     expect(c2).toBeGreaterThan(0); // cursors survived the reopen
     store2.close();
+  });
+});
+
+describe("session-custom-title migration (19)", () => {
+  /** A database at user_version 18: `session_meta` with title NOT NULL, no custom_title. */
+  function v18(dbPath: string): void {
+    const s0 = new SqliteStore(dbPath, { host: "h" });
+    s0.upsert(row({ messageId: "m1", sessionId: "s1" }));
+    s0.set("/tree/p/main.jsonl", { offset: 10, size: 10, mtimeMs: 1 });
+    s0.db.exec(`DROP TABLE session_meta;
+      CREATE TABLE session_meta (session_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+        created_at TEXT NOT NULL);
+      INSERT INTO session_meta VALUES ('s1', 'kept title', '2026-07-03T10:00:00.000Z');
+      PRAGMA user_version = 18;`);
+    s0.close();
+  }
+
+  test("rebuilds session_meta with a nullable title, keeping rows and cursors", () => {
+    const dbPath = join(dir, "v18.db");
+    v18(dbPath);
+    const s = new SqliteStore(dbPath, { host: "h" });
+    try {
+      expect(SqliteStore.migrationNames()[18]).toBe("session-custom-title");
+      expect(
+        (s.db.query("PRAGMA user_version").get() as { user_version: number }).user_version,
+      ).toBe(SqliteStore.latestVersion());
+      const cols = s.db.query("PRAGMA table_info(session_meta)").all() as {
+        name: string;
+        notnull: number;
+      }[];
+      expect(cols.map((c) => [c.name, c.notnull])).toEqual([
+        ["session_id", 0],
+        ["title", 0],
+        ["created_at", 1],
+        ["custom_title", 0],
+      ]);
+      expect(s.sessionPromptTitle("s1")).toBe("kept title");
+      expect(s.get("/tree/p/main.jsonl")).toBeDefined();
+      s.upsertCustomTitle("s2", "only a name");
+      expect(s.sessionDisplayNames(["s2"]).get("s2") ?? null).toBe("only a name");
+    } finally {
+      s.close();
+    }
+  });
+
+  test("a second opener that checked before the first committed keeps the first's names", async () => {
+    // The race: B finds no `custom_title`, then waits for the write lock while
+    // A rebuilds the table and its ingest writes a name. B must re-check under
+    // the lock and do nothing; rebuilding again would copy no `custom_title`.
+    const dbPath = join(dir, "race.db");
+    v18(dbPath);
+    const a = new Database(dbPath);
+    a.exec("PRAGMA busy_timeout = 60000");
+    a.exec("BEGIN IMMEDIATE");
+    const storeTs = join(import.meta.dir, "..", "src", "store.ts");
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { Database } from "bun:sqlite";
+         import { SqliteStore } from ${JSON.stringify(storeTs)};
+         const db = new Database(${JSON.stringify(dbPath)});
+         db.exec("PRAGMA busy_timeout = 60000");
+         const b = Object.create(SqliteStore.prototype);
+         b.db = db;
+         console.log("checking");
+         b.migrateSessionCustomTitle();
+         console.log("done");`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const reader = child.stdout.getReader();
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toContain("checking");
+    // Long enough for B to pass its first check and block on the lock.
+    await Bun.sleep(500);
+    a.exec(`CREATE TABLE session_meta_v19 (session_id TEXT PRIMARY KEY, title TEXT,
+        created_at TEXT NOT NULL, custom_title TEXT);
+      INSERT INTO session_meta_v19 (session_id, title, created_at)
+        SELECT session_id, title, created_at FROM session_meta;
+      DROP TABLE session_meta;
+      ALTER TABLE session_meta_v19 RENAME TO session_meta;
+      UPDATE session_meta SET custom_title = 'a-name' WHERE session_id = 's1';
+      COMMIT;`);
+    expect(await child.exited).toBe(0);
+    expect(a.query("SELECT title, custom_title FROM session_meta").all()).toEqual([
+      { title: "kept title", custom_title: "a-name" },
+    ]);
+    a.close();
   });
 });
 
@@ -4165,8 +4486,8 @@ describe("the plan join's six queries", () => {
 
   test("sessionTitles: only the sessions asked for", () => {
     const store = seeded("pj3.db");
-    expect([...store.sessionTitles(["s1", "s2"]).keys()]).toEqual(["s1"]);
-    expect(store.sessionTitles([]).size).toBe(0);
+    expect([...store.sessionPromptTitles(["s1", "s2"]).keys()]).toEqual(["s1"]);
+    expect(store.sessionPromptTitles([]).size).toBe(0);
     store.close();
   });
 
@@ -4342,7 +4663,7 @@ describe("the plan join's six queries", () => {
     const real = join(dir, "ro.db");
     new SqliteStore(real, { host: "mini" }).close();
     const ro = SqliteStore.openReadOnly(real);
-    expect(ro.sessionTitles([]).size).toBe(0);
+    expect(ro.sessionPromptTitles([]).size).toBe(0);
     ro.close();
   });
 
@@ -4386,7 +4707,7 @@ describe("the plan join's six queries", () => {
     expect(ro.lastCheckpoint).toBeNull();
   });
 
-  test("sessionTitles is the ONE definition the pipeline ledger reads titles through", () => {
+  test("the pipeline ledger names its sessions by the DISPLAY rule, never the raw prompt title", () => {
     const store = seeded("pj6.db");
     store.upsertPipelineEvent({
       sessionId: "s1",
@@ -4401,10 +4722,22 @@ describe("the plan join's six queries", () => {
       quote: "gh pr merge 156 --squash",
       markersVersion: PIPELINE_MARKERS_VERSION,
     });
+    const before = store.pipelineLedgerInput("2026-01-01T00:00:00.000Z", {}).sessionTitles!;
+    expect(before.get("s1")).toBe(
+      "/fable-orchestrate plans/claude-usage-plan-overview.mdx — PR 1",
+    );
+    // A `/rename` moves the ledger's name and nothing else: the merge row, the
+    // campaign card and `/api/merges` read this map.
+    store.upsertCustomTitle("s1", "plan-overview-pr1");
     const input = store.pipelineLedgerInput("2026-01-01T00:00:00.000Z", {});
     const titles = input.sessionTitles!;
-    expect(titles).toEqual(store.sessionTitles([...titles.keys()]));
-    expect(titles.get("s1")).toBe(
+    expect(titles.get("s1")).toBe("plan-overview-pr1");
+    expect(titles).toEqual(store.sessionDisplayNames([...titles.keys()]));
+    expect(store.ledgerInputForSessions(["s1"], {}).sessionTitles!.get("s1")).toBe(
+      "plan-overview-pr1",
+    );
+    // ...while the plan join's reader keeps the prompt title.
+    expect(store.sessionPromptTitles(["s1"]).get("s1")).toBe(
       "/fable-orchestrate plans/claude-usage-plan-overview.mdx — PR 1",
     );
     store.close();

@@ -655,17 +655,22 @@ CREATE TABLE IF NOT EXISTS message_tags (
 CREATE INDEX IF NOT EXISTS idx_message_tags_kind_name ON message_tags(kind, name);
 
 -- Human-readable session titles harvested from transcript prose (the first
--- typed user line of a session), for the session drill-down page. First write
--- per session wins (INSERT OR IGNORE) — an incremental scan only sees a
--- session's opening line once.
+-- prompt of a session, typed or sent by a peer session), for the session
+-- drill-down page. First prompt per session wins: the upsert only fills a NULL
+-- title, as an incremental scan only sees a session's opening line once.
+-- custom_title is the session's /rename name, latest wins; it can arrive before
+-- any prompt, which is why title is nullable (migration 19). What a reader sees
+-- is pickDisplayName() in store.ts, never either column alone.
 CREATE TABLE IF NOT EXISTS session_meta (
-  session_id TEXT PRIMARY KEY,
-  title      TEXT NOT NULL,
-  created_at TEXT NOT NULL
+  session_id   TEXT PRIMARY KEY,
+  title        TEXT,
+  created_at   TEXT NOT NULL,
+  custom_title TEXT
 );
 
 -- Searchable transcript text: one row per (entry uuid, kind), where kind is
--- 'user' (a typed prompt), 'assistant' (the main loop's prose) or 'paths' (the
+-- 'user' (a prompt, typed or sent by a peer session), 'assistant' (the main
+-- loop's prose) or 'paths' (the
 -- files and commands the entry's tool calls named). Text is capped at 8 KB per
 -- entry by the extractor (parse.ts MESSAGE_TEXT_MAX_BYTES).
 --
@@ -1105,7 +1110,7 @@ export interface SessionSummary extends Totals {
   lastActivity: string;
   firstActivity: string;
   hosts: string[];
-  /** Harvested session title (first prose user line), if one was found. */
+  /** The session's DISPLAY name (`pickDisplayName`), if it has one. */
   title?: string;
 }
 
@@ -1124,7 +1129,14 @@ export interface SessionHour {
  * `null` (server → 404) when the session has no messages.
  */
 export interface SessionDetail {
-  meta: { title: string; createdAt: string } | null;
+  /**
+   * `title` is the DISPLAY name (`pickDisplayName`); `renamed` says it is the
+   * session's `/rename` name rather than its prompt title (true also when the
+   * two are equal), which the page ranks above its ai-title and opening-prompt
+   * headline. `createdAt` is the first prompt's time, null on a session the
+   * store knows only by name.
+   */
+  meta: { title: string; renamed: boolean; createdAt: string | null } | null;
   project: string;
   hosts: string[];
   firstActivity: string;
@@ -1144,7 +1156,7 @@ export interface SessionDetail {
  * being empty (a session made of subagent rows only, or one whose rows predate
  * `source_file`), which is a 200 with `reason: "no-transcript"`.
  */
-/** One session that pasted a handoff prompt as a typed prompt — see `handoffRuns`. */
+/** One session that opened with a handoff prompt (typed or peer) — see `handoffRuns`. */
 export interface HandoffRun {
   sessionId: string;
   at: string;
@@ -1264,6 +1276,7 @@ interface SessionFileSqlRow {
  */
 export interface SessionFacts {
   sessionId: string;
+  /** The DISPLAY name (`pickDisplayName`). */
   title: string | null;
   provider: string;
   hosts: string[];
@@ -1936,7 +1949,85 @@ export interface LiveAgent {
   finishedAt: string | null;
 }
 
+/**
+ * THE DISPLAY-NAME RULE (Rune, 2026-10-18): a session shows its `/rename` name
+ * UNLESS that name is a folder name, in which case it shows its prompt title.
+ *
+ * A folder name is what the CLI names a session by default at launch
+ * (`muninn`, `meadow-e2e-tests`), or a sibling checkout's name — d210dd35 in
+ * meadow-e2e-tests is named `meadow-api`. Measured on the 2026-10-18 corpus:
+ * 87 of 419 named sessions carry one, and 59 of those have a prompt title the
+ * name would have replaced. A folder name never shows, not even on a session
+ * with no prompt title: that session is untitled.
+ *
+ * `renamed` is true when the name is what shows — also when it happens to equal
+ * the prompt title, so a reader can rank it above other headline sources.
+ */
+export function pickDisplayName(
+  customTitle: string | null,
+  title: string | null,
+  isFolderName: FolderNameTest,
+): { name: string | null; renamed: boolean } {
+  const name = nonFolderName(customTitle, isFolderName);
+  return name === null ? { name: title, renamed: false } : { name, renamed: true };
+}
+
+/** Is this name (trimmed, case-folded) the basename of a known folder? */
+export type FolderNameTest = (name: string) => boolean;
+
+/**
+ * A live session's title, for the live panel and the notifier: the heartbeat's
+ * `session_name`, then the hook's session title, then the stored display name.
+ * The first two are live (a `/rename` shows before any ingest), but they carry
+ * the RAW name, so a folder name in either falls through to the next source,
+ * as `pickDisplayName` would rule.
+ */
+export function liveSessionTitle(
+  live: { sessionName?: string | null; eventTitle?: string | null },
+  isFolderName: FolderNameTest,
+  stored?: string | null,
+): string | null {
+  return (
+    nonFolderName(live.sessionName, isFolderName) ??
+    nonFolderName(live.eventTitle, isFolderName) ??
+    stored ??
+    null
+  );
+}
+
+/** One session's `pickDisplayName` verdict, with the raw prompt title beside it. */
+export interface SessionNames {
+  name: string | null;
+  renamed: boolean;
+  promptTitle: string | null;
+}
+
+/**
+ * `name` trimmed, or null when it is blank or a folder name — the half of
+ * `pickDisplayName` that the live panel applies to the heartbeat's
+ * `session_name` and the hook's session title, which carry the raw name.
+ */
+export function nonFolderName(
+  name: string | null | undefined,
+  isFolderName: FolderNameTest,
+): string | null {
+  const s = name?.trim();
+  return s && !isFolderName(s) ? s : null;
+}
+
+/** A folder name's comparison key: basename of a path or `owner/repo`, case-folded. */
+export function folderKey(path: string): string {
+  const s = path.trim().replace(/\/+$/, "");
+  return s.slice(s.lastIndexOf("/") + 1).trim().toLowerCase();
+}
+
 export interface SqliteStoreOptions {
+  /**
+   * Repo keys and checkouts (`cfg.repoPaths`, derived entries included). Their
+   * basenames join `messages.project`'s as folder names for the display-name
+   * rule (`pickDisplayName`); nothing else reads them here.
+   */
+  repoPaths?: Readonly<Record<string, string>>;
   /** Overrides the `host` column default (this machine's short hostname). */
   host?: string;
   /**
@@ -2165,6 +2256,8 @@ export class SqliteStore
   private readonly upsertAgentTypeStmt;
   private readonly upsertTagStmt;
   private readonly upsertSessionMetaStmt;
+  private readonly upsertCustomTitleStmt;
+  private readonly clearCustomTitleStmt;
   private readonly upsertOpencodeSessionMetaStmt;
   private readonly updateOpencodeSessionTitleStmt;
   private readonly upsertTextStmt;
@@ -2197,12 +2290,21 @@ export class SqliteStore
   private msgWriteSeq = 0;
   private msgOldestWriteMs = Number.POSITIVE_INFINITY;
 
+  /**
+   * Folder names for `displayName`, filled lazily by `knownFolderNames`. No
+   * initializers on either: `openReadOnly` builds the object without running
+   * them, and both read as absent there.
+   */
+  private folderNameSeeds: readonly string[] | undefined;
+  private folderNameCache: { names: Set<string>; maxRowid: number } | undefined;
+
   constructor(path: string, opts: SqliteStoreOptions = {}) {
     this.host = opts.host ?? shortHostname();
     this.knownHosts = opts.knownHosts ? new Set(opts.knownHosts) : null;
     this.pathBase = opts.pathBase;
     this.storableRoots = normalizeStorableRoots(opts.roots);
     this.onOpenLog = opts.onOpenLog;
+    this.folderNameSeeds = opts.repoPaths ? Object.entries(opts.repoPaths).flat() : undefined;
     this.db = new Database(path, { create: true });
     this.db.exec("PRAGMA journal_mode = WAL;");
     // Concurrent writers are routine: the serve process runs a periodic ingest
@@ -2337,20 +2439,38 @@ export class SqliteStore
       `INSERT OR IGNORE INTO message_tags (message_id, request_id, kind, name)
        VALUES ($message_id, $request_id, $kind, $name)`,
     ));
-    // First prose line per session wins: INSERT OR IGNORE never overwrites an
-    // earlier title, so an incremental scan (which only sees a session's
-    // opening line once) is safe to re-run.
+    // First prompt per session wins: an earlier title is never overwritten, so
+    // an incremental scan (which only sees a session's opening line once) is
+    // safe to re-run. The UPDATE arm fills a row a `custom-title` line created
+    // first with no title; INSERT OR IGNORE would leave that one NULL forever.
     this.upsertSessionMetaStmt = this.own(this.db.query(
-      `INSERT OR IGNORE INTO session_meta (session_id, title, created_at)
-       VALUES ($session_id, $title, $created_at)`,
+      `INSERT INTO session_meta (session_id, title, created_at)
+       VALUES ($session_id, $title, $created_at)
+       ON CONFLICT(session_id) DO UPDATE
+         SET title = excluded.title, created_at = excluded.created_at
+         WHERE session_meta.title IS NULL`,
+    ));
+    // LATEST `/rename` WINS. A name creates a title-less row when the session
+    // has none yet (`created_at` '' until the title upsert above fills both).
+    this.upsertCustomTitleStmt = this.own(this.db.query(
+      `INSERT INTO session_meta (session_id, title, created_at, custom_title)
+       VALUES ($session_id, NULL, '', $custom_title)
+       ON CONFLICT(session_id) DO UPDATE SET custom_title = excluded.custom_title
+         WHERE session_meta.custom_title IS NOT excluded.custom_title`,
+    ));
+    // A blank name CLEARS, and creates no row: nothing to clear on a session
+    // the store has never seen.
+    this.clearCustomTitleStmt = this.own(this.db.query(
+      `UPDATE session_meta SET custom_title = NULL
+        WHERE session_id = $session_id AND custom_title IS NOT NULL`,
     ));
     // LATEST TITLE WINS — the opencode-only twin of the statement above, and a
     // SEPARATE statement rather than a parameterized merge of the two so that
-    // the Claude path's text stays byte-identical and no future edit can change
-    // both rules at once.
+    // no future edit can change both rules at once.
     //
     // Why the rules differ: a Claude session's title is derived from its FIRST
-    // typed prompt, which never changes, so first-seen-wins is simply cheaper.
+    // prompt (typed or peer), which never changes, so first-seen-wins is
+    // simply cheaper.
     // An opencode title is written by the model and rewritten as the
     // conversation develops (see `OpencodeSessionTitle`), so first-seen-wins
     // would freeze whatever the title happened to be on the pass that first saw
@@ -2743,6 +2863,12 @@ export class SqliteStore
       name: "pr-head-ref",
       phase: "post-schema",
       run: (s) => s.migratePrHeadRef(),
+    },
+    {
+      version: 19,
+      name: "session-custom-title",
+      phase: "post-schema",
+      run: (s) => s.migrateSessionCustomTitle(),
     },
   ];
 
@@ -3355,6 +3481,44 @@ export class SqliteStore
   /** Eighteenth upgrade: the `pr_head_ref` table (`PR_HEAD_REF_SQL`). */
   private migratePrHeadRef(): boolean {
     this.db.exec(PR_HEAD_REF_SQL);
+    return true;
+  }
+
+  /**
+   * Nineteenth upgrade: `session_meta.custom_title`, and `title` loses NOT NULL
+   * because a `/rename` line can create the row before any prompt. SQLite cannot
+   * drop a constraint in place, so the table is rebuilt (~27k rows) in one
+   * transaction.
+   *
+   * The check is repeated UNDER `BEGIN IMMEDIATE`, like the other migrations,
+   * so concurrent first opens serialize: a loser that checked outside the lock
+   * would rebuild a table the winner already rebuilt, and its
+   * `INSERT … SELECT` names no `custom_title` — every name the winner's
+   * ingest had written since would be dropped.
+   */
+  private migrateSessionCustomTitle(): boolean {
+    if (this.hasColumn("session_meta", "custom_title")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("session_meta", "custom_title")) {
+        this.db.exec(
+          `CREATE TABLE session_meta_v19 (
+             session_id   TEXT PRIMARY KEY,
+             title        TEXT,
+             created_at   TEXT NOT NULL,
+             custom_title TEXT
+           );
+           INSERT INTO session_meta_v19 (session_id, title, created_at)
+             SELECT session_id, title, created_at FROM session_meta;
+           DROP TABLE session_meta;
+           ALTER TABLE session_meta_v19 RENAME TO session_meta;`,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
     return true;
   }
 
@@ -4219,6 +4383,13 @@ export class SqliteStore
     });
   }
 
+  /** Store a session's `/rename` name, latest wins; a blank one clears it. */
+  upsertCustomTitle(sessionId: string, customTitle: string): void {
+    const name = customTitle.trim();
+    if (name) this.upsertCustomTitleStmt.run({ $session_id: sessionId, $custom_title: name });
+    else this.clearCustomTitleStmt.run({ $session_id: sessionId });
+  }
+
   /**
    * Store an opencode root session's title, LATEST WINS. Returns the rows
    * written — 0 when the stored title already says this.
@@ -4626,7 +4797,8 @@ export class SqliteStore
   }
 
   /**
-   * The text of each session's FIRST typed prompt (`kind = 'user'`, earliest
+   * The text of each session's FIRST prompt — typed, or a peer session's
+   * message — (`kind = 'user'`, earliest
    * `timestamp`, then lowest id), as stored — already capped at 8 KB by the
    * extractor. Sessions with no prompt row are absent: every opencode session,
    * and Claude sessions ingested before `message_text` existed.
@@ -4823,11 +4995,9 @@ export class SqliteStore
           )[0]?.[0] ?? null;
       }
     }
-    for (const r of this.db
-      .query(`SELECT session_id AS k, title FROM session_meta WHERE session_id IN (${holes})`)
-      .all(...(ids as never[])) as Array<{ k: string; title: string }>) {
-      const f = out.get(r.k);
-      if (f) f.title = r.title;
+    for (const [k, name] of this.sessionDisplayNames(ids)) {
+      const f = out.get(k);
+      if (f) f.title = name;
     }
     return out;
   }
@@ -6503,9 +6673,9 @@ export class SqliteStore
       ).map((r) => r.s),
     );
 
-    // Through `sessionTitles`, not a second copy of its SQL: the two were
-    // byte-identical, and one definition is what keeps them that way.
-    const sessionTitles = this.sessionTitles([...sessionIds]);
+    // DISPLAY names: the ledger only shows these (campaign cards, merge rows),
+    // and never joins on them.
+    const sessionTitles = this.sessionDisplayNames([...sessionIds]);
 
     return {
       merges,
@@ -6816,8 +6986,9 @@ export class SqliteStore
   }
 
   /**
-   * The sessions that RAN a handoff prompt: every other session whose typed
-   * prompt opens with the same text, oldest first.
+   * The sessions that RAN a handoff prompt: every other session whose prompt —
+   * typed, or a peer launch that pasted it — opens with the same text, oldest
+   * first.
    *
    * A handoff is pasted into a fresh session as its first prompt, so the join
    * is the prompt text itself — no id ever crosses the clipboard. Matched on
@@ -7019,17 +7190,121 @@ export class SqliteStore
     return out;
   }
 
-  /** The harvested titles of a set of sessions — the plan join's title signal. */
-  sessionTitles(sessionIds: string[]): Map<string, string> {
+  /**
+   * The RAW prompt titles of a set of sessions — the plan join's title signal.
+   * Never a `/rename` name: a reader-facing name goes through
+   * `sessionDisplayNames`. A session with no title is absent.
+   */
+  sessionPromptTitles(sessionIds: string[]): Map<string, string> {
     const out = new Map<string, string>();
     if (!sessionIds.length) return out;
     const holes = sessionIds.map(() => "?").join(", ");
     for (const r of this.db
-      .query(`SELECT session_id AS s, title FROM session_meta WHERE session_id IN (${holes})`)
+      .query(
+        `SELECT session_id AS s, title FROM session_meta
+          WHERE session_id IN (${holes}) AND title IS NOT NULL`,
+      )
       .all(...(sessionIds as never[])) as { s: string; title: string }[]) {
       out.set(r.s, r.title);
     }
     return out;
+  }
+
+  /**
+   * What a reader sees each session called — `pickDisplayName` over the row. A
+   * session with neither a title nor a name is absent.
+   */
+  sessionDisplayNames(
+    sessionIds: readonly string[],
+    isFolderName?: FolderNameTest,
+  ): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const [s, n] of this.sessionNames(sessionIds, isFolderName)) {
+      if (n.name !== null) out.set(s, n.name);
+    }
+    return out;
+  }
+
+  /**
+   * Each session's display name, whether that is its `/rename` name
+   * (`renamed`), and its raw prompt title. A session with no `session_meta` row
+   * is absent. The RULE is single (`pickDisplayName`); the reads are three —
+   * this one, `sessionDetail`'s and `sessions()`'s, which apply it over their
+   * own SQL.
+   *
+   * The folder set is read once per call, not per row (`folderNameTest`).
+   */
+  sessionNames(
+    sessionIds: readonly string[],
+    isFolderName: FolderNameTest = this.folderNameTest(),
+  ): Map<string, SessionNames> {
+    const out = new Map<string, SessionNames>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    for (const r of this.db
+      .query(
+        `SELECT session_id AS s, title, custom_title AS c FROM session_meta
+          WHERE session_id IN (${holes})`,
+      )
+      .all(...(sessionIds as never[])) as { s: string; title: string | null; c: string | null }[]) {
+      out.set(r.s, { ...pickDisplayName(r.c, r.title, isFolderName), promptTitle: r.title });
+    }
+    return out;
+  }
+
+  /**
+   * The folder-name predicate over what this store knows NOW: one read of the
+   * folder set (`knownFolderNames`), then pure. Take it once per batch.
+   */
+  folderNameTest(): FolderNameTest {
+    const names = this.knownFolderNames();
+    return (name) => names.has(name.trim().toLowerCase());
+  }
+
+  /**
+   * Build the folder set now and say what it cost. `serve` calls this before
+   * its first tick, so neither that tick nor the first request pays the cold
+   * scan (`knownFolderNames`).
+   */
+  warmFolderNames(): { names: number; ms: number } {
+    const t0 = performance.now();
+    const names = this.knownFolderNames().size;
+    return { names, ms: performance.now() - t0 };
+  }
+
+  /**
+   * Folder-name keys (`folderKey`) of every `messages.project` and every
+   * configured repo.
+   *
+   * The FIRST call scans `messages` whole, as no index leads with `project`:
+   * 0.8-1.1 s on the 641k-row 2026-10-18 snapshot (laptop), 0.35-1.9 s on the
+   * mini. An index cuts it to ~25 ms but costs a migration of the production
+   * table and an index write per ingested row, so `serve` warms the set once at
+   * boot instead (`warmFolderNames`). Later calls read `MAX(rowid)` and only the
+   * rows past the last one seen.
+   *
+   * THE GAP: an `UPDATE` of `messages.project` keeps the rowid, so a project
+   * re-keyed in place is missed until the process restarts. The set only grows,
+   * so a name it holds is never lost.
+   */
+  private knownFolderNames(): Set<string> {
+    let cache = this.folderNameCache;
+    if (!cache) {
+      cache = this.folderNameCache = { names: new Set(), maxRowid: 0 };
+      for (const p of this.folderNameSeeds ?? []) cache.names.add(folderKey(p));
+    }
+    const top =
+      (this.db.query("SELECT MAX(rowid) AS r FROM messages").get() as { r: number | null } | null)
+        ?.r ?? 0;
+    if (top > cache.maxRowid) {
+      for (const r of this.db
+        .query("SELECT DISTINCT project FROM messages WHERE rowid > ? AND rowid <= ?")
+        .all(cache.maxRowid, top) as { project: string }[]) {
+        cache.names.add(folderKey(r.project));
+      }
+      cache.maxRowid = top;
+    }
+    return cache.names;
   }
 
   /**
@@ -7404,7 +7679,7 @@ export class SqliteStore
    * Blind: `sessionTranscriptFiles`' probe, `sessionDetail`, `sessionTimeline`'s
    * spans, `sessionMessageRows`, `sessionActivitySpans`, `sessionOrigin`,
    * `sessionProject`, `sessions`, `sessionsWithUsage`, `liveSessionAgents`.
-   * (`sessionTitle`/`sessionTitles`/`sessionsLastProse` read `session_meta` and
+   * (the `session_meta` title readers and `sessionsLastProse` read `session_meta` and
    * `message_text`, not `messages`, so they are not sites of this audit at all —
    * they are already blind by construction.)
    *
@@ -8704,11 +8979,11 @@ export class SqliteStore
     return dominantProject(rows);
   }
 
-  /** The harvested title for one session, or null if none was recorded. */
-  sessionTitle(sessionId: string): string | null {
+  /** The RAW prompt title for one session, or null — see `sessionPromptTitles`. */
+  sessionPromptTitle(sessionId: string): string | null {
     const row = this.db
       .query("SELECT title FROM session_meta WHERE session_id = ?")
-      .get(sessionId) as { title: string } | null;
+      .get(sessionId) as { title: string | null } | null;
     return row?.title ?? null;
   }
 
@@ -8773,9 +9048,28 @@ export class SqliteStore
 
     const metaRow = this.db
       .query(
-        "SELECT title, created_at AS createdAt FROM session_meta WHERE session_id = ?",
+        `SELECT title, custom_title AS customTitle, created_at AS createdAt
+           FROM session_meta WHERE session_id = ?`,
       )
-      .get(sessionId) as { title: string; createdAt: string } | null;
+      .get(sessionId) as {
+      title: string | null;
+      customTitle: string | null;
+      createdAt: string;
+    } | null;
+    const project = this.sessionProject(sessionId);
+    const picked = metaRow
+      ? pickDisplayName(metaRow.customTitle, metaRow.title, this.folderNameTest())
+      : null;
+    const displayMeta =
+      metaRow && picked?.name != null
+        ? {
+            title: picked.name,
+            renamed: picked.renamed,
+            // '' on a row a `/rename` line created before any prompt: no
+            // prompt, no creation time — null, never an empty timestamp.
+            createdAt: metaRow.createdAt || null,
+          }
+        : null;
 
     // Message-time hourly buckets (folded across models), like
     // hourTotalsByProject but grouped by hour alone within the session.
@@ -8805,10 +9099,8 @@ export class SqliteStore
     );
 
     return {
-      meta: metaRow
-        ? { title: metaRow.title, createdAt: metaRow.createdAt }
-        : null,
-      project: this.sessionProject(sessionId),
+      meta: displayMeta,
+      project,
       hosts: scope.hosts ? scope.hosts.split(",").filter(Boolean).sort() : [],
       firstActivity: scope.firstActivity,
       lastActivity: scope.lastActivity,
@@ -8927,14 +9219,15 @@ export class SqliteStore
    * first prompt.
    *
    * That is USUALLY the same line `session_meta.title` holds, but it is not
-   * provable: the title is written `INSERT OR IGNORE` in SCAN order, so for a
+   * provable: the title is written first-wins in SCAN order, so for a
    * session whose segments were ingested out of order the stored title can
    * itself come from a resumed segment. Measured on this corpus: the two
    * disagree for ~9% of multi-file sessions (e.g. session 311b461f). The
    * earliest-starting file is still the right choice — it is the one answer that
-   * is stable and means something ("what this session opened with") — but a row
-   * whose stored title came from elsewhere WILL change its wording, not just its
-   * length, when the upgrade lands.
+   * is stable and means something ("what this session opened with"). The
+   * route upgrades to that head line unless the session is renamed, or the line
+   * is a PEER message the stored title is not a prefix of — the prefix test
+   * applies to peer head lines only (`/api/session-titles`).
    *
    * Deliberately not `sessionTranscriptFiles` read from either end. That list is
    * ordered by each file's MAX(timestamp), so:
@@ -9408,7 +9701,7 @@ export class SqliteStore
                 MAX(m.timestamp) AS lastActivity,
                 MIN(m.timestamp) AS firstActivity,
                 GROUP_CONCAT(DISTINCT m.host) AS hosts,
-                sm.title AS title,
+                sm.title AS title, sm.custom_title AS customTitle,
                 ${TOKEN_SUM_SQL_M}
          FROM messages m
          LEFT JOIN session_meta sm ON sm.session_id = m.session_id
@@ -9421,12 +9714,15 @@ export class SqliteStore
       firstActivity: string;
       hosts: string | null;
       title: string | null;
+      customTitle: string | null;
     })[];
 
     const map = new Map<string, SessionSummary>();
     // Per-session `(project, model)` candidates for `dominantProject`, kept
     // beside the fold rather than re-queried.
     const projectRows = new Map<string, (GroupRow & { project: string })[]>();
+    // `/rename` names, judged by `pickDisplayName`'s rule after the fold.
+    const custom = new Map<string, string>();
     // Hosts accumulate across EVERY group row, like the timestamps and the
     // token sums beside them — `GROUP_CONCAT(DISTINCT m.host)` is distinct only
     // within its own group, and a session's groups are now `(project, model)`
@@ -9453,6 +9749,7 @@ export class SqliteStore
           ...emptyTotals(),
         };
         map.set(r.k, s);
+        if (r.customTitle) custom.set(r.k, r.customTitle);
       }
       if (r.lastActivity > s.lastActivity) s.lastActivity = r.lastActivity;
       if (r.firstActivity < s.firstActivity) s.firstActivity = r.firstActivity;
@@ -9466,9 +9763,14 @@ export class SqliteStore
       s.costUSD += costForTokens(r.model, r);
       s.messages += r.messages;
     }
+    // One folder-set read for the whole list, and none when nobody is named.
+    const isFolderName = custom.size ? this.folderNameTest() : null;
     for (const [k, s] of map) {
       s.project = dominantProject(projectRows.get(k)!);
       s.hosts = [...hosts.get(k)!].sort();
+      if (!isFolderName) continue;
+      const { name } = pickDisplayName(custom.get(k) ?? null, s.title ?? null, isFolderName);
+      if (name) s.title = name;
     }
     const sorted = [...map.values()].sort((a, b) =>
       b.lastActivity.localeCompare(a.lastActivity),
@@ -9694,7 +9996,9 @@ export type ReadOnlyStore = Pick<
   | "messageTextRows"
   | "planPathRows"
   | "planSessionAggregates"
-  | "sessionTitles"
+  | "sessionPromptTitles"
+  | "sessionDisplayNames"
+  | "sessionNames"
   | "planDispatches"
   | "planDispatchSpend"
   | "planVerdictTimes"
@@ -9738,7 +10042,7 @@ export type ReadOnlyStore = Pick<
   | "sessionsLastProse"
   | "sessionUsageBetween"
   | "sessionProject"
-  | "sessionTitle"
+  | "sessionPromptTitle"
   | "sessionDetail"
   | "sessionTranscriptFiles"
   | "sessionTranscriptFilesByStart"

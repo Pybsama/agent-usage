@@ -591,7 +591,7 @@ function paintAnswerStatus(res: SearchResponse): void {
 
 /** What each `kind` actually holds, as the chip's tooltip says it. */
 const KIND_TITLE: Record<SearchKind, string> = {
-  user: "text you typed",
+  user: "text you typed, and messages another session sent",
   assistant: "what the model wrote",
   paths: "paths and commands its tools named",
 };

@@ -4,6 +4,7 @@ import {
   agentLinksFromEntry,
   agentTypeFromEntry,
   assistantTextFromEntry,
+  customTitleFromEntry,
   firstUserTextFromEntry,
   isSubagentTranscript,
   isUserTurnBoundary,
@@ -651,6 +652,106 @@ describe("firstUserTextFromEntry", () => {
         ),
       ).toEqual({ kind: "command", text: "/commit x" });
     });
+  });
+});
+
+describe("peer messages (another Claude session's prompts)", () => {
+  const wrap = (tag: string, attrs: string, body: string) =>
+    `Another Claude session sent a message:\n<${tag} ${attrs}>\n${body}\n</${tag}>\n\nThis came from another Claude session.`;
+  const cross = (body: string) =>
+    wrap("cross-session-message", 'from="uds:/tmp/x.sock" from-name="tag-name" from-mode="prompting"', body);
+  const peer = (content: unknown, origin: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    type: "user",
+    isMeta: true,
+    message: { role: "user", content },
+    origin: { kind: "peer", ...origin },
+    ...extra,
+  });
+
+  test("a cross-session message is a prompt of kind peer, text from origin.body", () => {
+    const e = peer(cross("tag body"), { name: "muninn-a6", body: "Launch from muninn-a6:\nrun it" });
+    expect(userPromptFromEntry(e)).toEqual({
+      kind: "peer",
+      text: "Launch from muninn-a6:\nrun it",
+      from: "muninn-a6",
+    });
+    expect(firstUserTextFromEntry(e)).toBe("Launch from muninn-a6: run it");
+  });
+
+  test("with no usable origin.body or name, the tag's inner text and from-name stand in", () => {
+    for (const origin of [{}, { body: "   ", name: " " }]) {
+      expect(userPromptFromEntry(peer(cross("line one\nline two"), origin))).toEqual({
+        kind: "peer",
+        text: "line one\nline two",
+        from: "tag-name",
+      });
+    }
+  });
+
+  test("a peer body that starts with `<` is still the prompt and the title", () => {
+    const e = peer(cross("<b>x</b>"), { body: "<!-- note --> do it" });
+    expect(userPromptFromEntry(e)?.text).toBe("<!-- note --> do it");
+    expect(firstUserTextFromEntry(e)).toBe("<!-- note --> do it");
+  });
+
+  test("a subagent hand-back stays excluded, even one quoting a peer tag", () => {
+    const plain = peer(wrap("agent-message", 'from="a1"', "[Subagent hand-back] done"), {
+      body: "[Subagent hand-back] done",
+    });
+    const quoting = peer(
+      wrap("agent-message", 'from="a1"', "the report quotes <cross-session-message from-name=\"x\">"),
+      { body: "report" },
+    );
+    for (const e of [plain, quoting]) {
+      expect(userPromptFromEntry(e)).toBeNull();
+      expect(firstUserTextFromEntry(e)).toBeNull();
+    }
+  });
+
+  test("the older untagged peer format stays excluded", () => {
+    const e = peer("Another Claude session sent a message:\nReply with exactly: OK", {});
+    expect(userPromptFromEntry(e)).toBeNull();
+    expect(firstUserTextFromEntry(e)).toBeNull();
+  });
+
+  test("a non-peer isMeta line stays excluded, tag or not", () => {
+    for (const origin of [{ kind: "system" }, undefined]) {
+      const e = { type: "user", isMeta: true, message: { role: "user", content: cross("x") }, origin };
+      expect(userPromptFromEntry(e)).toBeNull();
+      expect(firstUserTextFromEntry(e)).toBeNull();
+    }
+  });
+
+  test("a sidechain peer line stays excluded", () => {
+    const e = peer(cross("x"), { body: "x" }, { isSidechain: true });
+    expect(userPromptFromEntry(e)).toBeNull();
+    expect(firstUserTextFromEntry(e)).toBeNull();
+  });
+
+  test("an argless slash command in a peer body is no title, but is a prompt", () => {
+    const bare = peer(cross("/clear"), { body: "  /clear\n" });
+    expect(firstUserTextFromEntry(bare)).toBeNull();
+    expect(userPromptFromEntry(bare)?.kind).toBe("peer");
+    const withArgs = peer(cross("x"), { body: "/fable-orchestrate --overnight\nplans/x.mdx" });
+    expect(firstUserTextFromEntry(withArgs)).toBe("/fable-orchestrate --overnight plans/x.mdx");
+  });
+
+  test("a peer prompt lands in message_text as a user row", () => {
+    const e = { ...peer(cross("x"), { body: "searchable body" }), uuid: "u1", sessionId: "s" };
+    expect(messageTextsFromEntry(e, ctx).map((r) => [r.kind, r.text])).toEqual([
+      ["user", "searchable body"],
+    ]);
+  });
+
+  test("customTitleFromEntry reads the /rename line, a blank name as a clear", () => {
+    expect(
+      customTitleFromEntry({ type: "custom-title", customTitle: " build-x ", sessionId: "s1" }),
+    ).toEqual({ sessionId: "s1", customTitle: "build-x" });
+    expect(
+      customTitleFromEntry({ type: "custom-title", customTitle: "  ", sessionId: "s1" }),
+    ).toEqual({ sessionId: "s1", customTitle: "" });
+    expect(customTitleFromEntry({ type: "agent-name", agentName: "x", sessionId: "s1" })).toBeNull();
+    expect(customTitleFromEntry({ type: "custom-title", customTitle: "x" })).toBeNull();
   });
 });
 

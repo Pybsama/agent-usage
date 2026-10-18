@@ -6174,6 +6174,48 @@ describe("the client's entry seam", () => {
     await settle(() => document.querySelector(".layout") !== null);
   });
 
+  test("a renamed session's H1 is its name: above a cached ai-title, and not repainted by a late one", async () => {
+    const app = await mounted();
+    const session = API["/api/session"] as { meta: unknown };
+    const extras = API["/api/session-extras"] as { aiTitle: string | null };
+    const saved = { meta: session.meta, aiTitle: extras.aiTitle };
+    const h1Text = () => app.querySelector("h1.session-headline")?.textContent ?? null;
+    const visit = async (id: string) => {
+      const asked = fetched.length;
+      location.hash = "#/session/" + id;
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() =>
+        fetched.slice(asked).some((u) => u.startsWith("/api/session-extras?id=" + id)),
+      );
+      // The extras fetch has been ASKED; let its answer land and repaint.
+      for (let i = 0; i < 10; i++) await new Promise((r) => setTimeout(r, 5));
+    };
+    try {
+      extras.aiTitle = "Claude's own summary of the session";
+      // The control: not renamed, so the late ai-title upgrades the H1.
+      session.meta = { title: "the stored prompt title", renamed: false, createdAt: NOW };
+      await visit("h1-plain");
+      expect(h1Text()).toBe("Claude's own summary of the session");
+
+      session.meta = { title: "build-work-thread-grouping", renamed: true, createdAt: NOW };
+      // First visit: no cached extras, so the late answer is the repaint to refuse.
+      await visit("h1-renamed");
+      expect(h1Text()).toBe("build-work-thread-grouping");
+      // Second visit: the ai-title is CACHED at first paint, and still ranks below.
+      location.hash = "";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => document.querySelector(".layout") !== null);
+      await visit("h1-renamed");
+      expect(h1Text()).toBe("build-work-thread-grouping");
+    } finally {
+      session.meta = saved.meta;
+      extras.aiTitle = saved.aiTitle;
+      location.hash = "";
+      window.dispatchEvent(new Event("hashchange"));
+      await settle(() => document.querySelector(".layout") !== null);
+    }
+  });
+
   test("a page that owns its body takes down the header's two overview controls", async () => {
     // `#/plans` and `#/pipeline` render their whole page into `#app`, and the
     // header's window bar and totals scope FOUR all-projects panels that are not
@@ -12795,6 +12837,19 @@ describe("the subagent sheet", () => {
       expect(heads[1]!.querySelector(".pc-chip")).toBeNull();
     });
 
+    test("a peer prompt's chapter carries the same `from <name>` pill, tooltip included", async () => {
+      const node = await openMain(FEED, [
+        prompt({ kind: "peer", from: "muninn-a6", reply: "All green.", cost: { mainUSD: 1.5 } }),
+        prompt({ timestamp: ts(10000), kind: "peer", from: null, cost: { mainUSD: 0 } }),
+      ]);
+      const pills = [...node.querySelectorAll<HTMLElement>(".prompt-chapter .pc-meta .pill")];
+      expect(pills.map((p) => [p.textContent, p.title])).toEqual([
+        ["from muninn-a6", sheet.PEER_PILL_TITLE],
+        ["from another session", sheet.PEER_PILL_TITLE],
+      ]);
+      expect(sheet.PEER_PILL_TITLE).toBe("Sent by another Claude session, not typed");
+    });
+
     test("money only where it was measured, and it says which money it is", async () => {
       const node = await openMain(FEED, PROMPTS);
       const heads = [...node.querySelectorAll<HTMLElement>(".prompt-chapter")];
@@ -14044,6 +14099,26 @@ describe("the prompt and handoff copy buttons", () => {
     rows[0]!.querySelector<HTMLElement>(".prompt-copy")!.click();
     await settle();
     expect(rows[0]!.open).toBe(true);
+  });
+
+  test("a peer prompt is labelled with its sender in the row and on the opening card", () => {
+    const peer = prompt({ kind: "peer", from: "muninn-a6" });
+    const panel = client.renderPromptsPanel(payload({ prompts: [peer, prompt({ kind: "peer", from: null })] }));
+    const pills = [...panel.querySelectorAll<HTMLElement>("details.prompt-row summary .pill")].map(
+      (p) => [p.textContent, p.title],
+    );
+    const tip = "Sent by another Claude session, not typed";
+    expect(pills).toEqual([
+      ["from muninn-a6", tip],
+      ["from another session", tip],
+    ]);
+    const label = client.openingPromptCard(peer as any, false).querySelector(".opening-label")!.textContent!;
+    expect(label.startsWith("Opening prompt · from muninn-a6")).toBe(true);
+    // A typed prompt carries neither.
+    expect(client.renderPromptsPanel(payload()).querySelector("details.prompt-row summary .pill")).toBeNull();
+    expect(
+      client.openingPromptCard(prompt() as any, false).querySelector(".opening-label")!.textContent!,
+    ).not.toContain("from ");
   });
 
   // THE CUT'S CAUSE IS NOT ALWAYS THE 100k CAP. `truncated` is also set by the

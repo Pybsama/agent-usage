@@ -249,10 +249,10 @@ still admits only the configured labels on any run that carries a config.
   zero-cost provider) still price at list rate here.
 - **Titles.** Root-session titles are written through
   `upsertOpencodeSessionMeta`, an `ON CONFLICT(session_id) DO UPDATE` variant —
-  **latest wins**, where the Claude path's `upsertSessionMeta` is
-  `INSERT OR IGNORE` and first-seen wins. Two separate statements, because the
-  rules genuinely differ: a Claude title comes from a session's first typed
-  prompt and never changes, while opencode's is model-written and rewritten as
+  **latest wins**, where the Claude path's `upsertSessionMeta` fills a NULL
+  title only and first-seen wins. Two separate statements, because the
+  rules genuinely differ: a Claude title comes from a session's first prompt
+  (typed or peer) and never changes, while opencode's is model-written and rewritten as
   the conversation develops. Only **root** sessions get a row — a child session's
   spend is filed under its root, so it is not a session on this dashboard.
   `created_at` is written once and never rewritten.
@@ -575,7 +575,7 @@ leaves **~700 MiB** in `data/backups/` by itself.
 
 The seventh of nine sinks (the two below are the eighth and ninth):
 `message_text`, one row per **(entry uuid,
-kind)**, with `kind` one of `user` (a typed prompt), `assistant` (the main
+kind)**, with `kind` one of `user` (a typed or peer prompt), `assistant` (the main
 loop's prose) or `paths` (the file paths and shell commands the entry's own
 `Read`/`Edit`/`Write`/`Bash` tool calls named, with `/ . - _` pre-split so a
 snippet is readable). Text is capped at **8 KB per entry** — that keeps 91.4% of
@@ -612,10 +612,36 @@ and rewriting it would edit prose that merely quotes the tag. Note the close tag
 repeats the open tag's attributes, `</pasted_content id="1a7d">`, which is not
 well-formed XML and is what the unwrap matches on.
 
+A **peer message** is the one `isMeta` turn that counts: a user line with
+`origin.kind: "peer"` whose content is wrapped in `<cross-session-message>` —
+another Claude session writing into this one. Its text is `origin.body` (else the
+tag's inner text). It is a prompt of kind `peer` with the sender in `from`
+(`origin.name`, else the tag's `from-name`), a `user` row here, and a title source
+on the same first-wins terms as a typed line; a body that is only an argless
+`/command` is no title. Excluded: a subagent hand-back (same `origin.kind`,
+wrapped in `<agent-message>`), and the older peer format with no wrapper tag. On
+the 2026-10-18 corpus that is 38 peer prompts against 1,992 hand-backs.
+
+**The `/rename` name** is `session_meta.custom_title` (migration 19), read from
+`{"type":"custom-title"}` lines. Those lines carry no timestamp and the CLI
+rewrites them every turn, so the scanner keeps the last one per session in each
+read, and the latest read wins (file, then line order). A blank name clears the
+column and never creates a row. A name can arrive before any prompt, so `title`
+is nullable; the title upsert fills a NULL title and otherwise keeps the first.
+
+**The display name** is `pickDisplayName` in `src/store.ts`: the `/rename` name,
+unless it is a *folder name* — equal, trimmed and case-folded, to the basename of
+any `messages.project` or any `repoPaths` key or checkout — in which case the
+prompt title. Launch defaults (`muninn`, `meadow-e2e-tests`) and sibling
+checkouts' names are the case it exists for: 87 of 419 named sessions on the
+2026-10-18 corpus. Every route that names a session reads it
+(`sessionDisplayNames`); the plan join and the handoff join read the raw prompt
+title (`sessionPromptTitles`).
+
 Subagent chatter is excluded twice over: by file (basename `agent-*.jsonl` **or**
 any `/subagents/` path component — both rules are load-bearing, 696 files use the
 flat macpro layout and 42 `subagents/` files are not named `agent-*`) and by
-entry (`isSidechain` / `isMeta`). Verified over the full corpus: of 542,317 uuids
+entry (`isSidechain`, and `isMeta` but for peer messages). Verified over the full corpus: of 542,317 uuids
 that appear only in subagent transcripts, **zero** are indexed.
 
 #### Backfilling it
@@ -662,7 +688,23 @@ command and whose stored title is a later prose line, and replacing one of those
 is a decision this script does not take. Re-run against a database it has
 already walked, every number but `unchanged` is zero.
 
-All three backfills share one prologue (`prepareBackfill`), and its order is the
+A FOURTH backfill recovers peer prompts and `/rename` names:
+
+```bash
+make backup
+bun run scripts/backfill-peer-prompts.ts --config claude-usage.json --dry-run
+bun run scripts/backfill-peer-prompts.ts --config claude-usage.json
+```
+
+It parses only the files holding `"type":"custom-title"` or
+`<cross-session-message`, and writes through the scanner's own store methods:
+`custom_title` (latest per session), a `title` where the session has none, and
+the peer `user` rows of this table. A session the old ingest titled from a later
+typed prompt keeps that title. Against the 2026-10-18 snapshot (28,418
+transcripts, 30-46 s): 419 custom titles (37 of them create a row for a session that had none), 1 new title, 38 search rows; a second
+run writes nothing.
+
+All four backfills share one prologue (`prepareBackfill`), and its order is the
 safety argument: the `cursors` snapshot **and** a `PRAGMA user_version` check happen on
 their own connection *before* the store is opened, because opening it migrates —
 and two migrations wipe `cursors`. A database behind this code's schema is

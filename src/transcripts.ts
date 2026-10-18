@@ -283,11 +283,13 @@ function alreadyFolded(seen: Set<string> | null, entry: any): boolean {
   return false;
 }
 
-/** One typed prompt as the endpoint returns it. */
+/** One prompt (typed, or sent by a peer session) as the endpoint returns it. */
 export interface SessionPrompt {
   timestamp: string;
   text: string;
-  kind: "prompt" | "command";
+  kind: "prompt" | "command" | "peer";
+  /** The sending session's name, on `kind: "peer"` only — see `userPromptFromEntry`. */
+  from?: string | null;
   /** True when the text was cut at `PROMPT_TEXT_MAX`. */
   truncated: boolean;
   /**
@@ -322,7 +324,8 @@ interface CollectedPrompts {
 }
 
 /**
- * Read every typed user prompt of one session out of its transcript files.
+ * Read every user prompt (typed, or a peer message) of one session out of its
+ * transcript files.
  *
  * Streamed, not `readFileSync` like the scanner: transcripts reach 103 MB and
  * this runs per request (measured ~143 ms for a 99 MiB file on this host, so no
@@ -410,6 +413,7 @@ export async function collectSessionPrompts(
         timestamp: typeof entry.timestamp === "string" ? entry.timestamp : "",
         text: truncated ? capPromptText(prompt.text) : prompt.text,
         kind: prompt.kind,
+        ...(prompt.kind === "peer" ? { from: prompt.from ?? null } : {}),
         truncated,
         reply: null,
         replyTruncated: false,

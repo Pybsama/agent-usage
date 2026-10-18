@@ -666,7 +666,7 @@ export interface PlanCorpus {
 export type PlanRollupStore = Pick<
   SqliteStore,
   | "pipelineLedgerInput"
-  | "sessionTitles"
+  | "sessionNames"
   | "planSessionAggregates"
   // ...and NOT `planDispatches`. The rollup's dispatch read is the widened
   // `planDispatchSpend`, which returns that method's rows plus their money; the
@@ -879,11 +879,17 @@ export function readPlansRollupInput(
   for (const m of ledger.merges) {
     if (m.sessionId && !corpus.attribution.has(m.sessionId)) missing.add(m.sessionId);
   }
-  // ONE `sessionTitles` CALL, over the superset. The titles of the warm
+  // ONE `sessionNames` CALL, over the superset. The names of the warm
   // attribution's sessions are needed below for `facts` and the extras' are
   // needed here, and asking twice over overlapping id sets is one unbounded
   // `IN`-query per tick more than the build needs.
-  const titles = store.sessionTitles([...new Set([...corpus.attribution.keys(), ...missing])]);
+  //
+  // TWO FIELDS OF IT, never mixed: the JOIN reads the raw prompt title
+  // (`titles`), which is what names a plan; the leg LABEL is the display name
+  // (`pickDisplayName`), which a `/rename` can change without moving the join.
+  const names = store.sessionNames([...new Set([...corpus.attribution.keys(), ...missing])]);
+  const titles = new Map<string, string>();
+  for (const [id, n] of names) if (n.promptTitle !== null) titles.set(id, n.promptTitle);
   // A COPY: the live index's map is handed out by reference and read by every
   // poll, and the rollup's ledger extension must not appear in it (see
   // `LivePlanIndex.corpus`, which says how far the two may drift).
@@ -910,7 +916,7 @@ export function readPlansRollupInput(
   for (const [sessionId, agg] of aggregates) {
     facts.set(sessionId, {
       sessionId,
-      title: titles.get(sessionId) ?? null,
+      title: names.get(sessionId)?.name ?? null,
       project: agg.project,
       host: agg.host,
       startedAt: agg.startedAt,

@@ -166,7 +166,9 @@ export interface AgentDetail {
 export interface SheetPrompt {
   timestamp: string;
   text: string;
-  kind: "prompt" | "command";
+  kind: "prompt" | "command" | "peer";
+  /** The sending session's name on `kind: "peer"`. */
+  from?: string | null;
   /**
    * `text` is INCOMPLETE — what the server read is not all of it.
    *
@@ -1303,12 +1305,30 @@ const PROMPT_CHAPTER_CLAMP = 400;
 const PC_COST_TITLE =
   "what the MAIN LOOP spent on this prompt — subagent runs it launched are not included";
 
+/**
+ * `from <name>` on a prompt another Claude session sent (`kind: "peer"`). The
+ * ONE label for every place a peer prompt shows — the prompts panel, the
+ * opening-prompt card, the H1 and this sheet's chapters — exported to
+ * `webclient.ts` the way the sheet's other shared pieces are.
+ */
+export function peerLabel(p: { from?: string | null }): string {
+  return p.from ? `from ${p.from}` : "from another session";
+}
+
+/** `peerLabel` as a pill, with the tooltip that says what it means. */
+export function peerPill(p: { from?: string | null }): HTMLElement {
+  return el("span", { class: "pill", title: PEER_PILL_TITLE }, peerLabel(p));
+}
+
+export const PEER_PILL_TITLE = "Sent by another Claude session, not typed";
+
 function renderPromptHead(pi: number, p: SheetPrompt, run: ChapterStep[]): HTMLElement {
   const box = el("div", { class: "prompt-chapter" });
   box.dataset.prompt = String(pi);
   const meta = el("div", { class: "pc-meta" });
   meta.append(el("span", { class: "pc-n" }, String(pi + 1)));
   if (p.kind === "command") meta.append(el("span", { class: "pill" }, "/command"));
+  if (p.kind === "peer") meta.append(peerPill(p));
   const at = Date.parse(p.timestamp);
   if (Number.isFinite(at))
     meta.append(

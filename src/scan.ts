@@ -23,6 +23,7 @@ import {
   agentLinksFromEntry,
   agentTypeFromEntry,
   agentIdFromPath,
+  customTitleFromEntry,
   firstUserTextFromEntry,
   isSubagentTranscript,
   isUserTurnBoundary,
@@ -178,13 +179,17 @@ export interface TagStore {
 }
 
 /**
- * Pluggable sink for per-session titles harvested from transcript prose. Like
- * tags these are immutable facts, so `upsertSessionMeta` only needs insert-if-
- * absent semantics (first prose line per session wins). The default is
- * in-memory; the SQLite store persists.
+ * Pluggable sink for per-session titles harvested from transcript prose. The
+ * first prompt per session wins, so `upsertSessionMeta` only needs fill-if-
+ * absent semantics. The default is in-memory; the SQLite store persists.
  */
 export interface SessionMetaStore {
   upsertSessionMeta(meta: SessionMeta): void;
+  /**
+   * A session's `/rename` name, LATEST wins; `""` clears it and creates no
+   * row. Optional: the in-memory default does not keep it.
+   */
+  upsertCustomTitle?(sessionId: string, customTitle: string): void;
 }
 
 /**
@@ -900,6 +905,9 @@ export class UsageScanner {
     // Sessions whose title we've already harvested this file — first prose line
     // per session wins, so once seen we stop probing every subsequent line.
     const seenSessions = new Set<string>();
+    // The last `/rename` name per session in this read, written once after the
+    // loop: the CLI repeats the line every turn.
+    const customTitles = new Map<string, string>();
 
     // Agents whose self-declared type we've already forwarded from this read.
     // `attributionAgent` repeats on EVERY assistant line, so without this a
@@ -921,9 +929,13 @@ export class UsageScanner {
       if (isUserTurnBoundary(entry)) openSkills.clear();
       for (const skill of skillInvocationsFromEntry(entry)) openSkills.add(skill);
 
-      // Harvest the session title from the first prose user line we see for a
-      // session in this file. The store's INSERT OR IGNORE keeps the earliest
-      // across scans, so an append-resume that never re-reads the head is fine.
+      const custom = customTitleFromEntry(entry);
+      if (custom) customTitles.set(custom.sessionId, custom.customTitle);
+
+      // Harvest the session title from the first prompt (typed or peer) we see
+      // for a session in this file. The store only fills a NULL title, keeping
+      // the earliest across scans, so an append-resume that never re-reads the
+      // head is fine.
       const title = firstUserTextFromEntry(entry);
       if (title) {
         const e = entry as { sessionId?: unknown; timestamp?: unknown };
@@ -1007,6 +1019,8 @@ export class UsageScanner {
         );
       }
     }
+
+    for (const [sid, name] of customTitles) this.sessionMetaStore.upsertCustomTitle?.(sid, name);
 
     // The review row, over the whole file (see `reviewAgent` above).
     if (reviewAgent) {

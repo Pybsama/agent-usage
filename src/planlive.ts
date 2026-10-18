@@ -49,8 +49,8 @@ import type { SqliteStore } from "./store";
  * The store surface the index reads. Named so a test can hand it a fake — and
  * NARROW ON PURPOSE.
  *
- * `sessionTitle` (the single-session lookup) is deliberately NOT in it. It was,
- * while a session could be resolved on its own outside the batch; that
+ * `sessionPromptTitle` (the single-session lookup) is deliberately NOT in it.
+ * It was, while a session could be resolved on its own outside the batch; that
  * per-session path was the one an ingest tick landing mid-poll pushed every row
  * onto. Leaving it out makes "this index never asks the database about one
  * session's title" a type error rather than a promise.
@@ -58,7 +58,7 @@ import type { SqliteStore } from "./store";
 export type PlanLiveStore = Pick<
   SqliteStore,
   | "planPathRows"
-  | "sessionTitles"
+  | "sessionPromptTitles"
   | "planSessionAggregates"
   | "planDispatches"
   | "sessionsWithImplementerDispatch"
@@ -340,7 +340,7 @@ export class LivePlanIndex {
       // recovers exactly that, per session, in `planFor`. What it must not miss
       // is the conflict resolution (title vs. a stronger path argmax), and it
       // does not: any session with path rows is in this map.
-      const titles = store.sessionTitles([...refs.keys()]);
+      const titles = store.sessionPromptTitles([...refs.keys()]);
       const attribution = attributeSessions({ refs, titles, slugs });
 
       const sessionsBySlug = new Map<string, string[]>();
@@ -442,7 +442,7 @@ export class LivePlanIndex {
       // its questions in and for the same reason: the title is one indexed
       // lookup and the gate is a walk of the session's agent rows, so the gate
       // is asked only about sessions the two cheap signals already agree on.
-      const titles = store.sessionTitles([...sessionIds]);
+      const titles = store.sessionPromptTitles([...sessionIds]);
       const candidates = sessionIds.filter(
         (id) => this.agreedSlug(titles.get(id) ?? null, id) !== null,
       );
@@ -584,7 +584,7 @@ class PlanPollSnapshot implements LivePlanSnapshot {
    * corpus attribution will count it as a leg the moment the next tick runs
    * anyway, and excluding it would make `leg 2 of 3` become `leg 2 of 2` because
    * a sibling session's tab went quiet for half an hour. The cost is bounded and
-   * already paid before this point: one batched `sessionTitles` entry and one
+   * already paid before this point: one batched `sessionPromptTitles` entry and one
    * batched gate query per ghost in `observeLive`. What a ghost does not pay is
    * the per-session `planDispatches` — the row loop's `folded` check runs above
    * `strip`, so no ghost ever reaches `compute`.

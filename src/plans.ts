@@ -149,6 +149,10 @@ export interface DispatchLabel {
 /** What the store knows about one session, folded. */
 export interface PlanSessionFacts {
   sessionId: string;
+  /**
+   * The DISPLAY name (`pickDisplayName`) — the leg's label only. The join reads
+   * the raw prompt title through `attributeSessions`' `titles`, never this.
+   */
   title: string | null;
   project: string;
   host: string;
@@ -277,7 +281,7 @@ export interface PlanLeg {
    *
    * THE WHOLE CARD, not the fields the leg lacks: of the five keys that look
    * like restatements only three are (`sessionId`, `sessionTitle` = `title`,
-   * `project`). A card's `startedAt`/`endedAt` are its FIRST and LAST MERGE
+   * both the session's display name, `pickDisplayName`, and `project`). A card's `startedAt`/`endedAt` are its FIRST and LAST MERGE
    * while a leg's are the session's first and last usage row; its
    * `totalTokens`/`costUSD` come from `store.campaignUsage` while a leg's come
    * from `store.planSessionAggregates`. Their agreement is a property worth

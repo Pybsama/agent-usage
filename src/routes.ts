@@ -86,7 +86,7 @@ import type {
   SessionMergeRow,
   SqliteStore,
 } from "./store";
-import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT } from "./store";
+import { SESSIONS_LIMIT_MAX, UNATTRIBUTED_PARENT, liveSessionTitle, type FolderNameTest } from "./store";
 import {
   DEFAULT_PROVIDER,
   isProvider,
@@ -98,7 +98,7 @@ import { JIRA_KEY_PREFIXES } from "./session-files";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   type AgentTypeRecord,
-  firstUserTextFromEntry,
+  firstUserTitleFromEntry,
   parseEntry,
 } from "./parse";
 import { bestSnapshotFor, bestSnapshots, readSnapshotsFrom } from "./ratelimits";
@@ -704,7 +704,7 @@ export interface ServerContext {
     rec: HeartbeatRecord,
     next: LiveSessionState,
     nowMs: number,
-    origin?: { project: string | null },
+    known?: { project: string | null; isFolderName?: FolderNameTest },
   ) => LiveSessionState;
   applyReap: (
     rec: HeartbeatRecord,
@@ -1606,12 +1606,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     );
     const ids = found.sessions.map((r) => r.sessionId);
     const prompts = store.sessionsFirstPrompt(ids);
-    const titles = store.sessionTitles(ids);
+    const names = store.sessionNames(ids);
     const sessions = found.sessions.map((r) => {
       // An empty or whitespace-only prompt names nothing: the title stands in.
       const raw = prompts.get(r.sessionId);
       const prompt = raw?.trim() ? raw : undefined;
-      const title = titles.get(r.sessionId) ?? null;
+      const name = names.get(r.sessionId);
+      const title = name?.name ?? null;
       return {
         id: r.sessionId,
         provider: r.provider,
@@ -1621,7 +1622,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         bulk: r.bulk,
         text: {
           from: prompt === undefined ? "title" : "prompt",
-          ...promptTokens(prompt ?? title ?? ""),
+          // The PROMPT title before the display name: a `/rename` name is no
+          // prompt, and only a name-only session falls back to it.
+          ...promptTokens(prompt ?? name?.promptTitle ?? title ?? ""),
         },
         files: r.files.map((f) => ({
           p: f.path.slice(prefix.length),
@@ -2442,7 +2445,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
 
   table.set("/api/session-prompts", {
     GET: async (req, q) => {
-      // Every typed user prompt of one session, in full, read on demand from
+      // Every prompt of one session (typed, or a peer session's message as
+      // `kind: "peer"` with `from`), in full, read on demand from
       // the transcript files the scanner indexed (the DB stores only the
       // truncated title). 400 on a missing id, 404 when the session has no
       // messages at all; every other failure is a 200 with `available: false`
@@ -2634,7 +2638,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           ...(read.timestamp ? { timestamp: read.timestamp } : {}),
           // WHO RAN IT. "Did I already paste this?" is the question a handoff
           // panel gets asked most, and the DB can answer it: the sessions
-          // whose typed prompt opens with this text (`handoffRuns`). Empty
+          // whose prompt (typed or peer) opens with this text (`handoffRuns`). Empty
           // means no transcript on this box shows a run — not that none
           // happened somewhere unsynced.
           ranBy: store.handoffRuns(id, read.text, read.timestamp ?? null),
@@ -3109,11 +3113,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     GET: async (req, q) => {
       // Longer session-list titles than the stored ones, for the project page's
       // Sessions tab. `session_meta.title` is capped at SESSION_TITLE_MAX (120)
-      // AT SCAN TIME and written INSERT OR IGNORE, so raising the constant would
+      // AT SCAN TIME and written first-wins, so raising the constant would
       // only help sessions ingested afterwards; the existing rows would stay
       // short until a re-scan, which this repo does not do casually (cursor
       // resets have corrupted host labels before). So this re-reads the first
-      // typed line per session instead — HEAD-scanned with an early exit at
+      // prompt line per session instead — HEAD-scanned with an early exit at
       // the first match, which is a few KB per session, not the ~100 MB file.
       // The client fires it AFTER first paint and upgrades the rows in place.
       //
@@ -3150,22 +3154,24 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // unit (and the same reasoning) as PREVIEW_HEAD_CHARS. A first prompt this
       // far into a transcript is not the first prompt.
       const TITLE_HEAD_CHARS = 256 * 1024;
-      const headTitle = async (sessionId: string): Promise<string | null> => {
+      const headTitle = async (
+        sessionId: string,
+      ): Promise<{ text: string; peer: boolean } | null> => {
         // The EARLIEST-STARTING file, not the newest-activity one: the upgraded
         // title must be the same prompt `session_meta.title` holds, only longer,
         // or a resumed session's row would change its mind about what it was
         // when this lands. See `sessionTranscriptFilesByStart`.
         const file = store.sessionTranscriptFilesByStart(sessionId)[0];
         if (!file) return null;
-        let found: string | null = null;
+        let found: { text: string; peer: boolean } | null = null;
         await headScan(
           file,
           (line) => {
             const entry = parseEntry(line) as { sessionId?: string } | null;
             if (!entry || entry.sessionId !== sessionId) return false;
-            const text = firstUserTextFromEntry(entry, maxChars);
-            if (!text) return false;
-            found = text;
+            const title = firstUserTitleFromEntry(entry, maxChars);
+            if (!title) return false;
+            found = title;
             return true;
           },
           { budgetChars: TITLE_HEAD_CHARS, sourceBase },
@@ -3173,10 +3179,26 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         return found;
       };
 
+      // #213's upgrade, with two refusals. A RENAMED session (its `/rename`
+      // name is what the list shows, `pickDisplayName`) is not upgraded: the
+      // longer line would replace the name. And a head line a PEER sent never
+      // replaces a stored title the user typed: since peers became a title
+      // source, a session pinged by another one before its first typed turn
+      // has the peer message at its head (34e229d1: stored "Please check
+      // edit…", head "Heads-up from muninn-1f…"). The store keeps no title
+      // origin, so a stored title counts as typed unless the peer line extends
+      // it (ellipsis dropped), as a title harvested from that line does.
+      // Everything else upgrades as before, a `/command` head line included.
+      const names = store.sessionNames(sessions.map((s) => s.sessionId));
       const titles: Record<string, string> = Object.create(null);
       await mapPool(sessions, PREVIEW_CONCURRENCY, async (s) => {
-        const text = await headTitle(s.sessionId);
-        if (text) titles[s.sessionId] = text;
+        const name = names.get(s.sessionId);
+        if (name?.renamed) return;
+        const head = await headTitle(s.sessionId);
+        if (!head) return;
+        const stored = name?.promptTitle ?? null;
+        if (head.peer && stored !== null && !head.text.startsWith(stored.replace(/…$/, ""))) return;
+        titles[s.sessionId] = head.text;
       });
       return json({ project: project ?? null, titles });
     },
@@ -4385,7 +4407,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // session that really worked the plan and the corpus attribution counts it
       // as one the moment the next ingest tick runs. Dropping it would make a
       // sibling's `leg 2 of 3` become `leg 2 of 2` because a tab went quiet for
-      // half an hour. It costs one entry in the batched `sessionTitles` and one
+      // half an hour. It costs one entry in the batched `sessionPromptTitles` and one
       // in the batched gate query; it costs no `planDispatches`, because the
       // `folded` check below runs above `snapshot.strip`.
       const planSnapshot = ctx.planIndex.observeLive(store, live.map((r) => r.sessionId));
@@ -4514,6 +4536,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       for (const hostLabel of reaperReports.hosts()) {
         if (!byHost.has(hostLabel)) byHost.set(hostLabel, []);
       }
+      // ONE folder-set read and one name read for the whole poll
+      // (`liveSessionTitle`).
+      const isFolderName = store.folderNameTest();
+      const storedNames = store.sessionDisplayNames(
+        live.map((r) => r.sessionId),
+        isFolderName,
+      );
       for (const rec of live) {
         const origin = store.sessionOrigin(rec.sessionId);
         // An EVENT-ONLY row has no blob at all, so its cwd comes from the hook
@@ -4561,7 +4590,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           },
           nowMs,
         );
-        applyDerived(rec, derived, nowMs, origin);
+        applyDerived(rec, derived, nowMs, { project: origin.project, isFolderName });
         // The per-agent tool tails, aged out HERE rather than in the fold: the
         // map has no clearing event but `SubagentStop`, and an agent that went
         // quiet is one whose tail should stop being narrated, not one whose
@@ -4611,14 +4640,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           sessionId: rec.sessionId,
           project: origin.project ?? cwdName,
           projectPending: origin.project === null,
-          // Title precedence: the blob's own `session_name` is the live,
-          // user-visible title and beats the DB's harvested first-prompt line,
-          // which is a fixed opening snippet from whenever the session started.
           title:
-            rec.latest?.sessionName ??
-            rec.eventTitle ??
-            store.sessionTitle(rec.sessionId) ??
-            cwdName,
+            liveSessionTitle(
+              { sessionName: rec.latest?.sessionName, eventTitle: rec.eventTitle },
+              isFolderName,
+              storedNames.get(rec.sessionId),
+            ) ?? cwdName,
           model: rec.latest?.model ?? rec.eventModel,
           cwd: cwd || null,
           // The zmx/supacode session this row is running inside, sanitized on
@@ -4721,7 +4748,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           // which moves between two polls of an unchanged panel, and a poll that
           // moves neither gets the same object and its filled caches back. The
           // FIRST poll after an ingest tick pays, per non-folded session: one batched
-          // `sessionTitles` and one batched gate query for the whole payload
+          // `sessionPromptTitles` and one batched gate query for the whole payload
           // (`observeLive`), then one `planDispatches` per session with a strip
           // and one `planSessionAggregates` per PLAN — measured 5.5-12.4 ms per
           // session, against a 90 ms tick-side refresh it does not repeat.
