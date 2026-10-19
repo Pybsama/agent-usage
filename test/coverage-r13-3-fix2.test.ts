@@ -85,9 +85,10 @@ describe("item 1: a branch target no head names is placed by the clock, onto its
 
   test("no head names the branch: the clock credits the next merge of the target's repo", () => {
     // RuneLind/claude-usage@r13-fix-loop: the export lists example-org only, so no head.
+    // #600's head is another branch; #635 has no known head (r15 fix round 2).
     const l = ledger({
       merges: [merged(0, 635)],
-      prHeads: [head(0, 635, "other-branch")],
+      prHeads: [head(-60, 600, "other-branch")],
       reviews: [review("RuneLind/muninn@feat-x")],
     });
     expect(reviewed(l)).toEqual([635]);

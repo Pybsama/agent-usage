@@ -462,8 +462,8 @@ describe("C3: a branch target credits the PR whose head that branch was", () => 
   test("a branch that headed several merged PRs, or none in reach, credits nothing; the clock never runs", () => {
     const reviews = [review({ repo: "=RuneLind/muninn@felles-wiki-publish" })];
     // A branch NO head names falls to the clock instead (fix round 2,
-    // test/coverage-r13-3-fix2.test.ts).
-    expect(reviewedPrs(ledger({ merges: [merged(0, 635)], prHeads: [head(0, 635, "other")], reviews }))).toEqual([
+    // test/coverage-r13-3-fix2.test.ts), onto a PR with no known head.
+    expect(reviewedPrs(ledger({ merges: [merged(0, 635)], prHeads: [head(-60, 600, "other")], reviews }))).toEqual([
       [635, 1],
     ]);
     expect(

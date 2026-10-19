@@ -82,8 +82,13 @@ describe("H1: OPEN is not a definitive answer", () => {
       const gh = () => ({ ok: true, out: answer(state, "late") });
       const c0 = await r.cycle(0, gh);
       expect(c0.calls).toEqual([137]);
-      expect(c0.heads).toEqual({ asked: 1, recorded: 0, deferred: 0, notMerged: 1 });
-      expect(r.store.db.query("SELECT COUNT(*) AS n FROM pr_head_ref").get()).toEqual({ n: 0 });
+      // Round 15: the open head is kept (`mergedAt` null), and is no answer;
+      // it counts in `open` only (fix round 1).
+      expect(c0.heads).toEqual({ asked: 1, recorded: 0, deferred: 0, open: 1 });
+      expect(r.store.storedHeadRefs()).toEqual([
+        { repo: "RuneLind/huginn", prNumber: 137, headRef: "late", mergedAt: null, seenAt: expect.any(String) },
+      ]);
+      expect(r.store.answeredHeadAsks()).toEqual([]);
       // Held 1 h, then 2 h: asked at 0, 1, 3.
       const at: number[] = [];
       for (const h of [0.5, 1, 2, 3]) if ((await r.cycle(h, gh)).calls.length) at.push(h);

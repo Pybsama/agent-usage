@@ -1155,6 +1155,30 @@ Two columns to read carefully:
   `-wt-` keys fold away and both rows key to claude-usage. The same round widened
   `repoKeyUnresolved` to the other kind of key that resolves to nothing: an
   `owner/repo` SLUG absent from the alias map (see `docs/api.md`).
+  **A `<known>-<suffix>` checkout folds too** (round-15 R15-5, ruling E6):
+  `nm-ai-grocerybot-pr14`, `nm-ai-grocerybot-gate` and `meadow-api-8359`
+  fold onto `nm-ai-grocerybot` and `meadow-api`. `<known>` is the longest
+  prefix that is a known checkout — a `repoPaths` checkout or the project of
+  a session — and the fold happens only when the key itself is neither known
+  nor a configured key, so `meadow-api-claude` (configured) and
+  `meadow-e2e-tests-claude` (a project) keep theirs. A key a `cd` merely
+  named does not make itself known. On the mini's 90 days this folds four
+  rows: the three above and mimir-pr3's mimir #4. Only a directory folds (a
+  last segment with a dot, such as `claude-usage-backup.json`, never does), and
+  never onto a home container (`~`, `~/source/acme`) or a scratch directory,
+  which are session projects too, unless that directory is itself a configured
+  checkout: `~/dotfiles-old` folds onto a configured `~/dotfiles`. The
+  extractor's `repoKeyOf` does not apply the rule, so markers output is
+  unchanged. The ledger and the store's merge surfaces do, through
+  `canonRepoKey`: the ledger and `mergesForSessions` (`/api/merges`) know the
+  configured checkouts plus every project the merge table ever named;
+  `pipelineRepoKeys` and `pipelineUnconfirmedPrs`/`pipelineMergedPrs` know the
+  configured checkouts plus the window's projects. So a key that is a project
+  only outside the window folds in those two and not in the ledger:
+  `meadow-e2e-tests-claude` (events only in February) keys as
+  `meadow-e2e-tests` there, with no row in the 90-day window to show it.
+  The folds run to a fixed point, so `meadow-api-8359-wt-fix` keys as
+  `meadow-api`, the same as `meadow-api-8359`.
   **The extractor folds the sibling too** (markers v15, claude-usage #210), for
   the one case the ledger cannot recover: a host where the worktree does not
   exist, so `normalizeProject` walked up past it and the row was keyed to the
@@ -1883,7 +1907,15 @@ Round-13 R13-4 and the class fix for #245 (rulings C1 and C3, 2026-10-06):
   ledger credits it to the one PR of that repo whose head the branch was
   (`PrHeadRef`). The source is GitHub's `headRefName` in the laptop's confirm
   export (R13-3), re-keyed onto the canonical repo, and since v29 the heads
-  the merge-confirm `gh` path records (`pr_head_ref`). A transcript does not name a merge's head for certain,
+  the merge-confirm `gh` path records (`pr_head_ref`). Since round 15 an OPEN
+  PR's head counts too (`mergedAt` null), from both sources, so a branch
+  target on a PR not yet merged credits it by head. Fix round 1 bounds it: an
+  open head counts only when no merged head is in reach, obeys the same reach
+  with the ledger's generation time as its merge time, never displaces the
+  clock's pick of a row that is no open PR of that branch, and is ignored once
+  last seen open (`recorded_at`, the export's `listedAt`) more than
+  `PIPELINE_OPEN_HEAD_MAX_AGE_DAYS` (7) ago. When no head names the branch, the clock fallback's veto compares the
+  row's canonical key with the target's. A transcript does not name a merge's head for certain,
   so none is minted from one (it fired on 0 of 19 branch-target launches
   anyway), and `merge-head` rows an earlier v26 build stored are never read.
   A launch in another session is loaded when its branch was the head of a PR
@@ -1914,14 +1946,22 @@ Round-14 R14-3, issues #253 and #254 (rulings E3, E4 and E6, 2026-10-13):
   the confirm calls left; a confirm call's own answer records its head at no
   extra call, for a `ghConfirmOwners` owner only. GitHub's answer is stored in
   `pr_head_ref` (store migration 18, keyed by slug, insert-if-absent): the
-  head with `state = 'MERGED'`, or a definitive no (`CLOSED`, `OPEN`,
-  `NOT_FOUND`) with no head. Either way the PR is never asked again. A
+  head with `state = 'MERGED'`, or a definitive no (`CLOSED`,
+  `NOT_FOUND`) with no head. Either way the PR is never asked again. `OPEN`
+  (round 15) stores the head with a NULL `merged_at` and is no answer: the PR
+  is asked again after each hold, a `MERGED` answer replaces the row and a
+  `CLOSED` or `NOT_FOUND` one, from either `gh` half, clears its head. The
+  head half also asks each UNCONFIRMED PR of a repo the confirm half did not
+  ask, after the landed ones, so an open RuneLind PR with a checkout on the
+  mini gets its head, and then every stored `OPEN` row (`openHeadAsks`),
+  whatever the 90-day lists hold. An `OPEN` answer counts in `open`, a
+  definitive no in `notMerged`, on both halves. A
   transient failure backs off from `MERGE_CONFIRM_GH_RETRY_MS`, doubling per
   consecutive failure up to `HEAD_ASK_BACKOFF_MAX_MS` (24 h): `gh` missing,
   auth, rate limit and network failures hold every head ask, anything else
   holds that PR. `report.heads` counts `notMerged` and `failed` by kind, and
   serve logs one line when an ask failed. An owner a fresh export covers is
-  never asked. `pipelineLedgerInput` feeds the `MERGED` heads to the ledger
+  never asked. `pipelineLedgerInput` feeds the `MERGED` and `OPEN` heads to the ledger
   beside the export's; a read-only open of a pre-18 database reads no heads.
   The clock places a branch target only when no head names the branch.
 - **Placement.** Every credit on a row states how it was placed:

@@ -710,7 +710,9 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    bun run src/main.ts confirm-export --config claude-usage.json \
        --out ~/.claude/projects/.claude-usage-confirm-export.json
    ```
-   Two `gh pr list` calls per repo: a reachability probe without `--search`, then
+   Two `gh pr list` calls per repo: a reachability probe without `--search`
+   (`--state open --json number,state,headRefName,author`, whose answer is also
+   the repo's open PRs, round 15), then
    `gh pr list -R <slug> --state merged --search "merged:>=<since>" --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id`,
    for every `repoPaths` key (configured or derived from a checkout's remote,
    see `repoPaths` above) or `repoUrls` value whose owner is in
@@ -722,7 +724,11 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    colleague's own merge never leaves the laptop, while a Dependabot PR you
    merged is in the file (the `author:@me` search before R13-3 missed
    meadow-api #3535). A failed login lookup writes nothing. The file is
-   `{generatedAt, host, owners, user, repos: {<slug>: [{pr, sha, subject, mergedAt, author, mergedBy, headRef, nodeId}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`;
+   `{generatedAt, host, owners, user, repos: {<slug>: [{pr, sha, subject, mergedAt, author, mergedBy, headRef, nodeId}]}, open: {<slug>: [{pr, headRef, author}]}, listedAt: {<slug>: <iso>}, paths: [{slug, path}]}`;
+   `open` holds the OPEN PRs you authored (round 15), whose heads credit a
+   branch target before its PR merges; a repo whose call failed keeps its
+   previous `open` list while that list is at most 7 days old
+   (`PIPELINE_OPEN_HEAD_MAX_AGE_DAYS`), and a PR in both lists is read as merged;
    `user`, `author`, `mergedBy` and `headRef` are absent in a file from an
    older build, and so is `nodeId` (GitHub's `PR_kw…` id, since markers v31,
    which resolves an enqueue that names its PR by node id alone); an older

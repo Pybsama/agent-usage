@@ -149,6 +149,15 @@ export const PIPELINE_REVIEW_TYPED_WINDOW_SEC = 3600;
 export const PIPELINE_REVIEW_CROSS_SESSION_DAYS = 14;
 
 /**
+ * How long an OPEN head stays usable after GitHub last answered OPEN for it
+ * (`PrHeadRef.seenAt`; round 15, fix round 1). The mini re-asks an open PR at
+ * most `HEAD_ASK_BACKOFF_MAX_MS` (24 h) apart and the laptop exports hourly, so
+ * seven days covers a laptop left off for a week; an older head may be a PR
+ * since closed. The export drops a failed repo's open list past the same age.
+ */
+export const PIPELINE_OPEN_HEAD_MAX_AGE_DAYS = 7;
+
+/**
  * How far a typed `/code-review`'s `review-fork` event may follow the typed
  * command and still be its fork (fix round 1). The CLI writes the
  * `<forked-skill-launch>` entry 4 ms after the command in session 30e3ee02;
@@ -605,6 +614,13 @@ export interface LedgerInput {
    * and `PrHeadRef` for the source contract.
    */
   prHeads?: PrHeadRef[];
+  /**
+   * When the ledger is generated (round 15, fix round 1): an OPEN head's
+   * stand-in merge time for the reach rule, and the clock its staleness is read
+   * against. Absent, `ledgerNowMs(input)`: the newest timestamp of the input
+   * itself, never the process clock (fix round 2).
+   */
+  nowIso?: string;
   reviews: LedgerReview[];
   confirms: LedgerConfirm[];
   /** Sessions with a fable-orchestrate skill span — the campaign fallback. */
@@ -840,7 +856,10 @@ export function repoKeyResolver(repoPaths?: Record<string, string>): ((repo: str
   if (!repoPaths || !Object.keys(repoPaths).length) return undefined;
   const aliases = repoAliasMap(repoPaths);
   const roots = repoFoldRoots(aliases, []);
-  return (repo) => canonRepoKey(repo, aliases, roots);
+  // No `<known>-<suffix>` fold here (fix round 1 batch 2): E6 is a ledger
+  // rule, and the extractor keys `meadow-e2e-tests-claude` as itself.
+  const noCheckouts = new Set<string>();
+  return (repo) => canonRepoKey(repo, aliases, roots, noCheckouts);
 }
 
 /**
@@ -2174,35 +2193,105 @@ export const SIBLING_WORKTREE_RE = /^(.*?)-wt-[^/]+$/;
 export const WORKTREES_DIR_RE = /^(\/.*?[^/])-worktrees\/[^/]+\/?$/;
 
 /**
- * The repo key one merge row is filed under: worktree folded (both shapes),
+ * A home directory or one of the two levels under it (`~`, `~/source`,
+ * `~/source/private`). Measured over the laptop's 35,733 transcripts
+ * (2026-10-03): every `cd` that hit the extractor's parent rule (`pipeline-markers.ts`) named either one of
+ * these — `~`, `~/source/acme`, `~/source/private` — or a repository three or
+ * more levels down (`meadow-console`, `meadow-docker-compose`, `huginn`).
+ */
+export function isHomeContainer(path: string): boolean {
+  return /^\/(?:Users|home)\/[^/]+(?:\/[^/]+){0,2}$/.test(path);
+}
+
+/**
+ * A temp directory, which names no repo (v31). Per-session state in the
+ * opencode reader let `cd $TMPDIR/pr2arun && … gh pr view 353` key session
+ * ses_f11bf9db's composition of meadow-e2e-tests #353 to the temp dir.
+ */
+export const SCRATCH_DIR_RE = /^\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)(?:\/|$)/;
+
+/**
+ * A CHECKOUT BESIDE A KNOWN ONE, `<known>-<suffix>` (round-15 R15-5, ruling
+ * E6): `nm-ai-grocerybot-pr14`, `nm-ai-grocerybot-gate`, `meadow-api-8359`.
+ * `checkouts` is the KNOWN set: configured checkouts and the projects
+ * sessions ran in, never a key a `cd` merely named. Folds onto the LONGEST
+ * `<known>`, and only when the path itself is neither known nor a configured
+ * key — so `meadow-api-claude` and `meadow-e2e-tests-claude` stay what the
+ * config or the corpus says they are. The suffix is the last segment's tail.
+ *
+ * A DIRECTORY ONTO A REPO CHECKOUT ONLY (fix round 1 batch 2): a last segment
+ * with a dot past its first character is a file name and never folds
+ * (`claude-usage-backup.json`), and `<known>` is a configured checkout or a
+ * project that is no home container and no scratch directory — `/Users/rune`,
+ * `~/source/acme` and `/private/tmp` are session projects too.
+ */
+function foldSuffixedCheckout(
+  base: string,
+  checkouts: ReadonlySet<string>,
+  aliases?: Map<string, string>,
+): string {
+  if (checkouts.has(base) || aliases?.has(base) || aliases?.has(FOLDED_ALIAS_PREFIX + base.toLowerCase())) {
+    return base;
+  }
+  const slash = base.lastIndexOf("/");
+  if (base.indexOf(".", slash + 2) >= 0) return base;
+  const repoCheckout = (p: string) =>
+    checkouts.has(p) && (aliases?.get(p) === p || (!isHomeContainer(p) && !SCRATCH_DIR_RE.test(p)));
+  for (let i = base.lastIndexOf("-"); i > slash + 1; i = base.lastIndexOf("-", i - 1)) {
+    if (i < base.length - 1 && repoCheckout(base.slice(0, i))) return base.slice(0, i);
+  }
+  return base;
+}
+
+/**
+ * The repo key one merge row is filed under: worktree folded (all three shapes),
  * alias resolved, and — failing both — resolved through the alias map's
  * case-folded spelling.
  *
  * The case fold is LAST and never overrides an exact hit, so a configured key
  * decides its own casing (see `repoAliasMap`).
  *
- * `knownRoots` is what makes both worktree folds safe rather than a guess — see
- * `SIBLING_WORKTREE_RE`, `WORKTREES_DIR_RE` and `repoFoldRoots`, which is how every caller builds
+ * `knownRoots` is what makes the worktree folds safe rather than a guess — see
+ * `SIBLING_WORKTREE_RE`, `WORKTREES_DIR_RE`, `foldSuffixedCheckout` and `repoFoldRoots`, which is how every caller builds
  * one. A caller with no such set gets the pre-v13 reading exactly.
+ * `checkouts` is `foldSuffixedCheckout`'s known set, `knownRoots` when absent:
+ * the ledger's roots also hold every key the merge table named, which would
+ * make every `<known>-<suffix>` key known.
  */
 export function canonRepoKey(
   repo: string,
   aliases?: Map<string, string>,
   knownRoots?: ReadonlySet<string>,
+  checkouts: ReadonlySet<string> | undefined = knownRoots,
 ): string {
-  let base = stripWorktree(repo);
-  if (knownRoots?.size && base.startsWith("/")) {
-    for (const re of [SIBLING_WORKTREE_RE, WORKTREES_DIR_RE]) {
-      const fold = re.exec(base);
-      if (fold && knownRoots.has(fold[1]!)) {
-        base = fold[1]!;
-        break;
+  const once = (key: string) => {
+    let base = stripWorktree(key);
+    if (knownRoots?.size && base.startsWith("/")) {
+      let folded = false;
+      for (const re of [SIBLING_WORKTREE_RE, WORKTREES_DIR_RE]) {
+        const fold = re.exec(base);
+        if (fold && knownRoots.has(fold[1]!)) {
+          base = fold[1]!;
+          folded = true;
+          break;
+        }
       }
+      if (!folded && checkouts?.size) base = foldSuffixedCheckout(base, checkouts, aliases);
     }
+    return aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base;
+  };
+  // TO A FIXED POINT when the suffix fold is on (fix round 1 batch 2): a
+  // `-wt-` fold can land on a `<known>-<suffix>` key the ledger's roots hold
+  // (`meadow-api-8359-wt-fix` → `meadow-api-8359` → `meadow-api`). Without
+  // it — the extractor's `repoKeyResolver` — one pass, as before E6.
+  let key = once(repo);
+  if (!knownRoots?.size || !checkouts?.size) return key;
+  for (let n = 0; n < 8; n++) {
+    const next = once(key);
+    if (next === key) break;
+    key = next;
   }
-  return (
-    aliases?.get(base) ?? aliases?.get(FOLDED_ALIAS_PREFIX + base.toLowerCase()) ?? base
-  );
+  return key;
 }
 
 /**
@@ -5000,18 +5089,20 @@ function associateReviews(
    * after it at all, which is window-bounded because there is nothing else to
    * bound it. `accept` vetoes the row it picked (the weak-target fallback).
    */
-  const placeByClock = (r: LedgerReview, at: number, group: string, accept?: (row: MergeRow) => boolean) => {
-    const sessionKey = r.sessionId ?? "";
-    const rows = rowsBySession.get(sessionKey) ?? [];
-    if (!rows.length || Number.isNaN(at)) return;
+  const clockRow = (r: LedgerReview, at: number, accept?: (row: MergeRow) => boolean): number | undefined => {
+    const rows = rowsBySession.get(r.sessionId ?? "") ?? [];
+    if (!rows.length || Number.isNaN(at)) return undefined;
     let i = rows.findIndex((row) => msOf(row.ev.timestamp) >= at);
     if (i < 0) {
       const last = rows.length - 1;
-      if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) > windowMs) return;
+      if (Math.abs(msOf(rows[last]!.ev.timestamp) - at) > windowMs) return undefined;
       i = last;
     }
-    if (accept && !accept(rows[i]!)) return;
-    place(sessionKey, i, r, group, "clock");
+    return accept && !accept(rows[i]!) ? undefined : i;
+  };
+  const placeByClock = (r: LedgerReview, at: number, group: string, accept?: (row: MergeRow) => boolean) => {
+    const i = clockRow(r, at, accept);
+    if (i !== undefined) place(r.sessionId ?? "", i, r, group, "clock");
   };
 
   for (const [group, launched] of groups) {
@@ -5061,9 +5152,24 @@ function associateReviews(
           // A BRANCH target (v26, ruling C3): the PR whose head that branch
           // was. A branch no head names (the heads come from the example-org export
           // only) falls to the clock, onto a merge of the target's repo alone.
+          // The veto compares canonical keys on both sides (round 15, #254),
+          // so a `<repo>-<suffix>` checkout's row (`foldSuffixedCheckout`)
+          // passes it.
+          // The veto also refuses a row of a PR whose known head is another
+          // branch (fix round 2): that PR was not the target, by its head.
           const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
-          if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
-          else if (hit) placeByClock(t.r, at, group, (row) => canon(row.repo) === hit.repo);
+          const veto = (row: MergeRow) =>
+            canon(row.repo) === canon(hit!.repo) && !(row.prNumber !== null && hit!.otherPrs.has(row.prNumber));
+          if (hit?.open) {
+            // OPEN heads (fix round 1): the clock's pick stands when the veto
+            // passes it and it is no open PR of this branch; else the open PR
+            // in reach, by head; else nothing.
+            const i = clockRow(t.r, at, veto);
+            const pick = i === undefined ? undefined : rowsBySession.get(t.r.sessionId ?? "")![i]!;
+            if (pick && !(pick.prNumber !== null && hit.openPrs.has(pick.prNumber))) placeByClock(t.r, at, group, veto);
+            else if (hit.prNumber !== null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
+          } else if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
+          else if (hit) placeByClock(t.r, at, group, veto);
           continue;
         }
         let named = t.word === null ? undefined : resolveRepo(t.word);
@@ -5125,25 +5231,74 @@ function associateReviews(
 }
 
 /**
- * One merged PR's head branch: `(repo, prNumber) → headRef`, merged at
- * `mergedAt` (v26). The credit logic reads only this, so a source is any
- * producer that KNOWS the head — GitHub's `headRefName`, not a transcript,
- * which names none for certain (fix round 2). No source feeds it yet
- * (`SqliteStore.prHeadRefs`). `repo` is a repo key the ledger canonicalises.
+ * One PR's head branch: `(repo, prNumber) → headRef`, merged at `mergedAt`
+ * (v26), or `mergedAt: null` for a PR GitHub last answered OPEN (round 15).
+ * The credit logic reads only this, so a source is any producer that KNOWS
+ * the head — GitHub's `headRefName`, not a transcript, which names none for
+ * certain (fix round 2). Sources: `SqliteStore.prHeadRefs`. `repo` is a repo
+ * key the ledger canonicalises.
  */
 export interface PrHeadRef {
   repo: string;
   prNumber: number;
   headRef: string;
-  mergedAt: string;
+  mergedAt: string | null;
+  /**
+   * An open head only: when GitHub last answered OPEN for it — the stored
+   * row's `recorded_at`, the export's `listedAt` (fix round 1). Absent, fresh.
+   */
+  seenAt?: string;
 }
 
 /**
  * What a branch target resolves to: the PR whose head it was, or `prNumber:
  * null` when no known head names that branch in that repo at all, which the
- * caller places by the clock onto a merge of `repo` only.
+ * caller places by the clock onto a merge of `repo` only. `otherPrs` (fix
+ * round 2), on both arms: the PRs of that repo with a known head (merged or
+ * open, stale or fresh) on another branch.
  */
-export type BranchTargetHit = { prNumber: number | null; repo: string };
+export type BranchTargetHit =
+  | { prNumber: number | null; repo: string; open?: undefined; otherPrs: Set<number> }
+  /**
+   * Open heads name the branch and no merged head is in reach (fix round 1):
+   * `prNumber` the one open PR in reach, else null; `openPrs` every open PR
+   * naming it. The caller lets the clock's pick stand unless it is one of
+   * `openPrs` or `otherPrs`.
+   */
+  | { prNumber: number | null; repo: string; open: true; openPrs: Set<number>; otherPrs: Set<number> };
+
+/**
+ * The ledger's default "now" when `LedgerInput.nowIso` is absent (round 15,
+ * fix round 2): the newest timestamp the input itself carries — every
+ * `merges`, `gates`, `reachMerges`, `reviewTyped`, `reviewSkill`,
+ * `reviewSkillTargets` and `reviewForks` event, every `reviews` launch, and
+ * every `prHeads` entry's `mergedAt` and `seenAt`. The same input always
+ * yields the same ledger, whatever day it runs. 0 when none parses.
+ */
+export function ledgerNowMs(input: LedgerInput): number {
+  let now = 0;
+  const see = (iso: string | null | undefined) => {
+    const ms = iso ? msOf(iso) : NaN;
+    if (ms > now) now = ms;
+  };
+  for (const list of [
+    input.merges,
+    input.gates,
+    input.reachMerges,
+    input.reviewTyped,
+    input.reviewSkill,
+    input.reviewSkillTargets,
+    input.reviewForks,
+  ]) {
+    for (const e of list ?? []) see(e.timestamp);
+  }
+  for (const r of input.reviews) see(r.timestamp);
+  for (const h of input.prHeads ?? []) {
+    see(h.mergedAt);
+    see(h.seenAt);
+  }
+  return now;
+}
 
 /**
  * The PR a branch target names (v26, ruling C3): `owner/repo@branch` → the
@@ -5153,30 +5308,62 @@ export type BranchTargetHit = { prNumber: number | null; repo: string };
  * or when several did (a reused branch name): guessing among them would credit
  * a PR nobody reviewed. `prNumber: null` when no head names the branch (fix
  * round 2: the heads cover the example-org export only).
+ *
+ * OPEN heads (round 15, fix round 1) count only when no merged head is in
+ * reach. One seen more than `PIPELINE_OPEN_HEAD_MAX_AGE_DAYS` before `nowMs`
+ * is ignored outright; one is "in reach" when `nowMs` lies in the launch's
+ * reach. The caller's precedence for a branch target, in order:
+ * 1. exactly one merged head of the branch in reach: that PR, by head;
+ * 2. else fresh open heads name the branch: the clock's pick, unless it is an
+ *    open PR of the branch or a PR in `otherPrs`; else the one open PR in
+ *    reach, by head; else nothing;
+ * 3. else heads name the branch (none in reach, or several): nothing;
+ * 4. else the clock, onto a row of the target repo whose PR is not in
+ *    `otherPrs`.
+ * A merged head in reach therefore beats the clock, and an open one yields to
+ * it. The clock never takes a row in `otherPrs` (fix round 2).
  */
 export function branchTargetPr(
   heads: PrHeadRef[],
   resolveRepo: (token: string) => string | undefined,
   canon: (repo: string) => string,
+  nowMs: number = Date.now(),
 ): (target: string, at: number) => BranchTargetHit | undefined {
   const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
+  const maxAgeMs = PIPELINE_OPEN_HEAD_MAX_AGE_DAYS * 86_400_000;
+  const inReach = (ms: number, at: number) => ms >= at && ms - at <= reachMs;
   return (target, at) => {
     const cut = target.indexOf("@");
     const repo = resolveRepo(target.slice(0, cut));
     const branch = target.slice(cut + 1);
     if (repo === undefined || !branch) return undefined;
     const prs = new Set<number>();
+    const openPrs = new Set<number>();
+    const openInReach = new Set<number>();
+    const otherPrs = new Set<number>();
     let named = false;
     for (const h of heads) {
-      if (h.headRef !== branch || !h.repo) continue;
+      if (!h.repo) continue;
       const head = canon(h.repo);
       if (head !== repo && repoLeaf(head) !== repoLeaf(repo)) continue;
+      if (h.headRef !== branch) {
+        otherPrs.add(h.prNumber);
+        continue;
+      }
+      if (h.mergedAt === null) {
+        if (h.seenAt !== undefined && nowMs - msOf(h.seenAt) > maxAgeMs) continue;
+        openPrs.add(h.prNumber);
+        if (inReach(nowMs, at)) openInReach.add(h.prNumber);
+        continue;
+      }
       named = true;
-      const ms = msOf(h.mergedAt);
-      if (ms >= at && ms - at <= reachMs) prs.add(h.prNumber);
+      if (inReach(msOf(h.mergedAt), at)) prs.add(h.prNumber);
     }
-    if (!named) return { prNumber: null, repo };
-    return prs.size === 1 ? { prNumber: [...prs][0]!, repo } : undefined;
+    if (prs.size) return prs.size === 1 ? { prNumber: [...prs][0]!, repo, otherPrs } : undefined;
+    if (openPrs.size) {
+      return { prNumber: openInReach.size === 1 ? [...openInReach][0]! : null, repo, open: true, openPrs, otherPrs };
+    }
+    return named ? undefined : { prNumber: null, repo, otherPrs };
   };
 }
 
@@ -5265,12 +5452,15 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   );
   // ...and the bases a `<checkout>-wt-<name>` sibling may fold onto — see
   // `repoFoldRoots`, which the two store-side surfaces read too.
-  const foldRoots = repoFoldRoots(repoAliases, [
+  const sessionProjects = [
     ...mergeEvents.map((e) => e.project),
     ...(input.reachMerges ?? []).map((e) => e.project),
-    ...(input.knownRepos ?? []),
-  ]);
-  const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots);
+  ];
+  const foldRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...(input.knownRepos ?? [])]);
+  // ...and the checkouts a `<known>-<suffix>` key may fold onto: the same
+  // minus the `repo` keys `knownRepos` adds (`foldSuffixedCheckout`).
+  const checkoutRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...(input.repoProjects ?? [])]);
+  const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots, checkoutRoots);
   const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   const confirmIndex = buildConfirmIndex(
     confirms,
@@ -5611,7 +5801,12 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     );
   }
   const checkoutOf = (path: string) => checkoutOfPath(path, canon, knownRepos);
-  const branchPr = branchTargetPr(input.prHeads ?? [], resolveLaunchRepo, canon);
+  const branchPr = branchTargetPr(
+    input.prHeads ?? [],
+    resolveLaunchRepo,
+    canon,
+    input.nowIso !== undefined ? msOf(input.nowIso) : ledgerNowMs(input),
+  );
   const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>) =>
     associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf, branchPr);
   const reviewsBySession = associate(reviews, inherited);

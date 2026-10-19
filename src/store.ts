@@ -487,8 +487,10 @@ CREATE INDEX IF NOT EXISTS idx_session_jira_key ON session_jira(key, session_id)
  *
  * `state` is GitHub's answer (fix round 1): `MERGED` with its head, or a
  * definitive no — `CLOSED`, `NOT_FOUND` — with both columns NULL, so a PR
- * GitHub says did not merge is asked once, not once an hour. `OPEN` is not
- * written (fix round 2): an open PR may still merge.
+ * GitHub says did not merge is asked once, not once an hour. `OPEN` carries
+ * its head and a NULL `merged_at` (round 15), so a branch target on an open
+ * PR credits by head; it is not an answer (`answeredHeadAsks`), so the PR is
+ * asked again until a `MERGED` or a definitive no replaces it.
  */
 const PR_HEAD_REF_SQL = `
 CREATE TABLE IF NOT EXISTS pr_head_ref (
@@ -5107,10 +5109,11 @@ export class SqliteStore
     }>;
     if (!raw.length) return [];
     const rows = resolveNodeIdMerges(raw, prNodeIds);
-    const foldRoots = repoFoldRoots(
-      aliases,
-      rows.map((r) => r.project),
-    );
+    // Every project the merge table ever named, as the ledger's `repoProjects`
+    // (fix round 2 batch 2): the asked sessions' own projects alone left a
+    // `<known>-<suffix>` row unfolded when no asked session ran in `<known>`.
+    const allProjects = this.mergeProjects();
+    const foldRoots = repoFoldRoots(aliases, [...rows.map((r) => r.project), ...allProjects]);
     const canon = (repo: string) =>
       canonRepoKey(repo, aliases as Map<string, string> | undefined, foldRoots);
 
@@ -5141,7 +5144,7 @@ export class SqliteStore
         const confirmed = this.db
           .query(`SELECT DISTINCT project AS p FROM merge_confirm`)
           .all() as { p: string }[];
-        for (const p of [...this.mergeProjects(), ...confirmed.map((r) => r.p)]) {
+        for (const p of [...allProjects, ...confirmed.map((r) => r.p)]) {
           index.repos.add(canon(p));
         }
       }
@@ -6079,8 +6082,8 @@ export class SqliteStore
    * from the pushed confirm export (`indexHeadRefs`, R13-3), its slug re-keyed
    * onto the canonical repo (`slugRepoKey`). Transcripts name no head for
    * certain, and `merge-head` rows an earlier v26 build stored are never read.
-   * A RuneLind repo no export lists has no head, so its branch targets credit
-   * nothing.
+   * The caller adds the heads `gh` recorded (`storedHeadRefs`). Open PRs'
+   * heads come through both, `mergedAt` null (round 15).
    */
   prHeadRefs(
     branches: string[],
@@ -7542,7 +7545,8 @@ export class SqliteStore
   /**
    * Record GitHub's definitive no for a landed PR's head ask (`CLOSED`,
    * `NOT_FOUND`): the row that stops the `gh` path asking again.
-   * Insert-if-absent. True when the row is new.
+   * Insert-if-absent, except over an `OPEN` row (round 15): a PR closed
+   * unmerged loses the open head it had. True when the row is new or replaced.
    */
   upsertPrHeadMiss(
     m: { repo: string; prNumber: number; state: string },
@@ -7550,9 +7554,46 @@ export class SqliteStore
   ): boolean {
     return (
       this.db
-        .query(`INSERT OR IGNORE INTO pr_head_ref (slug, pr_number, state, recorded_at) VALUES (?, ?, ?, ?)`)
+        .query(
+          `INSERT INTO pr_head_ref (slug, pr_number, state, recorded_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT (slug, pr_number) DO UPDATE SET
+             head_ref = NULL, merged_at = NULL, state = excluded.state, recorded_at = excluded.recorded_at
+           WHERE pr_head_ref.state = 'OPEN' AND excluded.state <> 'OPEN'`,
+        )
         .run(m.repo, m.prNumber, m.state, recordedAt).changes > 0
     );
+  }
+
+  /**
+   * Record an OPEN PR's head (round 15): `merged_at` NULL, never over a
+   * `MERGED` row. True when the row is new or changed. An unchanged OPEN
+   * answer moves `recorded_at` only (fix round 1): the ledger reads it as
+   * when the head was last seen open (`PIPELINE_OPEN_HEAD_MAX_AGE_DAYS`).
+   */
+  upsertPrHeadOpen(
+    h: { repo: string; prNumber: number; headRef: string },
+    recordedAt: string = new Date().toISOString(),
+  ): boolean {
+    const changed =
+      this.db
+        .query(
+          `INSERT INTO pr_head_ref (slug, pr_number, head_ref, merged_at, state, recorded_at)
+           VALUES (?, ?, ?, NULL, 'OPEN', ?)
+           ON CONFLICT (slug, pr_number) DO UPDATE SET
+             head_ref = excluded.head_ref, merged_at = NULL, state = 'OPEN', recorded_at = excluded.recorded_at
+           WHERE pr_head_ref.state <> 'MERGED'
+             AND (pr_head_ref.state <> 'OPEN' OR pr_head_ref.head_ref IS NOT excluded.head_ref)`,
+        )
+        .run(h.repo, h.prNumber, h.headRef, recordedAt).changes > 0;
+    if (!changed) {
+      this.db
+        .query(
+          `UPDATE pr_head_ref SET recorded_at = ?
+            WHERE slug = ? AND pr_number = ? AND state = 'OPEN' AND head_ref = ?`,
+        )
+        .run(recordedAt, h.repo, h.prNumber, h.headRef);
+    }
+    return changed;
   }
 
   /**
@@ -7567,15 +7608,39 @@ export class SqliteStore
     return this.prHeadRefTable;
   }
 
-  /** Every stored head (`pr_head_ref`, `MERGED` rows), slugs as GitHub spells them. */
+  /**
+   * Every stored head (`pr_head_ref`: `MERGED` rows, and `OPEN` rows with a
+   * head, `mergedAt` null), slugs as GitHub spells them.
+   */
   storedHeadRefs(): PrHeadRef[] {
+    if (!this.hasPrHeadRefTable()) return [];
+    const rows = this.db
+      .query(
+        `SELECT slug AS repo, pr_number AS prNumber, head_ref AS headRef,
+                CASE WHEN state = 'OPEN' THEN NULL ELSE merged_at END AS mergedAt,
+                CASE WHEN state = 'OPEN' THEN recorded_at END AS seenAt
+           FROM pr_head_ref
+          WHERE state = 'MERGED' OR (state = 'OPEN' AND head_ref IS NOT NULL)
+          ORDER BY slug, pr_number`,
+      )
+      .all() as (Omit<PrHeadRef, "seenAt"> & { seenAt: string | null })[];
+    // An open head carries when it was last seen open (fix round 1).
+    return rows.map(({ seenAt, ...h }) => (seenAt === null ? h : { ...h, seenAt }));
+  }
+
+  /**
+   * Every stored `OPEN` row, least recently seen first (fix round 1): the
+   * head half re-asks these whether or not the PR is still in its 90-day
+   * lists, so a PR closed or gone since leaves no live open head behind.
+   */
+  openHeadAsks(): { repo: string; prNumber: number }[] {
     if (!this.hasPrHeadRefTable()) return [];
     return this.db
       .query(
-        `SELECT slug AS repo, pr_number AS prNumber, head_ref AS headRef, merged_at AS mergedAt
-           FROM pr_head_ref WHERE state = 'MERGED' ORDER BY slug, pr_number`,
+        `SELECT slug AS repo, pr_number AS prNumber FROM pr_head_ref
+          WHERE state = 'OPEN' ORDER BY recorded_at, slug, pr_number`,
       )
-      .all() as PrHeadRef[];
+      .all() as { repo: string; prNumber: number }[];
   }
 
   /**

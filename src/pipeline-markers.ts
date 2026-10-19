@@ -57,6 +57,8 @@ import {
   quoteMayBeTruncated,
   SIBLING_WORKTREE_RE,
   WORKTREES_DIR_RE,
+  isHomeContainer,
+  SCRATCH_DIR_RE,
   VERIFY_NOT_PROMISED,
   VERIFY_SKIP_TERMINATED,
   VERIFY_ROUND_SCOPE,
@@ -5041,29 +5043,11 @@ function pathRepo(path: string, ctx: ParseContext, fallback: string): string {
   return fallback.startsWith(`${key}/`) && !repo ? fallback : key;
 }
 
-/**
- * A home directory or one of the two levels under it (`~`, `~/source`,
- * `~/source/private`). Measured over the laptop's 35,733 transcripts
- * (2026-10-03): every `cd` that hit the parent rule above named either one of
- * these — `~`, `~/source/acme`, `~/source/private` — or a repository three or
- * more levels down (`meadow-console`, `meadow-docker-compose`, `huginn`).
- */
-function isHomeContainer(path: string): boolean {
-  return /^\/(?:Users|home)\/[^/]+(?:\/[^/]+){0,2}$/.test(path);
-}
-
 /** The skill whose invocation args name the PR a composition is for. */
 const SQUASH_SKILL = "squash-pr-message";
 
 /** Any `gh pr <verb>` — the prefilter for a `view` repo hint, which every verb gives since v31. */
 const GH_PR_ANY_RE = /gh\s+pr\s+[a-z]/;
-
-/**
- * A temp directory, which names no repo (v31). Per-session state in the
- * opencode reader let `cd $TMPDIR/pr2arun && … gh pr view 353` key session
- * ses_f11bf9db's composition of meadow-e2e-tests #353 to the temp dir.
- */
-const SCRATCH_DIR_RE = /^\/(?:private\/)?(?:tmp|var\/tmp|var\/folders)(?:\/|$)/;
 
 /** `owner/repo#N`, not inside a path. Global: read with `matchAll`. */
 const SLUG_PR_RE = /(?<![\w./~-])([A-Za-z][\w.-]*\/[\w.-]+)#(\d+)\b/g;

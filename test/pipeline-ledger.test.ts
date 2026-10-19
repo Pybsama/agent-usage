@@ -7228,7 +7228,9 @@ describe("v16 fix round 2: pins for rules the round-1 verify found unguarded", (
  */
 describe("review-4 PR 6: the subject fallback confirms a non-repo key without moving it", () => {
   const AKSJE = "/Users/rune/source/private/aksje-trader";
-  const BURNIN = "/Users/rune/source/private/aksje-trader-burnin";
+  // Was `aksje-trader-burnin`, which folds onto aksje-trader since round 15
+  // (ruling E6): a key with no known prefix keeps the fallback under test.
+  const BURNIN = "/Users/rune/source/private/trader-burnin";
   const HUGINN = "/Users/rune/source/private/huginn";
   const SUBJECT = "feat(burn-in): weekly execution canary + Stage-1 progress tracker (#92)";
   const confirm = (project: string, prNumber: number, subject: string): LedgerConfirm => ({
@@ -7310,7 +7312,7 @@ describe("review-4 PR 6: the subject fallback confirms a non-repo key without mo
     });
     expect(asConfigured.merges[0]!.state).toBe("merge-unconfirmed");
     const asSlug = ledger({
-      merges: [cmd(92, "RuneLind/aksje-trader-burnin", SUBJECT)],
+      merges: [cmd(92, "RuneLind/trader-burnin", SUBJECT)],
       confirms: [confirm(AKSJE, 92, SUBJECT)],
     });
     expect(asSlug.merges[0]!.state).toBe("merge-unconfirmed");
@@ -7356,7 +7358,7 @@ describe("review-4 PR 6: the subject fallback confirms a non-repo key without mo
 
   test("a review naming the directory the merge ran in still attaches to the confirmed row", () => {
     // #227's third probe: the row moved to aksje-trader, and a review naming
-    // `aksje-trader-burnin #92` no longer reached it.
+    // `trader-burnin #92` no longer reached it.
     const l = ledger({
       merges: [cmd(92, BURNIN, SUBJECT)],
       reviews: [
@@ -7365,7 +7367,7 @@ describe("review-4 PR 6: the subject fallback confirms a non-repo key without mo
           sessionId: "s-review",
           timestamp: at(-600),
           prNumber: 92,
-          repo: "aksje-trader-burnin",
+          repo: "trader-burnin",
           project: AKSJE,
           agentId: "ag92",
           findingsCount: 1,
@@ -7412,7 +7414,7 @@ describe("review-4 PR 6: the subject fallback confirms a non-repo key without mo
       merges: [cmd(92, BURNIN, SUBJECT), merged(120, 93, { repo: AKSJE, project: AKSJE })],
       gates: [
         closing(
-          "Closing gate (burn-in slate): aksje-trader-burnin #92 reviewed by code-reviewer, " +
+          "Closing gate (burn-in slate): trader-burnin #92 reviewed by code-reviewer, " +
             "empirical; #93 reviewed by a 3-angle opus-finder fan-out, empirical.",
           AKSJE,
         ),
@@ -7449,7 +7451,9 @@ describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirma
     rmSync(dir, { recursive: true, force: true });
   });
   const AKSJE = "/Users/rune/source/private/aksje-trader";
-  const BURNIN = "/Users/rune/source/private/aksje-trader-burnin";
+  // Was `aksje-trader-burnin`, which folds onto aksje-trader since round 15
+  // (ruling E6): a key with no known prefix keeps the fallback under test.
+  const BURNIN = "/Users/rune/source/private/trader-burnin";
   const PARENT = "/Users/rune/source/private";
   const MEADOW = "/Users/rune/source/acme/meadow-api";
   const HUGINN = "/Users/rune/source/private/huginn";

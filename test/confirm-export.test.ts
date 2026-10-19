@@ -777,7 +777,7 @@ describe("confirm-export fix round 2", () => {
 
   test("m13: a repo that hits --limit gets its own TRUNCATED log line", () => {
     const lines = formatExportLog(
-      { written: null, repos: [{ slug: "example-org/meadow-api", ok: true, prs: 1000, truncated: true }, { slug: "example-org/b", ok: true, prs: 3 }] },
+      { written: null, repos: [{ slug: "example-org/meadow-api", ok: true, prs: 12, truncated: true, limit: 1000 }, { slug: "example-org/b", ok: true, prs: 3 }] },
       "/x/out.json",
       "2026-07-05T00:00:00Z",
       T0,

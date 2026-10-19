@@ -881,6 +881,8 @@ async function pipelineReport(
         // The head-ref half (migration 18): landed PRs, and the heads stored.
         merged: store.pipelineMergedPrs(sinceIso, repoAliasMap(cfg?.repoPaths)),
         knownHeads: store.answeredHeadAsks(),
+        // Stored open heads, re-asked whatever the 90-day lists hold (fix round 1).
+        openHeads: store.openHeadAsks(),
         sinceIso,
         // The confirm exports pushed into the remote trees, and the
         // owners `gh` may ask — the serve tick's inputs, read the same way.
@@ -893,7 +895,8 @@ async function pipelineReport(
     if (report.heads) {
       lines.push(
         `PR head refs (gh, ghConfirmOwners only): ${report.heads.asked} asked, ` +
-          `${report.heads.recorded} recorded, ${report.heads.notMerged ?? 0} answered not merged, ` +
+          `${report.heads.recorded} recorded, ${report.heads.open ?? 0} open recorded, ` +
+          `${report.heads.notMerged ?? 0} answered not merged, ` +
           `${report.heads.deferred} deferred to a later refresh`,
       );
       if (report.heads.failed) lines.push(formatHeadFailures(report.heads));

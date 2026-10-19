@@ -22,7 +22,8 @@
 // `author:@me` search it replaced missed a Dependabot PR Rune merged
 // (meadow-api #3535). `mergedBy` is what the ledger's `landed-unledgered`
 // rows read (`exportedMergesByUser`), and `headRef` is GitHub's own head
-// branch (`exportHeadRefs`).
+// branch (`exportHeadRefs`). The probe's answer lists the repo's OPEN PRs too
+// (round 15); the file keeps those the user authored, with heads (`open`).
 //
 // Both halves live here: the export (`runConfirmExport`, the `confirm-export`
 // verb in main.ts) and the reader (`readRemoteConfirmExports`, used by the
@@ -34,7 +35,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeJsonAtomic } from "./jsonfile";
 import { resolveGhBinary, GH_FALLBACK_PATHS } from "./merge-confirm";
-import { PIPELINE_MAX_DAYS, PR_NODE_ID_RE } from "./pipeline-ledger";
+import { PIPELINE_MAX_DAYS, PIPELINE_OPEN_HEAD_MAX_AGE_DAYS, PR_NODE_ID_RE } from "./pipeline-ledger";
 
 /** The export's file name, inside a pushed tree (`~/.claude/projects/` on the laptop). */
 export const CONFIRM_EXPORT_FILE = ".claude-usage-confirm-export.json";
@@ -91,6 +92,16 @@ export interface ExportedPr {
   nodeId?: string;
 }
 
+/**
+ * One OPEN PR the export's user authored (round 15): its head branch, so a
+ * branch target on a PR not yet merged credits by head on the mini.
+ */
+export interface ExportedOpenPr {
+  pr: number;
+  headRef: string;
+  author?: string;
+}
+
 export interface ConfirmExportFile {
   generatedAt: string;
   host: string;
@@ -103,6 +114,11 @@ export interface ConfirmExportFile {
    */
   user?: string;
   repos: Record<string, ExportedPr[]>;
+  /**
+   * Per repo: the user's OPEN PRs when its list was fetched (round 15). A
+   * reader from before ignores it; a file without it reads as none.
+   */
+  open?: Record<string, ExportedOpenPr[]>;
   /**
    * Per repo: when its list was last fetched successfully. Equal to
    * `generatedAt` for a repo listed this run; older for one whose call failed
@@ -151,15 +167,23 @@ export function exportSlugs(
  * replace every list with `[]`. Same GraphQL `repository` query as the `gh pr
  * view` the mini saw fail with "Resource protected by organization SAML
  * enforcement".
+ *
+ * THE OPEN LIST, too (round 15): the probe lists the repo's open PRs, every
+ * author, so their heads cost no extra call; `parseGhOpenList` keeps the
+ * user's own before anything is written.
  */
-const ghRepoProbeArgv = (gh: string, slug: string) =>
-  [gh, "pr", "list", "-R", slug, "--state", "merged", "--limit", "1", "--json", "number"];
+const ghRepoProbeArgv = (gh: string, slug: string, limit: number) =>
+  [gh, "pr", "list", "-R", slug, "--state", "open", "--limit", String(limit), "--json", CONFIRM_EXPORT_GH_OPEN_FIELDS];
 
+/** The fields the probe's open list asks for; `parseGhOpenList` reads them. */
+export const CONFIRM_EXPORT_GH_OPEN_FIELDS = "number,state,headRefName,author";
+
+/** One repo's lists: `out` the merged search, `openOut` the probe's open list (absent from a runner that has none). */
 export type GhListRunner = (
   slug: string,
   sinceDate: string,
   limit: number,
-) => Promise<{ ok: boolean; out: string; error?: string }>;
+) => Promise<{ ok: boolean; out: string; openOut?: string; error?: string }>;
 
 /** One read-only `gh` call, as an argv array (never a shell string — the slug comes out of a config file). */
 async function spawnGh(argv: string[]): ReturnType<GhListRunner> {
@@ -195,14 +219,44 @@ export async function spawnGhPrList(
   gh: string | null = resolveGhBinary(),
 ): ReturnType<GhListRunner> {
   if (!gh) return { ok: false, out: "", error: `gh not found on PATH or at ${GH_FALLBACK_PATHS.join(", ")}` };
-  const probe = await spawnGh(ghRepoProbeArgv(gh, slug));
+  const probe = await spawnGh(ghRepoProbeArgv(gh, slug, limit));
   if (!probe.ok) return { ok: false, out: "", error: `repo not reachable: ${probe.error}` };
-  return spawnGh([
+  const list = await spawnGh([
     gh, "pr", "list", "-R", slug, "--state", "merged",
     "--search", `merged:>=${sinceDate}`,
     "--json", CONFIRM_EXPORT_GH_FIELDS,
     "--limit", String(limit),
   ]);
+  return list.ok ? { ...list, openOut: probe.out } : list;
+}
+
+/**
+ * The probe's open list (`CONFIRM_EXPORT_GH_OPEN_FIELDS`): the OPEN PRs `user`
+ * authored with a head, or null when the answer is not a list. Only `state:
+ * OPEN` entries count, so an answer without the field keeps nothing.
+ */
+export function parseGhOpenList(out: string, user: string): ExportedOpenPr[] | null {
+  return parseGhOpenListCounted(out, user)?.prs ?? null;
+}
+
+/** `parseGhOpenList`, plus `listed`: gh's raw count before the user filter, as `parseGhPrListCounted`. */
+export function parseGhOpenListCounted(out: string, user: string): { prs: ExportedOpenPr[]; listed: number } | null {
+  let j: unknown;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(j)) return null;
+  const me = user.toLowerCase();
+  const prs: ExportedOpenPr[] = [];
+  for (const p of j as any[]) {
+    const author = loginOf(p?.author);
+    if (!Number.isInteger(p?.number) || p.state !== "OPEN" || author?.toLowerCase() !== me) continue;
+    if (typeof p.headRefName !== "string" || !p.headRefName) continue;
+    prs.push({ pr: p.number, headRef: p.headRefName, author: author! });
+  }
+  return { prs: prs.sort((a, b) => b.pr - a.pr), listed: j.length };
 }
 
 /** The authenticated `gh` login, or why there is none. */
@@ -276,6 +330,10 @@ export interface ConfirmExportRepoResult {
   prs: number;
   /** The repo hit `--limit`: older merges in the window are missing. */
   truncated?: boolean;
+  /** The probe's open list hit `--limit` (gh's raw count, here): open heads past it are missing. */
+  openTruncated?: number;
+  /** The `--limit` both lists were asked with; set when either hit it, for the log lines. */
+  limit?: number;
   /** Its failed `gh` call's message; the previous file's list was kept, if any. */
   error?: string;
   /** True when a failure kept the previous file's list for this repo. */
@@ -337,6 +395,7 @@ export async function runConfirmExport(opts: {
   const previous = existsSync(opts.out) ? readPrevious(opts.out) : null;
   const generatedAt = new Date((opts.now ?? Date.now)()).toISOString();
   const repos: Record<string, ExportedPr[]> = {};
+  const open: Record<string, ExportedOpenPr[]> = {};
   const listedAt: Record<string, string> = {};
   const results: ConfirmExportRepoResult[] = [];
   let anyOk = false;
@@ -347,6 +406,8 @@ export async function runConfirmExport(opts: {
     if (parsed && prs) {
       anyOk = true;
       repos[slug] = prs;
+      const openParsed = res.openOut === undefined ? null : parseGhOpenListCounted(res.openOut, user);
+      if (openParsed?.prs.length) open[slug] = openParsed.prs;
       listedAt[slug] = generatedAt;
       results.push({
         slug,
@@ -356,6 +417,9 @@ export async function runConfirmExport(opts: {
         // gh's raw count, not the user's slice of it: `--limit` cuts the list
         // before the filter runs (fix round 1).
         ...(parsed.listed >= limit ? { truncated: true } : {}),
+        // The open list rides the probe with the same `--limit` (fix round 1 batch 3).
+        ...(openParsed && openParsed.listed >= limit ? { openTruncated: openParsed.listed } : {}),
+        ...(parsed.listed >= limit || (openParsed && openParsed.listed >= limit) ? { limit } : {}),
       });
       continue;
     }
@@ -365,6 +429,11 @@ export async function runConfirmExport(opts: {
     if (kept) {
       repos[slug] = kept;
       listedAt[slug] = keptAt!;
+      // The open list ages out (fix round 1): a PR closed while the repo
+      // kept failing must not stay open in every later file.
+      const keptOpen = previous?.open?.[slug];
+      const fresh = Date.parse(generatedAt) - Date.parse(keptAt!) <= PIPELINE_OPEN_HEAD_MAX_AGE_DAYS * 86_400_000;
+      if (keptOpen?.length && fresh) open[slug] = keptOpen;
     }
     results.push({
       slug,
@@ -381,6 +450,7 @@ export async function runConfirmExport(opts: {
     owners: [...opts.owners],
     user,
     repos,
+    ...(Object.keys(open).length ? { open } : {}),
     listedAt,
     paths: exportPaths(opts.repoPaths),
   };
@@ -439,8 +509,9 @@ export function formatExportLog(result: ConfirmExportResult, out: string, sinceI
           (r.keptPrevious ? ` (kept the previous list of ${r.prs}, listed ${r.listedAt})` : ""),
       );
     } else if (r.truncated) {
-      lines.push(`${nowIso} confirm-export: ${r.slug}: TRUNCATED at --limit ${r.prs}`);
+      lines.push(`${nowIso} confirm-export: ${r.slug}: TRUNCATED at --limit ${r.limit}`);
     }
+    if (r.ok && r.openTruncated) lines.push(`${nowIso} confirm-export: ${r.slug}: open list TRUNCATED at --limit ${r.limit}`);
   }
   return lines;
 }
@@ -483,6 +554,17 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
     const at = rawListed[slug];
     listedAt[slug] = typeof at === "string" && !Number.isNaN(Date.parse(at)) ? at : o.generatedAt;
   }
+  // Round 15; a malformed entry or slug is dropped. A well-formed slug absent
+  // from `repos` is kept: readers iterate `repos`, so it is never read.
+  const open: Record<string, ExportedOpenPr[]> = Object.create(null);
+  if (o.open && typeof o.open === "object" && !Array.isArray(o.open)) {
+    for (const [slug, list] of Object.entries(o.open as Record<string, unknown>)) {
+      if (!SLUG_RE.test(slug) || !Array.isArray(list)) continue;
+      open[slug] = list
+        .filter((p: any) => Number.isInteger(p?.pr) && p.pr > 0 && typeof p.headRef === "string" && !!p.headRef)
+        .map((p: any) => ({ pr: p.pr, headRef: p.headRef, ...(typeof p.author === "string" && p.author ? { author: p.author } : {}) }));
+    }
+  }
   const paths = Array.isArray(o.paths)
     ? (o.paths as any[]).filter(
         (p): p is { slug: string; path: string } =>
@@ -495,6 +577,7 @@ export function validateExport(j: unknown): ConfirmExportFile | null {
     owners,
     ...(typeof o.user === "string" && o.user ? { user: o.user } : {}),
     repos,
+    ...(Object.keys(open).length ? { open } : {}),
     listedAt,
     paths,
   };
@@ -512,6 +595,8 @@ export interface RemoteExport {
   /** The file's `user` (R13-3); absent for an older exporter. */
   user?: string;
   prs: Map<number, ExportedPr>;
+  /** The user's open PRs when this repo was listed (round 15); absent, none. */
+  open?: Map<number, ExportedOpenPr>;
 }
 
 /** One export file as read: who pushed it, when it was written, whom it speaks for. */
@@ -603,6 +688,7 @@ export function readRemoteConfirmExports(remotes: { host: string; dir: string }[
         listedAt,
         ...(file.user ? { user: file.user } : {}),
         prs: new Map(list.map((p) => [p.pr, p])),
+        ...(file.open?.[slug]?.length ? { open: new Map(file.open[slug]!.map((p) => [p.pr, p])) } : {}),
       });
     }
   }
@@ -641,23 +727,34 @@ export function exportedMergesByUser(index: RemoteConfirmIndex | undefined): Exp
   return out.sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || a.slug.localeCompare(b.slug) || b.prNumber - a.prNumber);
 }
 
-/** A PR's head branch as GitHub records it — the shape PR #250's `PrHeadRef` ledger input takes. */
+/**
+ * A PR's head branch as GitHub records it — the shape PR #250's `PrHeadRef`
+ * ledger input takes. `mergedAt` is null for an open PR (round 15).
+ */
 export interface PrHeadRef {
   repo: string;
   prNumber: number;
   headRef: string;
-  mergedAt: string;
+  mergedAt: string | null;
+  /** An open head: its repo's `listedAt`, when it was last seen open (fix round 1). */
+  seenAt?: string;
 }
 
 /**
  * One file's head refs: one per exported PR that carries `headRef`, keyed by
- * the export's slug. The dashboard reads the index instead (`indexHeadRefs`).
+ * the export's slug, then each open PR not also merged (`mergedAt` null). The
+ * dashboard reads the index instead (`indexHeadRefs`).
  */
 export function exportHeadRefs(file: ConfirmExportFile | null | undefined): PrHeadRef[] {
   const out: PrHeadRef[] = [];
   for (const [repo, list] of Object.entries(file?.repos ?? {})) {
     for (const p of list) {
       if (p.headRef) out.push({ repo, prNumber: p.pr, headRef: p.headRef, mergedAt: p.mergedAt });
+    }
+    const merged = new Set(list.map((p) => p.pr));
+    for (const p of file?.open?.[repo] ?? []) {
+      const seenAt = file!.listedAt[repo] ?? file!.generatedAt;
+      if (!merged.has(p.pr)) out.push({ repo, prNumber: p.pr, headRef: p.headRef, mergedAt: null, seenAt });
     }
   }
   return out;
@@ -675,6 +772,10 @@ export function indexHeadRefs(index: RemoteConfirmIndex | undefined): PrHeadRef[
   for (const [key, e] of index?.bySlug ?? []) {
     for (const p of e.prs.values()) {
       if (p.headRef) out.push({ repo: e.slug ?? key, prNumber: p.pr, headRef: p.headRef, mergedAt: p.mergedAt });
+    }
+    // An open PR (round 15), unless the same list has it merged.
+    for (const p of e.open?.values() ?? []) {
+      if (!e.prs.has(p.pr)) out.push({ repo: e.slug ?? key, prNumber: p.pr, headRef: p.headRef, mergedAt: null, seenAt: e.listedAt });
     }
   }
   return out;
