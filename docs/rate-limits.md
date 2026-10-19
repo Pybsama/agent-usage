@@ -1312,7 +1312,10 @@ idle host lose to any peer with a running window, declared reset or not). And
 `/metrics` selects under the same declared reset `/api/limits` reads. Still
 open: a file that is five_hour-less already (a host's first capture, or one
 written plain) loses step 3b for the rest of the window, and an active session
-that reports no `five_hour` has still not been seen. A
+that reports no `five_hour` has still not been seen: on 2026-10-19, after a
+mid-window counter reset, the live session carried a fresh five-hour window,
+and the five_hour-less readings were other sessions' fossils, which the
+capture script now refuses (see `frozen-ratelimit-blobs.md`). A
 24 h bound was tried instead and refuted by execution:
 nothing reaps the fossil and its `ts` refreshes while idle, so at the bound the
 card jumped back to the pre-reset percentage, the gauge tick ingested it and

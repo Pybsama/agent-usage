@@ -118,6 +118,18 @@ timestamps. Two layers again:
    means no live session is refreshing it, and it keeps a legitimate downward
    recalculation (plan change) from wedging the file until the weekly reset.
 
+   Since 2026-10-19 the capture tuple ranks the 5h reset above the weekly %:
+   *(weekly reset, 5h reset, weekly %, 5h %)*. The 5h window is account-wide,
+   so a later one means a later turn, and when a mid-window counter reset
+   opens a new 5h window, that turn's lower weekly % is the true one. A reset
+   that keeps the running 5h window is not covered. The file also records
+   `five_hour_session`, the session whose five_hour it holds or carries; a
+   five_hour-less blob from a different session in the same weekly window is
+   refused, past the 30-minute override too. The exact conditions are in the
+   script. Measured that day: four idle sessions re-rendered 90/64/62/58 %
+   every 10 s while the live session reported 3 %, and the 90 % held the
+   mini's file.
+
 Same MacBook rollout note applies: pull there so its capture script stops
 writing regressions into the synced snapshot; the mini's read side is
 protected either way as long as any machine has a live session.

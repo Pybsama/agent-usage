@@ -307,6 +307,143 @@ describe("...and refuses to write when the blob cannot be trusted", () => {
     expect(snapshot(dir)!.five_hour_last).toBeNull();
   });
 
+  test("a LATER five-hour window beats a higher weekly % — the post-reset reading lands", async () => {
+    // Measured 2026-10-19: after a mid-window counter reset the live turn
+    // reported weekly 3 % in a fresh 5h window, beside a pre-reset 100 % whose
+    // 5h window was still running and whose session kept the ts fresh.
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    writeFileSync(
+      join(dir, `${HOST}.json`),
+      JSON.stringify({
+        ts: t - 60,
+        host: HOST,
+        five_hour: { used_percentage: 3, resets_at: t + 600 },
+        seven_day: { used_percentage: 100, resets_at: t + 86400 },
+      }),
+    );
+    await run(
+      JSON.stringify({
+        session_id: "live",
+        rate_limits: {
+          five_hour: { used_percentage: 12, resets_at: t + 4 * 3600 },
+          seven_day: { used_percentage: 3, resets_at: t + 86400 },
+        },
+      }),
+      {},
+      dir,
+    );
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(3);
+    expect(snapshot(dir)!.five_hour_session).toBe("live");
+  });
+
+  test("ANOTHER session's five_hour-less blob never replaces the file's window holder, stale ts or not", async () => {
+    // The 2026-10-19 fossils: idle sessions re-render the weekly % of their
+    // last turn, with no five_hour, every 10 s. The 30-minute hatch must not
+    // let them in either: the holder's file goes stale whenever it idles.
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    const held = {
+      ts: t - 3600,
+      host: HOST,
+      five_hour: { used_percentage: 12, resets_at: t + 3600 },
+      five_hour_session: "live",
+      seven_day: { used_percentage: 3, resets_at: t + 86400 },
+    };
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+    const fossil = (session_id: string | undefined, used_percentage: number) =>
+      JSON.stringify({ session_id, rate_limits: { seven_day: { used_percentage, resets_at: t + 86400 } } });
+    await run(fossil("idle", 90), {}, dir);
+    expect(snapshot(dir)).toEqual(held);
+    // The holder itself, its window gone from the blob: written, window carried.
+    await run(fossil("live", 3), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(3);
+    expect(snapshot(dir)!.five_hour_last).toEqual(held.five_hour);
+    expect(snapshot(dir)!.five_hour_session).toBe("live");
+    // ...and the carried window still bars the fossil.
+    const carried = snapshot(dir)!;
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify({ ...carried, ts: t - 3600 }));
+    await run(fossil("idle", 90), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(3);
+    // A blob with no session_id falls back to the tuple rule (stale ts: written).
+    await run(fossil(undefined, 90), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(90);
+  });
+
+  test("the file's CARRIED window ranks too: an older turn's blob cannot displace the holder's", async () => {
+    // Review of a4cc14d: the old-file side of the tuple read five_hour alone,
+    // so a carried file ranked at -1 there, and an idle session still showing
+    // the same (just-expired, inside the grace) window at a LOWER weekly %
+    // replaced it — and then, as the new holder, locked the real one out.
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    const w = { used_percentage: 20, resets_at: t - 300 };
+    const held = {
+      ts: t - 60,
+      host: HOST,
+      five_hour: null,
+      five_hour_last: w,
+      five_hour_session: "A",
+      seven_day: { used_percentage: 50, resets_at: t + 86400 },
+    };
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+    await run(
+      JSON.stringify({
+        session_id: "C",
+        rate_limits: { five_hour: w, seven_day: { used_percentage: 40, resets_at: t + 86400 } },
+      }),
+      {},
+      dir,
+    );
+    expect(snapshot(dir)).toEqual(held);
+    // The holder's own five_hour-less re-render is that window continuing:
+    // written at once (fresh ts), window and holder carried.
+    await run(
+      JSON.stringify({ session_id: "A", rate_limits: { seven_day: { used_percentage: 50, resets_at: t + 86400 } } }),
+      {},
+      dir,
+    );
+    expect(snapshot(dir)!.ts as number).toBeGreaterThanOrEqual(t);
+    expect(snapshot(dir)!.five_hour_last).toEqual(w);
+    expect(snapshot(dir)!.five_hour_session).toBe("A");
+  });
+
+  test("the 2026-10-19 file shape: live window carried, fossils refused, legacy files unchanged", async () => {
+    const t = nowSec();
+    const dir = freshSnapshotDir();
+    const live = { used_percentage: 12, resets_at: t + 4 * 3600 };
+    const weekly = (used_percentage: number, resets_at = t + 86400) => ({ used_percentage, resets_at });
+    const blob = (session_id: string | undefined, sd: object, fh?: object) =>
+      JSON.stringify({ session_id, rate_limits: fh ? { five_hour: fh, seven_day: sd } : { seven_day: sd } });
+    const held = {
+      ts: t - 3600,
+      host: HOST,
+      five_hour: null,
+      five_hour_last: live,
+      five_hour_session: "live",
+      seven_day: weekly(3),
+    };
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+    for (const pct of [90, 64, 62, 58]) await run(blob("idle", weekly(pct)), {}, dir);
+    expect(snapshot(dir)).toEqual(held);
+    // A NEW weekly window is not this holder's to defend.
+    await run(blob("idle", weekly(1, t + 8 * 86400)), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(1);
+    // A session-less fossil over a stale file goes through on the tuple rule,
+    // but claims no holder it cannot prove.
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+    await run(blob(undefined, weekly(90)), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(90);
+    expect(snapshot(dir)!.five_hour_session).toBeNull();
+    // A LEGACY file (no holder recorded): a session-bearing five_hour-less
+    // blob is judged on the tuple alone, and does not become the holder.
+    const legacy = { ...held, five_hour_session: undefined };
+    writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(legacy));
+    await run(blob("idle", weekly(90)), {}, dir);
+    expect((snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage).toBe(90);
+    expect(snapshot(dir)!.five_hour_session).toBeNull();
+  });
+
   test("a CORRUPT existing file is replaced by a live blob", async () => {
     // The carry reads the existing file; a file it cannot parse must not wedge
     // the host (jq aborting on a bad --argjson would exit 2 and write nothing).

@@ -80,19 +80,43 @@ mkdir -p "$DIR"
 # frozen check above can't see it) — writing it would wipe an active session's
 # fresher percentages, since there is only one file per host. Percentages are
 # monotonic within a window, so a payload is older iff its
-# (weekly reset, weekly %, 5h reset, 5h %) tuple sorts below the existing
-# one's. Override after 30 min of skipped writes: if the account's limit was
-# recalculated downward (plan change etc.), every live write would regress
-# forever — a stale-by-ts existing file means nothing fresher is coming.
+# (weekly reset, 5h reset, weekly %, 5h %) tuple sorts below the existing
+# one's. The 5h reset ranks above the weekly %: the 5h window is account-wide,
+# so a later one means a later turn, and when a mid-window counter reset opens
+# a new 5h window that turn's LOWER weekly % is the true one. A reset that
+# keeps the running 5h window is not covered. Override after 30 min of skipped
+# writes: if the account's limit was recalculated downward (plan change etc.),
+# every live write would regress forever — a stale-by-ts existing file means
+# nothing fresher is coming.
+#
+# One refusal ignores that override: a blob with no five_hour, carrying a
+# session_id other than the one whose five_hour the file holds or carries
+# (`five_hour_session`), in the same weekly window. Such a session last turned
+# in an earlier window, so its weekly % adds nothing, and after a counter reset
+# it is the pre-reset number. Measured 2026-10-19: four idle sessions
+# re-rendered 90/64/62/58 % every 10 s while the live one reported 3 %, and the
+# 90 % held the file.
 out="$DIR/$HOST.json"
 carry=null
+carry_sid=null
 if [ -f "$out" ]; then
   behind=$(printf '%s' "$input" | jq -r --argjson now "$now" \
     --slurpfile old "$out" '
-    def key: [(.seven_day.resets_at // -1), (.seven_day.used_percentage // -1),
-              (.five_hour.resets_at // -1), (.five_hour.used_percentage // -1)];
+    # The 5h term is the window each side last turned in: a file with a
+    # holder counts its carried one, and the holder'"'"'s own five_hour-less blob
+    # continues it. A file with no holder ranks on five_hour alone, as before.
+    def key($fh): [(.seven_day.resets_at // -1), ($fh.resets_at // -1),
+                   (.seven_day.used_percentage // -1), ($fh.used_percentage // -1)];
     ($old[0] // {}) as $o
-    | (($o.ts // 0) >= ($now - 1800)) and ((.rate_limits | key) < ($o | key))
+    | (.session_id // null) as $sid
+    | (if $o.five_hour_session != null then ($o.five_hour // $o.five_hour_last) else $o.five_hour end) as $ow
+    | (($sid != null) and ($sid == $o.five_hour_session)) as $holder
+    | (.rate_limits.five_hour // (if $holder then $ow else null end)) as $nw
+    | ((.rate_limits.five_hour == null) and ($sid != null)
+        and ($o.five_hour_session != null) and ($holder | not)
+        and (($o.five_hour // $o.five_hour_last) != null)
+        and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at))
+      or ((($o.ts // 0) >= ($now - 1800)) and ((.rate_limits | key($nw)) < ($o | key($ow))))
   ' 2>/dev/null || echo false)
   [ "$behind" = "true" ] && exit 0
   # Carry the host's last real five_hour under a blob that offers none. The
@@ -120,6 +144,16 @@ if [ -f "$out" ]; then
       then $last else null end
   ' 2>/dev/null) || carry=null
   [ -n "$carry" ] || carry=null
+  # The carried window keeps its holder only under the holder's own blob: any
+  # other writer (a session-less blob, a legacy file's) cannot prove it is that
+  # window's continuation.
+  if [ "$carry" != null ]; then
+    carry_sid=$(printf '%s' "$input" | jq -c --slurpfile old "$out" '
+      ($old[0].five_hour_session // null) as $h
+      | if ($h != null) and (.session_id == $h) then $h else null end
+    ' 2>/dev/null) || carry_sid=null
+    [ -n "$carry_sid" ] || carry_sid=null
+  fi
 fi
 
 # Sweep up our own leaked temp files from captures that were killed mid-write
@@ -128,7 +162,7 @@ fi
 find "$DIR" -maxdepth 1 -name ".$HOST.json.tmp.*" -mmin +5 -delete 2>/dev/null || true
 
 tmp="$DIR/.$HOST.json.tmp.$$"
-if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson carry "$carry" '
+if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson carry "$carry" --argjson carry_sid "$carry_sid" '
   {
     ts: $ts,
     host: $host,
@@ -136,6 +170,7 @@ if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson
     model_display: (.model.display_name // ""),
     five_hour: (.rate_limits.five_hour // null),
     five_hour_last: $carry,
+    five_hour_session: (if .rate_limits.five_hour != null then (.session_id // null) else $carry_sid end),
     seven_day: (.rate_limits.seven_day // null),
     rate_limits: .rate_limits
   }' > "$tmp" 2>/dev/null; then
