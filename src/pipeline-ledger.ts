@@ -379,6 +379,11 @@ export function coverageCount(n: number, of: number): string {
   return of > 0 ? `${n}/${of}` : "n/a";
 }
 
+/** ΣI/ΣK as `n/of (0.33)`, or `n/a` over no items (v33). */
+export function perItem(injected: number, items: number): string {
+  return items > 0 ? `${injected}/${items} (${(injected / items).toFixed(2)})` : "n/a";
+}
+
 /**
  * THE WINDOW HALF of the percentage gate, for both surfaces at once. A window
  * reaching back past the day a gate phrase was standardized has a denominator
@@ -650,6 +655,12 @@ export interface LedgerInput {
    * decisions, read on the same scope as `verifyEvents` and for the same reason.
    */
   fixLoopEvents?: LedgerFixLoopEvent[];
+  /**
+   * The window's `fix-recheck` rows (v33), plus the earlier rows of any session
+   * with a verify line in the window: those answer `recheck-unstated` and are
+   * not counted.
+   */
+  recheckEvents?: LedgerRecheckEvent[];
   /**
    * The window's verify-brief launches from EVERY session (v31), on the
    * `verifyEvents` scope and for its reason: `verify-unstated` asks whether a
@@ -940,6 +951,13 @@ export interface LedgerFixLoopEvent {
   kind: "class-check" | "rebuild-check";
   quote: string;
   /** When it was stated (fix round 1): a merge between two class checks keeps them apart. */
+  timestamp?: string;
+}
+
+/** One `fix-recheck` row (markers v33). */
+export interface LedgerRecheckEvent {
+  sessionId: string | null;
+  quote: string;
   timestamp?: string;
 }
 
@@ -1557,6 +1575,19 @@ export interface PipelineCompliance {
   verifyWithInjectedSlot: number;
   verifyInjectedRounds: number;
   /**
+   * INJECTION PER ITEM (v33, ruling E2), over the passes stating both `K
+   * items` and `(I injected)`: `verifyItemRounds` of them, ΣK
+   * `verifyItemsSum`, ΣI `verifyInjectedSum`. ΣI/ΣK is the per-item rate,
+   * undefined while ΣK is 0. The two breakdowns split the same population by
+   * `batch B` (`none`, `1`–`4`, `5+`) and by K (`1`, `2`, `3`, `4–6`, `7+`).
+   * The per-round rate above is unchanged.
+   */
+  verifyItemRounds: number;
+  verifyItemsSum: number;
+  verifyInjectedSum: number;
+  verifyByBatch: InjectionBucket[];
+  verifyByItems: InjectionBucket[];
+  /**
    * The fix loop's two stated decisions (v21, round-12 R12-5), each counted
    * per DECISION over the window (`countFixLoopDecisions`): a reworded
    * restatement of one decision counts once. `classChecks` — "class check:
@@ -1581,7 +1612,34 @@ export interface PipelineCompliance {
    */
   verifyUnmatched: number;
   rebuildUnmatched: number;
+  /**
+   * v33 (ruling E1): re-check lines parsed (`recheckStatements`), the same
+   * deduplicated per (session, scope, round, batch) (`rechecks`), and the
+   * `recheck-unstated` flags (`silenceFlags`).
+   */
+  recheckStatements: number;
+  rechecks: number;
+  recheckUnstated: number;
 }
+
+/** One bucket of `verifyByBatch` / `verifyByItems` (v33). */
+export interface InjectionBucket {
+  bucket: string;
+  /** Passes in the bucket, each stating K and I. */
+  rounds: number;
+  /** ...of which state I > 0. */
+  injectedRounds: number;
+  /** ΣK. */
+  items: number;
+  /** ΣI. */
+  injected: number;
+}
+
+/** The bucket labels, in print order. */
+export const INJECTION_BATCH_BUCKETS = ["none", "1", "2", "3", "4", "5+"] as const;
+export const INJECTION_ITEM_BUCKETS = ["1", "2", "3", "4–6", "7+"] as const;
+const batchBucket = (b: number | null): string => (b === null ? "none" : b >= 5 ? "5+" : String(b));
+const itemsBucket = (k: number): string => (k >= 7 ? "7+" : k >= 4 ? "4–6" : String(k));
 
 export interface PipelineLedger {
   merges: PipelineMerge[];
@@ -1600,11 +1658,14 @@ export interface PipelineLedger {
  * line — or (v30) one whose evidence pairs only weakly, `*-unmatched`.
  */
 export interface SilenceFlag {
-  kind: "verify-unstated" | "rebuild-check-missing" | "verify-unmatched" | "rebuild-unmatched";
+  kind: "verify-unstated" | "rebuild-check-missing" | "verify-unmatched" | "rebuild-unmatched" | "recheck-unstated";
   sessionId: string | null;
-  /** The verify launch's, or the merge's. */
+  /** The verify launch's, the merge's, or (`recheck-unstated`) the verify line's. */
   timestamp: string;
-  /** The verify brief's `Review target:` refs, or the merge's `#N`. */
+  /**
+   * The verify brief's `Review target:` refs, or the merge's `#N`; for
+   * `recheck-unstated`, the line's `<scope> fix round N batch B`.
+   */
   target: string;
 }
 
@@ -4599,6 +4660,133 @@ const VERIFY_SKIP_RESTATE_MS = 5 * 60_000;
 const VERIFY_SKIP_ABSORB_MS = 20 * 60_000;
 
 /**
+ * THE RE-CHECK LINE (markers v33, round-15 ruling E1): before batch 2 or later
+ * of a fix round, the main loop states `re-check (<scope> fix round N batch
+ * B): M remaining, A still apply, X dropped, W rewritten`. The scope and batch
+ * compose the verify line's own grammar (`VERIFY_ROUND_SCOPE`, `VERIFY_BATCH`),
+ * so a later scope fix reaches both. A batch is required: the rule is about a
+ * later batch, and a batchless line answers no `recheck-unstated` flag.
+ * Groups: 1 scope, 2 round, 3 batch token, 4–7 M, A, X, W.
+ *
+ * ONE PLAIN WORD before `fix round` is a scope here too (fix round 1 batch 2):
+ * the verify line reads it only before `, K items`, which the re-check bracket
+ * never states, so without this a `frontend` verify line could not be answered.
+ */
+const RECHECK_COUNT_SEP = String.raw`[ \t]*[,;][ \t]*`;
+const RECHECK_WORD_SCOPE = String.raw`${VERIFY_SLICE_REFUSED}[A-Za-z]+[ \t]+`;
+export const RECHECK_STATEMENT_RE = new RegExp(
+  String.raw`(?<![A-Za-z0-9-])re-?check[ \t]*\((${VERIFY_ROUND_SCOPE}|${RECHECK_WORD_SCOPE})fix[ \t]+round[ \t]*(\d{1,4})(${VERIFY_BATCH})[ \t]*\)` +
+    String.raw`[*_]{0,3}[ \t]*${VERIFY_TERMINATOR}[*_]{0,3}[ \t]*` +
+    String.raw`(\d{1,4})[ \t]+remaining${RECHECK_COUNT_SEP}(\d{1,4})[ \t]+still[ \t]+appl(?:y|ies)` +
+    String.raw`${RECHECK_COUNT_SEP}(\d{1,4})[ \t]+dropped${RECHECK_COUNT_SEP}(\d{1,4})[ \t]+rewritten\b`,
+  "i",
+);
+
+/** One stated re-check — see `parseRecheckStatement`. */
+export interface RecheckStatement {
+  /** The bracket's scope prefix, trimmed and lowercased, as the verify parser stores it. */
+  scope: string | null;
+  round: number;
+  batch: number;
+  remaining: number;
+  stillApply: number;
+  dropped: number;
+  rewritten: number;
+}
+
+/**
+ * The re-check a line states, or null. E1: it reads only when A + X = M and
+ * W ≤ A; any other arithmetic states nothing the ledger can count.
+ */
+export function parseRecheckStatement(text: string): RecheckStatement | null {
+  const m = RECHECK_STATEMENT_RE.exec(text);
+  if (!m) return null;
+  const [remaining, stillApply, dropped, rewritten] = [m[4], m[5], m[6], m[7]].map(Number) as [
+    number,
+    number,
+    number,
+    number,
+  ];
+  if (stillApply + dropped !== remaining || rewritten > stillApply) return null;
+  return {
+    scope: m[1]?.trim().toLowerCase() || null,
+    round: Number(m[2]),
+    batch: Number(/\d+/.exec(m[3]!)![0]),
+    remaining,
+    stillApply,
+    dropped,
+    rewritten,
+  };
+}
+
+/** Session, round and batch: the part of a re-check's key that matches exactly. */
+const recheckSlot = (sessionId: string | null, round: number | null, batch: number | null) =>
+  [sessionId ?? "", round ?? "", batch ?? ""].join("\x1f");
+
+/**
+ * `normalizeVerifyScope`'s key, with `slice P3` read as `P3`. Only a `slice`
+ * WORD is stripped (fix round 2): `slices1` stays `slices1`, not `s1`.
+ */
+const recheckScope = (scope: string | null) => {
+  const key = normalizeVerifyScope(scope);
+  return scope && /^slice[ \t]/i.test(scope.trim()) ? key.replace(/^slice:slice[ \t]*(?=.)/, "slice:") : key;
+};
+
+/**
+ * Whether two `recheckScope` keys name one scope (fix round 1 batch 2). Equal
+ * keys do. PR keys (`repo#N,…`) pair ref by ref, in any order (fix round 2: a
+ * multiset match, since `meadow-web #250, meadow-api #250` names the same two
+ * PRs): the numbers match and the repos match or either side names none, so
+ * `claude-usage #250` pairs `#250` and not `meadow-web #250`. A slice-plus-PR
+ * scope keyed as its PR (`P3 #629` is `#629`) does not pair a slice-only one.
+ * The match backtracks, so a scope of more than 8 refs pairs only by equal key.
+ */
+function recheckScopesPair(a: string, b: string): boolean {
+  if (a === b) return true;
+  type Ref = { repo: string; pr: number };
+  const refs = (k: string): Ref[] | null =>
+    !k || /^(?:slice|branch|rev):/.test(k)
+      ? null
+      : k.split(",").map((r) => ({ repo: r.slice(0, r.lastIndexOf("#")), pr: Number(r.slice(r.lastIndexOf("#") + 1)) }));
+  const ra = refs(a);
+  const rb = refs(b);
+  if (!ra || !rb || ra.length !== rb.length || ra.length > 8) return false;
+  const match = (xs: Ref[], ys: Ref[]): boolean =>
+    !xs.length ||
+    ys.some(
+      (y, j) =>
+        xs[0]!.pr === y.pr &&
+        (!xs[0]!.repo || !y.repo || xs[0]!.repo === y.repo) &&
+        match(xs.slice(1), ys.filter((_, k) => k !== j)),
+    );
+  return match(ra, rb);
+}
+
+/**
+ * The window's re-check statements, one per (session, scope, round, batch),
+ * the last statement winning: it replaces every earlier one whose scope pairs
+ * with its own (`recheckScopesPair`). `statements` is the raw parsed count.
+ */
+export function dedupRecheckStatements(events: readonly LedgerRecheckEvent[]): {
+  statements: number;
+  rechecks: (RecheckStatement & { sessionId: string | null; timestamp: string | null })[];
+} {
+  type Kept = RecheckStatement & { sessionId: string | null; timestamp: string | null; slot: string; key: string };
+  let kept: Kept[] = [];
+  let statements = 0;
+  for (const e of events) {
+    const st = parseRecheckStatement(e.quote);
+    if (!st) continue;
+    statements++;
+    const slot = recheckSlot(e.sessionId, st.round, st.batch);
+    const key = recheckScope(st.scope);
+    kept = kept.filter((k) => k.slot !== slot || !recheckScopesPair(k.key, key));
+    kept.push({ ...st, sessionId: e.sessionId, timestamp: e.timestamp ?? null, slot, key });
+  }
+  return { statements, rechecks: kept.map(({ slot: _s, key: _k, ...r }) => r) };
+}
+
+/**
  * A launch event's stored repo token (`launchPrRefs` in pipeline-markers.ts),
  * read back: the word it names, or null; whether the brief marked the number
  * as a PR (`muninn PR #5` is stored `muninn PR`); and whether the ref is
@@ -6206,6 +6394,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     [...input.reviews, ...(input.verifyLaunches ?? [])].filter((r) => !sinceIso || r.timestamp >= sinceIso),
     input.verifyEvents ?? [],
     input.fixLoopEvents ?? [],
+    input.recheckEvents ?? [],
   ).filter((f) => !sinceIso || f.timestamp >= sinceIso);
   const flagged = (m: PipelineMerge, kind: SilenceFlag["kind"]) =>
     silences.some(
@@ -6229,7 +6418,11 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   );
   // `merges` stays the ledger's own count (fix round 1): the rows sit BESIDE
   // it, so `landed / merges` and every share over `merges` keep their series.
-  const compliance = complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences);
+  // The re-check counts are the window's own; earlier rows only answer flags.
+  const windowRechecks = (input.recheckEvents ?? []).filter(
+    (e) => !sinceIso || (!!e.timestamp && e.timestamp >= sinceIso),
+  );
+  const compliance = complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences, windowRechecks);
   compliance.landedUnledgered = unledgered.length;
   return {
     merges: unledgered.length
@@ -6587,6 +6780,7 @@ function complianceOf(
   verifyEvents: LedgerVerifyEvent[],
   fixLoopEvents: LedgerFixLoopEvent[] = [],
   silences: readonly SilenceFlag[] = [],
+  recheckEvents: readonly LedgerRecheckEvent[] = [],
 ): PipelineCompliance {
   // The verify numbers, deduplicated ONCE so all five are counted over the same
   // population — see `PipelineCompliance.verifyRounds`. A restated line is the
@@ -6605,6 +6799,13 @@ function complianceOf(
   let verifyInjectedRounds = 0;
   let verifyScoped = 0;
   let verifyWithItems = 0;
+  const bucketsOf = (labels: readonly string[]) =>
+    new Map(labels.map((bucket) => [bucket, { bucket, rounds: 0, injectedRounds: 0, items: 0, injected: 0 }]));
+  const byBatch = bucketsOf(INJECTION_BATCH_BUCKETS);
+  const byItems = bucketsOf(INJECTION_ITEM_BUCKETS);
+  let verifyItemRounds = 0;
+  let verifyItemsSum = 0;
+  let verifyInjectedSum = 0;
   for (const st of byStatement) {
     if (isScoped(st)) verifyScoped++;
     if (st.items !== null) verifyWithItems++;
@@ -6622,7 +6823,19 @@ function complianceOf(
     if (st.injected === null) continue;
     verifyWithInjectedSlot++;
     if (st.injected > 0) verifyInjectedRounds++;
+    // E2: a round that states no K has no per-item share (`0 items` neither).
+    if (st.items === null || st.items === 0) continue;
+    verifyItemRounds++;
+    verifyItemsSum += st.items;
+    verifyInjectedSum += st.injected;
+    for (const b of [byBatch.get(batchBucket(st.batch))!, byItems.get(itemsBucket(st.items))!]) {
+      b.rounds++;
+      if (st.injected > 0) b.injectedRounds++;
+      b.items += st.items;
+      b.injected += st.injected;
+    }
   }
+  const rechecked = dedupRecheckStatements(recheckEvents);
   // Only sessions that put a merge in the REPORTED window are scored; the map
   // itself is built from each session's whole history, so a session that reached
   // its 2nd PR before the window still counts as having reached it.
@@ -6688,6 +6901,11 @@ function complianceOf(
     verifyInertFolded,
     verifyWithInjectedSlot,
     verifyInjectedRounds,
+    verifyItemRounds,
+    verifyItemsSum,
+    verifyInjectedSum,
+    verifyByBatch: [...byBatch.values()],
+    verifyByItems: [...byItems.values()],
     classChecks: countFixLoopDecisions(fixLoopEvents, "class-check", merges),
     rebuildChecks: countFixLoopDecisions(fixLoopEvents, "rebuild-check", merges),
     verifyScoped,
@@ -6696,6 +6914,9 @@ function complianceOf(
     rebuildCheckMissing: silences.filter((f) => f.kind === "rebuild-check-missing").length,
     verifyUnmatched: silences.filter((f) => f.kind === "verify-unmatched").length,
     rebuildUnmatched: silences.filter((f) => f.kind === "rebuild-unmatched").length,
+    recheckStatements: rechecked.statements,
+    rechecks: rechecked.rechecks.length,
+    recheckUnstated: silences.filter((f) => f.kind === "recheck-unstated").length,
   };
 }
 
@@ -6827,6 +7048,7 @@ export function silenceFlags(
   reviews: readonly Pick<LedgerReview, "toolUseId" | "sessionId" | "timestamp" | "quote">[],
   verifyEvents: readonly LedgerVerifyEvent[],
   fixLoopEvents: readonly LedgerFixLoopEvent[],
+  recheckEvents: readonly LedgerRecheckEvent[] = [],
 ): SilenceFlag[] {
   const out: SilenceFlag[] = [];
   type Launch = {
@@ -7042,6 +7264,52 @@ export function silenceFlags(
         target: m.prNumber !== null ? `#${m.prNumber}` : "",
       });
   }
+  out.push(...recheckUnstated(verifyEvents, recheckEvents));
+  return out;
+}
+
+/**
+ * `recheck-unstated` (v33, ruling E1): a verify line, pass or skip, stating
+ * `batch B` with B >= 2 after `RECHECK_UNSTATED_SINCE`, with no re-check line
+ * of the same session, scope, round and batch at or before it. One flag per
+ * (session, scope, round, batch), at the first such verify line: a recap that
+ * restates the round is not a second silence.
+ */
+function recheckUnstated(
+  verifyEvents: readonly LedgerVerifyEvent[],
+  recheckEvents: readonly LedgerRecheckEvent[],
+): SilenceFlag[] {
+  // Per (session, round, batch), every stated re-check scope and when: any
+  // re-check whose scope pairs (`recheckScopesPair`) before the verify line answers it.
+  const stated = new Map<string, { key: string; at: string }[]>();
+  for (const e of recheckEvents) {
+    const st = e.timestamp ? parseRecheckStatement(e.quote) : null;
+    if (!st) continue;
+    const slot = recheckSlot(e.sessionId, st.round, st.batch);
+    const list = stated.get(slot) ?? [];
+    list.push({ key: recheckScope(st.scope), at: e.timestamp! });
+    stated.set(slot, list);
+  }
+  const out: SilenceFlag[] = [];
+  const flagged = new Map<string, string[]>();
+  for (const v of verifyEvents) {
+    if (!v.timestamp || v.timestamp < RECHECK_UNSTATED_SINCE) continue;
+    for (const st of parseVerifyStatements(v.quote)) {
+      if (st.batch === null || st.batch < 2) continue;
+      const slot = recheckSlot(v.sessionId, st.round, st.batch);
+      const key = recheckScope(st.scope);
+      const done = flagged.get(slot) ?? [];
+      if (done.some((k) => recheckScopesPair(k, key))) continue;
+      if ((stated.get(slot) ?? []).some((r) => r.at <= v.timestamp! && recheckScopesPair(r.key, key))) continue;
+      flagged.set(slot, [...done, key]);
+      out.push({
+        kind: "recheck-unstated",
+        sessionId: v.sessionId,
+        timestamp: v.timestamp,
+        target: `${st.scope ? `${st.scope} ` : ""}fix round ${st.round ?? "?"} batch ${st.batch}`,
+      });
+    }
+  }
   return out;
 }
 
@@ -7066,6 +7334,8 @@ function gateOwnPrIndex(gate: string, pr: number): number | null {
 const PLAN_PR_RE =
   /\bcampaign[ \t]+gate[ \t]+PR[ \t]*\d+[ \t]*\/[ \t]*\d+[ \t]*\([ \t]*plan[ \t]+PR[ \t]?#?(\d{1,3}[a-z]?)(?![\wæøå])/i;
 
+/** The re-check rule's skills commit 55c2889, as it landed: batched verify lines read from here on. */
+const RECHECK_UNSTATED_SINCE = "2026-10-19T18:25:47.000Z";
 /** The Review target rule's skills commit 16b2888, as it landed: verify launches read from here on. */
 const VERIFY_UNSTATED_SINCE = "2026-10-02T20:23:23.000Z";
 /** The rebuild-check rule's skills commit f1379d8, as it landed: campaign merges read from here on. */
@@ -7704,6 +7974,14 @@ export function renderPipelineMarkdown(
     " with an I slot",
     coverageCount(c.verifyInjectedRounds, c.verifyWithInjectedSlot),
   );
+  // v33 (E2): ΣI over ΣK, over the rounds stating both; the buckets follow the table.
+  row(
+    "...injected per item fixed (ΣI over ΣK, rounds stating K and I)",
+    c.verifyInjectedSum,
+    c.verifyItemsSum,
+    ` item${c.verifyItemsSum === 1 ? "" : "s"} in ${c.verifyItemRounds} round${c.verifyItemRounds === 1 ? "" : "s"}`,
+    perItem(c.verifyInjectedSum, c.verifyItemsSum),
+  );
   // The fix loop's two stated decisions (v21): counts, beside the rounds they
   // stop, never shares.
   out.push(`| Class checks stated (round 3 on one surface) | ${c.classChecks} | | |`);
@@ -7714,6 +7992,8 @@ export function renderPipelineMarkdown(
   out.push(`| Campaign merges with no rebuild check (rebuild-check-missing) | ${c.rebuildCheckMissing} | | |`);
   out.push(`| Verify briefs answered only by a weak or targetless pair (verify-unmatched) | ${c.verifyUnmatched} | | |`);
   out.push(`| Campaign merges whose fix-round evidence pairs only weakly (rebuild-unmatched) | ${c.rebuildUnmatched} | | |`);
+  out.push(`| Re-check lines, one per session, scope, round and batch | ${c.rechecks} | | ${c.recheckStatements} statements |`);
+  out.push(`| Batch 2+ verify lines with no re-check before them (recheck-unstated) | ${c.recheckUnstated} | | |`);
   row("Reviewed (a verdict landed, or /code-review typed or model-run)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one
@@ -7747,6 +8027,22 @@ export function renderPipelineMarkdown(
         `prints under the same tiles. Rows counted for the other reason (an unmeasured ` +
         `gate KIND) are counts on every window.`,
     );
+    out.push("");
+  }
+  // v33 (E2): the per-item population split two ways, never a rate over ΣK = 0.
+  for (const [title, head, buckets] of [
+    ["Injection by batch", "Batch", c.verifyByBatch],
+    ["Injection by K (items)", "K", c.verifyByItems],
+  ] as const) {
+    out.push(`**${title}** (rounds stating K and I)`);
+    out.push("");
+    out.push(`| ${head} | Rounds | Injected rounds | ΣK | ΣI | ΣI/ΣK |`);
+    out.push("|---|---:|---:|---:|---:|---:|");
+    for (const b of buckets)
+      out.push(
+        `| ${b.bucket} | ${b.rounds} | ${coverageCount(b.injectedRounds, b.rounds)} | ${b.items} | ${b.injected} | ` +
+          `${perItem(b.injected, b.items)} |`,
+      );
     out.push("");
   }
   out.push(

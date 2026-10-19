@@ -1733,7 +1733,9 @@ describe("the mandated statements still mint (markers v12)", () => {
         ? `${phrase}: round 3 on the probe — enumerating the state space`
         : kinds.includes("rebuild-check")
           ? `${phrase}: PR 2 — 3 decisions, 0 slice-changing — patching`
-          : head.endsWith(":")
+          : kinds.includes("fix-recheck")
+            ? `${phrase}P3 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten`
+            : head.endsWith(":")
             ? `${head} 0 findings`
             : `${head}: 0 findings`;
       const minted = kindsMintedFor(probe).map(String);

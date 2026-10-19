@@ -187,6 +187,14 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       rebuildCheckMissing: 0,
       verifyUnmatched: 0,
       rebuildUnmatched: 0,
+      verifyItemRounds: 0,
+      verifyItemsSum: 0,
+      verifyInjectedSum: 0,
+      verifyByBatch: [],
+      verifyByItems: [],
+      recheckStatements: 0,
+      rechecks: 0,
+      recheckUnstated: 0,
     },
     campaigns: [campaign()],
     merges: [
@@ -469,7 +477,8 @@ describe("the page", () => {
     // and the whole suite stayed green. `0/0` is not a small number, it is a
     // division nobody may make.
     const empty = { ...payload().compliance };
-    for (const k of Object.keys(empty) as (keyof typeof empty)[]) empty[k] = 0;
+    for (const k of Object.keys(empty) as (keyof typeof empty)[])
+      (empty as Record<string, unknown>)[k] = Array.isArray(empty[k]) ? [] : 0;
     return mountPage(payload({ compliance: empty, merges: [], campaigns: [] })).then(
       ({ mount }) => {
         const byLabel = (label: string) =>

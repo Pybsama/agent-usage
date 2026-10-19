@@ -50,11 +50,11 @@ describe("the marker sweep derives its own vocabularies", () => {
    * reason: the `triviality` marker carries two alternatives. A derivation that
    * reads one phrase per marker gives 9 here and 81 below, which is the bug.
    * (Seven markers and eight alternatives until v21 added `class-check` and
-   * `rebuild-check`.)
+   * `rebuild-check`; nine and ten until v33 added `fix-recheck`.)
    */
-  test("the nine markers carry ten phrase alternatives", () => {
+  test("the ten markers carry eleven phrase alternatives", () => {
     const alts = markerPhraseAlternatives();
-    expect(alts.length).toBe(10);
+    expect(alts.length).toBe(11);
     const triviality = alts.filter((a) => a.kind === "triviality").map((a) => a.label);
     expect(triviality).toEqual(["review skipped", "triviality (line)?"]);
   });
@@ -73,8 +73,8 @@ describe("the marker sweep derives its own vocabularies", () => {
     ]);
   });
 
-  test("the emphasis leg's surface is 90 shapes, not 81", () => {
-    expect(crossProductShapes().length).toBe(90);
+  test("the emphasis leg's surface is 99 shapes, not 90", () => {
+    expect(crossProductShapes().length).toBe(99);
   });
 
   /**
@@ -106,6 +106,7 @@ describe("the marker sweep derives its own vocabularies", () => {
     ["ceremony check", "ceremony check: 11 lines of behavior, ~90 of prose"],
     ["class check", "class check: round 3 on the lexer — enumerating the state space"],
     ["rebuild check", "rebuild check: PR 2 — 7 decisions, 0 slice-changing — patching because S = 0"],
+    ["re-?check", "re-check (P3 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten"],
     ["verify pass …", "verify pass (fix round 2): 4 findings"],
   ];
   test.each(CANONICAL)("the derived alternative %p matches its own statement", (label, line) => {

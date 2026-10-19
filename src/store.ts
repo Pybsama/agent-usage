@@ -46,6 +46,7 @@ import {
   type LedgerExportedMerge,
   type LedgerPrNodeId,
   type LedgerFixLoopEvent,
+  type LedgerRecheckEvent,
   type LedgerVerifyEvent,
   type PrHeadRef,
   PIPELINE_ASSOC_WINDOW_SEC,
@@ -6205,6 +6206,19 @@ export class SqliteStore
           ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerFixLoopEvent[];
+    // ...and the re-check lines (v33): the window's, plus every earlier one of a
+    // session with a verify line in the window, since a re-check stated before
+    // `sinceIso` still answers that verify line. The ledger counts only the
+    // window's (fix round 1).
+    const recheckEvents = this.db
+      .query(
+        `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event
+          WHERE kind = 'fix-recheck'
+            AND (timestamp >= ?1 OR session_id IN (
+              SELECT session_id FROM pipeline_event WHERE kind = 'gate-verify' AND timestamp >= ?1))
+          ORDER BY timestamp, seq, rowid`,
+      )
+      .all(sinceIso) as LedgerRecheckEvent[];
     // ...and the verify-brief launches of EVERY session (v31) — see
     // `LedgerInput.verifyLaunches`. Prefiltered on the word; `silenceFlags`
     // applies the template itself.
@@ -6253,6 +6267,7 @@ export class SqliteStore
       ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges, ledgeredPrs } : {}),
       verifyEvents,
       fixLoopEvents,
+      recheckEvents,
       verifyLaunches,
       markersVersion: {
         events: floor("pipeline_event"),

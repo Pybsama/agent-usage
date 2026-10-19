@@ -521,6 +521,24 @@
       "kinds": ["rebuild-check"],
       "channels": ["prose"],
       "line": "rebuild check: PR 6 — 3 decisions, 1 slice-changing — rebuilding because the slice asked for the opposite."
+    },
+    {
+      "name": "re-check line (before batch 2 or later)",
+      "phrase": "re-check (",
+      "anchors": [
+        {
+          "file": "global/CLAUDE.md",
+          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. It states the result in prose before dispatching the batch: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1)."
+        },
+        {
+          "file": "review-floor/SKILL.md",
+          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. It states the result in prose before dispatching the batch: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1)."
+        }
+      ],
+      "expectCount": 2,
+      "kinds": ["fix-recheck"],
+      "channels": ["prose"],
+      "line": "re-check (P3 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten"
     }
   ],
   "clauses": [
@@ -673,6 +691,11 @@
       "name": "verify line gloss: batch B only over 3, K this round or this batch (fable-orchestrate)",
       "file": "fable-orchestrate/SKILL.md",
       "text": "as a weak scope), `batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3"
+    },
+    {
+      "name": "re-check before a later batch (fable-orchestrate: the line the review-floor batch cap defines)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "Before batch 2 or later, re-check the remaining findings against the current head and state the re-check line (the `review-floor` skill's batch cap) before the dispatch."
     }
   ]
 }

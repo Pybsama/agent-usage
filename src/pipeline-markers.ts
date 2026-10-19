@@ -65,6 +65,8 @@ import {
   verifyBatchRefused,
   VERIFY_RUN,
   parseFixLoopStatement,
+  parseRecheckStatement,
+  RECHECK_STATEMENT_RE,
   normalizeFixLoopText,
   leadingTargetBlock,
   VERIFY_TEMPLATE_OPEN_RE,
@@ -695,8 +697,20 @@ import { dirname, join } from "node:path";
  * `GH` and `clip.SH`); gh's `pr`/`merge`/`api` and `pbcopy` stay lower case
  * (`gh PR` is an unknown command, and `PbCopy` pastes).
  * Needs `--force --rebuild` for (a), (c) and (d) on stored rows.
+ *
+ * 33 — THE RE-CHECK LINE (round-15 P1, rulings E1 and E2; skills 55c2889).
+ * (a) A new kind, `fix-recheck`: "re-check (<scope> fix round N batch B): M
+ * remaining, A still apply, X dropped, W rewritten", at a line or sentence
+ * opening, minted only where `parseRecheckStatement` reads it: a batch is
+ * stated, A + X = M and W <= A. The scope and batch compose the verify
+ * line's grammar.
+ * (b) Ledger-side: the `recheck-unstated` silence flag, a batch 2+ verify line
+ * stated after the rule landed with no re-check of its session, scope, round
+ * and batch before it; and injection per item (ΣI/ΣK), by batch and by K,
+ * over the passes stating both K and I.
+ * Needs `--force --rebuild` for (a) on rows since 2026-10-19T18:25:47Z.
  */
-export const PIPELINE_MARKERS_VERSION = 32;
+export const PIPELINE_MARKERS_VERSION = 33;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -859,9 +873,17 @@ export const PIPELINE_MARKERS_VERSION = 32;
  * c0c8890 → 5fd81a3: the target-line reason says the line widens the review
  * opener; the verify-brief closing line uses X and names the reviewer as the
  * one who fills it; code-reviewer puts the tally above the closing line.
+ *
+ * 5fd81a3 → 55c2889 (v33): the batch cap gains the re-check line, defined in
+ * `global/CLAUDE.md` and `review-floor/SKILL.md` and restated in
+ * `fable-orchestrate/SKILL.md`. The same commit adds three rules the ledger
+ * does not parse: a batch skip stated as its own prose line, a branch target
+ * naming the head branch, and the welded compose on «fine to merge?». Skills
+ * HEAD b8d9f38 touches only
+ * `pr-brief/SKILL.md` after it.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 5fd81a3";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 55c2889";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1119,6 +1141,13 @@ export type PipelineEventKind =
    * round. Same standing as `class-check`.
    */
   | "rebuild-check"
+  /**
+   * "re-check (<scope> fix round N batch B): M remaining, A still apply, X
+   * dropped, W rewritten" (v33) — stated before batch 2 or later of a fix
+   * round. Minted only where `parseRecheckStatement` reads the line, so its
+   * arithmetic holds. Same standing as `class-check`: never associated.
+   */
+  | "fix-recheck"
   | "ci-paused"
   /**
    * A `/fable-orchestrate` invocation — the session declaring itself a CAMPAIGN,
@@ -2332,6 +2361,8 @@ const VERIFY_PASS_PHRASE =
  */
 const CLASS_CHECK_PHRASE = String.raw`class\s+check`;
 const REBUILD_CHECK_PHRASE = String.raw`rebuild\s+check`;
+/** The re-check line's phrase (v33); `parseRecheckStatement` is the gate. */
+const RECHECK_PHRASE = String.raw`re-?check`;
 
 /**
  * THE PROSE GATE MARKERS. Phrase source of truth: `PIPELINE_MARKERS_SOURCE`
@@ -2360,6 +2391,7 @@ export const PROSE_GATE_MARKERS: ReadonlyArray<{
   // Fix-loop decisions, not gates: never associated with a merge (v21).
   { kind: "class-check", re: gateRe(CLASS_CHECK_PHRASE) },
   { kind: "rebuild-check", re: gateRe(REBUILD_CHECK_PHRASE) },
+  { kind: "fix-recheck", re: gateRe(RECHECK_PHRASE) },
   // "verify pass (fix round 2): 3 findings" and "verify pass skipped: <why>"
   // consume `VERIFY_RUN` up to their terminator (v28 fix round 2), so
   // `PHRASE_TAIL` meets the colon at once (the `skipped` is part of the PHRASE here,
@@ -5408,7 +5440,62 @@ const COMMAND_GATE_KINDS: ReadonlySet<PipelineEventKind> = new Set<PipelineEvent
 const FIX_LOOP_DOORS: ReadonlyMap<PipelineEventKind, RegExp> = new Map<PipelineEventKind, RegExp>([
   ["class-check", new RegExp(LINE_OPEN + String.raw`(?:class\s+check|klassesjekk(?:en)?)\b`, "i")],
   ["rebuild-check", new RegExp(LINE_OPEN + String.raw`(?:rebuild\s+check)\b`, "i")],
+  // The scope may hold a URL, whose `:` `PHRASE_TAIL` refuses (v33).
+  ["fix-recheck", new RegExp(LINE_OPEN + String.raw`re-?check\b`, "i")],
 ]);
+
+/**
+ * A re-check statement's own label (fix round 2): `Re-check:`, `**Re-check:**`,
+ * `Re-check stated:`, `Re-check now —`. The word after `re-check` is an
+ * allowlist, like `GATE_LABEL_WORD`, so `Re-check example:` stays a paste intro.
+ */
+const RECHECK_SELF_LABEL =
+  String.raw`(?:[*_]{0,3}re-?check(?:[ \t]+(?:stated|now|done))?[*_]{0,3}[ \t]{0,2}[:—–][*_]{0,3}[ \t]+)`;
+
+/**
+ * Where a re-check STATEMENT may begin (fix round 1): a line opening (bullet,
+ * number, heading, emphasis) or a sentence break, never after a free word. The
+ * door's one-word lead-in admitted `No re-check (…)`, `If re-check (…)`; and
+ * `e.g.` is an example, not a sentence break.
+ *
+ * ...OR A LABEL AFTER EITHER (fix round 2): `LINE_OPEN`'s bolded label and its
+ * `GATE_LABEL` (`**Gate:**`, `- Merge gate:`, `Done. Status:`), or
+ * `RECHECK_SELF_LABEL`. `LINE_OPEN`'s bare-word legs stay out: they are the
+ * free-word lead-in fix round 1 closed.
+ */
+const RECHECK_LABEL = String.raw`(?:${GATE_LABEL}|${RECHECK_SELF_LABEL})?`;
+const RECHECK_OPEN_BEFORE_RE = new RegExp(
+  String.raw`(?:^[ \t]{0,8}(?:[-*+][ \t]+|\d{1,3}[.)][ \t]+|#{1,6}[ \t]+)?[ \t]{0,4}` +
+    String.raw`(?:[*_]{1,3}${GATE_LABEL_WORDS}[ \t]{0,2}:?[*_]{1,3}:?[ \t]+)?${RECHECK_LABEL}` +
+    String.raw`|(?<!\b(?:e\.g|i\.e|eg|ie|cf|vs))[.;!?][ \t]+${RECHECK_LABEL})[*_]{0,3}$`,
+  "i",
+);
+const RECHECK_GLOBAL_RE = new RegExp(RECHECK_STATEMENT_RE.source, "gi");
+
+/**
+ * Every re-check statement a line states, one row each (fix round 1): the
+ * code, quote and opener checks ask about the statement's own position, not
+ * the door word's, and each row quotes from its own statement. The second and
+ * later statements of a line take a `re-check:<n>` tool_use_id, because the
+ * store keys a row on (uuid, kind, tool_use_id, seq) and seq is the line.
+ */
+function recheckStatementsInLine(
+  line: string,
+  insideCode: (at: number) => boolean,
+): { at: number; quote: string; toolUseId?: string }[] {
+  const out: { at: number; quote: string; toolUseId?: string }[] = [];
+  RECHECK_GLOBAL_RE.lastIndex = 0;
+  for (let m = RECHECK_GLOBAL_RE.exec(line); m; m = RECHECK_GLOBAL_RE.exec(line)) {
+    const at = m.index;
+    if (insideCode(at) || quoteOpenBefore(line, at)) continue;
+    if (!RECHECK_OPEN_BEFORE_RE.test(line.slice(0, at))) continue;
+    const st = parseRecheckStatement(line.slice(at));
+    const q = quote(line.slice(at));
+    if (!st || JSON.stringify(parseRecheckStatement(q)) !== JSON.stringify(st)) continue;
+    out.push(out.length ? { at, quote: q, toolUseId: `re-check:${out.length + 1}` } : { at, quote: q });
+  }
+  return out;
+}
 
 const sameFixLoop = (a: FixLoopStatement | null, b: FixLoopStatement): boolean =>
   !!a && JSON.stringify(a) === JSON.stringify(b);
@@ -5472,9 +5559,15 @@ function verifyHit(re: RegExp, line: string): RegExpExecArray | null {
 function gatesInLine(
   line: string,
   insideCode: (at: number) => boolean = () => false,
-): { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] {
-  const out: { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string }[] = [];
+): { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string; toolUseId?: string }[] {
+  const out: { kind: PipelineEventKind; prNumber: number | null; at: number; quote?: string; toolUseId?: string }[] = [];
   for (const marker of PROSE_GATE_MARKERS) {
+    if (marker.kind === "fix-recheck") {
+      // The door only prefilters; each statement is read where it stands.
+      if (!FIX_LOOP_DOORS.get(marker.kind)!.test(line)) continue;
+      for (const r of recheckStatementsInLine(line, insideCode)) out.push({ kind: marker.kind, prNumber: null, ...r });
+      continue;
+    }
     const hit =
       marker.kind === "gate-verify"
         ? verifyHit(marker.re, line)
@@ -5792,7 +5885,7 @@ export function pipelineEventsFromEntry(
       for (const g of gatesInLine(line, insideCode)) {
         // A fix-loop decision carries the quote it was minted on (from its
         // match): it rides a campaign gate line as often as it opens one.
-        push(g.kind, i, g.quote ?? quote(line), { prNumber: g.prNumber });
+        push(g.kind, i, g.quote ?? quote(line), { prNumber: g.prNumber, toolUseId: g.toolUseId });
       }
       // The compressed campaign line's third clause needs no special case: the
       // ci-paused scan below is already per-line and not anchored to the opening.
