@@ -135,12 +135,15 @@ describe("dedup: one key per (session, scope, round, batch)", () => {
     expect(dedupVerifyStatements(events, []).rounds.map((s) => s.batch)).toEqual([1, 2, 3]);
   });
 
-  test("a batchless line keeps the v27 fold: a scoped re-tally is a correction", () => {
+  test("a batchless scoped re-tally is a second round (D7)", () => {
     const events = [
       sv("verify pass (P3 fix round 1, 3 items): 2 findings, 1 defect — fixing", 0),
       sv("verify pass (P3 fix round 1, 3 items): 2 findings, 0 defects — merged", 60),
     ];
-    expect(dedupVerifyStatements(events, []).rounds).toMatchObject([{ round: 1, batch: null, defects: 0 }]);
+    expect(dedupVerifyStatements(events, []).rounds).toMatchObject([
+      { round: 1, batch: null, defects: 1 },
+      { round: 1, batch: null, defects: 0 },
+    ]);
   });
 
   test("the compliance counts read three verify rounds", () => {
@@ -282,7 +285,8 @@ describe("B2: every skip form reads the batch", () => {
   });
 });
 
-describe("B3: a batchless line restating a batched round counts no round", () => {
+// D7 (v34, issue #260): a batchless line beside batched ones is its own round.
+describe("B3: a batchless line beside batched ones counts its own round (D7)", () => {
   const b = (n: number) => `verify pass (P3 fix round 1 batch ${n}, 3 items): 2 findings, 1 defect (1 injected) — red→green 2/2 — ok`;
   const recap = [
     sv("verify pass (P3 fix round 1): 4 findings, 2 defects (2 injected) — merged", 3000),
@@ -290,25 +294,27 @@ describe("B3: a batchless line restating a batched round counts no round", () =>
   ];
   const shape = (rounds: { round: number | null; batch: number | null }[]) => rounds.map((s) => [s.round, s.batch]);
 
-  test("a recap after the batches restates round 1 and adds round 2", () => {
+  test("a recap after the batches adds its batchless round 1 and round 2", () => {
     const r = dedupVerifyStatements([sv(b(1), 0), sv(b(2), 600), ...recap], []);
     expect(shape(r.rounds)).toEqual([
       [1, 1],
       [1, 2],
+      [1, null],
       [2, null],
     ]);
   });
 
-  test("a batchless line before the batches becomes the first batch", () => {
+  test("a batchless line before the batches stays its own round", () => {
     const r = dedupVerifyStatements([recap[0]!, sv(b(1), 3600), sv(b(2), 4200)], []);
     expect(shape(r.rounds)).toEqual([
+      [1, null],
       [1, 1],
       [1, 2],
     ]);
-    expect(r.rounds[0]).toMatchObject({ findings: 2, defects: 1 });
+    expect(r.rounds[0]).toMatchObject({ findings: 4, defects: 2 });
   });
 
-  test("an unscoped recap of scoped batches is absorbed too", () => {
+  test("an unscoped recap of scoped batches is its own round", () => {
     const r = dedupVerifyStatements(
       [sv(b(1), 0), sv(b(2), 600), sv("verify pass (fix round 1): 4 findings, 2 defects — merged", 1200)],
       [],
@@ -316,6 +322,7 @@ describe("B3: a batchless line restating a batched round counts no round", () =>
     expect(shape(r.rounds)).toEqual([
       [1, 1],
       [1, 2],
+      [1, null],
     ]);
   });
 
@@ -518,39 +525,48 @@ describe("fix round 2: a batch's siblings are its own scope's", () => {
     ]);
   });
 
-  test("R2-1: an unscoped recap of P3's batches is still absorbed", () => {
+  // D7 (v34): every line below that v28–v33 folded across keys is its own round.
+  test("D7: an unscoped recap of P3's batches is its own round", () => {
     expect(
       rounds([sv(L("P3 fix round 1 batch 1"), 0), sv(L("P3 fix round 1 batch 2"), 60), sv(L("fix round 1"), 120)]),
     ).toEqual([
       ["p3", 1, 1],
       ["p3", 1, 2],
+      [null, 1, null],
     ]);
   });
 
   test.each([
-    ["no merge", [], [["p3", 1, 1]]],
-    ["a merge between", merged(60), [[null, 1, null], ["p3", 1, 1]]],
-  ])("R2-1: an unscoped round before a scoped batch is that batch only with %s", (_name, merges, want) => {
-    expect(rounds([sv(L("fix round 1"), 0), sv(L("P3 fix round 1 batch 1"), 120)], merges)).toEqual(want);
+    ["no merge", []],
+    ["a merge between", merged(60)],
+  ])("D7: an unscoped round before a scoped batch stays apart, %s", (_name, merges) => {
+    expect(rounds([sv(L("fix round 1"), 0), sv(L("P3 fix round 1 batch 1"), 120)], merges)).toEqual([
+      [null, 1, null],
+      ["p3", 1, 1],
+    ]);
   });
 
   test.each([
-    ["no merge", [], [[null, 1, 1]]],
-    ["a merge between", merged(60), [[null, 1, 1], ["p3", 1, null]]],
-  ])("R2-1: a scoped batchless line after an unscoped batch restates it only with %s", (_name, merges, want) => {
-    expect(rounds([sv(L("fix round 1 batch 1"), 0), sv(L("P3 fix round 1"), 120)], merges)).toEqual(want);
+    ["no merge", []],
+    ["a merge between", merged(60)],
+  ])("D7: a scoped batchless line after an unscoped batch stays apart, %s", (_name, merges) => {
+    expect(rounds([sv(L("fix round 1 batch 1"), 0), sv(L("P3 fix round 1"), 120)], merges)).toEqual([
+      [null, 1, 1],
+      ["p3", 1, null],
+    ]);
   });
 
-  test("R2-1: a converted batch 1 is not converted again by batch 2", () => {
+  test("D7: P3's batchless round, an unscoped batch 1 and P3's batch 2 are three rounds", () => {
     expect(
       rounds([sv(L("P3 fix round 1"), 0), sv(L("fix round 1 batch 1"), 30), sv(L("P3 fix round 1 batch 2"), 120)]),
     ).toEqual([
-      ["p3", 1, 1],
+      ["p3", 1, null],
+      [null, 1, 1],
       ["p3", 1, 2],
     ]);
   });
 
-  test("R2-3 D5: a recap after a merge restates the batched round", () => {
+  test("D7: a recap after a merge adds its batchless round 1 and folds its round 2", () => {
     expect(
       rounds(
         [
@@ -565,23 +581,32 @@ describe("fix round 2: a batch's siblings are its own scope's", () => {
       [null, 1, 1],
       [null, 1, 2],
       [null, 2, null],
+      [null, 1, null],
     ]);
   });
 
-  test("R2-3 D8: a loose skip named as a batch, then restated batchless, is one round", () => {
+  // Fix round 1 batch 1: the batch-named skip restates the loose one (same reason).
+  test("D7: a loose skip restated with its batch, and a batchless one, are two rounds", () => {
     expect(
       rounds([
         sv("verify pass skipped: comments only", 0),
         sv("verify pass skipped (P3 fix round 1 batch 1): comments only", 30),
         sv("verify pass skipped (P3 fix round 1): comments only", 60),
       ]),
-    ).toEqual([["p3", 1, 1]]);
+    ).toEqual([
+      ["p3", 1, 1],
+      ["p3", 1, null],
+    ]);
   });
 
-  test("R2-3 D11: an unscoped restatement of a converted batch 1 is that batch", () => {
+  test("D7: P3 round 1, P3 batch 1 and an unscoped batch 1 are three rounds", () => {
     expect(
       rounds([sv(L("P3 fix round 1"), 0), sv(L("P3 fix round 1 batch 1"), 60), sv(L("fix round 1 batch 1"), 120)]),
-    ).toEqual([["p3", 1, 1]]);
+    ).toEqual([
+      ["p3", 1, null],
+      ["p3", 1, 1],
+      [null, 1, 1],
+    ]);
   });
 });
 
@@ -693,7 +718,8 @@ describe("R2-4: every mandated scope fits the run on both ends", () => {
   });
 });
 
-describe("R2-5/R2-6: a fan-out with a batchless launch is one batchless launch", () => {
+// v34 (R15-3): a fan-out folds only launches of one target, round and batch.
+describe("R2-5/R2-6: a batchless launch and a batched one are two launches (v34)", () => {
   const URL_A = "https://github.com/RuneLind/claude-usage/pull/12";
   const launch = (id: string, sec: number, open: string): LedgerReview => ({
     toolUseId: id,
@@ -712,20 +738,42 @@ describe("R2-5/R2-6: a fan-out with a batchless launch is one batchless launch",
       .filter((f) => f.kind === "verify-unstated")
       .map((f) => f.timestamp);
 
-  test("R2-5: a batchless launch then a batched one, answered by the batch line", () => {
+  test("v34: a batchless launch then a batched one, one batch line: the batchless launch is silent", () => {
     const reviews = [
       launch("a", 0, "Adversarial verify of fix round 1 on #12."),
+      launch("b", 10, "Adversarial verify of fix round 1 batch 1 on #12."),
+    ];
+    expect(flagged(reviews, [sv("verify pass (#12 fix round 1 batch 1, 2 items): 1 finding, 0 defects — ok", 300)])).toEqual([
+      at(0),
+    ]);
+  });
+
+  test("v34: a batched launch then a batchless one, one batchless line: the batch launch is silent", () => {
+    const reviews = [
+      launch("a", 0, "Adversarial verify of fix round 1 batch 1 on #12."),
+      launch("b", 10, "Adversarial verify of fix round 1 on #12."),
+    ];
+    expect(flagged(reviews, [sv("verify pass (#12 fix round 1, 2 items): 1 finding, 0 defects — ok", 300)])).toEqual([
+      at(0),
+    ]);
+  });
+
+  test("v34: two finders of one round and batch fold, and one line answers them", () => {
+    const reviews = [
+      launch("a", 0, "Adversarial verify of fix round 1 batch 1 on #12."),
       launch("b", 10, "Adversarial verify of fix round 1 batch 1 on #12."),
     ];
     expect(flagged(reviews, [sv("verify pass (#12 fix round 1 batch 1, 2 items): 1 finding, 0 defects — ok", 300)])).toEqual([]);
   });
 
-  test("R2-5: a batched launch then a batchless one, answered by a batchless line", () => {
-    const reviews = [
-      launch("a", 0, "Adversarial verify of fix round 1 batch 1 on #12."),
-      launch("b", 10, "Adversarial verify of fix round 1 on #12."),
-    ];
-    expect(flagged(reviews, [sv("verify pass (#12 fix round 1, 2 items): 1 finding, 0 defects — ok", 300)])).toEqual([]);
+  test("v34: two launches whose briefs state no round are two, each needing its line", () => {
+    const reviews = [launch("a", 0, "Scoped verify pass on ONE fix diff."), launch("b", 30, "Scoped verify pass on ONE fix diff.")];
+    const one = sv("verify pass (#12 fix round 1 batch 1, 2 items): 1 finding, 0 defects — ok", 300);
+    expect(flagged(reviews, [one])).toEqual([at(0)]);
+    // A restatement of the same line answers no second launch...
+    expect(flagged(reviews, [one, sv(one.quote, 400)])).toEqual([at(0)]);
+    // ...and a second line does.
+    expect(flagged(reviews, [one, sv("verify pass (#12 fix round 1 batch 2, 2 items): 2 findings, 0 defects — ok", 400)])).toEqual([]);
   });
 
   test("R2-6 M3: a batch launch's window is not closed by another round's launch of that batch", () => {
@@ -745,25 +793,17 @@ describe("R2-5/R2-6: a fan-out with a batchless launch is one batchless launch",
 });
 
 /**
- * CLASS CHECK (round 3) — the dedup's batch rules and the batch guard, each
- * written as a specification table before the code, every row a test.
- *
- * THE DEDUP, for a statement A and a later statement B of one session, from
- * three principles:
- *  (1) different strong scopes never fold;
- *  (2) a weak scope (`plan-card`) is no scope toward a weak or absent one and
- *      never folds with a strong one, in either order;
- *  (3) a finding set is batched entirely or not at all, so a batchless line
- *      and a batched line of one scope and round are one set — the batched
- *      line's tally stands — unless a merge lies between and v27 would
- *      split the pair: the later line opens its line beside an unscoped
- *      round, or is strong beside an unscoped one (v27's `bare`, at any
- *      merge). A strong pair never splits: v27 splits a scoped key only on a
- *      changed tally, and a batch and its set's batchless line always differ.
- * Two batched lines of one batch fold by v27's key with B appended; two
- * batchless lines keep v27's answer (these cells were read off origin/main).
+ * THE DEDUP UNDER D7 (v34, issue #260) — a specification table, every row a
+ * test. A statement A and a later statement B of one session share a key only
+ * when they name the same strong scope (`P3`), or both a weak or no scope
+ * (`plan-card` keys as none), AND the same batch (or both none). Nothing folds
+ * across keys: v28–v33's `sameSet`/`sameBatch` absorb is gone. Within a
+ * strongly scoped key, another tally is a second round, merge or none (D7,
+ * overnight ruling 2026-10-19), and the same tally restates the round; an
+ * unscoped key carries its tally (v27), so another tally is another key, and a
+ * merge before a line-opening restatement splits it.
  */
-describe("class check: the dedup table, A then B", () => {
+describe("D7: the dedup table, A then B", () => {
   const SC: Record<string, string> = { S1: "P3 ", S2: "P4 ", W: "plan-card ", N: "" };
   const BT: Record<string, string> = { b1: " batch 1", b2: " batch 2", "-": "" };
   const TALLY = ["2 findings, 1 defect (1 injected)", "1 finding, 0 defects (0 injected)"];
@@ -773,62 +813,46 @@ describe("class check: the dedup table, A then B", () => {
   /**
    * [A scope, A batch, B scope, B batch, outcomes]. Outcomes: same tally in
    * the three contexts, then a different tally in the three. `2` is two
-   * rounds; `1=` one round of the shared tally; `1A`/`1B` one round whose
-   * tally is A's/B's.
+   * rounds; `1=` one round of the shared tally; `1B` one round of B's tally.
    */
+  const STRONG = "1= 1= 1= / 2 2 2";
+  const LOOSE = "1= 2 1= / 2 2 2";
+  const APART = "2 2 2 / 2 2 2";
   const TABLE: [string, string, string, string, string][] = [
-    ["S1", "b1", "S1", "b1", "1= 1= 1= / 1B 2 1B"],
-    ["S1", "b1", "S1", "b2", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "S1", "-", "1= 1= 1= / 1A 1A 1A"],
-    ["S1", "-", "S1", "b1", "1= 1= 1= / 1B 1B 1B"],
-    ["S1", "-", "S1", "-", "1= 1= 1= / 1B 2 1B"],
-    ["S1", "b1", "S2", "b1", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "S2", "b2", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "S2", "-", "2 2 2 / 2 2 2"],
-    ["S1", "-", "S2", "b1", "2 2 2 / 2 2 2"],
-    ["S1", "-", "S2", "-", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "W", "b1", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "W", "b2", "2 2 2 / 2 2 2"],
-    // defect (b), this order: a weak line was absorbed by P3's batch.
-    ["S1", "b1", "W", "-", "2 2 2 / 2 2 2"],
-    ["S1", "-", "W", "b1", "2 2 2 / 2 2 2"],
-    ["S1", "-", "W", "-", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "N", "b1", "1= 2 1= / 2 2 2"],
-    ["S1", "b1", "N", "b2", "2 2 2 / 2 2 2"],
-    ["S1", "b1", "N", "-", "1= 2 1= / 1A 2 1A"],
-    ["S1", "-", "N", "b1", "1= 2 1= / 1B 2 1B"],
-    ["S1", "-", "N", "-", "1= 2 1= / 2 2 2"],
-    ["W", "b1", "S1", "b1", "2 2 2 / 2 2 2"],
-    ["W", "b1", "S1", "b2", "2 2 2 / 2 2 2"],
-    ["W", "b1", "S1", "-", "2 2 2 / 2 2 2"],
-    // defect (b), this order: plan-card's round was converted into P3 batch 1.
-    ["W", "-", "S1", "b1", "2 2 2 / 2 2 2"],
-    ["W", "-", "S1", "-", "2 2 2 / 2 2 2"],
-    ["W", "b1", "W", "b1", "1= 2 1= / 2 2 2"],
-    ["W", "b1", "W", "b2", "2 2 2 / 2 2 2"],
-    ["W", "b1", "W", "-", "1= 2 1= / 1A 2 1A"],
-    ["W", "-", "W", "b1", "1= 2 1= / 1B 2 1B"],
-    ["W", "-", "W", "-", "1= 2 1= / 2 2 2"],
-    ["W", "b1", "N", "b1", "1= 2 1= / 2 2 2"],
-    ["W", "b1", "N", "b2", "2 2 2 / 2 2 2"],
-    ["W", "b1", "N", "-", "1= 2 1= / 1A 2 1A"],
-    ["W", "-", "N", "b1", "1= 2 1= / 1B 2 1B"],
-    ["W", "-", "N", "-", "1= 2 1= / 2 2 2"],
-    ["N", "b1", "S1", "b1", "1= 2 2 / 2 2 2"],
-    ["N", "b1", "S1", "b2", "2 2 2 / 2 2 2"],
-    ["N", "b1", "S1", "-", "1= 2 2 / 1A 2 2"],
-    ["N", "-", "S1", "b1", "1= 2 2 / 1B 2 2"],
-    ["N", "-", "S1", "-", "1= 2 2 / 2 2 2"],
-    ["N", "b1", "W", "b1", "1= 2 1= / 2 2 2"],
-    ["N", "b1", "W", "b2", "2 2 2 / 2 2 2"],
-    ["N", "b1", "W", "-", "1= 2 1= / 1A 2 1A"],
-    ["N", "-", "W", "b1", "1= 2 1= / 1B 2 1B"],
-    ["N", "-", "W", "-", "1= 2 1= / 2 2 2"],
-    ["N", "b1", "N", "b1", "1= 2 1= / 2 2 2"],
-    ["N", "b1", "N", "b2", "2 2 2 / 2 2 2"],
-    ["N", "b1", "N", "-", "1= 2 1= / 1A 2 1A"],
-    ["N", "-", "N", "b1", "1= 2 1= / 1B 2 1B"],
-    ["N", "-", "N", "-", "1= 2 1= / 2 2 2"],
+    ["S1", "b1", "S1", "b1", STRONG],
+    ["S1", "-", "S1", "-", STRONG],
+    ["S1", "b1", "S1", "b2", APART],
+    ["S1", "b1", "S1", "-", APART],
+    ["S1", "-", "S1", "b1", APART],
+    ["S1", "b1", "S2", "b1", APART],
+    ["S1", "-", "S2", "-", APART],
+    ["S1", "b1", "W", "b1", APART],
+    ["S1", "-", "W", "-", APART],
+    ["S1", "b1", "N", "b1", APART],
+    ["S1", "b1", "N", "-", APART],
+    ["S1", "-", "N", "b1", APART],
+    ["S1", "-", "N", "-", APART],
+    ["W", "b1", "S1", "b1", APART],
+    ["W", "-", "S1", "-", APART],
+    ["N", "b1", "S1", "b1", APART],
+    ["N", "-", "S1", "b1", APART],
+    ["N", "b1", "S1", "-", APART],
+    ["N", "-", "S1", "-", APART],
+    ["W", "b1", "W", "b1", LOOSE],
+    ["W", "-", "W", "-", LOOSE],
+    ["W", "b1", "N", "b1", LOOSE],
+    ["W", "-", "N", "-", LOOSE],
+    ["N", "b1", "W", "b1", LOOSE],
+    ["N", "-", "W", "-", LOOSE],
+    ["N", "b1", "N", "b1", LOOSE],
+    ["N", "-", "N", "-", LOOSE],
+    ["W", "b1", "W", "b2", APART],
+    ["W", "b1", "W", "-", APART],
+    ["W", "-", "N", "b1", APART],
+    ["N", "b1", "W", "-", APART],
+    ["N", "b1", "N", "b2", APART],
+    ["N", "b1", "N", "-", APART],
+    ["N", "-", "N", "b1", APART],
   ];
   const ROWS = TABLE.flatMap(([a, ba, b, bb, outcomes]) =>
     outcomes
@@ -848,8 +872,10 @@ describe("class check: the dedup table, A then B", () => {
     const got =
       r.rounds.length === 2 ? "2" : tallies === "same tally" ? "1=" : r.rounds[0]!.findings === 2 ? "1A" : "1B";
     expect(got).toBe(want);
-    // The surviving round of a folded pair keeps the batch either line stated.
-    if (r.rounds.length === 1) expect(r.rounds[0]!.batch).toBe(ba === "-" && bb === "-" ? null : 1);
+    // A folded pair shares its batch.
+    if (r.rounds.length === 1) expect(r.rounds[0]!.batch).toBe(ba === "-" ? null : 1);
+    // Two rounds keep both lines' own scope and batch.
+    if (r.rounds.length === 2) expect(r.rounds.map((s) => s.batch)).toEqual([ba === "-" ? null : 1, bb === "-" ? null : bb === "b1" ? 1 : 2]);
   });
 
   // Another round number is another finding set, whatever else the pair shares.
@@ -858,71 +884,60 @@ describe("class check: the dedup table, A then B", () => {
   });
 });
 
-describe("class check: the dedup table, three-statement chains", () => {
+describe("D7: three-statement chains keep every key apart", () => {
   const T1 = "1 finding, 0 defects (0 injected) — ok";
   const T2 = "3 findings, 1 defect (1 injected) — ok";
   const L = (head: string, tally = T1) => `verify pass (${head}): ${tally}`;
   type Step = string | { merge: true };
+  // Each chain folded to fewer rounds under v28–v33 (the old row's name is kept in brackets).
   const CHAINS: [string, Step[], [string | null, number, number | null, number][]][] = [
     [
-      "defect (a): P3 r1, then unscoped b1, then P3 b1 — one round",
+      "(a) P3 r1, unscoped b1, P3 b1: three keys",
       [L("P3 fix round 1"), L("fix round 1 batch 1"), L("P3 fix round 1 batch 1")],
-      [["p3", 1, 1, 1]],
-    ],
-    [
-      "defect (c): unscoped b1, then P4 b1 of another tally, then P3 r1 — P3 restates the unscoped set",
-      [L("fix round 1 batch 1"), L("P4 fix round 1 batch 1", T2), L("P3 fix round 1")],
       [
+        ["p3", 1, null, 1],
         [null, 1, 1, 1],
-        ["p4", 1, 1, 3],
-      ],
-    ],
-    [
-      "(c) with one tally: P4 b1 restates the unscoped b1, so P3 is its own round (1)",
-      [L("fix round 1 batch 1"), L("P4 fix round 1 batch 1"), L("P3 fix round 1")],
-      [
-        ["p4", 1, 1, 1],
-        ["p3", 1, null, 1],
-      ],
-    ],
-    [
-      "defect (d): P3 r1, unscoped b1, a merge, a re-tallied P3 r1 — one round",
-      [L("P3 fix round 1"), L("fix round 1 batch 1"), { merge: true }, L("P3 fix round 1", T2)],
-      [["p3", 1, 1, 1]],
-    ],
-    [
-      "(h) found by this table: P3 r1, an unscoped r1 of another tally, then P3 b1 — one set, in either order",
-      [L("P3 fix round 1"), L("fix round 1", T2), L("P3 fix round 1 batch 1")],
-      [["p3", 1, 1, 1]],
-    ],
-    [
-      "(3) ...and the same lines batch first",
-      [L("P3 fix round 1 batch 1"), L("P3 fix round 1"), L("fix round 1", T2)],
-      [["p3", 1, 1, 1]],
-    ],
-    [
-      "(h) an unscoped batch line takes the strong round of its set, keeps its scope, and leaves no batchless round",
-      [L("fix round 1"), L("P3 fix round 1", T2), L("fix round 1 batch 1")],
-      [["p3", 1, 1, 1]],
-    ],
-    [
-      "(1) an unscoped batch line reaching P3 and P4 takes the later, and P3 keeps its round",
-      [L("P3 fix round 1"), L("P4 fix round 1", T2), L("fix round 1 batch 1")],
-      [
-        ["p3", 1, null, 1],
-        ["p4", 1, 1, 1],
-      ],
-    ],
-    [
-      "(2) an unscoped batch line reaching P3 and plan-card takes P3, and plan-card keeps its round",
-      [L("plan-card fix round 1"), L("P3 fix round 1", T2), L("fix round 1 batch 1")],
-      [
-        ["plan-card", 1, null, 1],
         ["p3", 1, 1, 1],
       ],
     ],
     [
-      "(2) a weak round around P3's batch stays apart, and restates itself",
+      "(c) unscoped b1, P4 b1, P3 r1: three keys",
+      [L("fix round 1 batch 1"), L("P4 fix round 1 batch 1", T2), L("P3 fix round 1")],
+      [
+        [null, 1, 1, 1],
+        ["p4", 1, 1, 3],
+        ["p3", 1, null, 1],
+      ],
+    ],
+    [
+      "(d) P3 r1, unscoped b1, a merge, a re-tallied P3 r1 that opens its line: the merge splits P3's key",
+      [L("P3 fix round 1"), L("fix round 1 batch 1"), { merge: true }, L("P3 fix round 1", T2)],
+      [
+        ["p3", 1, null, 1],
+        [null, 1, 1, 1],
+        ["p3", 1, null, 3],
+      ],
+    ],
+    [
+      "(d') ...and with no merge the re-tally is a second P3 round too (D7)",
+      [L("P3 fix round 1"), L("fix round 1 batch 1"), L("P3 fix round 1", T2)],
+      [
+        ["p3", 1, null, 1],
+        [null, 1, 1, 1],
+        ["p3", 1, null, 3],
+      ],
+    ],
+    [
+      "(h) P3 r1, an unscoped r1 of another tally, P3 b1: three keys",
+      [L("P3 fix round 1"), L("fix round 1", T2), L("P3 fix round 1 batch 1")],
+      [
+        ["p3", 1, null, 1],
+        [null, 1, null, 3],
+        ["p3", 1, 1, 1],
+      ],
+    ],
+    [
+      "(2) a weak round around P3's batch restates itself",
       [L("plan-card fix round 1"), L("P3 fix round 1 batch 1"), L("plan-card fix round 1")],
       [
         ["plan-card", 1, null, 1],
@@ -930,18 +945,19 @@ describe("class check: the dedup table, three-statement chains", () => {
       ],
     ],
     [
-      "(1) a converted P3 batch is not P4's set",
-      [L("fix round 1"), L("P3 fix round 1 batch 1"), L("P4 fix round 1")],
+      "(2') a weak round and an unscoped one of its tally share v27's key",
+      [L("plan-card fix round 1"), L("P3 fix round 1"), L("fix round 1")],
       [
-        ["p3", 1, 1, 1],
-        ["p4", 1, null, 1],
+        ["plan-card", 1, null, 1],
+        ["p3", 1, null, 1],
       ],
     ],
     [
-      "(3) a merge between an unscoped batch and an unscoped line keeps them apart, then P3 b2 takes the later one",
+      "(3) unscoped b1, a merge, unscoped r1, P3 b2: three keys",
       [L("fix round 1 batch 1"), { merge: true }, L("fix round 1"), L("P3 fix round 1 batch 2")],
       [
         [null, 1, 1, 1],
+        [null, 1, null, 1],
         ["p3", 1, 2, 1],
       ],
     ],

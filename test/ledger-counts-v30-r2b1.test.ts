@@ -32,9 +32,17 @@ const flags = (reviews: LedgerReview[], lines: ReturnType<typeof line>[]) =>
 // --- W1, W2: a line goes to the latest launch before it that reads it --------
 
 describe("W1/W2: a later launch takes only the lines both launches read", () => {
-  test("red: a later mixed fold of another batch leaves batch 1's line to batch 1 (W1)", () => {
+  // v34 (R15-3): a batchless and a batched launch no longer fold, so W1's
+  // four launches need four lines. Two lines answer two: batch 1's line goes
+  // to the launch whose brief states batch 1 (fix round 1 batch 1), batch 2's
+  // to batch 2, and the two batchless launches are silent.
+  test("red: four unfolded launches, two lines, two silences (W1, v34)", () => {
     const reviews = [launch(0, 1, null), launch(5, 1, 1), launch(3000, 1, null), launch(3005, 1, 2)];
-    expect(flags(reviews, [line(1, 1, 3100), line(1, 2, 3200)])).toEqual([]);
+    expect(flags(reviews, [line(1, 1, 3100), line(1, 2, 3200)])).toEqual([
+      ["verify-unstated", 0],
+      ["verify-unstated", 3000],
+    ]);
+    expect(flags(reviews, [line(1, null, 50), line(1, 1, 100), line(1, null, 3150), line(1, 2, 3200)])).toEqual([]);
   });
   test("red: a later batchless launch of round 2 neither closes round 1's batch nor takes its line (W2)", () => {
     const reviews = [launch(0, 1, 1), launch(3000, 2, null)];
@@ -44,8 +52,8 @@ describe("W1/W2: a later launch takes only the lines both launches read", () => 
   });
 
   // The intent, written as read sets: a batchless launch reads every line of
-  // its round; a batch its round and batch; a mixed fold its round and batch
-  // and its round's batchless line.
+  // its round; a batch its round and batch. (v34 removed the mixed fold: a
+  // batchless and a batched launch are two launches, pinned below.)
   type Line = "r1" | "r1b1" | "r1b2" | "r2" | "r2b1";
   const LINES: Record<Line, [number, number | null]> = { r1: [1, null], r1b1: [1, 1], r1b2: [1, 2], r2: [2, null], r2b1: [2, 1] };
   type Spec = { name: string; make: (base: number) => LedgerReview[]; reads: Line[] };
@@ -55,13 +63,11 @@ describe("W1/W2: a later launch takes only the lines both launches read", () => 
     reads: r === 1 ? ["r1", "r1b1", "r1b2"] : ["r2", "r2b1"],
   });
   const batch = (r: number, k: number): Spec => ({ name: `b${k} r${r}`, make: (b) => [launch(b, r, k)], reads: [`r${r}b${k}` as Line] });
-  const mixed = (r: number, k: number): Spec => ({
-    name: `mixed b${k} r${r}`,
-    make: (b) => [launch(b, r, null), launch(b + 5, r, k)],
-    reads: [`r${r}b${k}` as Line, `r${r}` as Line],
-  });
-  const EARLIER = [batchless(1), batch(1, 1), mixed(1, 1)];
-  const LATER = [batchless(1), batchless(2), batch(1, 1), batch(1, 2), batch(2, 1), mixed(1, 1), mixed(1, 2), mixed(2, 1)];
+  // 2 earlier × 5 later specs: 29 (spec, line) pairs, each before and after.
+  const COUNT_ROWS = 58;
+  const COUNTS = { "earlier-only": 26, both: 14, "later-only": 18 };
+  const EARLIER = [batchless(1), batch(1, 1)];
+  const LATER = [batchless(1), batchless(2), batch(1, 1), batch(1, 2), batch(2, 1)];
   const rows: { row: string; got: unknown; want: unknown }[] = [];
   const counts: Record<string, number> = {};
   for (const e of EARLIER)
@@ -74,12 +80,15 @@ describe("W1/W2: a later launch takes only the lines both launches read", () => 
         for (const when of ["before", "after"] as const) {
           const t = when === "before" ? 100 : 3100;
           // Before the later launch, the line can only answer the earlier one;
-          // after it, the later launch takes it when it reads it.
-          const want = [
-            ...((when === "before" ? !inE : !inE || inN) ? [["verify-unstated", 0]] : []),
-            ...((when === "before" ? true : !inN) ? [["verify-unstated", 3000]] : []),
-          ];
+          // after it, the later launch takes it when it reads it, unless only
+          // the earlier brief states the line's batch (fix round 1 batch 1).
           const [r, b] = LINES[l];
+          const states = (s: Spec, read: boolean) => read && b !== null && /^b\d/.test(s.name);
+          const toEarlier = when === "before" ? inE : inE && (!inN || (states(e, inE) && !states(n, inN)));
+          const want = [
+            ...(!toEarlier ? [["verify-unstated", 0]] : []),
+            ...(when === "before" || !inN || toEarlier ? [["verify-unstated", 3000]] : []),
+          ];
           const got = flags([...e.make(0), ...n.make(3000)], [line(r, b, t)]);
           const row = `${e.name} | ${n.name} | ${l} (${kind}) ${when}`;
           rows.push({ row, got: [row, got], want: [row, want] });
@@ -88,8 +97,8 @@ describe("W1/W2: a later launch takes only the lines both launches read", () => 
       }
   test("red: every earlier × later × line × side row flags the launch the intent leaves silent", () => {
     expect(rows.map((r) => r.got)).toEqual(rows.map((r) => r.want));
-    expect(rows.length).toBe(144);
-    expect(counts).toEqual({ "earlier-only": 60, both: 36, "later-only": 48 });
+    expect(rows.length).toBe(COUNT_ROWS);
+    expect(counts).toEqual(COUNTS);
   });
   test("pin: a line stated at the later launch's own time is the later launch's", () => {
     expect(flags([launch(0, 1, 1), launch(3000, 1, 1)], [line(1, 1, 3000)])).toEqual([["verify-unstated", 0]]);
@@ -105,10 +114,15 @@ describe("W1/W2: a later launch takes only the lines both launches read", () => 
     const elsewhere = { ...launch(3000, 1, null), quote: launch(0, 1, null).quote!.replace("/pull/12", "/pull/13") };
     expect(flags([launch(0, 1, null), elsewhere], [line(1, null, 3100)])).toEqual([["verify-unstated", 3000]]);
   });
-  test("pin: one fold's batches share a time and take none of each other's lines", () => {
+  // v34: three launches of one round, three lines; each batch line its own batch's.
+  test("pin: a fan-out's batches take none of each other's lines (v34: no fold)", () => {
     const reviews = [launch(0, 1, null), launch(5, 1, 1), launch(6, 1, 2)];
-    expect(flags(reviews, [line(1, 1, 100), line(1, 2, 200)])).toEqual([]);
-    expect(flags(reviews, [line(1, null, 100)])).toEqual([]);
+    expect(flags(reviews, [line(1, 1, 100), line(1, 2, 200)])).toEqual([["verify-unstated", 0]]);
+    expect(flags(reviews, [line(1, null, 100)])).toEqual([
+      ["verify-unstated", 5],
+      ["verify-unstated", 6],
+    ]);
+    expect(flags(reviews, [line(1, 1, 100), line(1, 2, 200), line(1, null, 300)])).toEqual([]);
   });
 });
 

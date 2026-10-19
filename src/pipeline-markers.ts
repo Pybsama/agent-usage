@@ -711,8 +711,32 @@ import { dirname, join } from "node:path";
  * and batch before it; and injection per item (ΣI/ΣK), by batch and by K,
  * over the passes stating both K and I.
  * Needs `--force --rebuild` for (a) on rows since 2026-10-19T18:25:47Z.
+ *
+ * 34 — GRAMMAR GAPS AND D7 (round-15 P2, rulings D7, E3, E4; skills b8a7ba8).
+ * (a) The verify scope takes a named slice and one slice token
+ * (`meadow-kode-wiki M fix round 1`, `muninn P3`): a capital letter or a
+ * `P`-token, weak without a digit; the first word is no English determiner
+ * (`the P3` mints nothing). The re-check bracket composes it.
+ * (b) A second value order, `D defects (I injected) of X findings`, with the
+ * injected bracket required.
+ * (c) `class check` spells `class-check sweep` in the round slot; a scope may
+ * precede the class check's `[fix ]round N`.
+ * (d) `none`, `n/a`, `no` or `nothing` as a skip's whole reason, and a promise
+ * right after `skipped`, mint no skip (74f7e9d1's phantom; #264).
+ * (e) `silenceFlags`' verify-launch opener adds `Fresh verifier` and `You
+ * are a fresh verifier` (E4); they make no review launch (ruling N7).
+ * (f) Ledger-side, D7 (issue #260): a verify round keys on (session, scope,
+ * round, batch), v27's unscoped key with the batch for an unscoped line;
+ * within a scoped key another tally (skip, X, D, and I and red→green where
+ * both state them) is a second round, and an identical one a restatement;
+ * nothing folds one key into another (the batch absorb, the unscoped-recap
+ * absorb and the skip absorb window are gone), except that a round-naming
+ * skip restates a round-less one of the same reason with no merge between.
+ * A fan-out folds launches only of one target, stated round and batch; one
+ * line answers one launch, first one whose brief states the line's batch.
+ * Needs `--force --rebuild` for (a)-(e) on stored rows.
  */
-export const PIPELINE_MARKERS_VERSION = 33;
+export const PIPELINE_MARKERS_VERSION = 34;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -883,9 +907,23 @@ export const PIPELINE_MARKERS_VERSION = 33;
  * naming the head branch, and the welded compose on «fine to merge?». Skills
  * HEAD b8d9f38 touches only
  * `pr-brief/SKILL.md` after it.
+ *
+ * 55c2889 → d9eb332 (v34, branch `r15-p2-rebuild-verbs` on b8d9f38): one
+ * sentence after review-floor's rebuild-check clause — the disposition is
+ * `rebuilding` or `patching`, and any other word reads as no rebuild-check
+ * line (E3). No grammar change and no pinned count moves.
+ *
+ * d9eb332 → 0a3da78 (v34, fix round 1 batch 4): that sentence names every
+ * verb form `parseFixLoopStatement` reads — `rebuilt`, `bygger om`, `bygget
+ * om`, `fix rounds rebuild`; `patched`, `patcher`, `lapper`, `lappet`, `fix
+ * rounds patch`. No grammar change and no pinned count moves.
+ *
+ * 0a3da78 → b8a7ba8 (v34, fix round 2 batch 4): it also names the singular
+ * `fix round rebuild`/`patch` and the `any`/`all`/`the` lead `REBUILD_VERB_RE`
+ * reads. No grammar change and no pinned count moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 55c2889";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ b8a7ba8";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1667,6 +1705,8 @@ export function isReviewLaunchPrompt(prompt: string): boolean {
   // briefs. The verify template runs before the veto: its own subject,
   // "verify of fix round N", is where the implementer veto's `fix …
   // code-review` would otherwise read.
+  // The E4 openers (`Fresh verifier`) are not read here (ruling N7): they
+  // widen `silenceFlags`' verify launches only, never review credit.
   const brief = afterTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN));
   if (VERIFY_TEMPLATE_OPEN_RE.test(brief)) return true;
   const head = brief.slice(0, REVIEW_PROMPT_HEAD);

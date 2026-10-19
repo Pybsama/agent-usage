@@ -296,7 +296,9 @@ describe("item 7a: the skip branch needs the parser's terminator on both ends", 
   });
 });
 
-describe("item 7b: a mixed fan-out keeps its batch evidence", () => {
+// v34 (R15-3): a batchless and a batched launch no longer fold into one
+// "mixed" fan-out; each needs its own line, and a line answers one launch.
+describe("item 7b: a mixed fan-out keeps its batch evidence (v34: no fold)", () => {
   const L = (id: string, sec: number, batch: number | null) =>
     launch(id, sec, URL12, `Adversarial verify of fix round 1${batch === null ? "" : ` batch ${batch}`} on #12.`);
   const line = (batch: number | null, sec: number) =>
@@ -305,12 +307,13 @@ describe("item 7b: a mixed fan-out keeps its batch evidence", () => {
     lg.silenceFlags([], reviews, verify, []).map((f): (string | number)[] => [f.kind, (Date.parse(f.timestamp) - T0) / 1000]);
   // [launches, lines, flags]: every order the issue names.
   const TABLE: [string, LedgerReview[], ReturnType<typeof sv>[], (string | number)[][]][] = [
-    ["#260: batchless+b1 grouped, b2 later, b1 then b2 lines", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(1, 600), line(2, 700)], []],
-    ["...only b2's line: b1 (at the group's first launch) is unstated", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(2, 700)], [["verify-unstated", 0]]],
-    ["...only b1's line: b2 is unstated", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(1, 600)], [["verify-unstated", 400]]],
-    ["batchless+b1 grouped, a batchless line answers the folded b1", [L("a", 0, null), L("b", 10, 1)], [line(null, 300)], []],
-    ["batchless+b1+b2 grouped, both batch lines", [L("a", 0, null), L("b", 10, 1), L("c", 20, 2)], [line(1, 300), line(2, 400)], []],
-    ["batchless+b1+b2 grouped, b1's line only: b2 at the group's first launch", [L("a", 0, null), L("b", 10, 1), L("c", 20, 2)], [line(1, 300)], [["verify-unstated", 0]]],
+    ["#260: batchless, b1, b2 later, b1 then b2 lines: the batchless launch is silent", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(1, 600), line(2, 700)], [["verify-unstated", 0]]],
+    ["...only b2's line: the batchless launch and b1 are silent", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(2, 700)], [["verify-unstated", 0], ["verify-unstated", 10]]],
+    ["...only b1's line: the batchless launch and b2 are silent", [L("a", 0, null), L("b", 10, 1), L("c", 400, 2)], [line(1, 600)], [["verify-unstated", 0], ["verify-unstated", 400]]],
+    ["batchless+b1, a batchless line answers the batchless launch only", [L("a", 0, null), L("b", 10, 1)], [line(null, 300)], [["verify-unstated", 10]]],
+    ["batchless+b1+b2, both batch lines: the batchless launch is silent", [L("a", 0, null), L("b", 10, 1), L("c", 20, 2)], [line(1, 300), line(2, 400)], [["verify-unstated", 0]]],
+    ["batchless+b1+b2, b1's line only: the batchless launch and b2 are silent", [L("a", 0, null), L("b", 10, 1), L("c", 20, 2)], [line(1, 300)], [["verify-unstated", 0], ["verify-unstated", 20]]],
+    ["batchless+b1+b2, three lines: none silent", [L("a", 0, null), L("b", 10, 1), L("c", 20, 2)], [line(1, 300), line(2, 400), line(null, 500)], []],
     ["all batched, b2 launched before b1's line", [L("b", 0, 1), L("c", 400, 2)], [line(1, 600), line(2, 700)], []],
     ["batchless alone, a batch line answers it", [L("a", 0, null)], [line(1, 300)], []],
     ["batchless alone, no line", [L("a", 0, null)], [], [["verify-unstated", 0]]],
@@ -346,26 +349,31 @@ describe("item 7d: the unpinned silenceFlags mutants", () => {
 
 // --- fix round 1, batch 1 ------------------------------------------------------
 
-describe("fix round 1 S1: a later mixed group does not swallow an earlier all-batched launch", () => {
+describe("fix round 1 S1: a later batchless + batch pair does not swallow an earlier batch launch (v34)", () => {
   const L = (id: string, sec: number, batch: number | null) =>
     launch(id, sec, URL12, `Adversarial verify of fix round 1${batch === null ? "" : ` batch ${batch}`} on #12.`);
   const flagged = (verify: ReturnType<typeof sv>[]) =>
     lg
       .silenceFlags([], [L("a", 0, 1), L("b", 1000, null), L("c", 1010, 1)], verify, [])
       .map((f): (string | number)[] => [f.kind, (Date.parse(f.timestamp) - T0) / 1000]);
-  test("red: the t=0 batch-1 launch stays its own launch, its window closing at the mixed group", () => {
+  test("red: the t=0 batch-1 launch stays its own launch; the line goes to the latest batch-1 launch", () => {
     expect(flagged([])).toEqual([
       ["verify-unstated", 0],
       ["verify-unstated", 1000],
+      ["verify-unstated", 1010],
     ]);
-    expect(flagged([sv(`verify pass (#12 fix round 1 batch 1, 3 items): ${tally}`, 1200)])).toEqual([["verify-unstated", 0]]);
+    expect(flagged([sv(`verify pass (#12 fix round 1 batch 1, 3 items): ${tally}`, 1200)])).toEqual([
+      ["verify-unstated", 0],
+      ["verify-unstated", 1000],
+    ]);
   });
 });
 
 describe("fix round 1 S2: a later launch that reads a line the earlier one reads closes its window", () => {
   // Earlier launches at 0 (mixed = batchless at 0 + batch 1 at 5), a later one
   // at 3000, one line at 3100. Every row's earlier launch is unstated: the
-  // line is the later launch's.
+  // line is the later launch's, unless only the earlier brief states the
+  // line's batch (fix round 1 batch 1).
   const L = (id: string, sec: number, batch: number | null) =>
     launch(id, sec, URL12, `Adversarial verify of fix round 1${batch === null ? "" : ` batch ${batch}`} on #12.`);
   const line = (batch: number | null, sec: number) =>
@@ -384,17 +392,19 @@ describe("fix round 1 S2: a later launch that reads a line the earlier one reads
     lg.silenceFlags([], reviews, verify, []).map((f): (string | number)[] => [f.kind, (Date.parse(f.timestamp) - T0) / 1000]);
   const rows: [string, string, number | null, (string | number)[][]][] = [
     ["batched", "later batched b1", 1, [["verify-unstated", 0]]],
-    ["batched", "later batchless", 1, [["verify-unstated", 0]]],
+    // Fix round 1 batch 1: a batch line goes to the brief stating its batch.
+    ["batched", "later batchless", 1, [["verify-unstated", 3000]]],
     ["batched", "later batchless", null, [["verify-unstated", 0]]],
-    // A later mixed b2 group reads b2 and batchless lines, never b1's: it does not close b1.
-    ["batched", "later mixed b2", 1, [["verify-unstated", 3000]]],
+    // v34: a "mixed" side is two launches, each needing its own line; the one
+    // line goes to the later batchless launch, which reads b1's line too.
+    ["batched", "later mixed b2", 1, [["verify-unstated", 3000], ["verify-unstated", 3005]]],
     ["batchless", "later batched b1", 1, [["verify-unstated", 0]]],
     ["batchless", "later batchless", null, [["verify-unstated", 0]]],
-    ["batchless", "later mixed b2", null, [["verify-unstated", 0]]],
-    ["mixed", "later batched b1", 1, [["verify-unstated", 0]]],
-    ["mixed", "later batchless", null, [["verify-unstated", 0]]],
-    ["mixed", "later batchless", 1, [["verify-unstated", 0]]],
-    ["mixed", "later mixed b2", null, [["verify-unstated", 0]]],
+    ["batchless", "later mixed b2", null, [["verify-unstated", 0], ["verify-unstated", 3005]]],
+    ["mixed", "later batched b1", 1, [["verify-unstated", 0], ["verify-unstated", 5]]],
+    ["mixed", "later batchless", null, [["verify-unstated", 0], ["verify-unstated", 5]]],
+    ["mixed", "later batchless", 1, [["verify-unstated", 0], ["verify-unstated", 3000]]],
+    ["mixed", "later mixed b2", null, [["verify-unstated", 0], ["verify-unstated", 5], ["verify-unstated", 3005]]],
   ];
   test("red: every earlier × later launch order", () => {
     const got = rows.map(([e, l, b]) => [e, l, b, flagged([...EARLY[e]!, ...LATE[l]!], [line(b, 3100)])]);
@@ -404,9 +414,10 @@ describe("fix round 1 S2: a later launch that reads a line the earlier one reads
     const r2 = launch("l1", 3000, URL12, "Adversarial verify of fix round 2 batch 1 on #12.");
     expect(flagged([L("e1", 0, 1), r2], [line(1, 3100)])).toEqual([["verify-unstated", 3000]]);
   });
+  // v34: single-launch sides only; a mixed side is two launches (7b above).
   test("pin: a line inside the earlier window still answers it", () => {
-    for (const [e, b] of [["batched", 1], ["batchless", null], ["mixed", null], ["mixed", 1]] as const) {
-      for (const l of Object.keys(LATE)) {
+    for (const [e, b] of [["batched", 1], ["batchless", null]] as const) {
+      for (const l of ["later batched b1", "later batchless"]) {
         const lateLine = l === "later batched b1" ? 1 : null;
         expect([e, l, flagged([...EARLY[e]!, ...LATE[l]!], [line(b, 100), line(lateLine, 3100)])]).toEqual([e, l, []]);
       }

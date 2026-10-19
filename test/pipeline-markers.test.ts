@@ -2346,9 +2346,13 @@ describe("the mandated statements still mint (markers v12)", () => {
   test("...and a NEWLINE is still not a join", () => {
     // The other half of the same class: `\s` carried the newline, and a quote
     // is a LINE — the next paragraph's first word is not this statement's
-    // disposition.
+    // disposition. Since fix round 1 batch 2 a skip with nothing after it on
+    // its line states no reason, so the next line neither refuses it nor
+    // supplies one: both mint nothing, for the empty reason.
     const marker = PROSE_GATE_MARKERS.find((m) => m.kind === "gate-verify")!;
-    expect(marker.re.test("verify pass (fix round 6): skipped\n\npending on the rerun")).toBe(true);
+    expect(marker.re.test("verify pass (fix round 6): skipped\n\npending on the rerun")).toBe(false);
+    expect(marker.re.test("verify pass (fix round 6): skipped\n\ncomments only")).toBe(false);
+    expect(marker.re.test("verify pass (fix round 6): skipped — comments only\n\npending on the rerun")).toBe(true);
   });
 
   /**
@@ -2572,7 +2576,15 @@ describe("the mandated statements still mint (markers v12)", () => {
       ["countFirst opens with lead", J.countFirst.slice(0, J.lead.length), J.lead],
       ["promiseGap", J.promiseGap, `(?:${J.joinRun}|${J.lead})`],
       ["promiseAfter", J.promiseAfter.slice(0, 3 + J.promiseGap.length), `(?!${J.promiseGap}`],
-      ["skipSlot", J.skipSlot, `${J.skipValue}${J.promiseAfter}`],
+      ["skipSlot", J.skipSlot, `${J.skipValue}${J.promiseAfter}${J.notEmptyAfter}`],
+      // v34: an empty reason (`skipped: none`) is refused behind the promise gap, on both ends.
+      ["notEmptyAfter", J.notEmptyAfter, `(?!${J.promiseGap}${J.emptyReason})`],
+      ["parser emptyFirst", VERIFY_PARSER_SOURCES.emptyFirst, `^${J.promiseGap}${J.emptyReason}`],
+      [
+        "notPromised ends with the empty-reason refusal",
+        J.notPromised.slice(-(J.run.length + J.terminator.length + J.promiseGap.length + J.emptyReason.length + 4)),
+        `(?!${J.run}${J.terminator}${J.promiseGap}${J.emptyReason})`,
+      ],
       ["value", J.value, `(?:${J.countFirst}|${J.lead}${J.skipSlot})`],
       [
         "terminatedByValue",

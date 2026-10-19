@@ -227,9 +227,9 @@ describe("v24: the scoped verify line (ruling C2)", () => {
     });
   });
 
-  // Fix round 1 (item 3): a merge between the two would split them, as it
-  // splits an unscoped key; with none between, the later tally corrects it.
-  test("a scoped re-tally is the round corrected, not a second round", () => {
+  // D7 (overnight ruling 2026-10-19): a scoped re-tally is a second round,
+  // merge or none; only an identical tally restates it.
+  test("a scoped re-tally is a second round", () => {
     const sv = (quote: string, sec: number) => ({ sessionId: "s1", quote, timestamp: at(sec) });
     const l = ledger({
       verifyEvents: [
@@ -238,10 +238,10 @@ describe("v24: the scoped verify line (ruling C2)", () => {
         sv("verify pass (P3 fix round 1, 3 items): 5 findings, 1 defect (1 injected) — red→green 3/3 — fixing", 60),
       ],
     });
-    expect(l.compliance.verifyRounds).toBe(1);
-    expect(l.compliance.verifyDefectRounds).toBe(1);
-    expect(l.compliance.verifyScoped).toBe(1);
-    expect(l.compliance.verifyWithItems).toBe(1);
+    expect(l.compliance.verifyRounds).toBe(2);
+    expect(l.compliance.verifyDefectRounds).toBe(2);
+    expect(l.compliance.verifyScoped).toBe(2);
+    expect(l.compliance.verifyWithItems).toBe(2);
   });
 
   test("two slices that number their rounds alike are two rounds", () => {
@@ -428,7 +428,9 @@ test("v24: a dash inside a surface's bracket does not end the surface (aad4e93d)
   expect(minted("class-check", line)).toMatchObject({ round: 3, decision: "defer" });
 });
 
-test("v24: an unscoped recap of a scoped round restates it (0d42c638)", () => {
+// D7 (v34, issue #260): "a mixed restatement counts as a second round" — the
+// unscoped lines are their own keys, so 0d42c638's shape reads 4 rounds.
+test("D7: an unscoped recap of a scoped round is its own round (0d42c638)", () => {
   const sv = (quote: string, sec: number) => ({ sessionId: "s1", quote, timestamp: at(sec) });
   const l = ledger({
     merges: [merged(100, 10)],
@@ -442,7 +444,7 @@ test("v24: an unscoped recap of a scoped round restates it (0d42c638)", () => {
       sv("verify pass (fix round 1): 6 findings, 2 defects — red→green 6/6 — restated", 80),
     ],
   });
-  expect(l.compliance.verifyRounds).toBe(2);
+  expect(l.compliance.verifyRounds).toBe(4);
   expect(l.compliance.verifyScoped).toBe(2);
 });
 

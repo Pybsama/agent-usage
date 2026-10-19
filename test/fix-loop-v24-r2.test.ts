@@ -81,10 +81,12 @@ describe("item 1: a scope with no digit is WEAK and keys like no scope", () => {
   test("a weak re-tally is a second round, not a correction", () => {
     expect(rounds([sv(line("follow-up ", 2, 1), 0), sv(line("follow-up ", 3, 2), 30)])).toBe(2);
   });
-  test("a strong re-tally still corrects", () => {
-    expect(rounds([sv(line("P3 ", 2, 1), 0), sv(line("P3 ", 3, 2), 30)])).toBe(1);
+  // D7 (overnight ruling 2026-10-19): a strong re-tally is a second round too.
+  test("a strong re-tally is a second round", () => {
+    expect(rounds([sv(line("P3 ", 2, 1), 0), sv(line("P3 ", 3, 2), 30)])).toBe(2);
   });
-  test("a STRONG scope does not take an unscoped round across a merge", () => {
+  // D7 (v34): a strong scope takes no unscoped round, with or without a merge.
+  test("a STRONG scope does not take an unscoped round, across a merge or not", () => {
     const l = ledger({
       merges: [
         {
@@ -95,7 +97,7 @@ describe("item 1: a scope with no digit is WEAK and keys like no scope", () => {
       verifyEvents: [sv(line(""), 0), sv(line("P3 "), 30)],
     });
     expect(l.compliance.verifyRounds).toBe(2);
-    expect(rounds([sv(line(""), 0), sv(line("P3 "), 30)])).toBe(1);
+    expect(rounds([sv(line(""), 0), sv(line("P3 "), 30)])).toBe(2);
   });
   test("34e229d1's shape: two weak slices with different tallies stay two", () => {
     expect(rounds([sv(line("plan-card ", 4, 1), 0), sv(line("orientation-cost ", 3, 2), 30)])).toBe(2);
@@ -112,11 +114,11 @@ describe("item 2: `PR#250` and `claude-usage#250` key like their spaced spelling
     expect(lg.normalizeVerifyScope(scope)).toBe(key);
   });
   test("`claude-usage#250` + `claude-usage #250`: one round", () => {
-    expect(rounds([sv(line("claude-usage#250 ", 2, 1), 0), sv(line("claude-usage #250 ", 3, 2), 30)])).toBe(1);
+    expect(rounds([sv(line("claude-usage#250 "), 0), sv(line("claude-usage #250 "), 30)])).toBe(1);
   });
   test("`PR#250` + `#250` + `claude-usage PR 250`: one round", () => {
     expect(
-      rounds([sv(line("PR#250 ", 2, 1), 0), sv(line("#250 ", 3, 2), 30), sv(line("claude-usage PR 250 ", 4, 2), 60)]),
+      rounds([sv(line("PR#250 "), 0), sv(line("#250 "), 30), sv(line("claude-usage PR 250 "), 60)]),
     ).toBe(1);
   });
 });

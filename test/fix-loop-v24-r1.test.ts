@@ -100,7 +100,7 @@ describe("item 2: one PR keys as one scope", () => {
       "https://github.com/RuneLind/claude-usage/pull/250",
     ];
     const ev = spellings.map((s, i) =>
-      sv(`verify pass (${s} fix round 1): ${i + 1} findings, 1 defect (1 injected) — red→green 1/1 — fixing`, i * 10),
+      sv(`verify pass (${s} fix round 1): 3 findings, 1 defect (1 injected) — red→green 1/1 — fixing`, i * 10),
     );
     expect(rounds(ev)).toBe(1);
   });
@@ -119,7 +119,7 @@ describe("item 2: one PR keys as one scope", () => {
     expect(
       rounds([
         sv("verify pass (P8 #629 fix round 1): 3 findings, 1 defect — red→green 1/1 — fixing", 0),
-        sv("verify pass (#629 fix round 1): 2 findings, 1 defect — red→green 1/1 — fixing", 10),
+        sv("verify pass (#629 fix round 1): 3 findings, 1 defect — red→green 1/1 — fixing", 10),
       ]),
     ).toBe(1);
   });
@@ -140,8 +140,9 @@ describe("item 3: a scoped key splits at a merge like an unscoped one", () => {
   test("restated after a merge with another tally: a new round", () => {
     expect(rounds([sv(a, 0), sv(b, 200)], [merged(100, 10)])).toBe(2);
   });
-  test("re-tallied with no merge between: the round corrected", () => {
-    expect(rounds([sv(a, 0), sv(b, 200)])).toBe(1);
+  // D7 (overnight ruling 2026-10-19): another tally is another round.
+  test("re-tallied with no merge between: a second round", () => {
+    expect(rounds([sv(a, 0), sv(b, 200)])).toBe(2);
   });
   test("restated after a merge with the same tally: a restatement", () => {
     expect(rounds([sv(a, 0), sv(a, 200)], [merged(100, 10)])).toBe(1);

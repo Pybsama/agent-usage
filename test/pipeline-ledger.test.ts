@@ -4578,8 +4578,10 @@ describe("fix round 4 — the skipped branch joins the class", () => {
    */
   test("a promise on the NEXT line does not refuse this statement", () => {
     expect(
-      parseVerifyStatements("verify pass (fix round 6): skipped\n\nStill to come: the rerun"),
+      parseVerifyStatements("verify pass (fix round 6): skipped — comments only\n\nStill to come: the rerun"),
     ).toMatchObject([{ skip: true }]);
+    // ...nor does the next line supply a reason (fix round 1 batch 2).
+    expect(parseVerifyStatements("verify pass (fix round 6): skipped\n\ncomments only")).toEqual([]);
   });
 });
 
@@ -8437,11 +8439,16 @@ describe("v21 fix round 1: round-less skips placed by merges and time (finding 4
     expect(l.compliance.verifySkips).toBe(1);
   });
 
-  test("a skip restated with its round within the window is the same skip", () => {
+  // Fix round 1 batch 1: the same reason restated with its round is one skip.
+  test("a skip restated with its round is one skip; another reason is a second", () => {
     const l = ledger({
       verifyEvents: [sv("verify pass skipped: comments only", 0), sv("- verify pass skipped: comments only (round 2: tests/doc only)", 960)],
     });
     expect(l.compliance.verifySkips).toBe(1);
+    const other = ledger({
+      verifyEvents: [sv("verify pass skipped: comments only", 0), sv("- verify pass skipped: docs only (round 2)", 960)],
+    });
+    expect(other.compliance.verifySkips).toBe(2);
   });
 
   test("...and two named rounds' skips stay two", () => {
@@ -8685,13 +8692,15 @@ describe("v21 fix round 2: fold rules and their windows, pinned (findings 4, 5)"
     expect(ledger({ verifyEvents: [sv(a, 0), sv(b, 301)] }).compliance.verifySkips).toBe(2);
   });
 
-  test("a round-naming skip absorbs a round-less one at 20 min and not one second later", () => {
+  // Fix round 1 batch 1: no window — the same reason, no merge between, is one skip.
+  test("a round-naming skip with the round-less one's reason restates it at any distance", () => {
     const named = "verify pass skipped (fix round 2): comments only";
-    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1200)] }).compliance.verifySkips).toBe(1);
-    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1201)] }).compliance.verifySkips).toBe(2);
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1)] }).compliance.verifySkips).toBe(1);
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 1201)] }).compliance.verifySkips).toBe(1);
+    expect(ledger({ verifyEvents: [sv(a, 0), sv(named, 86_400)] }).compliance.verifySkips).toBe(1);
   });
 
-  test("...at any distance inside a recap block", () => {
+  test("...and inside a recap block, which still folds its restated rounds", () => {
     const p1 = "verify pass (fix round 1): 4 findings, 1 defect — red→green 2/2 — fix round 2.";
     const p2 = "verify pass (fix round 2): 2 findings, 0 defects — red→green 1/1 — fix round 3.";
     const l = ledger({

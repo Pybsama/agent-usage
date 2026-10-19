@@ -33,8 +33,8 @@ const rechecks = (text: string) => mint(text).filter((e) => e.kind === "fix-rech
 const VALID = "re-check (P3 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten";
 
 describe("the re-check line mints fix-recheck (E1)", () => {
-  test("the version is 33", () => {
-    expect(PIPELINE_MARKERS_VERSION).toBe(33);
+  test("the version is at least 33 (v34 kept the re-check line)", () => {
+    expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(33);
   });
 
   test("a valid line mints one row, and its quote re-reads as the statement", () => {

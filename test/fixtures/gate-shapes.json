@@ -696,6 +696,11 @@
       "name": "re-check before a later batch (fable-orchestrate: the line the review-floor batch cap defines)",
       "file": "fable-orchestrate/SKILL.md",
       "text": "Before batch 2 or later, re-check the remaining findings against the current head and state the re-check line (the `review-floor` skill's batch cap) before the dispatch."
+    },
+    {
+      "name": "rebuild-check disposition: two decisions, every verb form the parser reads (review-floor, E3)",
+      "file": "review-floor/SKILL.md",
+      "text": "The line's disposition is one of two decisions, rebuild (`rebuilding`, `rebuilt`, `bygger om`, `bygget om`, or `fix round rebuild`) or patch (`patching`, `patched`, `patcher`, `lapper`, `lappet`, or `fix round patch`), where `fix round` may also be `fix rounds` and follow `any`, `all` or `the`; any other word (for example `reviewing`) says nothing about what the fix round does, so the ledger reads that line as no rebuild-check line (ruled 2026-10-19, round-15 E3)."
     }
   ]
 }

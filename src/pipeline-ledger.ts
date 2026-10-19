@@ -3395,9 +3395,17 @@ export const VERIFY_SLICE_TARGET =
 
 /**
  * The round a verify line closes: `fix round N`, or a class check's closing
- * `class-check sweep`, which is round 3 (markers v24).
+ * `class-check sweep`, which is round 3 (markers v24). `class check` alone is
+ * the same round (v34): `(<PR URL> class check, 1 items)`, session 5c2a4e4a.
+ *
+ * A ROUND THE BRACKET STATES WINS (fix round 1 batch 3): `class check round
+ * 4`, `class check fix round 2`, `class check of fix round 2` read that round.
+ * A bare number (`class check 2`) refuses rather than guess which it is.
  */
-export const VERIFY_ROUND_PHRASE = String.raw`(?:fix[ \t]+round|class[- ]check[ \t]+sweep)\b`;
+const VERIFY_CLASS_CHECK_ROUND_LEAD = String.raw`[ \t]+(?:of[ \t]+)?(?:fix[ \t]+)?`;
+const VERIFY_CLASS_CHECK = String.raw`class[- ]check(?:[ \t]+sweep)?`;
+export const VERIFY_ROUND_PHRASE =
+  String.raw`(?:fix[ \t]+round|${VERIFY_CLASS_CHECK}(?:${VERIFY_CLASS_CHECK_ROUND_LEAD}round(?=[ \t]*\d)|(?![ \t]*\d)))\b`;
 
 /**
  * `, K items` after the round (markers v24, ruling C2): the number of findings
@@ -3457,7 +3465,25 @@ const VERIFY_SLICE_REFUSED =
   String.raw`(?!(?:no|not|never|skipped)(?![A-Za-z0-9-])|(?:no|not|non|never|skipped)-)`;
 export const VERIFY_NAMED_SLICE =
   String.raw`${VERIFY_SLICE_REFUSED}(?:[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+){1,5}|[A-Za-z]+\d[A-Za-z0-9]*` +
-  String.raw`|[A-Za-z]+(?=[ \t]+(?:fix[ \t]+round[ \t]*\d{1,4}|class[- ]check[ \t]+sweep)(?:${VERIFY_BATCH})?${VERIFY_ITEMS}))`;
+  String.raw`|[A-Za-z]+(?=[ \t]+(?:fix[ \t]+round[ \t]*\d{1,4}|${VERIFY_CLASS_CHECK}(?:${VERIFY_CLASS_CHECK_ROUND_LEAD}round[ \t]*\d{1,4})?)` +
+  String.raw`(?:${VERIFY_BATCH})?${VERIFY_ITEMS}))`;
+
+/**
+ * A TWO-TOKEN SLICE (markers v34): a repo-shaped token, then one slice token —
+ * a single capital letter or a `P`-token, case-sensitive (`meadow-kode-wiki
+ * M`; session 8e279618 stated six rounds this way). The scope keys as written,
+ * whitespace collapsed (`slice:meadow-kode-wiki m`), so it is strong only with
+ * a digit.
+ *
+ * REPO-SHAPED, NOT "NO DETERMINER" (fix round 1 batch 3, orchestrator ruling):
+ * a letter first and a `-`, `.` or `_` in it, and no `round-2`/`batch-2`/
+ * `fix-round` shape. A stoplist of English words was an open class (`these`,
+ * `every`, `closing`, `second` all minted strong scopes); `muninn P3` is
+ * refused with them, at 0 corpus hits.
+ */
+const VERIFY_TWO_TOKEN_SLICE =
+  String.raw`${VERIFY_SLICE_REFUSED}(?![A-Za-z0-9._-]*?(?i:round-?\d|batch-?\d|fix-?round))` +
+  String.raw`[A-Za-z][A-Za-z0-9]*(?:[-._][A-Za-z0-9]+){1,6}[ \t]{1,2}(?-i:[A-Z]|P\d{1,3}[a-z]?)(?![\w-])`;
 
 /**
  * One or two of them, comma-joined, then whitespace — or nothing at all. Or a
@@ -3477,7 +3503,8 @@ export const VERIFY_ROUND_SCOPE =
   String.raw`|${VERIFY_BRANCH_TARGET}` +
   String.raw`|${VERIFY_REV_TARGET}` +
   String.raw`|${VERIFY_ROUND_TARGET}(?:[ \t]{0,2},[ \t]{0,2}${VERIFY_ROUND_TARGET})?` +
-  String.raw`|${VERIFY_NAMED_SLICE})[ \t]{0,2},?[ \t]+)?`;
+  String.raw`|${VERIFY_NAMED_SLICE}` +
+  String.raw`|${VERIFY_TWO_TOKEN_SLICE})[ \t]{0,2},?[ \t]+)?`;
 
 /**
  * EVERY punctuation or space that can join a value to its reason.
@@ -3590,9 +3617,14 @@ export const VERIFY_EMPH = String.raw`[ \t*_]{0,4}`;
  * — the alternative is a judgment call about which prose openings are results.
  */
 export const VERIFY_COUNT_FIRST =
-  `${VERIFY_LEAD}` +
+  `${VERIFY_LEAD}(?:` +
   String.raw`\d{1,4}[ \t]*` +
-  String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`;
+  String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b` +
+  // D BEFORE X (v34): `5 defects (2 injected) of 7 findings` (8e279618), the
+  // injected bracket required. Still a count first.
+  String.raw`|\d{1,4}[ \t]*(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:defects?|defekt(?:er)?)[ \t]*` +
+  String.raw`\([ \t]*\d{1,4}[ \t]+(?:injected|innført)[ \t]*\)[ \t]+of[ \t]+` +
+  String.raw`\d{1,4}[ \t]*(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b)`;
 
 /**
  * ...and the OTHER mandated value, which a count rule alone would have thrown
@@ -3629,8 +3661,23 @@ const VERIFY_PROMISE_WORDS =
  */
 export const VERIFY_PROMISE_AFTER = `(?!${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b)`;
 
-/** A stated skip in the value slot, refusing a promised one. */
-export const VERIFY_SKIP_SLOT = `${VERIFY_SKIP_VALUE}${VERIFY_PROMISE_AFTER}`;
+/**
+ * A skip with NO reason (v34, fix round 1 batch 2 amendment): after the
+ * padding (emphasis, quotes, brackets, punctuation), a first word `none`,
+ * `n/a` or `nothing` whatever follows it, or nothing but an optional `no` up
+ * to the line's end. `none — docs only` (74f7e9d1) and a bare colon mint
+ * nothing; `no production code` and `No. The diff is comments only.` mint.
+ * Orchestrator ruling, Rune to confirm: the corpus has 1 `none — …` skip
+ * meaning "nothing skipped" and 5 real `no …` skips.
+ */
+const VERIFY_EMPTY_PAD = String.raw`[ \t*_\x60"'“”‘’.,;:!?()\[\]—–-]*`;
+const VERIFY_EMPTY_REASON =
+  `${VERIFY_EMPTY_PAD}(?:(?:none|n\\/a|nothing)(?![A-Za-z0-9])|(?:no${VERIFY_EMPTY_PAD})?(?![^\\n]))`;
+/** ...refused behind the same gap as a promise. */
+export const VERIFY_NOT_EMPTY_AFTER = `(?!${VERIFY_PROMISE_GAP}${VERIFY_EMPTY_REASON})`;
+
+/** A stated skip in the value slot, refusing a promised or empty one. */
+export const VERIFY_SKIP_SLOT = `${VERIFY_SKIP_VALUE}${VERIFY_PROMISE_AFTER}${VERIFY_NOT_EMPTY_AFTER}`;
 
 /**
  * The value slot itself: a COUNT or a SKIP word, behind an emphasis run.
@@ -3709,8 +3756,14 @@ export function verifyBatchTailRefused(text: string, from: number, numbered: boo
   return false;
 }
 
-/** The round word of a pass bracket, and a skip's round word in its head or reason bracket. */
-const VERIFY_PASS_ROUND_RE = new RegExp(String.raw`verify\s+pass\s*\([^\n]*?(?:fix[ \t]+(round)|class[- ]check[ \t]+sweep)\b`, "iy");
+/**
+ * The round word of a pass bracket, and a skip's round word in its head or reason bracket.
+ * A class check's stated round is read past (fix round 1 batch 3), so its number and batch follow.
+ */
+const VERIFY_PASS_ROUND_RE = new RegExp(
+  String.raw`verify\s+pass\s*\([^\n]*?(?:fix[ \t]+(round)|${VERIFY_CLASS_CHECK}(?:${VERIFY_CLASS_CHECK_ROUND_LEAD}round(?=[ \t]*\d))?)\b`,
+  "iy",
+);
 const VERIFY_SKIP_HEAD_RE = new RegExp(String.raw`verify\s+pass\s*skipped\b(${VERIFY_RUN})`, "iy");
 const VERIFY_SKIP_ROUND_WORD_RE = /(?:\b|(?<=fiks))(?:round|runde)\b/gi;
 const VERIFY_SKIP_TERMINATOR_RE = new RegExp(VERIFY_TERMINATOR, "y");
@@ -3755,7 +3808,12 @@ export function verifyBatchRefused(text: string, at: number): boolean {
  * branch outside the class.
  */
 export const VERIFY_NOT_PROMISED =
-  `(?!${VERIFY_RUN}${VERIFY_TERMINATOR}${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b)`;
+  `(?!${VERIFY_RUN}${VERIFY_TERMINATOR}${VERIFY_PROMISE_GAP}${VERIFY_PROMISE_WORDS}\\b)` +
+  // ...nor a promise right after `skipped`, before the terminator (v34, issue
+  // #264: `verify pass skipped pending the fix round: will run after.`), nor
+  // an empty reason (`skipped: none`).
+  VERIFY_PROMISE_AFTER +
+  `(?!${VERIFY_RUN}${VERIFY_TERMINATOR}${VERIFY_PROMISE_GAP}${VERIFY_EMPTY_REASON})`;
 
 /**
  * ...and the skip branch's terminator, as a lookahead (v30, issue #260): the
@@ -3790,6 +3848,8 @@ export const VERIFY_GRAMMAR = {
   value: VERIFY_VALUE,
   skipSlot: VERIFY_SKIP_SLOT,
   promiseAfter: VERIFY_PROMISE_AFTER,
+  emptyReason: VERIFY_EMPTY_REASON,
+  notEmptyAfter: VERIFY_NOT_EMPTY_AFTER,
   terminatedByValue: VERIFY_TERMINATED_BY_COUNT,
   notPromised: VERIFY_NOT_PROMISED,
   skipTerminated: VERIFY_SKIP_TERMINATED,
@@ -3834,7 +3894,8 @@ export function leadingTargetBlock(text: string): { refs: string[]; lines: strin
 /**
  * The verify-brief template's opening (skills `review-floor/SKILL.md`): the
  * brief's first line after its leading target block, emphasis allowed. A brief
- * opening this way is a review whatever agent type it went to. A quote mark
+ * opening this way is a review whatever agent type it went to, except an
+ * implementer type (`isReviewLaunch`). A quote mark
  * (`>`, `"`) before it is a QUOTED template, not this brief's opening. Fix
  * round 1 adds the two openers sessions write for a scoped or closing verify
  * (`SCOPED VERIFY PASS for …`, 34e229d1; de590bea's three verify briefs). The
@@ -3846,6 +3907,18 @@ export function leadingTargetBlock(text: string): { refs: string[]; lines: strin
  */
 export const VERIFY_TEMPLATE_OPEN_RE = new RegExp(
   String.raw`^[ \t*_]*(?:Adversarial verify of (?:${VERIFY_ROUND_SCOPE}|[A-Za-z][\w-]{0,40}[ \t]+)?fix round|Scoped verify pass|Closing verify pass)\b`,
+  "i",
+);
+
+/**
+ * A VERIFY LAUNCH's opening for `silenceFlags`: the template, or the two E4
+ * openers opencode verify briefs use (`Fresh verifier`, `You are a fresh
+ * verifier`). Ruling N7: the E4 openers widen verify-launch matching only and
+ * make no review, so a launch they open reaches `silenceFlags` only when it is
+ * a review by its type or another opener.
+ */
+export const VERIFY_LAUNCH_OPEN_RE = new RegExp(
+  String.raw`(?:${VERIFY_TEMPLATE_OPEN_RE.source})|^[ \t*_]*(?:Fresh verifier|You are a fresh verifier)\b`,
   "i",
 );
 
@@ -3940,7 +4013,8 @@ const VERIFY_STATEMENT_RE = new RegExp(
     // group, so the numbering below is unchanged, and it is optional, so `m[1]`
     // is `undefined` for an unscoped round where it used to be `""`.
     // Groups: 1 scope, 2 round, 3 `class-check sweep` (v24), 4 run, 5 skip.
-    String.raw`\((${VERIFY_ROUND_SCOPE})(?:fix[ \t]+round[ \t]*(\d{1,4})?|(class[- ]check[ \t]+sweep)\b)(` +
+    String.raw`\((${VERIFY_ROUND_SCOPE})(?:fix[ \t]+round[ \t]*(\d{1,4})?` +
+    String.raw`|(${VERIFY_CLASS_CHECK}(?:${VERIFY_CLASS_CHECK_ROUND_LEAD}round[ \t]*\d{1,4}(?!\d)|(?![ \t]*\d)))\b)(` +
     VERIFY_RUN +
     `)${VERIFY_TERMINATOR}` +
     String.raw`|(skipped)\b` +
@@ -3970,6 +4044,14 @@ const VERIFY_TRAILING_SCOPE_RE = new RegExp(
 const VERIFY_FINDINGS_CAP_RE = new RegExp(
   `^${VERIFY_LEAD}(\\d{1,4})[ \\t]*` +
     String.raw`(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`,
+  "i",
+);
+/** D before X (v34), `VERIFY_COUNT_FIRST`'s second order: groups 1 D, 2 I, 3 X. */
+const VERIFY_DEFECTS_FIRST_CAP_RE = new RegExp(
+  `^${VERIFY_LEAD}` +
+    String.raw`(\d{1,4})[ \t]*(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:defects?|defekt(?:er)?)[ \t]*` +
+    String.raw`\([ \t]*(\d{1,4})[ \t]+(?:injected|innført)[ \t]*\)[ \t]+of[ \t]+` +
+    String.raw`(\d{1,4})[ \t]*(?:[A-Za-zæøåÆØÅ-]{1,12}[ \t]+){0,2}(?:findings?|funn)\b`,
   "i",
 );
 /**
@@ -4067,6 +4149,9 @@ const VERIFY_PROMISE_AFTER_RE = new RegExp(
   "i",
 );
 
+/** An empty reason (v34) behind the promise gap — the extractor's `VERIFY_NOT_EMPTY_AFTER`. */
+const VERIFY_EMPTY_FIRST_RE = new RegExp(`^${VERIFY_PROMISE_GAP}${VERIFY_EMPTY_REASON}`, "i");
+
 /** A skip's bracket in the C2 shape: scope, round, batch (v28), items (fix round 1). */
 const VERIFY_SKIP_SCOPE_RE = new RegExp(
   String.raw`\bskipped[ \t]*\((${VERIFY_ROUND_SCOPE})${VERIFY_ROUND_PHRASE}[ \t]*\d{0,4}` +
@@ -4086,6 +4171,7 @@ export const VERIFY_PARSER_SOURCES = {
   skipTail: VERIFY_SKIP_VALUE_TAIL_RE.source,
   promiseFirst: VERIFY_PROMISE_FIRST_RE.source,
   promiseAfter: VERIFY_PROMISE_AFTER_RE.source,
+  emptyFirst: VERIFY_EMPTY_FIRST_RE.source,
   batch: VERIFY_BATCH_RE.source,
   skipScope: VERIFY_SKIP_SCOPE_RE.source,
 } as const;
@@ -4109,6 +4195,16 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
   // Bounded by the NEXT statement, so a recap's dispositions cannot bleed.
   const restOf = (i: number) =>
     quote.slice(raw[i]!.index + raw[i]![0].length, starts[i + 1] ?? quote.length);
+  // ...but an EMPTY reason is read to the line's end, as the extractor reads
+  // it, whatever statement follows on that line (fix round 1 batch 2).
+  const lineOf = (i: number) => quote.slice(raw[i]!.index + raw[i]![0].length);
+  // Is the `verify pass skipped` statement at `i` refused: a promise or an
+  // empty reason? The template guard below asks the same question.
+  const skipRefused = (i: number): boolean =>
+    VERIFY_PROMISE_FIRST_RE.test(restOf(i)) ||
+    VERIFY_EMPTY_FIRST_RE.test(lineOf(i)) ||
+    // A promise right after `skipped`, before the terminator (v34).
+    VERIFY_PROMISE_AFTER_RE.test(raw[i]![0].slice(raw[i]![0].search(/skipped/i) + "skipped".length));
   // The round a full-template skip inherits from the zero tally before it (v21).
   let carried: { round: number | null; scope: string | null; batch: number | null; items: number | null } | null =
     null;
@@ -4118,7 +4214,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     const opensLine = VERIFY_OPENS_LINE_RE.test(quote.slice(0, m.index));
     const opensSentence = opensLine || VERIFY_OPENS_SENTENCE_RE.test(quote.slice(0, m.index));
     if (m[5]) {
-      if (VERIFY_PROMISE_FIRST_RE.test(rest)) continue;
+      if (skipRefused(i)) continue;
       // THE ROUND A SKIP NAMES (fix round 1): `verify pass skipped (fix round
       // 4): …` before the colon, or `verify pass skipped: comments only (fix
       // round 3)` in a bracket opening near the reason. Read as null, every
@@ -4163,7 +4259,8 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     const afterBatch = (m[4] ?? "").slice(batchM?.length ?? 0);
     const trailing = !m[1]?.trim() ? VERIFY_TRAILING_SCOPE_RE.exec(afterBatch) : null;
     const scope = (m[1]?.trim() || trailing?.[1] || "").toLowerCase() || null;
-    const round = m[2] ? Number(m[2]) : m[3] ? 3 : null;
+    // A class check is round 3 unless its bracket states the round (batch 3).
+    const round = m[2] ? Number(m[2]) : m[3] ? Number(/(\d+)$/.exec(m[3])?.[1] ?? 3) : null;
     const itemsM = VERIFY_ITEMS_RE.exec(afterBatch);
     const items = itemsM ? Number(itemsM[1]) : null;
     // THE VALUE DECIDES, AND A COUNT WINS (`VERIFY_VALUE`'s own order). A skip
@@ -4180,6 +4277,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       const tail = !head && VERIFY_SKIP_VALUE_TAIL_RE.test(m[4] ?? "");
       if (head || tail) {
         const reason = head ? rest.slice(head[0].length) : rest;
+        const reasonLine = head ? lineOf(i).slice(head[0].length) : lineOf(i);
         // THE TERNARY IS A NO-OP since fix round 5: the two regexes are
         // byte-identical, both composed from `VERIFY_PROMISE_GAP`. It is left
         // standing because the two CALL SITES are different questions and the
@@ -4188,6 +4286,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
         if (head ? VERIFY_PROMISE_AFTER_RE.test(reason) : VERIFY_PROMISE_FIRST_RE.test(reason)) {
           continue;
         }
+        if (VERIFY_EMPTY_FIRST_RE.test(reasonLine)) continue;
         out.push({
           skip: true,
           round,
@@ -4205,9 +4304,13 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       }
       continue;
     }
-    const f = VERIFY_FINDINGS_CAP_RE.exec(rest)!;
-    const afterFindings = rest.slice(f[0].length);
-    const d = VERIFY_DEFECTS_AFTER_RE.exec(afterFindings);
+    // X then D (the mandate's order), or D (I) of X (v34): one of the two
+    // matched, since `VERIFY_COUNT_FIRST` is their union.
+    const f = VERIFY_FINDINGS_CAP_RE.exec(rest);
+    const dFirst = f ? null : VERIFY_DEFECTS_FIRST_CAP_RE.exec(rest)!;
+    const findings = Number(f ? f[1] : dFirst![3]);
+    const afterFindings = rest.slice((f ?? dFirst)![0].length);
+    const d = f ? VERIFY_DEFECTS_AFTER_RE.exec(afterFindings) : null;
     // The injected slot rides on D and only on D: with no D there is nothing
     // for I to be a subset of.
     const inj = d ? VERIFY_INJECTED_AFTER_RE.exec(afterFindings.slice(d[0].length)) : null;
@@ -4219,11 +4322,13 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     // being invented from the tail; `defects` is null with no slot either way,
     // so all the guard bought was an inert count the payload could not show.
     const inert = VERIFY_INERT_AFTER_RE.exec(afterDefects);
-    const defects = d ? Number(d[1]) + (inert ? Number(inert[1]) : 0) : null;
+    const stated = dFirst ? Number(dFirst[1]) : d ? Number(d[1]) : null;
+    const defects = stated !== null ? stated + (inert ? Number(inert[1]) : 0) : null;
+    const injectedStated = dFirst ? Number(dFirst[2]) : inj ? Number(inj[1]) : null;
     // I > D is refused, not clamped: a line that says it injected more defects
     // than it found is misstated, and either number could be the wrong one.
     // Compared against the FOLDED D, since the contract counts inert fixes in D.
-    const injected = inj && defects !== null && Number(inj[1]) <= defects ? Number(inj[1]) : null;
+    const injected = injectedStated !== null && defects !== null && injectedStated <= defects ? injectedStated : null;
     // THE FULL TEMPLATE WRITTEN AROUND A SKIP (v21, session e364741a):
     // `verify pass (fix round 3): 0 findings, 0 defects (0 injected) — red→green
     // 0/0 — verify pass skipped: …` is one decision, the skip, and its zero
@@ -4233,8 +4338,10 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     const next = raw[i + 1];
     if (
       next?.[5] &&
-      !VERIFY_PROMISE_FIRST_RE.test(restOf(i + 1)) &&
-      Number(f[1]) === 0 &&
+      // ...and a REFUSED skip after it is no skip (fix round 1 batch 2): the
+      // pass stands, as it does before `skipped: pending`.
+      !skipRefused(i + 1) &&
+      findings === 0 &&
       (defects === null || defects === 0) &&
       VERIFY_TEMPLATE_FILLER_RE.test(inert ? afterDefects.slice(inert[0].length) : afterDefects)
     ) {
@@ -4247,7 +4354,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       scope,
       batch,
       items,
-      findings: Number(f[1]),
+      findings,
       defects,
       inertFixes: inert ? Number(inert[1]) : null,
       injected,
@@ -4330,9 +4437,11 @@ export function normalizeVerifyScope(scope: string | null): string {
   const slice = VERIFY_SLICE_LEAD_RE.exec(scope);
   // `PR#250`, `PR #250` and `PR 250` are `#250`; `claude-usage#250` is
   // `claude-usage #250` (fix round 2), so every spelling reaches `GATE_PR_RE`.
+  // A `pr<N>` inside a repo-shaped token is part of its name (fix round 2
+  // batch 4): `nm-ai-grocerybot-pr14 P3` is a repo and a slice, not `#14`.
   const rest = (slice ? scope.slice(slice[0].length) : scope)
     .replace(/([\w.-])#(\d)/g, "$1 #$2")
-    .replace(/\bpr[ \t]*#?(\d{1,6})\b/gi, "#$1");
+    .replace(/(?<![\w.-])pr[ \t]*#?(\d{1,6})\b/gi, "#$1");
   const refs: string[] = [];
   GATE_PR_RE.lastIndex = 0;
   for (let m = GATE_PR_RE.exec(rest); m; m = GATE_PR_RE.exec(rest)) {
@@ -4345,8 +4454,41 @@ export function normalizeVerifyScope(scope: string | null): string {
   // other scope is a slice, keyed `slice:<name>` however it was spelled.
   if (refs.length) return refs.join(",");
   if (slice) return `slice:${slice[0].replace(/\s+/g, "").toLowerCase()}`;
-  const name = rest.replace(/[\s,]+$/, "").trim().toLowerCase();
+  const name = rest.replace(/[\s,]+$/, "").trim().replace(/\s+/g, " ").toLowerCase();
   return name ? `slice:${name}` : "";
+}
+
+/**
+ * THE SCOPE KEY OF A VERIFY ROUND, for the dedup, `silenceFlags` and the
+ * class-check count alike:
+ * `strongVerifyScope` (a weak scope keys as no scope, fix round 2), with ONE
+ * PR, ONE KEY (fix round 1): a bare `#250` keys with `claude-usage #250` when
+ * the session names #250 in one repo only; with two, each keeps its repo.
+ * `parsed[i]` is `parseVerifyStatements(verifyEvents[i].quote)`.
+ */
+export function verifyRoundScopes(
+  verifyEvents: readonly Pick<LedgerVerifyEvent, "sessionId" | "quote">[],
+  parsed: readonly (readonly Pick<VerifyStatement, "scope">[])[] = verifyEvents.map((e) => parseVerifyStatements(e.quote)),
+): (sid: string | null, st: Pick<VerifyStatement, "scope">) => string {
+  const repos = new Map<string, Set<string>>();
+  verifyEvents.forEach((e, i) => {
+    for (const st of parsed[i]!)
+      for (const part of normalizeVerifyScope(st.scope).split(",")) {
+        const m = /^([^#,]+)#(\d+)$/.exec(part);
+        if (m) {
+          const k = `${e.sessionId ?? ""}\x1f${m[2]}`;
+          repos.set(k, (repos.get(k) ?? new Set()).add(m[1]!));
+        }
+      }
+  });
+  return (sid, st) =>
+    strongVerifyScope(st.scope)
+      .split(",")
+      .map((part) => {
+        const m = /^([^#,]*)#(\d+)$/.exec(part);
+        return m && (repos.get(`${sid ?? ""}\x1f${m[2]}`)?.size ?? 0) <= 1 ? `#${m[2]}` : part;
+      })
+      .join(",");
 }
 
 /**
@@ -4425,8 +4567,8 @@ const verifyStatementKey = (
   scope: string = normalizeVerifyScope(s.scope),
 ): string =>
   // A STATED SCOPE IS THE ROUND'S IDENTITY (v24, ruling C1): (session, scope,
-  // round), last statement wins. A re-tally of a scoped round is a correction;
-  // a merge splits it only as it splits an unscoped key (fix round 1).
+  // round). Within the key a line of another tally is another round (D7);
+  // `dedupVerifyStatements` decides that, not the key.
   // `batch B` (v28) joins either key only when stated, so a batchless line
   // keeps its v27 key and batches of one round stay apart.
   (scope !== ""
@@ -4457,40 +4599,41 @@ const isScoped = (s: VerifyStatement): boolean => normalizeVerifyScope(s.scope) 
  * every verify number in `PipelineCompliance` is counted over. Exported so an
  * audit re-parse runs the same fold the report does.
  *
- * Keyed by `verifyStatementKey`, last statement wins, with three refinements
- * (v21, reworked in fix round 1 against the 60-day corpus):
+ * ONE KEY PER ROUND AS WRITTEN (v34, ruling D7, issue #260): a strongly
+ * scoped line keys on (session, scope, round, batch); an unscoped or weakly
+ * scoped line on v27's shape key, `batch B` appended when stated
+ * (`verifyStatementKey`). NOTHING FOLDS
+ * ONE KEY INTO ANOTHER: a line with another scope or batch, a batchless line
+ * beside batched ones, an unscoped line beside a scoped one and a round-less
+ * skip beside a named one are each their own round. A mixed restatement
+ * counts twice; v28–v33's absorb rules (`sameBatch`, `batchedSet`, the batch
+ * conversion and the scoped/unscoped shape lookup) folded distinct passes —
+ * the round-15 audit measured 5 (claude-skills #1 round 1 kept 1 of 3).
  *
- * 1. AN UNSCOPED KEY HOLDS SEVERAL ROUNDS when a MERGE of the session lies
- *    between two of its statements and the later one OPENS its line (a scoped
- *    key never splits, v24). `verify pass (fix
- *    round 1): 8 findings, 1 defect` stated for P6 and again, two hours and one
- *    merge later, for P7 is two rounds that one session numbered alike. A UI
- *    merge (`composed-unconfirmed`) ends a PR's work as surely as a landed
- *    one, so it counts too (see below for the state that does not).
- * 2. ...UNLESS THE STATEMENT'S BLOCK IS A RECAP: two or more statements of one
- *    message (same session and timestamp) restate rounds already counted. A
- *    landing summary re-emits every round of the PR it just merged,
- *    line-opening and bold (bf8dd6b1: four lines 17 s after #511). The v21
- *    round-order exception is gone (v24, issue #243); a recap that restates a
- *    round beside the next PR's same-keyed new one folds them, which a scoped
- *    line avoids.
- * 3. A ROUND-LESS SKIP has no key coordinates beyond "a skip", so it is placed
- *    by the session's own sequence instead: a bulleted or mid-sentence one is a
- *    mention and folds into the session's latest skip; a sentence-opening one
- *    is a NEW skip after a merge, or more than `VERIFY_SKIP_RESTATE_MS` after
- *    the latest skip — EMPLOYER sessions merge in the UI this ledger cannot see, so
- *    the clock is all that separates two PRs' skips there — and a restatement
- *    inside it. A later skip that NAMES its round, within
- *    `VERIFY_SKIP_ABSORB_MS` (or anywhere in a recap block) and no merge, is
- *    the round-less one restated with its round, and takes its place.
- * 4. A BATCHED LINE (v28) keys on v27's key with B appended, and a batchless
- *    line of a finding set that has batches is that set (`sameSet`, below;
- *    the specification is the class-check table in the batch test file).
+ * A SCOPED KEY HOLDS ONE ROUND PER TALLY (D7, overnight ruling 2026-10-19,
+ * Rune to confirm): a line with the same skip and X as one of the key's
+ * rounds, and the same D, I and red→green where both state them, restates it
+ * and folds into the latest such, keeping every slot the round stated
+ * (`VerifyTally`); any other tally is a second round, merge or none. The key stays literal (C1):
+ * the tally only decides restatement.
  *
- * A merge row counts as a boundary when it LANDED or was COMPOSED for a UI
- * merge — not when it is `merge-unconfirmed`, which is mostly a refused
- * command: measured, it split one restatement (448e9382 re-stated its round 6
- * eleven seconds after an unconfirmed #244) and no real round.
+ * Within an UNSCOPED key, which carries its tally, last statement wins, with
+ * two refinements (v21):
+ *
+ * 1. A MERGE SPLITS A KEY when a merge of the session lies between two of its
+ *    statements and the later one OPENS its line and is not part of a recap.
+ *    A UI merge (`composed-unconfirmed`) counts; `merge-unconfirmed`, mostly a
+ *    refused command, does not (448e9382 restated its round 6 eleven seconds
+ *    after an unconfirmed #244).
+ * 2. A RECAP is a block (one message: same session and timestamp) of two or
+ *    more statements whose keys are already counted; none of them splits.
+ *
+ * A ROUND-LESS SKIP has no key beyond "a skip of this session", so it is
+ * placed by the session's own sequence: a bulleted or mid-sentence one folds
+ * into the session's latest round-less skip; a sentence-opening one is a NEW
+ * skip after a merge or more than `VERIFY_SKIP_RESTATE_MS` after it. A later
+ * skip naming its round with the same reason (`skipReasonOf`) and no merge
+ * between is that skip restated (an identical restatement, which D7 dedups).
  */
 export function dedupVerifyStatements(
   verifyEvents: readonly LedgerVerifyEvent[],
@@ -4503,118 +4646,49 @@ export function dedupVerifyStatements(
   }
   const mergedBetween = (sessionId: string | null, from: string, to: string): boolean =>
     !!sessionId && (boundaries.get(sessionId) ?? []).some((t) => t > from && t < to);
-  const apart = (from: string, to: string): number => Date.parse(to) - Date.parse(from);
-  type Round = { st: VerifyStatement; at: string | null; loose: boolean; sid: string; gone: boolean };
+  type Round = { st: VerifyStatement; at: string | null; tally: VerifyTally };
   const all: Round[] = [];
-  const bySession = new Map<string, Round[]>();
   const byKey = new Map<string, Round>();
+  const lastLoose = new Map<string, Round>();
   const parsed = verifyEvents.map((e) => parseVerifyStatements(e.quote));
-  // ONE PR, ONE KEY (fix round 1): a bare `#250` keys with `claude-usage #250`
-  // when the session names #250 in one repo only; with two, each keeps its repo.
-  const repos = new Map<string, Set<string>>();
-  verifyEvents.forEach((e, i) => {
-    for (const st of parsed[i]!)
-      for (const part of normalizeVerifyScope(st.scope).split(",")) {
-        const m = /^([^#,]+)#(\d+)$/.exec(part);
-        if (m) {
-          const k = `${e.sessionId ?? ""}\x1f${m[2]}`;
-          repos.set(k, (repos.get(k) ?? new Set()).add(m[1]!));
-        }
-      }
-  });
-  // A WEAK scope keys as no scope (fix round 2): `strongVerifyScope`.
-  const scopeOf = (sid: string | null, st: VerifyStatement): string =>
-    strongVerifyScope(st.scope)
-      .split(",")
-      .map((part) => {
-        const m = /^([^#,]*)#(\d+)$/.exec(part);
-        return m && (repos.get(`${sid ?? ""}\x1f${m[2]}`)?.size ?? 0) <= 1 ? `#${m[2]}` : part;
-      })
-      .join(",");
+  const scopeOf = verifyRoundScopes(verifyEvents, parsed);
   const keyOf = (sid: string | null, st: VerifyStatement) => verifyStatementKey(sid, st, scopeOf(sid, st));
-  const scoped = (sid: string | null, st: VerifyStatement) => scopeOf(sid, st) !== "";
-  // A SCOPED round by its unscoped key too (v24): a recap that restates it
-  // without the scope is the same round, not a second one (0d42c638). Only a
-  // line with NO scope (fix round 2): a weak name beside a strong one names
-  // another slice (34e229d1: `orientation-cost` r2 and `P3` r2 tally alike).
-  const byShape = new Map<string, Round>();
-  const shapeKey = (sid: string | null, st: VerifyStatement) => verifyStatementKey(sid, st, "");
-  // The v27 lookups see batchless rounds only: a round a batch line took over,
-  // or one it absorbed, is out of them (they key batchless lines alone).
-  const live = (r: Round | undefined): Round | undefined => (r && !r.gone && r.st.batch === null ? r : undefined);
-  const known = (sid: string | null, st: VerifyStatement): Round | undefined =>
-    live(byKey.get(keyOf(sid, st))) ?? (st.scope ? undefined : live(byShape.get(shapeKey(sid, st))));
-  const tally = (st: VerifyStatement) => [st.skip, st.findings, st.defects].join("/");
-  const lastSkip = new Map<string, Round>();
-  /**
-   * THE BATCH RULES (class check, round 3), one predicate each, read by a scan
-   * of the session's rounds — the table in test/fix-round-batch-v28.test.ts
-   * is their specification. Rounds 1 and 2 kept them in four maps keyed by
-   * (session, scope, round), whose single slots and key deletions lost a
-   * converted round and let a weak scope reach a strong one.
-   *
-   * `sameSet`: may this round and this line be ONE FINDING SET? (1) Two strong
-   * scopes are one set only when they are the same scope. (2) A weak scope is
-   * never a strong scope's set, either way; toward a weak or absent scope it
-   * is no scope at all. (3) Otherwise one set, unless a merge of the session
-   * lies between and v27 would split the pair: a line that opens its line
-   * outside a recap splits from an unscoped round (`split`), and a strong
-   * line from an unscoped one at any merge (`bare`). A strong pair never
-   * splits: v27 splits a scoped key only on a changed tally, and a batch and
-   * its finding set's batchless line always tally apart. `split` null asks
-   * with no merge at all (the recap test).
-   */
-  const kind = (sid: string | null, st: VerifyStatement): string => {
-    const k = scopeOf(sid, st);
-    return k !== "" ? `strong:${k}` : st.scope ? "weak" : "none";
-  };
-  const isStrong = (k: string) => k.startsWith("strong:");
-  const sameSet = (r: Round, sid: string | null, st: VerifyStatement, at: string | null, split: boolean | null): boolean => {
-    if (r.gone || r.loose || r.st.round !== st.round) return false;
-    const a = kind(sid, r.st);
-    const b = kind(sid, st);
-    if (isStrong(a) && isStrong(b)) return a === b;
-    if ((isStrong(a) && b === "weak") || (isStrong(b) && a === "weak")) return false;
-    if (split === null || !r.at || !at || !mergedBetween(sid, r.at, at)) return true;
-    return !split && !isStrong(b);
-  };
-  /**
-   * `sameBatch`: is this round the batch line's own key — v27's lookups with
-   * B appended? Same round and batch, and the same strong scope; or, for a
-   * weak or absent scope, the same tally (an unscoped line's key carries it),
-   * with an unscoped line reaching a strong round of its tally and a strong
-   * line an unscoped one of its tally stated with no merge between (`bare`).
-   */
-  const sameBatch = (r: Round, sid: string | null, st: VerifyStatement, at: string | null, bare: boolean): boolean => {
-    if (r.gone || r.loose || r.st.round !== st.round || r.st.batch !== st.batch) return false;
-    const a = kind(sid, r.st);
-    const b = kind(sid, st);
-    if (isStrong(b))
-      return a === b || (bare && !r.st.scope && tally(r.st) === tally(st) && !(r.at && at && mergedBetween(sid, r.at, at)));
-    if (isStrong(a)) return !st.scope && tally(r.st) === tally(st);
-    return tally(r.st) === tally(st);
-  };
-  const latest = (rounds: Round[], ok: (r: Round) => boolean): Round | undefined => {
-    for (let j = rounds.length - 1; j >= 0; j--) if (ok(rounds[j]!)) return rounds[j];
-    return undefined;
-  };
+  const scopedRounds = new Map<string, Round[]>();
   let verifyStatements = 0;
   // Restatements of one round MERGE the I slot (fix round 2): a slotless
   // recap keeps the I an earlier statement carried, so the count does not
-  // depend on which came last. Two different slotted I: the last one wins.
-  const fold = (r: Round, st: VerifyStatement, at: string | null) => {
+  // depend on which came last. Under an UNSCOPED key two different slotted I
+  // restate each other and the last one wins; under a scoped key they are two
+  // rounds (`restatesVerifyTally`), and a D-less line keeps the round's D too (`keepD`).
+  const fold = (r: Round, st: VerifyStatement, at: string | null, keepD = false) => {
     // ...and keep a scope and items an unscoped restatement does not repeat (v24).
-    const next = { ...st, scope: st.scope ?? r.st.scope, batch: st.batch ?? r.st.batch, items: st.items ?? r.st.items };
+    const next = { ...st, scope: st.scope ?? r.st.scope, items: st.items ?? r.st.items };
+    if (keepD && st.defects === null && r.st.defects !== null) next.defects = r.st.defects;
+    // ...and the inert-fix count of the same D, whichever line stated it (fix round 2 batch 2).
+    next.inertFixes = keptInert(r.st.defects, r.st.inertFixes, next.defects, st.inertFixes);
     r.st = st.injected === null && r.st.injected != null ? { ...next, injected: r.st.injected } : next;
     r.at = at ?? r.at;
+    r.tally = keepVerifyTally(r.tally, st);
   };
-  const add = (st: VerifyStatement, at: string | null, loose: boolean, key: string | null, sid: string) => {
-    const r: Round = { st, at, loose, sid, gone: false };
+  const add = (st: VerifyStatement, at: string | null): Round => {
+    const r: Round = { st, at, tally: verifyTallyOf(st) };
     all.push(r);
-    bySession.set(sid, [...(bySession.get(sid) ?? []), r]);
-    if (key !== null) byKey.set(key, r);
-    if (key !== null && scoped(sid, st)) byShape.set(shapeKey(sid, st), r);
-    if (st.skip) lastSkip.set(sid, r);
+    return r;
+  };
+  // A ROUND-LESS SKIP RESTATED WITH ITS ROUND (fix round 1 batch 1): a
+  // round-naming skip that would open a new round takes the session's latest
+  // round-less skip instead when both state the same reason and no merge lies
+  // between. Measured 90 days before round 15: 7 sessions, 22 s to 48 min apart.
+  const unnamed = new Set<Round>();
+  const restatesLoose = (sid: string | null, st: VerifyStatement, at: string | null): Round | undefined => {
+    const loose = lastLoose.get(sid ?? "");
+    if (!st.skip || !loose || !unnamed.has(loose)) return undefined;
+    const reason = skipReasonOf(st);
+    if (!reason || reason !== skipReasonOf(loose.st)) return undefined;
+    if (loose.at && at && mergedBetween(sid, loose.at, at)) return undefined;
+    unnamed.delete(loose);
+    fold(loose, st, at);
+    return loose;
   };
   for (let i = 0; i < verifyEvents.length; ) {
     // ONE BLOCK = the rows of one message: same session, same timestamp.
@@ -4630,123 +4704,140 @@ export function dedupVerifyStatements(
     const sid = head.sessionId ?? "";
     const at = head.timestamp ?? null;
     const isLoose = (st: VerifyStatement) => st.skip && st.round === null;
-    const mine = () => bySession.get(sid) ?? [];
-    // A batchless line of a finding set that has batches restates them (3).
-    const batchedSet = (st: VerifyStatement, split: boolean | null) =>
-      st.round !== null && mine().some((r) => r.st.batch !== null && sameSet(r, head.sessionId, st, at, split));
-    // A RECAP is a block of two or more restated rounds; none of them splits.
-    // v21-v23 also split a restated round that a LOWER round of the block
-    // followed across a merge, assuming a recap restates one PR; a closing
-    // recap of PR A r1, A r2 and B r1 then minted phantom rounds of A r2
-    // (issue #243). Deleted in v24: a scoped line keys on its scope instead.
-    const recapped = new Set(
-      block.filter(
-        (st) =>
-          !isLoose(st) &&
-          (st.batch === null
-            ? !!known(head.sessionId, st) || batchedSet(st, null)
-            : mine().some(
-                (r) =>
-                  sameBatch(r, head.sessionId, st, at, false) ||
-                  (r.st.batch === null && sameSet(r, head.sessionId, st, at, null)),
-              )),
-      ),
-    );
+    const recapped = new Set(block.filter((st) => !isLoose(st) && byKey.has(keyOf(head.sessionId, st))));
     const recap = recapped.size >= 2;
     for (const st of block) {
       verifyStatements++;
-      const last = lastSkip.get(sid);
-      const quiet = (r: Round | undefined, window: number) =>
-        !!r && (!r.at || !at || (!mergedBetween(head.sessionId, r.at, at) && apart(r.at, at) <= window));
       if (isLoose(st)) {
-        if (last && (!st.opensSentence || quiet(last, VERIFY_SKIP_RESTATE_MS))) {
-          // A mention, or a restatement: the round stays whatever it was.
-          last.at = at ?? last.at;
-          if (last.loose) fold(last, st, at);
-        } else add(st, at, true, null, sid);
+        const last = lastLoose.get(sid);
+        const quiet =
+          !!last &&
+          (!last.at ||
+            !at ||
+            (!mergedBetween(head.sessionId, last.at, at) && Date.parse(at) - Date.parse(last.at) <= VERIFY_SKIP_RESTATE_MS));
+        // A mention, or a restatement: the skip stays the one it was — and
+        // one a round-naming skip restated keeps that statement (448e9382).
+        if (last && (!st.opensSentence || quiet)) {
+          if (unnamed.has(last)) fold(last, st, at);
+          else last.at = at ?? last.at;
+        } else {
+          const r = add(st, at);
+          lastLoose.set(sid, r);
+          unnamed.add(r);
+        }
         continue;
       }
-      // A merge splits a pair when the later line opens its line and is not a
-      // recap (v21).
-      const split = st.opensLine && !(recap && recapped.has(st));
-      let prev: Round | undefined;
-      if (st.batch === null) {
-        if (batchedSet(st, split)) continue;
-        prev = known(head.sessionId, st);
-        // ...and the other way round (fix round 1): an unscoped round stated
-        // first takes the scoped restatement with its tally, no merge between.
-        const key = keyOf(head.sessionId, st);
-        const bare = !prev && scoped(head.sessionId, st) ? live(byKey.get(shapeKey(head.sessionId, st))) : undefined;
-        if (bare && !bare.loose && !bare.st.scope && !(bare.at && at && mergedBetween(head.sessionId, bare.at, at))) {
-          prev = bare;
-          byKey.set(key, bare);
-          byShape.set(shapeKey(head.sessionId, st), bare);
+      const key = keyOf(head.sessionId, st);
+      if (scopeOf(head.sessionId, st) !== "") {
+        // A SCOPED KEY holds one round per tally: a line restating one of
+        // its rounds folds into the latest such, and any other tally is
+        // another round, merge or none.
+        const rounds = scopedRounds.get(key) ?? [];
+        const same = rounds.findLast((r) => restatesVerifyTally(r.tally, st));
+        if (same) fold(same, st, at, true);
+        else {
+          const r = restatesLoose(head.sessionId, st, at) ?? add(st, at);
+          scopedRounds.set(key, [...rounds, r]);
+          byKey.set(key, r);
         }
-      } else {
-        prev = latest(mine(), (r) => sameBatch(r, head.sessionId, st, at, true));
-        // The batchless rounds of this finding set, stated before its first
-        // batch, were that batch (3): the latest strongly scoped one (else
-        // the latest) takes the batch line, with the batch line's tally, and
-        // the rest of ITS set are gone. An unscoped batch line can reach two
-        // strong scopes, or a strong and a weak one; the other keeps its round
-        // (principles 1 and 2).
-        const set = prev ? [] : mine().filter((r) => r.st.batch === null && sameSet(r, head.sessionId, st, at, split));
-        if (set.length > 0) {
-          const first = latest(set, (r) => isStrong(kind(head.sessionId, r.st))) ?? set[set.length - 1]!;
-          const fk = kind(head.sessionId, first.st);
-          for (const r of set) {
-            const k = kind(head.sessionId, r.st);
-            if (r !== first && (isStrong(fk) ? k === fk || k === "none" : !isStrong(k))) r.gone = true;
-          }
-          first.st = { ...st, scope: st.scope ?? first.st.scope, items: st.items ?? first.st.items };
-          first.at = at ?? first.at;
-          continue;
-        }
-      }
-      if (!prev && st.skip && last?.loose && quiet(last, recap ? Infinity : VERIFY_SKIP_ABSORB_MS)) {
-        // The round-less skip, restated with its round — at any distance when
-        // the restatement sits in a recap (448e9382: 48 min, in a block that
-        // re-emits rounds 1–6).
-        last.loose = false;
-        fold(last, st, at);
-        if (st.batch === null) byKey.set(keyOf(head.sessionId, st), last);
         continue;
       }
-      // A merge splits a key when the later line opens its line and is not a
-      // recap. A scoped key keys no tally, so it splits only when the tally
-      // changed too: the same tally after the merge is the round restated.
+      const prev = byKey.get(key);
       const splits =
-        split &&
+        st.opensLine &&
+        !(recap && recapped.has(st)) &&
         !!prev?.at &&
         !!at &&
-        mergedBetween(head.sessionId, prev!.at!, at) &&
-        (!scoped(head.sessionId, st) || tally(prev!.st) !== tally(st));
-      if (!prev || splits) {
-        add(st, at, false, st.batch === null ? keyOf(head.sessionId, st) : null, sid);
-        continue;
-      }
-      fold(prev, st, at);
+        mergedBetween(head.sessionId, prev.at, at);
+      if (!prev || splits) byKey.set(key, restatesLoose(head.sessionId, st, at) ?? add(st, at));
+      else fold(prev, st, at);
     }
   }
-  return { statements: verifyStatements, rounds: all.filter((r) => !r.gone).map((r) => r.st) };
+  return { statements: verifyStatements, rounds: all.map((r) => r.st) };
 }
+
+/**
+ * A skip's REASON: its disposition up to the first emphasis mark, dash,
+ * bracket or punctuation (`comments only`, `no production code`). Empty when
+ * the skip states none.
+ */
+const skipReasonOf = (st: VerifyStatement): string =>
+  st.disposition
+    // ...after an opening empty word (`no — docs only`; a `none` opening is
+    // refused before this), which names no reason of its own (fix round 1 batch 2).
+    .replace(/^[*_`"' ]*(?:none|n\/a|no|nothing)[*_`"']*(?:\s[—–-]\s|[,;:.])\s*/, "")
+    .split(/\*\*|\s[—–-]\s|[(),;:.]/)[0]!
+    .replace(/[*_]/g, "")
+    .trim();
+
+/**
+ * The tally slots a scoped round has stated so far (fix round 1 batch 4): a
+ * later line that omits D, I or red→green keeps the round's, so which line
+ * came last never decides whether the next one restates it.
+ */
+type VerifyTally = Pick<VerifyStatement, "skip" | "findings" | "defects" | "inertFixes" | "injected"> & {
+  redGreen: string | null;
+};
+const verifyTallyOf = (st: VerifyStatement): VerifyTally => ({
+  skip: st.skip,
+  findings: st.findings,
+  defects: st.defects,
+  inertFixes: st.inertFixes,
+  injected: st.injected,
+  redGreen: redGreenOf(st),
+});
+const keepVerifyTally = (kept: VerifyTally, st: VerifyStatement): VerifyTally => {
+  const now = verifyTallyOf(st);
+  const defects = now.defects ?? kept.defects;
+  return {
+    ...now,
+    defects,
+    inertFixes: keptInert(kept.defects, kept.inertFixes, defects, now.inertFixes),
+    injected: now.injected ?? kept.injected,
+    redGreen: now.redGreen ?? kept.redGreen,
+  };
+};
+/**
+ * The inert-fix count a restatement keeps (fix round 2 batch 2): its own, else
+ * the kept one while D is the same D. The count sits INSIDE D, so it never
+ * survives a change of D. Not part of the restatement test (D7 compares D, I
+ * and red→green), so it decides no split.
+ */
+const keptInert = (keptD: number | null, kept: number | null, nowD: number | null, now: number | null): number | null =>
+  now ?? (nowD !== null && nowD === keptD ? kept : null);
+
+/**
+ * THE RESTATEMENT TEST OF A SCOPED KEY (D7, overnight ruling 2026-10-19):
+ * the same skip and X, and the same D, I and red→green where both state them.
+ * A slotless line restates a slotted one (v15; D since fix round 1 batch 2).
+ * The dedup and `silenceFlags` both call it over one scope key
+ * (`verifyRoundScopes`), so they cannot disagree.
+ */
+const restatesVerifyTally = (kept: VerifyTally, st: VerifyStatement): boolean => {
+  const same = <T>(x: T | null, y: T | null) => x === null || y === null || x === y;
+  const b = verifyTallyOf(st);
+  return (
+    kept.skip === b.skip &&
+    kept.findings === b.findings &&
+    same(kept.defects, b.defects) &&
+    same(kept.injected, b.injected) &&
+    same(kept.redGreen, b.redGreen)
+  );
+};
+
+/** The `Y/Z` of a `red→green Y/Z` right after the counts, or null. */
+const redGreenOf = (st: VerifyStatement): string | null =>
+  /^[^a-z0-9]*red[ \t]*(?:→|->|-to-|to)[ \t]*green[ \t:]*(\d{1,4}[ \t]*\/[ \t]*\d{1,4})/.exec(st.disposition)?.[1]?.replace(/[ \t]/g, "") ??
+  null;
 
 /**
  * How far apart two sentence-opening round-less skips of one session may be
  * and still be one skip restated, with no merge between. Measured over the
  * 60-day corpus (2026-08-03 → 10-03): the restatements sit 24 s apart
  * (b6f1b7e0), the distinct skips of the EMPLOYER sessions with no visible merge
- * 55 min to 4 h apart (36c8030c, 633c87a6, f6647009) and 14 min after a
- * round-named one (d210dd35).
+ * 55 min to 4 h apart (36c8030c, 633c87a6, f6647009).
  */
 const VERIFY_SKIP_RESTATE_MS = 5 * 60_000;
-
-/**
- * ...and how late a skip that NAMES its round may follow a round-less one and
- * be its restatement: 22 s to 16 min in the corpus (cff993b6, 1ae0e69f,
- * ea2c4274, 01ae3901, 529fde35, bef16597's gate composition).
- */
-const VERIFY_SKIP_ABSORB_MS = 20 * 60_000;
 
 /**
  * THE RE-CHECK LINE (markers v33, round-15 ruling E1): before batch 2 or later
@@ -7125,7 +7216,12 @@ function complianceOf(
  *   (#616) has 7 decisions, 0 slice-changing` and `PR 2 — 7 decisions, 0
  *   slice-changing` twenty minutes later are one, and 44bbc15f's three PR 6
  *   lines (3/0, 3/1 rebuilding, 5/0 after the rebuild) are three.
- * - A class check is one decision per (session, round, surface): two lines
+ * - A class check is one decision per (session, scope, round, surface): two
+ *   lines on two strong scopes (`muninn #702`, `P3`; fix round 1 batch 3) are
+ *   two decisions whatever their surfaces, keyed by `verifyRoundScopes` (`p3`
+ *   is `P3`; fix round 2 batch 3). An unscoped line folds into a scoped check
+ *   of its round and surface in either order, else into an earlier unscoped
+ *   one, so {unscoped, P3, P4} counts 2 in every order. Otherwise two lines
  *   naming the same round fold when one surface's content words contain the
  *   other's (`the mark-span safety guard` / `the mark-span guard`), and no
  *   merge of the session lies between them. Sharing a word is not enough (fix
@@ -7151,24 +7247,30 @@ export function countFixLoopDecisions(
     !!a && !!b && (landed.get(sid) ?? []).some((t) => t > (a < b ? a : b) && t < (a < b ? b : a));
   const keys = new Set<string>();
   const aliases = new Map<string, string>();
-  const classes: { sid: string; round: number; surface: string[]; at?: string | null }[] = [];
+  type Class = { sid: string; round: number; scope: string; surface: string[]; at?: string | null };
+  const ofKind = events.filter((e) => e.kind === kind);
+  const parsed = ofKind.map((e) => parseFixLoopStatement(kind, e.quote));
+  // The verify dedup's own key (fix round 2 batch 3): `p3` is `P3`, `muninn#702`
+  // is `Muninn #702`, and a bare `#702` is the session's one `<repo> #702`.
+  const scopeOf = verifyRoundScopes(ofKind, parsed.map((st) => [{ scope: st?.scope ?? null }]));
+  const sameClass = (c: Class, sid: string, st: FixLoopStatement, at?: string | null) =>
+    c.sid === sid &&
+    c.round === st.round &&
+    (c.surface.every((w) => st.surface.includes(w)) || st.surface.every((w) => c.surface.includes(w))) &&
+    !mergedBetween(sid, c.at, at);
+  const scoped: Class[] = [];
+  const unscoped: { sid: string; st: FixLoopStatement; at?: string | null }[] = [];
   let count = 0;
-  for (const e of events) {
-    if (e.kind !== kind) continue;
+  ofKind.forEach((e, i) => {
     const sid = e.sessionId ?? "";
-    const st = parseFixLoopStatement(kind, e.quote);
+    const st = parsed[i];
     if (st && kind === "class-check" && st.round !== null) {
-      const same = classes.find(
-        (c) =>
-          c.sid === sid &&
-          c.round === st.round &&
-          (c.surface.every((w) => st.surface.includes(w)) || st.surface.every((w) => c.surface.includes(w))) &&
-          !mergedBetween(sid, c.at, e.timestamp),
-      );
-      if (same) continue;
-      classes.push({ sid, round: st.round, surface: st.surface, at: e.timestamp });
+      const scope = scopeOf(sid, { scope: st.scope });
+      if (!scope) return void unscoped.push({ sid, st, at: e.timestamp });
+      if (scoped.some((c) => c.scope === scope && sameClass(c, sid, st, e.timestamp))) return;
+      scoped.push({ sid, round: st.round, scope, surface: st.surface, at: e.timestamp });
       count++;
-      continue;
+      return;
     }
     // `PR 2 (#616)` names the PR for its campaign index (fix round 1), so a
     // later `PR 2` of the session is #616 too.
@@ -7181,8 +7283,17 @@ export function countFixLoopDecisions(
     const key = st
       ? `${sid}\x1f${target}\x1f${st.round ?? ""}\x1f${st.decisions}\x1f${st.sliceChanging}`
       : `${sid}\x1f${e.quote.replace(/\s+/g, " ").trim().toLowerCase()}`;
-    if (keys.has(key)) continue;
+    if (keys.has(key)) return;
     keys.add(key);
+    count++;
+  });
+  // AN UNSCOPED CHECK folds into a scoped check of its round and surface,
+  // before or after it, and otherwise into an earlier unscoped one: it is read
+  // after every scoped line, so the count is the same in every order.
+  const loose: Class[] = [];
+  for (const { sid, st, at } of unscoped) {
+    if (scoped.some((c) => sameClass(c, sid, st, at)) || loose.some((c) => sameClass(c, sid, st, at))) continue;
+    loose.push({ sid, round: st.round!, scope: "", surface: st.surface, at });
     count++;
   }
   return count;
@@ -7201,7 +7312,7 @@ export function countFixLoopDecisions(
  * (`single`, the targetless launch path) and each fit misread a case.
  *
  * - `verify-unstated`: a verify-brief launch on or after
- *   `VERIFY_UNSTATED_SINCE` (its brief opens with `VERIFY_TEMPLATE_OPEN_RE`
+ *   `VERIFY_UNSTATED_SINCE` (its brief opens with `VERIFY_LAUNCH_OPEN_RE`
  *   after its `Review target:` lines) with no statement in its session from
  *   the launch on that it reads and no later launch of the session on the
  *   same target reads too (a line goes to the latest launch before it that
@@ -7211,14 +7322,17 @@ export function countFixLoopDecisions(
  *   opening names. When
  *   no statement answers but a weak or targetless pair stands in that span,
  *   the launch is `verify-unmatched` instead.
- *   Launches on one target and one round within `VERIFY_FANOUT_MS` of the
- *   group's first are one verify fanned out, at the first launch's time and
- *   opening. An all-batched group splits by batch; each batch reads a line of
- *   its round and batch. A MIXED group (batchless and batched finders) is one
- *   launch per batch its batched finders name, each also reading a batchless
- *   line of its round (issue #260). A group with no batch at all is one
- *   batchless launch, reading any line of its round or of no stated round,
- *   batched or not.
+ *   Launches whose briefs state one target, one round and one batch (or no
+ *   batch) within `VERIFY_FANOUT_MS` of the group's first are one verify
+ *   fanned out, at the first launch's time and opening; every other launch
+ *   is its own (v34). A batched launch reads a line of its round and batch; a
+ *   batchless one any line of its round or of no stated round. One statement
+ *   answers one launch: the latest unanswered one before it on the target
+ *   that reads and pairs it and whose brief states the line's batch, else the
+ *   latest unanswered one that reads and pairs it; a line restating an
+ *   earlier one (`verifyRoundScopes`' key) makes that choice among the
+ *   unanswered launches after the earlier line, and answers the launch that
+ *   line answered when none came after it.
  * - `rebuild-check-missing`: a merge on or after `REBUILD_MISSING_SINCE`
  *   carrying a campaign gate, for a PR with a fix round in its session — a
  *   verify launch whose target names its PR, or a statement whose strong
@@ -7253,8 +7367,6 @@ export function silenceFlags(
     round: number | null;
     /** `batch B` after the brief's round (fix round 1 batch 2); null when it names none. */
     batch: number | null;
-    /** A batch launch folded from a group with batchless finders in it (v30): a batchless line answers it too. */
-    mixed: boolean;
     prs: Set<number>;
     branches: Set<string>;
     open: string;
@@ -7264,7 +7376,7 @@ export function silenceFlags(
   for (const r of reviews) {
     if (!r.toolUseId || seen.has(r.toolUseId) || !r.quote) continue;
     const block = leadingTargetBlock(r.quote);
-    if (!VERIFY_TEMPLATE_OPEN_RE.test(block.rest)) continue;
+    if (!VERIFY_LAUNCH_OPEN_RE.test(block.rest)) continue;
     seen.add(r.toolUseId);
     const prs = new Set<number>();
     const branches = new Set<string>();
@@ -7277,40 +7389,30 @@ export function silenceFlags(
     const open = block.rest.trimStart().slice(0, 300).toLowerCase();
     const round = VERIFY_BRIEF_ROUND_RE.exec(open);
     const batch = round?.[2] ? Number(/\d+/.exec(round[2])![0]) : null;
-    raw.push({ sid: r.sessionId, at: r.timestamp, target, round: round ? Number(round[1]) : null, batch, mixed: false, prs, branches, open });
+    raw.push({ sid: r.sessionId, at: r.timestamp, target, round: round ? Number(round[1]) : null, batch, prs, branches, open });
   }
   raw.sort((a, b) => a.at.localeCompare(b.at));
-  // A FAN-OUT IS ONE LAUNCH (fix round 1): finders on one target and ROUND,
-  // within `VERIFY_FANOUT_MS` of the group's FIRST launch (fix round 2), so a
-  // chain of launches 100 s apart is not one group and round 2 is not round 1.
-  const groups: Launch[][] = [];
-  for (const l of raw) {
-    const group = groups.findLast((g) => g[0]!.sid === l.sid && g[0]!.target === l.target && g[0]!.round === l.round);
-    if (!group || Date.parse(l.at) - Date.parse(group[0]!.at) > VERIFY_FANOUT_MS) groups.push([l]);
-    else group.push(l);
-  }
+  // A FAN-OUT IS ONE LAUNCH ONLY ON LITERAL EVIDENCE (v34, round-15 R15-3):
+  // finders whose briefs name one target, one stated round and one batch,
+  // within `VERIFY_FANOUT_MS` of the group's first launch, at that launch's
+  // time and opening. A brief that states no round folds into nothing, and a
+  // batchless finder is not a batch's: every other launch needs its own line
+  // (5c2a4e4a: 4 launches with 1 line, 5 with 2, read as 1 and 2 silences).
   const launches: Launch[] = [];
-  const batched: Launch[] = [];
-  for (const g of groups) {
-    const named = [...new Set(g.map((l) => l.batch).filter((b): b is number => b !== null))];
-    if (!named.length) launches.push({ ...g[0]!, batch: null });
-    // A MIXED GROUP KEEPS ITS BATCHES (v30, issue #260): the batchless finder
-    // verifies the same diff, so it is folded into each batch named beside it,
-    // at the group's first launch.
-    else if (g.some((l) => l.batch === null)) for (const b of named) launches.push({ ...g[0]!, batch: b, mixed: true });
-    else batched.push(...g);
-  }
-  // An all-batched group splits by batch, each batch grouped on its own first
-  // launch, so batch 2 is not batch 1 (fix round 2 batch 2). Only an earlier
-  // launch can be that first: a later mixed fold carries the batch too.
-  for (const l of batched) {
-    const group = launches.findLast(
-      (g) => g.sid === l.sid && g.target === l.target && g.round === l.round && g.batch === l.batch && g.at <= l.at,
-    );
+  for (const l of raw) {
+    const group =
+      l.round === null
+        ? undefined
+        : launches.findLast((g) => g.sid === l.sid && g.target === l.target && g.round === l.round && g.batch === l.batch);
     if (!group || Date.parse(l.at) - Date.parse(group.at) > VERIFY_FANOUT_MS) launches.push(l);
   }
-  launches.sort((a, b) => a.at.localeCompare(b.at));
-  const statements = verifyEvents.map((v) => ({ v, sts: parseVerifyStatements(v.quote) }));
+  const parsedVerify = verifyEvents.map((v) => parseVerifyStatements(v.quote));
+  // The dedup's own scope key (fix round 2 batch 1): `#700` restates `muninn #700`.
+  const scopeOf = verifyRoundScopes(verifyEvents, parsedVerify);
+  const statements = verifyEvents
+    .map((v, i) => ({ v, sts: parsedVerify[i]! }))
+    .filter(({ v }) => !!v.timestamp)
+    .sort((a, b) => a.v.timestamp!.localeCompare(b.v.timestamp!));
   // STRONG TO STRONG (v30): a weak or unscoped line, or a targetless launch,
   // pairs as `unmatched`.
   const pairing = (l: Launch, st: VerifyStatement): "match" | "other" | "unmatched" => {
@@ -7326,30 +7428,70 @@ export function silenceFlags(
     });
     return named ? "match" : "other";
   };
-  // A BATCH IS ANSWERED BY ITS OWN LINE (fix round 1 batch 2), or, folded
-  // from a mixed group, by a batchless line of its round (v30). A batchless
+  // A BATCH IS ANSWERED BY ITS OWN LINE (fix round 1 batch 2). A batchless
   // launch reads every line of its round, or of no stated round (fix round 2).
-  const sameBatch = (l: Launch, st: VerifyStatement): boolean =>
+  const reads = (l: Launch, st: VerifyStatement): boolean =>
     l.batch === null
       ? l.round === null || st.round === null || st.round === l.round
-      : (st.batch === l.batch || (l.mixed && st.batch === null)) && (l.round === null || st.round === l.round);
-  // A LINE GOES TO THE LATEST LAUNCH BEFORE IT THAT READS IT (fix round 2): a
-  // later launch on the target takes the lines both read, and a line only the
-  // earlier launch reads still answers it. One fold's batches share its time
-  // and take none of each other's lines.
+      : st.batch === l.batch && (l.round === null || st.round === l.round);
+  // A BRIEF STATES A LINE'S BATCH (fix round 1 batch 1) when it parsed that
+  // batch, or its opening names it as a token (`batch3.diff`, 5c2a4e4a). Its
+  // round needs no check here: `reads` already refuses another stated round.
+  const statesBatch = (l: Launch, st: VerifyStatement): boolean =>
+    st.batch !== null &&
+    (l.batch === st.batch || new RegExp(String.raw`(?<![a-z])batch[ _-]?${st.batch}(?!\d)`).test(l.open));
+  // ONE LINE ANSWERS ONE LAUNCH (v34). Per target, a statement answers the
+  // latest unanswered launch before it whose brief states its batch, else the
+  // latest launch before it that reads it, pairs it strongly and no earlier
+  // statement answered; a restatement (same scope key, round and batch, and a
+  // tally `restatesVerifyTally` reads as restated) answers the launch it
+  // answered before, unless an unanswered launch came after that first
+  // statement (a re-run): then the same choice runs over those re-runs only.
+  // A statement no launch pairs goes to the latest launch on the target that
+  // reads it, as before.
+  const pairs = new Map<Launch, ("match" | "other" | "unmatched")[]>();
+  const answered = new Set<Launch>();
+  const restated = new Map<string, { to: Launch; at: string; tally: VerifyTally }[]>();
+  const note = (l: Launch, p: "match" | "other" | "unmatched") => pairs.set(l, [...(pairs.get(l) ?? []), p]);
+  for (const { v, sts } of statements) {
+    for (const st of sts) {
+      const readers = launches.filter((l) => l.sid === v.sessionId && l.at <= v.timestamp! && reads(l, st));
+      for (const target of new Set(readers.map((l) => l.target))) {
+        const onTarget = readers.filter((l) => l.target === target);
+        const matches = onTarget.filter((l) => pairing(l, st) === "match");
+        if (!matches.length) {
+          const last = onTarget[onTarget.length - 1]!;
+          note(last, pairing(last, st));
+          continue;
+        }
+        // The dedup's own restatement test (`restatesVerifyTally`), over the
+        // slots each answered line has kept (fix round 1 batch 4).
+        const id = [v.sessionId, target, scopeOf(v.sessionId, st), st.round, st.batch].join("\x1f");
+        const answers = restated.get(id) ?? [];
+        const prior = answers.findLast((a) => restatesVerifyTally(a.tally, st));
+        // THE RE-RUN RULE FIRST (fix round 2 batch 1): a restatement looks only
+        // at launches after the line it restates; the batch preference then
+        // chooses among those, so an older launch stating the batch cannot
+        // take a restatement from a later re-run.
+        const open = matches.filter((l) => !answered.has(l) && (!prior || l.at > prior.at));
+        const fresh = open.findLast((l) => statesBatch(l, st)) ?? open[open.length - 1];
+        const to = fresh ?? prior?.to ?? matches[matches.length - 1]!;
+        answered.add(to);
+        if (!prior) restated.set(id, [...answers, { to, at: v.timestamp!, tally: verifyTallyOf(st) }]);
+        else {
+          prior.tally = keepVerifyTally(prior.tally, st);
+          if (to !== prior.to) Object.assign(prior, { to, at: v.timestamp! });
+        }
+        note(to, "match");
+      }
+    }
+  }
   for (const l of launches) {
     if (l.at < VERIFY_UNSTATED_SINCE) continue;
-    const later = launches.filter((n) => n.sid === l.sid && n.target === l.target && n.at > l.at);
-    const pairs = statements
-      .filter(({ v }) => v.sessionId === l.sid && !!v.timestamp && v.timestamp >= l.at)
-      .flatMap(({ v, sts }) =>
-        sts
-          .filter((st) => sameBatch(l, st) && !later.some((n) => n.at <= v.timestamp! && sameBatch(n, st)))
-          .map((st) => pairing(l, st)),
-      );
-    if (pairs.includes("match")) continue;
+    const got = pairs.get(l) ?? [];
+    if (got.includes("match")) continue;
     out.push({
-      kind: pairs.includes("unmatched") ? "verify-unmatched" : "verify-unstated",
+      kind: got.includes("unmatched") ? "verify-unmatched" : "verify-unstated",
       sessionId: l.sid,
       timestamp: l.at,
       target: l.target,
@@ -7553,6 +7695,8 @@ export interface FixLoopStatement {
   decisions: number | null;
   /** Rebuild check: S, how many of them change the slice. */
   sliceChanging: number | null;
+  /** Class check: the scope before its round (`muninn #702`, `P3`), whitespace collapsed; null when none. */
+  scope: string | null;
 }
 
 /**
@@ -7657,10 +7801,20 @@ const COUNT_ROUND_SHAPE =
   String.raw`|(?=[ \t]+(?:on|på)[ \t]+(?!(?:one|a|an|any|each|every|single|the[ \t]+same|én|en|ett|ei|hver|samme)(?![\wæøå]))))`;
 const cardinalRound = (word: string): number => CARDINAL_ROUND[word.toLowerCase()] ?? Number(word);
 
-/** The round, opening what follows the phrase: `: round 3`, ` (runde 3`, `: a third round`, `: three rounds on the lexer`. */
+/**
+ * The round, opening what follows the phrase: `: round 3`, ` (runde 3`, `: a
+ * third round`, `: three rounds on the lexer`. A verify scope may name it
+ * first, `fix` optional (v34): `(P3 fix round 3 on …`, `: muninn #702 round 3`.
+ * A two-token scope the verify grammar refuses (`muninn P3`, ruling N9) is
+ * read and DROPPED (fix round 2 batch 3): the check stands, unscoped.
+ */
+const CLASS_CHECK_DROPPED_SCOPE =
+  String.raw`${VERIFY_SLICE_REFUSED}(?!(?:the|an?|this|that|our|its|each)[ \t])` +
+  String.raw`[A-Za-z][A-Za-z0-9]*(?:[-._][A-Za-z0-9]+){0,6}[ \t]{1,2}(?-i:[A-Z]|P\d{1,3}[a-z]?)(?![\w-])[ \t]{0,2},?[ \t]+`;
 const CLASS_CHECK_ROUND_RE = new RegExp(
   String.raw`^[*_]{0,3}[ \t]*[:,(—–-]?[*_]{0,3}[ \t]*` +
-    String.raw`(?:(?:round|runde)[ \t]+(\d{1,3})\b|${ORDINAL_ROUND_PHRASE}|${COUNT_ROUND_SHAPE})`,
+    String.raw`(?:(?:(?<scope>${VERIFY_ROUND_SCOPE})|${CLASS_CHECK_DROPPED_SCOPE})(?:fix[ \t]+)?(?:round|runde)[ \t]+(\d{1,3})\b` +
+    String.raw`|${ORDINAL_ROUND_PHRASE}|${COUNT_ROUND_SHAPE})`,
   "i",
 );
 /**
@@ -7803,7 +7957,7 @@ function classCheckAt(rest: string, before = ""): FixLoopStatement | null {
   const r0 = CLASS_CHECK_ROUND_RE.exec(rest);
   const on0 = r0 ? CLASS_CHECK_SURFACE_RE.exec(rest.slice(r0[0].length)) : null;
   // A count in the slot passes the subject path's guard, or the slot is not read.
-  const r = r0 && r0[3] && !countStatesRun(on0?.[0] ?? "") ? null : r0;
+  const r = r0 && r0[4] && !countStatesRun(on0?.[0] ?? "") ? null : r0;
   const afterRound = r ? r[0].length : 0;
   const on = r ? on0 : null;
   const slotAt = afterRound + (on ? on[0].length : 0);
@@ -7814,7 +7968,7 @@ function classCheckAt(rest: string, before = ""): FixLoopStatement | null {
   let round: number;
   let roundEnd: number;
   if (r) {
-    round = r[1] ? Number(r[1]) : r[2] ? ordinalRound(r[2]) : cardinalRound(r[3]!);
+    round = r[2] ? Number(r[2]) : r[3] ? ordinalRound(r[3]) : cardinalRound(r[4]!);
     roundEnd = r[0].length;
   } else {
     const away = CLASS_CHECK_ROUND_AWAY_RE.exec(rest);
@@ -7844,6 +7998,7 @@ function classCheckAt(rest: string, before = ""): FixLoopStatement | null {
   if (!slot && (round < 3 || CLASS_CHECK_HEDGE_RE.test(governed) || /\b(?:no|not|ingen)[ \t*_]*$/i.test(before)))
     return null;
   const surface = on ? surfaceWords(on[1]!) : [];
+  const scope = r?.groups?.scope?.replace(/[\s,]+$/, "").trim().replace(/\s+/g, " ") || null;
   return {
     kind: "class-check",
     decision: decisionOf(d, after),
@@ -7852,6 +8007,7 @@ function classCheckAt(rest: string, before = ""): FixLoopStatement | null {
     target: null,
     decisions: null,
     sliceChanging: null,
+    scope,
   };
 }
 
@@ -7937,6 +8093,7 @@ function rebuildCheckAt(rest: string): FixLoopStatement | null {
     target,
     decisions: Number(d[1]),
     sliceChanging: /^\d+$/.test(sWord) ? Number(sWord) : 0,
+    scope: null,
   };
 }
 
