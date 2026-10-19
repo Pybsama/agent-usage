@@ -1217,8 +1217,12 @@ high — potentially by a lot.
 The tell is a percentage that went **down** under an unchanged `resets_at`, which
 is otherwise impossible: within a window the meters only climb. The gauge record
 (`src/weeklygauge.ts`) already treats that drop as a reset — it opens a fresh
-run based at the last pre-drop capture — and `src/weeklyreset.ts` reads that run
-back as a **suggestion**: the *Weekly · all models* card shows `counter dropped
+run based at the last pre-drop capture — when the drop is reset-sized
+(`isCounterReset`: at least 10 points, or down to half or less by at least 3).
+Smaller drops, and drops under an older or equal capture, are skipped as stale
+readings; a real reset smaller than that gets no suggestion and must be
+declared by hand (`POST /api/limits/reset` with an explicit `at`). A run
+that does open is read back by `src/weeklyreset.ts` as a **suggestion**: the *Weekly · all models* card shows `counter dropped
 58% → 1% 2h ago — a mid-window reset?` with a **Mark reset** button. Confirm
 against Desktop, click, and the reset is **declared**: appended to
 `data/weekly-reset.json` (`{ "resets": [{ "at", "declaredAt", "resetsAt" }] }`)

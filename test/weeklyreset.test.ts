@@ -88,6 +88,14 @@ describe("detectCounterReset", () => {
     expect(detectCounterReset({ weeks: [after, before] }, W, null)).toEqual(s);
   });
 
+  test("a run a SMALL drop opened is not offered as a reset", () => {
+    // The 2026-10-18 shape: 99→98 from a stale reading, which the card
+    // offered and the operator confirmed.
+    const top = run(W, [["2026-09-04T19:49:48.000Z", 99]]);
+    const dip = run("2026-09-04T19:49:48.000Z", [["2026-09-05T00:28:45.000Z", 98]]);
+    expect(detectCounterReset({ weeks: [top, dip] }, W, null)).toBeNull();
+  });
+
   test("a run that began at the window start is no drop", () => {
     expect(detectCounterReset({ weeks: [before] }, W, null)).toBeNull();
   });

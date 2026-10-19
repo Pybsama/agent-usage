@@ -20,7 +20,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { writeJsonAtomic } from "./jsonfile";
-import { latestRun, type WeeklyGaugeWeek } from "./weeklygauge";
+import { isCounterReset, latestRun, type WeeklyGaugeWeek } from "./weeklygauge";
 
 /** One declared reset: the instant the counters restarted, and when it was recorded. */
 export interface WeeklyReset {
@@ -139,6 +139,9 @@ export function detectCounterReset(
   const fromPct =
     predecessors.length === 1 ? Math.max(...predecessors[0]!.points.map((p) => p.pct)) : null;
   const first = run.points[0]!;
+  // A run a small drop opened before the record learned `isCounterReset` is
+  // not a reset to offer.
+  if (fromPct !== null && !isCounterReset(fromPct, first.pct)) return null;
   return { at: run.spendBasis, seenAt: first.at, fromPct, toPct: first.pct };
 }
 

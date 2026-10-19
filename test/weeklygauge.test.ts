@@ -130,6 +130,48 @@ describe("recordGaugePoint", () => {
     expect(pcts(r)).toEqual([[81], [4, 6]]);
   });
 
+  test("only a RESET-SIZED drop opens a run: 10 points or more, or down to half by 3 or more", () => {
+    // Measured 2026-10-19: the production record held 26 stale drops of 1–7
+    // points (99→98, 100→93), each re-basing the week's spend.
+    const cases: Array<[number, number, boolean]> = [
+      [99, 98, false],
+      [100, 93, false],
+      [100, 91, false],
+      [100, 90, true],
+      [58, 1, true],
+      [12, 7, false],
+      [12, 6, true],
+      // The half rule needs 3 points too: at low % a one-point stale dip is
+      // "half" (review of 98cc8a1).
+      [2, 1, false],
+      [3, 1, false],
+      [4, 2, false],
+      [4, 1, true],
+      [6, 1, true],
+      [1, 0, false],
+      [3, 0, true],
+      [5, 2, true],
+    ];
+    for (const [from, to, opens] of cases) {
+      const r = emptyGaugeRecord();
+      rec(r, WEEK, "2026-08-03T01:00:00.000Z", from, 100);
+      const p = rec(r, WEEK, "2026-08-03T01:05:00.000Z", to, 101);
+      expect([from, to, p !== null, r.weeks.length]).toEqual([from, to, opens, opens ? 2 : 1]);
+    }
+  });
+
+  test("a drop under an OLDER capture opens no run, however often it repeats", () => {
+    // The 139 duplicate runs on the production record: a stale reading
+    // stamped before the run's last point. Its run never became the latest,
+    // so every tick saw the same drop again and opened another.
+    const r = emptyGaugeRecord();
+    rec(r, WEEK, "2026-08-03T05:00:00.000Z", 38, 100);
+    for (let i = 0; i < 5; i++) expect(rec(r, WEEK, "2026-08-03T03:29:00.000Z", 3, 50)).toBeNull();
+    // ...nor under the SAME capture as the run's last point.
+    expect(rec(r, WEEK, "2026-08-03T05:00:00.000Z", 3, 50)).toBeNull();
+    expect(pcts(r)).toEqual([[38]]);
+  });
+
   test("the operator's clamp after a reset lands in the new run, not the old", () => {
     // `weeklyWindowStartISO` moves the window start forward by hours — inside
     // the ±6h identity tolerance, so it matches the same entry. Readings after

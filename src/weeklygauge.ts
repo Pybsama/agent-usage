@@ -142,6 +142,19 @@ export function latestRun(
   return best;
 }
 
+/**
+ * Whether a drop from `fromPct` to `toPct` is big enough to be a counter
+ * reset rather than a stale reading: at least 10 points, or down to half or
+ * less by at least 3. Measured 2026-10-19 on the production record: 26 stale
+ * drops of 1–7 points, none by half; the real resets fell 57 (58→1) and 97
+ * (100→3). The 3-point floor keeps a one-point dip at 2 % from being "half".
+ * A real reset smaller than this is missed and must be declared by hand.
+ */
+export function isCounterReset(fromPct: number, toPct: number): boolean {
+  const drop = fromPct - toPct;
+  return drop >= 10 || (drop >= 3 && toPct <= fromPct / 2);
+}
+
 /** What `recordGaugePoint` would do with a reading — see `recordGaugePoint`. */
 type Verdict = "append" | "open-run" | "skip";
 
@@ -157,6 +170,15 @@ function verdict(
   // percentage already recorded is not new information in either case.
   const top = run.points.reduce((m, p) => Math.max(m, p.pct), -1);
   if (pct === top) return "skip";
+  // Its capture must move forward — checked BEFORE the drop below: a stale
+  // reading under an older capture opened a run on every tick (139 runs on the
+  // production record), since its run never became the latest and the next
+  // tick saw the same drop again. The selector picks the most ADVANCED payload,
+  // never the most recently written one, so with two hosts a higher percentage
+  // can also arrive under an older capture ts — and recording that would pair
+  // a bigger `pct` with a SMALLER `spentUSD`, since spend is measured to the
+  // capture. Skipping costs one step and self-heals on the next fresher tick.
+  if (at <= last.at) return "skip";
   // A DROP IS A COUNTER RESET, not a bad reading. Percentages only climb within
   // a window — that is the assumption the selector's advancement ordering
   // rests on — so the only thing that lowers one is Anthropic resetting the
@@ -167,14 +189,9 @@ function verdict(
   // `docs/rate-limits.md` on `weeklyWindowStartISO`, the operator's other half
   // of this event: once that clamp is set, the new run's spend is measured from
   // the reset instant and its pairs are sound again.
-  if (pct < top) return "open-run";
-  // Its capture must move forward too. The selector picks the most ADVANCED
-  // payload, never the most recently written one, so with two hosts reporting a
-  // higher percentage can legitimately arrive under an older capture ts — and
-  // recording that would pair a bigger `pct` with a SMALLER `spentUSD`, since
-  // spend is measured to the capture. Skipping costs one step and self-heals on
-  // the next tick that carries both a higher percentage and a fresher capture.
-  if (at <= last.at) return "skip";
+  // Only a reset-sized drop, though (`isCounterReset`): a small one is a
+  // stale reading, and opening a run for it re-bases the week's spend.
+  if (pct < top) return isCounterReset(top, pct) ? "open-run" : "skip";
   return "append";
 }
 
