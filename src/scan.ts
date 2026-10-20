@@ -348,7 +348,7 @@ const NEWLINE = 0x0a;
  * is exactly the brief a reviewer gets.
  *
  * The bound belongs on the decoded STRING instead, and it is already there:
- * `isReviewLaunchPrompt` reads `REVIEW_PROMPT_HEAD` characters of the prompt.
+ * `isReviewLaunch` reads at most `MAX_MARKER_TEXT_LEN` characters of the prompt.
  * The whole file is in `buf` regardless, so this costs one parse of one line per
  * changed subagent transcript.
  */
@@ -839,12 +839,14 @@ export class UsageScanner {
     // scanned, because a resumed read never sees it again. See
     // `isReviewerTranscriptHead`; the whole file is already in `buf`, so this
     // costs one JSON.parse of one line per changed subagent transcript.
-    const head = subagentFile ? headLineOf(buf) : "";
-    const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(head);
-    // ...and who launched it, when that was another subagent (v22): the forked
-    // `/code-review` its finders belong to; and whether it is a fork (fix round
-    // 1). See `ReviewRun.parentAgentId` and `ReviewRun.isFork`.
+    // The meta file is read once, first (v35): who launched the subagent,
+    // when that was another subagent (v22) — the forked `/code-review` its
+    // finders belong to; whether it is a fork (fix round 1); and its agent
+    // type, which the head is read under. See `ReviewRun.parentAgentId`,
+    // `ReviewRun.isFork` and `SubagentMeta.agentType`.
     const agentMeta = subagentFile ? subagentMeta(file) : NO_SUBAGENT_META;
+    const head = subagentFile ? headLineOf(buf) : "";
+    const launchedAsReviewer = subagentFile && isReviewerTranscriptHead(head, agentMeta.agentType ?? null);
     // ...and what the subagent DID (v16, fix round 1): its tool calls, and how
     // many ran code — the `empirical` bit. Over the WHOLE file for the same
     // reason, and only once a verdict needs it: a resumed read that lands on the

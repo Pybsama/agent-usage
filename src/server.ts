@@ -210,6 +210,8 @@ export interface StartServerOptions {
   opencodeHost?: string;
   /** `ParseContext.repoKeyOf` for opencode's pipeline read — see `IngestSources`. */
   opencodeRepoKeyOf?: (repo: string) => string;
+  /** The configured checkouts for opencode's `isKnownRepo` — see `IngestSources`. */
+  opencodeKnownRepos?: ReadonlySet<string>;
   /**
    * Calibration for the estimated Fable-5 weekly gauge (see
    * `SyncConfig.fableWeeklyBudgetUSD`). Omit to hide the estimated Fable gauge.
@@ -397,6 +399,8 @@ export interface IngestSources {
   opencodeHost?: string;
   /** `ParseContext.repoKeyOf` for opencode's pipeline read — see `repoKeyResolver`. */
   opencodeRepoKeyOf?: (repo: string) => string;
+  /** The configured checkouts (`configKnownRepos`), for opencode's `isKnownRepo` (v35). */
+  opencodeKnownRepos?: ReadonlySet<string>;
   /**
    * Where a soft opencode failure is reported. Absent, `ingestOpencode` writes
    * it to `console.warn`, which is right for the one-shot CLI verbs.
@@ -534,6 +538,7 @@ export function runIngest(store: SqliteStore, sources: IngestSources): IngestCou
   const oc = ingestOpencode(store, sources.opencodeDbPath, {
     host: sources.opencodeHost,
     ...(sources.opencodeRepoKeyOf ? { repoKeyOf: sources.opencodeRepoKeyOf } : {}),
+    ...(sources.opencodeKnownRepos ? { knownRepos: sources.opencodeKnownRepos } : {}),
     ...(sources.opencodeWarn ? { warn: sources.opencodeWarn } : {}),
   });
   return {
@@ -1486,6 +1491,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
           primeStartCwds: true,
           ...(opencodeHost ? { opencodeHost } : {}),
           ...(opts.opencodeRepoKeyOf ? { opencodeRepoKeyOf: opts.opencodeRepoKeyOf } : {}),
+          ...(opts.opencodeKnownRepos ? { opencodeKnownRepos: opts.opencodeKnownRepos } : {}),
           // Only when there IS a tick logger to carry the reason instead; with
           // no `onIngest` the default `console.warn` is the only channel there
           // is, and silence would be worse than repetition.

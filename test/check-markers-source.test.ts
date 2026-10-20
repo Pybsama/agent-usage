@@ -225,7 +225,10 @@ describe("check-markers-source CLI", () => {
     withCheckout({ [MANDATE_FILES[0]]: "x\n" }, (root) => {
       const r = run(root);
       expect(r.code).toBe(1);
-      expect(r.out).toContain(`mandate file(s) missing from ${root}: ${MANDATE_FILES[1]}`);
+      expect(r.out).toContain(`skills file(s) missing from ${root}: ${MANDATE_FILES[1]}`);
+      // A checkout older than the pinned commit is named as a cause before a
+      // moved mandate (v35: the opencode files exist only on a branch until it lands).
+      expect(r.out).toContain("predates the skills commit");
     });
   });
 

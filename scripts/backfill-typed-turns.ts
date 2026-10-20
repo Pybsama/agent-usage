@@ -105,6 +105,8 @@ function textRecords(f: PendingFile, text: string) {
   const ctx: ParseContext = {
     sourceFile: f.file,
     isProjectRoot: f.isProjectRoot,
+    ...(f.isKnownRepo ? { isKnownRepo: f.isKnownRepo } : {}),
+    ...(f.repoKeyOf ? { repoKeyOf: f.repoKeyOf } : {}),
     fallbackProject: projectDirName(f.file, f.root),
     host: f.host,
   };

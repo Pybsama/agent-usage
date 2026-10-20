@@ -50,6 +50,8 @@ import {
   isReviewLaunchPrompt,
   isReviewLaunch,
   isReviewerTranscriptHead,
+  legacyReviewLaunchPrompt,
+  CLAUDE_REVIEWER_TYPE_CUTOFF,
   addReviewerActivity,
   bashExecutes,
   launchPrRef,
@@ -77,6 +79,8 @@ import {
 import gateShapes from "./fixtures/gate-shapes.json";
 
 const CU = "/Users/rune/source/private/claude-usage";
+/** A minute before the v35 reviewer-type cut-off: the frozen v34 classifier's side, pinned to the constant. */
+const BEFORE_TYPE_CUTOFF = new Date(Date.parse(CLAUDE_REVIEWER_TYPE_CUTOFF) - 60_000).toISOString();
 const MIMIR = "/Users/rune/source/private/mimir";
 const root = join(import.meta.dir, "fixtures", "pipeline");
 const isProjectRoot = (p: string) => p === CU || p === MIMIR;
@@ -392,9 +396,9 @@ describe("pipeline marker events", () => {
 
   test("a reviewer is one by AGENT TYPE or by the shape of its brief", () => {
     const ship = inSession("p_ship");
-    // The historical fan-out: `general-purpose` with a review brief. The named
-    // reviewer types are three days old, and 25 dispatches inside the audit
-    // window are this shape — seven merges scored zero verdicts without it.
+    // `general-purpose` with a brief opening as the verify template: after
+    // `CLAUDE_REVIEWER_TYPE_CUTOFF` (ruling D6) the template's opener is the
+    // only shape that makes a review.
     expect(ship.find((e) => e.uuid === "s-gplaunch")).toMatchObject({
       kind: "review-launch",
       toolUseId: "tu_gprev",
@@ -800,9 +804,9 @@ describe("pipeline marker events", () => {
     expect(scanned.reviewRuns.get("a5555555555555555")!.findingsCount).toBe(0);
     // The implementer states a count in the same shape and is not a review.
     expect(scanned.reviewRuns.has("a2222222222222222")).toBe(false);
-    // A `general-purpose` agent whose TRANSCRIPT OPENS with a review brief is a
-    // reviewer — the verdict side asks the same question of the launch prompt
-    // that the launch side does, off the file's own first line.
+    // A `general-purpose` agent whose TRANSCRIPT OPENS with the verify
+    // template's opener is a reviewer — the verdict side asks the same question
+    // of the launch prompt that the launch side does, off the file's own first line.
     expect(scanned.reviewRuns.get("a6666666666666666")).toMatchObject({
       findingsCount: 2,
       empirical: true,
@@ -1397,8 +1401,14 @@ describe("the phrase shapes themselves", () => {
     ["Review this commit for code quality issues. Path: /r. Commit 7f94f47 on `x`.", true],
   ];
 
-  test.each(LAUNCH_CASES)("review brief %p = %p", (prompt, expected) => {
-    expect(isReviewLaunchPrompt(prompt)).toBe(expected);
+  // The frozen v34 classifier since v35: read for a Claude launch before
+  // `CLAUDE_REVIEWER_TYPE_CUTOFF` only. After it (D6) none of these is a
+  // review by shape: none opens with the verify template.
+  test.each(LAUNCH_CASES)("review brief %p = %p (frozen v34)", (prompt, expected) => {
+    expect(legacyReviewLaunchPrompt(prompt)).toBe(expected);
+    expect(isReviewLaunch("general-purpose", prompt, { at: BEFORE_TYPE_CUTOFF })).toBe(expected);
+    expect(isReviewLaunchPrompt(prompt)).toBe(false);
+    expect(isReviewLaunch("general-purpose", prompt, { at: CLAUDE_REVIEWER_TYPE_CUTOFF })).toBe(false);
   });
 
   test("a reviewer's transcript head is read WHOLE, not to a byte cap", () => {
@@ -1413,6 +1423,7 @@ describe("the phrase shapes themselves", () => {
       "\n```";
     const line = JSON.stringify({
       type: "user",
+      timestamp: BEFORE_TYPE_CUTOFF,
       message: { role: "user", content: prompt },
     });
     expect(line.length).toBeGreaterThan(256 * 1024);
@@ -4307,7 +4318,7 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
     expect(refsOf("Review target: the local branch\nReview muninn #5.")).toEqual([[5, "muninn"]]);
   });
 
-  test("the verify template's opening, or a role opener after the target line, makes a review launch (v29)", () => {
+  test("the verify template's opening makes a review launch; a role opener no longer does (v35, D6)", () => {
     // The synthetic acceptance launch: a general-purpose brief that opens with
     // the template, with no target line.
     const verify = "Adversarial verify of fix round 1 on https://github.com/RuneLind/muninn/pull/632. Scope: ONLY …";
@@ -4316,10 +4327,10 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
     expect(isReviewLaunchPrompt(`Review target: https://github.com/o/r/pull/3\n\n**${verify}`)).toBe(true);
     // The target line ALONE no longer makes a review (#254)...
     expect(refsOf("Review target: https://github.com/o/r/pull/3\nCheck the store.", "Explore")).toEqual([]);
-    // ...a role opener after it does, and the line still places the launch.
+    // ...nor, after the reviewer-type cut-off (ruling D6), a role opener after it.
     expect(
       refsOf("Review target: https://github.com/o/r/pull/3\n\nAdversarial code review: check the store.", "Explore"),
-    ).toEqual([[3, "=o/r"]]);
+    ).toEqual([]);
     // An implementer type never launches a review, whatever its brief (E4).
     expect(refsOf(`Review target: https://github.com/o/r/pull/3\n\n${verify}`, "opus-implementer")).toEqual([]);
     expect(isReviewLaunch("opus-implementer", "Adversarial code review, single angle.")).toBe(false);
@@ -4432,12 +4443,24 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
         join(dir, "agent-a5.meta.json"),
         JSON.stringify({ agentType: "fork", isFork: true, parentAgentId: "a265ae7e8de8ecab9" }),
       );
-      expect(subagentMeta(join(dir, "agent-a1.jsonl"))).toEqual({ parentAgentId: "afork", isFork: false });
-      expect(subagentMeta(join(dir, "agent-a2.jsonl"))).toEqual({ parentAgentId: null, isFork: false });
+      expect(subagentMeta(join(dir, "agent-a1.jsonl"))).toEqual({
+        agentType: "opus-finder",
+        parentAgentId: "afork",
+        isFork: false,
+      });
+      expect(subagentMeta(join(dir, "agent-a2.jsonl"))).toEqual({
+        agentType: "code-reviewer",
+        parentAgentId: null,
+        isFork: false,
+      });
       // No readable meta: unknown, not "not a fork" — a later read fills it.
       expect(subagentMeta(join(dir, "agent-a3.jsonl"))).toEqual({ parentAgentId: null, isFork: null });
       expect(subagentMeta(join(dir, "agent-a4.jsonl"))).toEqual({ parentAgentId: null, isFork: null });
-      expect(subagentMeta(join(dir, "agent-a5.jsonl"))).toEqual({ parentAgentId: "a265ae7e8de8ecab9", isFork: true });
+      expect(subagentMeta(join(dir, "agent-a5.jsonl"))).toEqual({
+        agentType: "fork",
+        parentAgentId: "a265ae7e8de8ecab9",
+        isFork: true,
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

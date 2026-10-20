@@ -32,9 +32,9 @@ const minted = (text: string) =>
 const read = (q: string) =>
   parseVerifyStatements(q).map((s) => [s.scope, s.round, s.batch, s.skip, s.findings, s.defects, s.injected]);
 
-test("markers v34, pinned at the E3 skills commit", () => {
-  expect(PIPELINE_MARKERS_VERSION).toBe(34);
-  expect(PIPELINE_MARKERS_SOURCE.endsWith("@ b8a7ba8")).toBe(true);
+test("markers v34 or later, pinned at a skills commit", () => {
+  expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(34);
+  expect(PIPELINE_MARKERS_SOURCE).toMatch(/@ [0-9a-f]{7}$/);
 });
 
 describe("item 1: a named slice and one slice token are one scope", () => {

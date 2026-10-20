@@ -1109,7 +1109,7 @@ gates on one line, and `kind` is what keeps them apart.
 | `merge-bg` | (v27) the result `Command running in background with ID: <task>` | the merge's `tool_use_id`; the quote names the task, which the increment seed reads |
 | `verb-flags` | (v27 fix round 1) the merge command itself — every merge command since fix round 2 | the merge's `tool_use_id`; the quote's first line is `api`, `enqueue`, `api enqueue`, or `plain` for a `gh pr merge` without `--auto`; since v32 a second line, `landed <JSON>`, holds the merge's landed expectation (`{"subject":…,"logLast":…}` or `null`) — what the increment seed reads instead of re-deriving it off the 512-byte quote window, which can start inside a quoted span and lose `--subject`, or lose a late `--auto` |
 | `merge-failed` | (v27) a read of a background merge's output that shows a failure | the merge's `tool_use_id` |
-| `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's |
+| `squash-composed` | a squash-subject-shaped line **opening a heredoc body**, in a command that pbcopies | `pr_number` from the `(#NNN)` suffix, and `repo` like a merge's. Since markers v35 (ruling E5) the LEDGER moves a composition whose repo fell back to the cwd to the landed PR with the same number whose subject equals the composed one word for word (whitespace and case aside), in exactly one other repo, landed from 1 h before to 24 h after the compose (`moveToLandedPr`); the stored event keeps the cwd key. See [the E5 move](#e5-a-cwd-keyed-composition-moves-to-its-landed-pr) |
 | `gate-review-floor`, `gate-split-check`, `gate-campaign`, `gate-closing` | assistant **prose**, or (markers **v13**) a merge command's leading `# gate:` comment — see below | the matched line, capped at 512 B; `gate-campaign` also the `PR N/M` index. Since **markers v11** the phrase may reach its colon across one balanced PARENTHETICAL of at most 80 characters — `**Closing gate (jira-chat-first, all landed PRs + review mechanism):**` — which is a separate allowance from the 40-character free-text budget because a parenthetical is already delimited by its brackets; the class is quote-, bracket- **and colon-free, with no whitespace between the `)` and the `:`**. An emphasis run may also lead a single `GATE_LABEL_WORD` (`**Campaign closing gate:**`) |
 | `triviality` | a "review skipped: …" statement, including one written *inside* a review-floor line | the matched line. Since markers v30 the ledger also reads a campaign gate whose first clause is the triviality line (`campaign gate PR 4/4: review skipped: config-only; split check: …`) as the exemption |
 | `ceremony-check` | a "ceremony check: …" statement | the matched line. A **change-size** decision, not a review decision — deliberately not the same kind as `triviality` |
@@ -1118,7 +1118,7 @@ gates on one line, and `kind` is what keeps them apart.
 | `fix-recheck` | a "re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten" statement (markers v33, skills 55c2889) — stated before batch 2 or later of a fix round, at a line or sentence opening, optionally after a gate label (`Gate:`, `**Status:**`, the `GATE_LABEL` set) or a self-label (`Re-check:`, `Re-check stated:`, `Re-check now —`); a free word (`Now`, `Next`), a negation (`No`, `Never`, `If`) or an abbreviation (`e.g.`, `i.e.`, `cf.`, `vs.`) before it mints nothing. Minted only when `parseRecheckStatement` reads it: a batch is stated, A + X = M and W ≤ A. The scope and batch are the verify line's grammar (`VERIFY_ROUND_SCOPE`, `VERIFY_BATCH`). Never associated with a merge; the ledger reads it for the `recheck-unstated` flag. |
 | `gate-verify` | a "verify pass (fix round N): …" / "verify pass skipped: …" statement — the fix-round verify mandate (2026-08-27, markers v9). Since **markers v24** the mandated shape is `verify pass (<scope> fix round N, K items): …`; since **markers v28** a finding set of more than 3 findings runs as batches and the line names one, `verify pass (<scope> fix round N batch B, K items): …` (B 1–99; `fix round N` counts finding sets) — a batch keys apart from the other batches of its round, the class check and the stop rule read N only (the `verify-unstated` flag reads B to keep a fan-out's launches apart), a line without `batch` reads exactly as at v27, and a batch token joined by whitespace (NBSP included) or a comma, or bracketed as `(batch B)`, may carry a total (`B/T`, `B of T`); any other `batch` in the bracket after the round (`batch 0`, `batch-2`, `1batch`, `batches`, `batch 2.5`, one after the items, a second one, one with no N, one after or inside a nested bracket at any depth such as `(fix round 1 (P3), batch 2)` or `(fix round 1 ((P3 batch 2)))`, one past a dash inside the bracket) refuses the line on both ends, on the `verify pass skipped` forms too — one bracket scanner, `verifyBatchRefused`, that the extractor and `parseVerifyStatements` both call; since **markers v34** (D7, issue #260) a verify round keys on (session, scope, round, batch) — a strong scope as written and normalized, a weak or absent one by v27's unscoped key — and nothing folds one key into another: a batchless line and a batched line of one round are two rounds, and so are a scoped line and its unscoped restatement (v28–v33 absorbed both into one finding set); the scope is a PR (every spelling of one PR keys alike — URL, `#250`, `PR 250`, `PR#250`, `claude-usage #250`, `claude-usage#250`, `claude-usage PR 250`, `RuneLind/claude-usage#250` — except that a bare `#250` keeps apart from `<repo> #250` when the session names #250 in two repos), a branch (`<owner>/<repo>@<branch>`), a commit (`<repo>@<sha>`, 7–40 hex, markers v30, keyed `rev:`), or ONE slice token of letters, digits and hyphens in any case (`plan-card`, `S1`, `p3`), a letters-only token only when the bracket states `K items`, and never a negation (`skipped`, `no`, `not`, `never`, `no-op`, `not-run`, `non-blocking`, `never-ran`). A PR, a branch, a commit or a slice token with a digit (`P3`, `S1`, `v24`) is a STRONG scope; any other slice (`plan-card`, `closing`, `follow-up`, `PR A`) is WEAK (fix round 2): it is shown, but the dedup keys it as unscoped (it folds with an unscoped or weak statement of its round and tally, never into a strongly scoped round, and a re-tally is a second round) and since markers v30 it pairs with a `verify-unstated` launch only as `verify-unmatched`; a scope may also follow the items (`(fix round 1, 3 items, claude-usage #250)`) or a skip's bracket (a skip reads its scope from the bracket's head only), and the text from the round's number to the terminator may run 120 characters on both ends (`VERIFY_RUN`, v28 fix round 2; `://` in a URL is not a terminator, and a quotation mark ends the run; since markers v30 the `verify pass skipped` branch mints only when that terminator follows, as the parser requires), and `(<name> class-check sweep, …)` / `(class-check sweep, P1)` is round 3. Since **markers v11** the round may be SCOPED inside the bracket — `verify pass (#481 fix round 5): …`, `**verify pass (PR #16, fix round 2)**: …`, `verify pass (muninn #470 fix round 1): …` — because a session landing two PRs states two of these lines and the bare form cannot tell them apart (18 corpus statements were lost to that bracket alone). What may sit there is a TARGET, not free text, and every target CARRIES A NUMBER: one or two comma-joined tokens shaped `#481`, `PR #16`, `PR#16` or a repo-qualified `muninn #470` / `acme/meadow-api #12` (repo token at most 31 characters). Because a target must contain `#` and a digit, no alphabetic token can pass **unless it is immediately followed by `#` and a digit**, so a bare negation or narrative (`verify pass (skipped fix round 2): …`, `verify pass (omitted fix round 2): …`, `verify pass (there was no fix round here): …`) cannot mint the compliance fact it denies — this kind is read as a FACT rather than as evidence, so it is fail-CLOSED against those rather than behind an enumerated stoplist. The **residual is declared, not closed**: a negation word used as a repo NAME beside an issue number still mints (`verify pass (not #1 fix round 2): …`, `(never #1 …)`, `(deferred #193 …)`), which is a narrower surface than the stoplist's because it needs a fabricated `#N`. Pinned as minting in `VERIFY_RESIDUAL_ADMITTED`. The price is a deliberate −3 on recall: three corpus lines scope their round with a BARE repo name (`verify pass (huginn fix round 1)` and two more) and no longer mint. **Markers v12 adds the kind's first NARROWING**, and it is the mandate's own grammar rather than a list of ways to say "later": a PASS statement mints only when its **value slot opens with a count** — `\d+ findings` / `\d+ funn`, past an emphasis run and up to four spaces on either side — because the mandated line puts the count first and a promise has none. `verify pass (fix round 4): pending — dispatching now` is a promise, not a negation, so every v9/v11 guard passed it and the round-9 audit counted four such rows claiming a pass that had not run. The lookahead is asked over a run that EXCLUDES the terminators, so it reads the statement's own slot and cannot backtrack to a later colon. The `skipped` branch states a reason rather than a tally, so it keeps a promise STOPLIST — asked the same terminator-bounded way, which is what closes the em-dash spelling there. The value slot may also open with a stated SKIP (`verify pass (fix round 6): skipped — docs-only`, and the `(fix round 2) skipped:` spelling where the word sits before the terminator) — a decision rather than a tally, ten such lines in the local corpus. **A COUNT WINS over a skip word in the statement's prose**, so `(fix round 3) on the PR whose CI everyone skipped: 4 findings` keeps its tally. Since **markers v12 / fix round 3** the whole value slot — its terminator, its two value alternatives, the join class a reason follows it across and the width of the run before it — is ONE set of exported source strings in `pipeline-ledger.ts` that the extractor and `parseVerifyStatements` both compose from, so a promise refused on one end cannot mint on the other; a structural test asserts both compiled sources still contain the shared pieces. The count may carry up to two short words before its noun (`0 new findings`), which keeps the slot opening on a digit. Two residuals are declared: a promise stated PAST the count (`verify pass (fix round 2): 3 findings pending`) mints, because no shape rule tells a provisional count from a final one — pinned as admitted in `VERIFY_COUNT_RESIDUAL_ADMITTED`; and two corpus lines that state a real result without opening on the count (`running the suite surfaced 1 finding`) stop minting — a deliberate recall loss, taken because the alternative is a judgment call about which prose openings are results. **The DEFECT SLOT needs no phrase change** — the mandated line grew `X findings, D defects` (round-9 R9-2) and the marker's tail ends at the colon, so the slot is free text here and is read on the query side by `parseVerifyStatements`. **Markers v13** adds one target spelling and two query-side rules (round-10 R10-3 and R10-5). The scope bracket now also accepts a PR named as a full URL — `verify pass (https://github.com/owner/repo/pull/470 fix round 1): …` — which is the form the 2026-09-16 clickable-link rule mandates; the bare `owner/repo#470` spelling already passed the v11 grammar. On the query side, a line stating an INERT-FIX count beside D (`0 defects, 2 inert fixes`, `0 defects and 2 inert fixes`, `0 defekter, 1 inert fiks`) folds that count INTO D, because the contract defines D as the defects *and* inert fixes the remedy introduced; the separator may be a comma or the bare conjunction, the clause is read off the token that follows D exactly as D is read off the token that follows the findings count, and the defect noun may now carry up to two short words (`0 production defects`) the way the findings noun already could. How many rounds reached their D that way is reported as `compliance.verifyInertFolded`, because a correct fold is otherwise indistinguishable from a round that stated the summed number itself. A line stating inert fixes with NO defect slot states no D: the count is parsed and `defects` stays null, since inventing a D would put a statement into the injection rate's denominator that its author did not put there. And duplicate statements of ONE round collapse for the compliance counts, keyed on (session, normalized PR scope, round, pass-or-skip, findings, defects) with the LAST statement winning and the raw count reported beside them (`compliance.verifyStatements`) so the fold is visible. The scope is normalized to the (repo, PR) pairs it names, so `verify pass (widget #470 fix round 1)` and the same round written as a URL are one round. The DISPOSITION is the only field left out of the key, because it is the only field a restatement may reword: v13 keyed a numbered round on its number alone, which also folded two DIFFERENT PRs' round 1 in one session — classified over this laptop's window that erased 20 real rounds, 15 of them carrying D > 0, and it removes them from the injection numerator faster than from its denominator. The residual is declared in both directions: a round whose tally a recap CORRECTS counts twice (nothing in a stored quote says which statement is the correction, and over-stating a denominator is the safe direction), and two genuinely distinct rounds a session numbers the same, states with no PR scope AND tallies identically still fold. Measured over this laptop's window after the re-key: 176 statements fold to 98 rounds and 34 skips, all 98 rounds carry the defect slot, and the injection rate is 58 of 98 (59.2%) against 75 of 136 (55.1%) on the `origin/main` rebuild of the same copy — the rate RISES because the rounds the old key erased were disproportionately the ones carrying D > 0. Two rounds reached their D by folding a stated inert-fix count. **Markers v15** adds the INJECTED slot, read on the query side only: `X findings, D defects (I injected)` (Norwegian `(I innført)`), where I counts the defects the fix round itself introduced and D keeps counting every production defect or inert fix the pass found, pre-existing ones included (round-11 R11-5 — D had been scoring a defect already on `origin/main` as an injection). The slot must follow D directly, a line without it parses exactly as before, and I > D (compared after the inert fold) is refused as unreadable rather than stored. I joins the dedup key, and the rounds that state it are `compliance.verifyWithInjectedSlot`, those with I > 0 `compliance.verifyInjectedRounds`. **Markers v21** (round-12 R12-5) admits a campaign SLICE as the scope — `verify pass (P8 fix round 2): …`, `PR D`, `slice 4b` (`VERIFY_SLICE_TARGET`; `P<n>` and `PR <capital>` case-sensitive) — keyed as `slice:p8`, and reads `PR 626` as the PR `#626`; reads `(0 injected, <note>)` as I; reads the full template written around a skip (`0 findings, 0 defects (0 injected) — red→green 0/0 — verify pass skipped: …`, nothing but `— red→green 0/0 —` or `n/a` between) as one skip carrying the round; reads the round a skip names (`verify pass skipped (fix round 4):`, `… (fix round 3)`); and reworks the dedup (`dedupVerifyStatements`): a key splits into two rounds where a landed or UI-composed merge of the session lies between two line-opening statements, unless the later one sits in a RECAP block (two or more restated rounds in one message), and a round-less skip is placed by merges and time — a new skip after a merge or more than 5 min after the last one, the same skip restated inside that, or the skip a later round-naming line restates within 20 min. **Markers v34** (round-15 P2) drops that 20-min window: a round-naming skip restates the round-less one only when both state the same reason (`comments only`, cut at the first dash, bracket or punctuation) with no merge between, at any distance (D7 keeps identical restatements deduped; 7 sessions in the 90 days before round 15), and widens the grammar by literal shapes only: a named slice and one slice token are one scope (`meadow-kode-wiki M fix round 1`; a capital letter or a `P`-token, weak without a digit; the first token is repo-shaped — a letter first, a `-`, `.` or `_` in it, and no `round-2`, `batch-2` or `fix-round` shape — so `the P3`, `muninn P3` and `round-2 P3` mint nothing; whitespace inside the scope collapses to one space in its key); `D defects (I injected) of X findings` is a second value order, the injected bracket required; `class check` spells `class-check sweep` in the round slot (round 3, unless the bracket states the round: `class check round 4`, `class check fix round 2`, `class check of fix round 2`; a bare number, `class check 2`, refuses rather than guess); and a skip with no reason — after emphasis, quotes, brackets and punctuation, a first word `none`, `n/a` or `nothing` whatever follows it (`skipped: none — docs only`), or nothing but an optional `no` up to the line's end (`skipped:`, `skipped: -`, `skipped: no.`) — or a promise right after `skipped`, mints no skip on either end, while any word after a `no` is a reason (`skipped: no production code` mints; orchestrator ruling, Rune to confirm); a refused skip after the full template leaves its zero pass standing. | the matched line. Not associable and not in `pipeline_gate_event` — an atomic fact queried straight off `pipeline_event`, window-bounded, which is what `LedgerInput.verifyEvents` does |
 | `ci-paused` | assistant prose, a Bash command, a reviewer's launch prompt, or a **publishing** heredoc body (`gh …`/`pbcopy`, never `cat > file`) | 512 B *around* the match — the phrase is a clause deep inside a long line, and a quote cut from the front showed everything except it |
-| `review-launch` | an **Agent** `tool_use` whose `subagent_type` is a reviewer **or** whose launch prompt is a code-review brief (`isReviewLaunchPrompt`) | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars). Since markers v29 (#254) a `Review target:` line alone makes no review: a brief counts when the type is a reviewer, or when its first line after the leading target block (skills `037117a`; the leading block only, so a template pasted after other text, quoted with `>` or fenced is no declaration) opens the verify template (`VERIFY_TEMPLATE_OPEN_RE`: `Adversarial verify of fix round`, the same with a scope or one word before `fix round` (`Adversarial verify of P3 fix round`), `Scoped verify pass` or `Closing verify pass`) or a review role; the two E4 openers `Fresh verifier` and `You are a fresh verifier` count for silence flags only (`VERIFY_LAUNCH_OPEN_RE`, ruling N7), never for review credit, so a brief whose only review signal is one of them is no review launch; an implementer type (`opus-implementer`) never counts (`isReviewLaunch`). A brief with target lines stores those refs ONLY, their repo token marked declared (`=owner/repo`; a `owner/repo@branch` target stores no PR and is credited through the PR whose head it was). A bare `#N` numbering an item of the brief's own list, an ordinal whose second number continues the count (`#6/10`, `#6 of 10`, `#6–10`; `#632 - 3 findings` stays a PR) or one after an item word (`finding #2`, `Check #1`; a verb-shaped word before a number past 99, `check #633`, stays a PR) is not read as a PR |
+| `review-launch` | an **Agent** `tool_use` whose `subagent_type` is a reviewer **or** whose launch prompt opens with the verify template (`isReviewLaunchPrompt`); before `CLAUDE_REVIEWER_TYPE_CUTOFF` a Claude launch reads the frozen v34 rules instead (`legacyReviewLaunchPrompt`), and before `OPENCODE_GENERAL_REVIEW_CUTOFF` an opencode `general` launch with a real `Review target:` line counts too — see [who counts as a reviewer](#who-counts-as-a-reviewer) | the launch prompt and any `#N` in it — the prompt exists nowhere else (`agent_links.description` is 80 chars). Since markers v29 (#254) a `Review target:` line alone makes no review: a brief counts when the type is a reviewer, or when its first line after the leading target block (skills `037117a`; the leading block only, so a template pasted after other text, quoted with `>` or fenced is no declaration) opens the verify template (`VERIFY_TEMPLATE_OPEN_RE`: `Adversarial verify of fix round`, the same with a scope or one word before `fix round` (`Adversarial verify of P3 fix round`), `Scoped verify pass` or `Closing verify pass`) or a review role; the two E4 openers `Fresh verifier` and `You are a fresh verifier` count for silence flags only (`VERIFY_LAUNCH_OPEN_RE`, ruling N7), never for review credit, so a brief whose only review signal is one of them is no review launch; an implementer type (`opus-implementer`) never counts (`isReviewLaunch`). A brief with target lines stores those refs ONLY, their repo token marked declared (`=owner/repo`; a `owner/repo@branch` target stores no PR and is credited through the PR whose head it was). A bare `#N` numbering an item of the brief's own list, an ordinal whose second number continues the count (`#6/10`, `#6 of 10`, `#6–10`; `#632 - 3 findings` stays a PR) or one after an item word (`finding #2`, `Check #1`; a verb-shaped word before a number past 99, `check #633`, stays a PR) is not read as a PR |
 | `campaign-skill` | a `/fable-orchestrate` invocation, in **both** shapes: a `Skill` `tool_use` block and the typed slash command's `<command-name>` envelope | the skill name, or the typed line. The session declaring itself a campaign |
 | `review-typed` | the user TYPED `/code-review`, in a **user** entry — the one exception to noise defense 2 | the typed line. Both CLI envelope shapes: the `<command-name>/code-review</command-name>` wrapper (28 of 43 corpus invocations, all ≤ 2026-07-24) and the bare `/code-review medium` line (the only shape since 2026-07-29). Since v22 the arguments place it (`codeReviewArgsTarget`): one event per PR they name (repo token `=owner/repo`, `=~word` for the word before a bare `#N` — used when it resolves to a repo — or `=`), and the old event with no token for arguments naming no PR (the clock window, as ruled 2026-10-03). The PR forms: leading `Review target:` lines, PR URLs and `owner/repo#N`, `#N` and `PR N` anywhere, or a leading number of at most 5 digits |
 | `review-skill` | the MODEL started `/code-review` — the `Skill` tool_**result** in a **user** entry (markers v18), non-meta, non-sidechain, not `is_error`, with `toolUseResult.commandName === "code-review"` and exactly one tool_result block (the field is per entry; a Bash result printing the same line has no `commandName`) | the result text. Two CLI shapes: `Launching skill: code-review` as the whole content (90 corpus results, inline era 2026-05 → 07) and `Skill "code-review" launched (forked execution, …` (5, 2026-10-01). Read from the result so no tool_use pairing is needed across a read boundary. Only `code-review` counts: not the plugin `code-review:code-review`, not `review` (every corpus result predates its 2.1.223 alias), not `simplify`. Associated with a merge like `review-typed` (`ReviewState.modelRun`), through its `review-skill-target` events |
@@ -1577,48 +1577,63 @@ the review). It is fed by the **subagent** transcripts — the exact inverse of 
 searchable-text corpus's file-level exclusion, and the only sink here that reads
 their prose.
 
-**Who counts as a reviewer** is the same two-part rule on both sides of the
-ledger, and it has to be: the named reviewer types (`code-reviewer`,
-`opus-finder`) were created on 2026-08-03, and every fan-out before them was a
-`general-purpose` or `Explore` agent handed a review brief. So a dispatch is a
-review when its `subagent_type` is one of those **or** its launch prompt is a
-code-review brief — a reviewer ROLE in the opening sentence ("Adversarial code
-review, single angle: …", "You are a code-review finder…") or an imperative to
-review a code OBJECT ("Review PR #56 …", "Review the diff at /tmp/x.diff"). The
-verdict side asks the same question of the subagent transcript's **own first
-line**, which is the launch prompt verbatim (6,240 of 6,311 transcripts open with
-it); reading the file head rather than per-read state is what makes the answer
-survive an incremental re-read. **Both sinks read the RAW first line** — the
-backfill used the first *parsed entry*, which is the second line on a file whose
-head is truncated, and two sinks that can disagree about who is a reviewer is a
-ledger that disagrees with itself. The line is parsed whole: it was cut at 256 KB
-for a while, and a cut JSON object does not parse at all, so the reviewer was
-silently dropped — on 9% of headroom, the largest real first line being 239,790
-bytes. Measured over the audit window, exhaustively: 25 of 25 code-review
-fan-outs matched and 0 of 247 non-review dispatches did — including the 99
-`/plan-review-loop` dispatches, which review a **plan document** and do not
-satisfy the review floor, and the "applying code-review fixes" implementer
-briefs.
+<a id="who-counts-as-a-reviewer"></a>
+**Who counts as a reviewer** is the same rule on both sides of the ledger, and
+it has to be (up to the timestamp gap at a cut-off, below). Since markers v35 (ruling D6, #262) a dispatch is a review when
+its `subagent_type` is a reviewer type (`REVIEWER_AGENT_TYPES`: `code-reviewer`,
+`opus-finder`, and opencode's agents of the same names, skills
+`opencode/agents/`) **or** its launch prompt opens with the verify template,
+after any leading `Review target:` block (`isReviewLaunchPrompt`). An
+implementer type never is. The prose role families that read a
+`general-purpose` brief's opening sentence ("Adversarial code review, …", "You
+are a code-review finder…", "Review PR #56 …") no longer decide anything new:
+every round-14 fix round that patched them injected defects, so a review is
+launched to a reviewer type.
 
-Three refinements, each measured on the whole corpus (2026-08-07, 5,891
-`Agent`/`Task` dispatches, 5,667 of them to a non-canonical agent type) and on a
-29-brief hand-built near-miss set:
+**D6 is dated** (ruling N4 revised), on two cut-offs in `src/pipeline-markers.ts`:
 
-* the "not a review" veto ("you are **applying** code-review fixes") reads the
-  brief's **first sentence** only. As an unconditional veto over the whole
-  300-character head it rejected real reviewers for the instruction every finder
-  brief carries — *"Adversarial code review, single angle: correctness. Do NOT
-  apply code-review fixes yourself."*
-* the role-opening rule's leading-word run may not contain a word that makes the
-  opening a **task** rather than a role (`explain`, `draft`, `rename`, `how`, …):
-  "Explain how the code review skill works" is not a review.
-* the reviewed OBJECT excludes a commit's `history`/`log`/`messages` and a
-  branch's `naming`/`convention` — documents about the work rather than the work.
+| Constant | Value | What it dates |
+|---|---|---|
+| `CLAUDE_REVIEWER_TYPE_CUTOFF` | `2026-07-30T13:20:17.623Z` | The first reviewer-typed launch in the corpus (a `code-reviewer`, laptop session `efb4704d`, measured on the mini snapshot 2026-10-20). A Claude launch before it reads the frozen v34 classifier (`legacyReviewLaunchPrompt`: the role families, the not-a-review veto, the acts-on-findings veto and the targeted forms), because before it a review could only be launched to a general type. |
+| `OPENCODE_GENERAL_REVIEW_CUTOFF` | `2026-10-20T06:00:00.000Z` | The day opencode got its reviewer agents. Before it, an opencode `general` launch whose brief opens with a real `Review target:` line counts (ruling D8, `hasRealTargetLine`): a PR URL, `owner/repo#N`, `<repo> #N` or `owner/repo@branch`, never `none`, a placeholder or an empty ref. No opencode launch reads the v34 classifier. |
 
-Net effect: **1,698 → 1,699** matched non-canonical dispatches (one gained,
-`commits` now matching alongside `commit`; none lost), while the near-miss set
-went from **11 of 29** false positives to **1**. A 20-dispatch systematic sample
-of the matched set re-read afterwards: 0 false positives.
+A launch with no or an unparseable timestamp reads as after both. Moving either
+constant changes stored rows: it needs a markers bump, or a stated
+`backfill-pipeline --force --rebuild`.
+
+The two sides date a launch by different entries: the launch side by the
+parent's `Agent` entry, the run side by the subagent head, which comes later
+(laptop, within 3 days of the Claude cut-off: median 60 ms, 3 of 145 gaps over
+20 s). A launch inside that gap before a cut-off reads the older rules on the
+launch side and the newer ones on the run side. Measured 2026-10-20 on the mini
+snapshot and laptop transcripts: no launch straddles `CLAUDE_REVIEWER_TYPE_CUTOFF`
+(the last launch before it, mini 13:19:57.048Z, has its first subagent message
+at 13:20:01.337Z, before the cut-off).
+
+The verdict side asks the same question of the subagent transcript's **own
+first line**, which is the launch prompt verbatim (6,240 of 6,311 transcripts
+open with it), with the head's `timestamp` as the launch time and, since v35,
+the type from `agent-<id>.meta.json` (`SubagentMeta.agentType`, read once per
+transcript with the fork fields); reading the file head rather than per-read
+state is what makes the answer survive an incremental re-read. **Both sinks
+read the RAW first line** — the backfill used the first *parsed entry*, which
+is the second line on a file whose head is truncated, and two sinks that can
+disagree about who is a reviewer is a ledger that disagrees with itself. The
+line is parsed whole: it was cut at 256 KB for a while, and a cut JSON object
+does not parse at all, so the reviewer was silently dropped — on 9% of
+headroom, the largest real first line being 239,790 bytes.
+
+The frozen classifier's own measurements, kept for the launches it still
+reads: over the 2026-08 audit window, 25 of 25 code-review fan-outs matched
+and 0 of 247 non-review dispatches did — including the 99 `/plan-review-loop`
+dispatches, which review a **plan document**, and the "applying code-review
+fixes" implementer briefs. Its three refinements (2026-08-07, 5,891 dispatches
+and a 29-brief near-miss set): the "not a review" veto reads the brief's
+**first sentence** only; the role opening may not lead with a task word
+(`explain`, `draft`, `rename`, `how`, …); and the reviewed object excludes a
+commit's `history`/`log`/`messages` and a branch's `naming`/`convention`. Net:
+1,698 → 1,699 matched non-canonical dispatches, near-miss false positives 11 of
+29 → 1.
 
 **WHICH PROSE THE VERDICT IS READ FROM moved under the extractor (markers v13,
 round-10 R10-2).** Since Claude Code 2.1.272 a subagent delivers its report as a
@@ -1812,9 +1827,37 @@ therefore the Claude ones, unchanged.
   `.claude/worktrees/…`), its checkout under the derived `repoPaths` (a
   renamed clone such as `~/.claude/skills`), or a parent directory up to the
   first known repository (a remote session that started in a subdirectory).
-- A `task` part with a reviewer brief — a reviewer type, or any type whose
-  brief passes `isReviewLaunchPrompt` (since v29 a leading `Review target:`
-  line alone does not; an implementer type never does) — mints `review-launch`, writes an `agent_links` row to its child session,
+- Since v35 the reader's `ParseContext` has `isKnownRepo`: the config's
+  checkouts (`configKnownRepos`: the `repoPaths` keys and values that are
+  paths) and the store's confirmation keys (`opencodeKnownRepoTest`), wired in
+  `ingestOpencode` (the serve tick and the one-shot `ingest`/`sync`) and
+  `backfill-pipeline`. A nested checkout either names
+  (`huginn/huginn-jarvis`) is its own repository, and a hint naming the
+  parent repo does not override it (#267). The project-root test is not part
+  of it: on the mini the opencode database is a copy of the laptop's, whose
+  paths that host cannot test.
+- A bash part's absolute `workdir` (`state.input.workdir`) is where the
+  call's shell starts (v35, `ShellReading.workdir`), compared by REPO, not by
+  string: the first repository `isKnownRepo` names at or above it
+  (`workdirRepo`), never the project-root test, so the laptop and the mini
+  key it alike. A sibling worktree (`<X>-wt-<name>`) or a `<X>-worktrees/<name>`
+  directory of a known `<X>` keys `<X>`, the key the ledger folds such a
+  worktree to. (A `cd` to an absolute path still reads the project-root
+  test, as before v35, and so does a relative `cd` after it.) A
+  workdir in the cwd's own repo (a trailing slash, a subdirectory, a path the
+  `repoPaths` map to the cwd's key) is no `cd`; one in another checkout keys
+  a merge, a composition and a `gh pr view` hint there, as `cd <dir> && …`
+  would; a workdir in no known repository keys nothing, so the directory
+  itself is never a key. A relative `cd` (`cd ../other`) resolves against the
+  shell's directory and keeps that directory's provenance: against the
+  workdir it goes through `workdirRepo`, after an absolute `cd` through the
+  project-root test. Without a workdir, or after an unexpandable `~`, a
+  relative `cd` is not read.
+- A `task` part launching a reviewer — a reviewer type (`code-reviewer`,
+  `opus-finder`, the names opencode records for skills' `opencode/agents/`),
+  or any type but an implementer whose brief opens with the verify template;
+  before `OPENCODE_GENERAL_REVIEW_CUTOFF` also a `general` launch whose brief
+  opens with a real `Review target:` line (v35, rulings D6 and D8) — mints `review-launch`, writes an `agent_links` row to its child session,
   and reads the child's report in `state.output` as that launch's `review_run`
   (`empirical` from the child's own bash calls). The run stores
   `parent_agent_id` NULL and `is_fork` 0: the main session launched it, and an
@@ -2261,6 +2304,69 @@ three real cases span 20.6 h after to 11.0 days before). The dropped composition
 move with it and are credited to that row in the `command` channel, per kind,
 only where its own merge command stated none of that kind. A merge command that
 failed absorbs nothing.
+
+<a id="e5-a-cwd-keyed-composition-moves-to-its-landed-pr"></a>
+**A cwd-keyed composition moves to the PR that landed with its subject**
+(markers v35, ruling E5). An opencode session standing in `meadow-api-claude`
+composed the squash messages of example-org meadow-skattehendelser #125–#127; with
+no `cd`, `-R` or hint before them, each keyed to the cwd's repo, stayed
+`composed-unconfirmed` there, and the PR it landed showed again as
+`landed-unledgered`. When nothing confirms a composed row under its own key
+(`confirmFor` and the export both miss) and its repo fell back to the cwd
+(`repoExplicit` false), `moveToLandedPr` moves it to the landed PR with:
+
+* the same number, and a subject equal to the composed one word for word
+  (`normalizeSubject`: whitespace runs and case only, no Dice score);
+* a repo other than the row's own, and exactly one such repo, counted
+  canonically: an export slug that neither the aliases nor `repoUrls` resolve
+  takes the path of the `merge_confirm` row holding the same PR with the same
+  sha (one merge commit is one repo), so one repo seen as a path and a slug is
+  one candidate;
+* a path key. A slug still unresolved is never a target: the move declines,
+  and the row stays `composed-unconfirmed` under the cwd beside the export's
+  `landed-unledgered` row. No checkout, `repoPaths` entry or confirmation names
+  that repo, so the move would only trade one unassociated key for another;
+* a landing from `LANDED_MOVE_REACH_BEFORE_MS` (1 h) before the compose to
+  `LANDED_MOVE_REACH_AFTER_MS` (24 h) after it, read from GitHub's `mergedAt`
+  wherever the export lists that canonical repo and PR — for an exported merge
+  and for a `merge_confirm` row alike. A `merge_confirm` row the export does
+  not list has only its `confirmedAt`, which is an UPPER bound on the landing:
+  a refresh sees a merge at or after it, a git-log scan stamps every commit in
+  its `--since` window with the scan's own time, and the store's upsert
+  rewrites `confirmed_at` whenever the sha, subject or source change
+  (`docs/api.md`: "the last refresh that wrote it"). That stamp places the
+  landing in no window — a PR that landed weeks before the compose can carry
+  a stamp just after it — so such a row never moves a composition (fix round
+  2). Time can undo a move: the export lists only its `--since` window (90
+  days by default, `defaultExportSince`), so once a refresh drops the PR at
+  most its `upperBoundOnly` `merge_confirm` row is left, and a composition made
+  more than ~90 days before the last export, which a ledger window can still
+  reach (`parsePipelineSince` has no 90-day floor), reverts to its cwd key. A
+  re-confirmation that rewrites a sha can undo one too, because the
+  slug-to-path join reads the sha. Measured on the mini snapshot 2026-10-20:
+  the four corpus moves, all export-backed, landed 1 min 7 s, 9 min 1 s,
+  6 h 0 min 3 s and 1 min 52 s after their compose.
+
+The moved row takes that repo's key and that PR as its confirmation, so it
+reads `merged`, the export row it matched is no longer `landed-unledgered`, and
+its gates and reviews associate under the new key. A merge command never
+moves, and neither does a composition whose command named its repo (`-R`, a
+URL, a `cd` or workdir in another checkout, a hint). When the composing session
+already holds a row under the new key (a `gh pr merge 125 -R …` more than
+20 minutes from the compose, which `reconcileRepos` does not fold), the moved
+composition folds into that row the way `dedupeMerges` folds two blocks of one
+key: the command wins, the facts and tool-use ids union, and the landed PR
+confirms the folded row.
+
+Two limits, both deliberate. The move is **ledger-only**: the stored event keeps
+the cwd key, and `/api/merges` (`store.mergesForSessions`) answers by the stored
+key, so the session drill-down still shows such a row under the cwd's repo,
+unconfirmed. And a composition a `cd` or workdir pointed AT THE CWD's own repo
+is indistinguishable from a fallback: the event stores the same key
+(`blockRepo` reads explicitness as `repo !== project`), so it moves on the same
+evidence. None of the four corpus moves had a `cd` or workdir, and the move
+still needs a word-for-word subject in exactly one other repo inside the
+window; telling the two apart would take a new event field.
 
 ## Validation against ccusage
 

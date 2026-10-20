@@ -58,6 +58,9 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PROSE_GATE_MARKERS, pipelineEventsFromEntry, newPipelineScanState } from "../src/pipeline-markers";
 import type { ParseContext } from "../src/parse";
+import { loadConfig } from "../src/config";
+import { repoKeyResolver } from "../src/pipeline-ledger";
+import { withDerivedRepoPaths } from "../src/repo-derive";
 
 /** The `LINE_OPEN + "(?:"` / `")" + PHRASE_TAIL` wrapper every marker shares. */
 function markerWrapper(): { prefix: string; suffix: string } {
@@ -191,9 +194,14 @@ function main(): void {
 
   // `normalizeProject` walks the filesystem looking for a `.git`; the sweep only
   // counts kinds, so the project is stubbed to a constant and never resolved.
+  // `--config` keys repos as ingest does (`repoKeyOf`, #267); the kinds
+  // counted do not depend on it.
+  const configPath = argOf("--config", "");
+  const repoKeyOf = configPath ? repoKeyResolver(withDerivedRepoPaths(loadConfig(configPath))?.repoPaths) : undefined;
   const ctx: ParseContext = {
     sourceFile: "measure-markers",
     isProjectRoot: () => false,
+    ...(repoKeyOf ? { repoKeyOf } : {}),
     fallbackProject: "measure",
     host: "measure",
   };

@@ -701,6 +701,41 @@
       "name": "rebuild-check disposition: two decisions, every verb form the parser reads (review-floor, E3)",
       "file": "review-floor/SKILL.md",
       "text": "The line's disposition is one of two decisions, rebuild (`rebuilding`, `rebuilt`, `bygger om`, `bygget om`, or `fix round rebuild`) or patch (`patching`, `patched`, `patcher`, `lapper`, `lappet`, or `fix round patch`), where `fix round` may also be `fix rounds` and follow `any`, `all` or `the`; any other word (for example `reviewing`) says nothing about what the fix round does, so the ledger reads that line as no rebuild-check line (ruled 2026-10-19, round-15 E3)."
+    },
+    {
+      "name": "opencode opus-finder: verdict line the ledger reads the count from (v35)",
+      "file": "opencode/agents/opus-finder.md",
+      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed>` (`N` = 0 when clean). A verify pass adds its slots: `Verdict: X findings, D defects (I injected) — what you executed`, where D counts findings that are a production defect, an inert fix or a partial remedy, and I how many of those D the fix round introduced. The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`)."
+    },
+    {
+      "name": "opencode code-reviewer: verdict line the ledger reads the count from (v35)",
+      "file": "opencode/agents/code-reviewer.md",
+      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean). A verify pass adds its slots: `Verdict: X findings, D defects (I injected) — what you executed`, where D counts findings that are a production defect, an inert fix or a partial remedy, and I how many of those D the fix round introduced. The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`)."
+    },
+    {
+      "name": "opencode review floor: a review launch is a reviewer type or the template opener (v35, D6)",
+      "file": "opencode/review-floor.md",
+      "text": "A launch counts as a review only by these agent types or by the verify-brief template's opener (ruling D6). A `general` launch is not a review, whatever its brief says."
+    },
+    {
+      "name": "opencode review floor: the verify line",
+      "file": "opencode/review-floor.md",
+      "text": "- Verify pass: *\"verify pass (<scope> fix round N batch B, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*."
+    },
+    {
+      "name": "opencode review floor: the re-check line",
+      "file": "opencode/review-floor.md",
+      "text": "- Re-check, before batch 2 or later: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"*."
+    },
+    {
+      "name": "opencode review floor: the class-check line",
+      "file": "opencode/review-floor.md",
+      "text": "- Class check, at the third fix round on the same surface: *\"class check: round 3 on <surface> — enumerating the state space\"* or *\"class check: round 3 on <surface> — deferring to follow-up, merging\"*."
+    },
+    {
+      "name": "opencode review floor: the rebuild-check line and its two decisions (E3)",
+      "file": "opencode/review-floor.md",
+      "text": "*\"rebuild check: PR N — D decisions, S slice-changing — rebuilding because …\"*. The disposition is one of two decisions, rebuild (`rebuilding`, `rebuilt`, `bygger om`, `bygget om`, or `fix round rebuild`) or patch (`patching`, `patched`, `patcher`, `lapper`, `lappet`, or `fix round patch`); any other word reads as no rebuild-check line."
     }
   ]
 }

@@ -8,7 +8,7 @@ import { readOpencodePipeline } from "../src/opencode-pipeline";
 import { ingestOpencode } from "../src/opencode-scan";
 import { runIngest } from "../src/server";
 import { buildPipelineLedger, renderPipelineMarkdown } from "../src/pipeline-ledger";
-import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
+import { OPENCODE_GENERAL_REVIEW_CUTOFF, PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import type { IsProjectRoot } from "../src/project";
 import { SqliteStore } from "../src/store";
 
@@ -84,7 +84,7 @@ function bash(
   sessionId: string,
   at: number,
   command: string,
-  opts: { output?: string; exit?: number | null; status?: string; cwd?: string } = {},
+  opts: { output?: string; exit?: number | null; status?: string; cwd?: string; workdir?: string } = {},
 ): string {
   return tool(
     sessionId,
@@ -94,7 +94,7 @@ function bash(
       callID: `toolu_${at}`,
       state: {
         status: opts.status ?? "completed",
-        input: { command, description: "x" },
+        input: { command, description: "x", ...(opts.workdir === undefined ? {} : { workdir: opts.workdir }) },
         output: opts.output ?? "",
         metadata: { exit: opts.exit === undefined ? 0 : opts.exit },
         time: { start: at, end: at + 4000 },
@@ -110,7 +110,7 @@ function task(
   child: string,
   prompt: string,
   report: string,
-  subagentType = "general",
+  subagentType = "code-reviewer",
 ): string {
   return tool(sessionId, at, {
     tool: "task",
@@ -321,7 +321,7 @@ describe("readOpencodePipeline: reviews", () => {
     const id = task("ses_root", T0, "ses_rev", BRIEF, REPORT);
     const { events, links, runs } = read();
     expect(events.map((e) => [e.kind, e.toolUseId, e.prNumber])).toEqual([["review-launch", id, 41]]);
-    expect(links).toEqual([{ toolUseId: id, agentId: "ses_rev", agentType: "general", description: "Review" }]);
+    expect(links).toEqual([{ toolUseId: id, agentId: "ses_rev", agentType: "code-reviewer", description: "Review" }]);
     expect(runs.map((r) => [r.agentId, r.sessionId, r.findingsCount, r.empirical])).toEqual([
       ["ses_rev", "ses_root", 2, true],
     ]);
@@ -334,15 +334,62 @@ describe("readOpencodePipeline: reviews", () => {
     expect(read().runs.map((r) => r.empirical)).toEqual([false]);
   });
 
-  test("a Review target: brief with a review-role opener launches for any agent type; its run is no fork and has no parent agent", () => {
+  test("a verify-template brief launches for any agent type; its run is no fork and has no parent agent", () => {
     session("ses_rev", "ses_root", "/repo/app");
-    const brief = "Review target: https://github.com/acme/app/pull/41\n\nAdversarial code review: map the diff and report.";
+    const brief =
+      "Review target: https://github.com/acme/app/pull/41\n\nAdversarial verify of P3 fix round 1 on acme/app #41.";
     const id = task("ses_root", T0, "ses_rev", brief, REPORT, "explore");
     const { events, runs } = read();
     expect(events.map((e) => [e.kind, e.toolUseId, e.prNumber, e.repo])).toEqual([
       ["review-launch", id, 41, "=acme/app"],
     ]);
     expect(runs.map((r) => [r.agentId, r.parentAgentId, r.isFork])).toEqual([["ses_rev", null, false]]);
+  });
+
+  test("D6: a review-role opener to a non-reviewer type launches nothing (v35)", () => {
+    // `explore` at any time; `general` without a target line. No opencode
+    // launch reads the frozen v34 classifier, however early.
+    session("ses_rev", "ses_root", "/repo/app");
+    task("ses_root", T0, "ses_rev", "You are an adversarial code reviewer. Review PR #41 in acme/app.", REPORT, "explore");
+    task("ses_root", T0 + 1, "ses_rev2", BRIEF, REPORT, "general");
+    expect(read()).toEqual({ events: [], runs: [], links: [] });
+  });
+
+  // D8: before `OPENCODE_GENERAL_REVIEW_CUTOFF`, a `general` launch whose
+  // brief opens with a REAL target line is a review; after it, it is not.
+  const D8_CUT = Date.parse(OPENCODE_GENERAL_REVIEW_CUTOFF);
+  test.each<[string, string]>([
+    ["a PR URL", "https://github.com/acme/app/pull/41"],
+    ["owner/repo#N", "acme/app#41"],
+    ["<repo> #N", "app #41"],
+    ["owner/repo@branch", "acme/app@fix-x"],
+  ])("D8: a general launch with a %s target counts before the cut-off, not after", (_shape, ref) => {
+    const brief = `Review target: ${ref}\n\nMap the diff and report.`;
+    session("ses_rev", "ses_root", "/repo/app");
+    const id = task("ses_root", D8_CUT - 60_000, "ses_rev", brief, REPORT, "general");
+    // `<repo> #N` also keeps its `review-target-malformed` flag: D8 credits
+    // the launch, it does not widen what the ledger associates.
+    const launched = read().events.filter((e) => e.kind === "review-launch");
+    expect(launched.map((e) => [e.kind, e.toolUseId])).toEqual([["review-launch", id]]);
+    db.exec("DELETE FROM part; DELETE FROM message; DELETE FROM session WHERE id = 'ses_rev'");
+    session("ses_rev", "ses_root", "/repo/app");
+    task("ses_root", D8_CUT, "ses_rev", brief, REPORT, "general");
+    expect(read()).toEqual({ events: [], runs: [], links: [] });
+  });
+
+  test.each(["none", "", "<PR URL>", "TBD", "the store change"])(
+    "D8: a target line naming no target (%p) is no review, even before the cut-off",
+    (ref) => {
+      session("ses_rev", "ses_root", "/repo/app");
+      task("ses_root", D8_CUT - 60_000, "ses_rev", `Review target: ${ref}\n\nMap the diff.`, REPORT, "general");
+      expect(read()).toEqual({ events: [], runs: [], links: [] });
+    },
+  );
+
+  test("D8 is for `general` only: an `explore` launch with a real target is no review", () => {
+    session("ses_rev", "ses_root", "/repo/app");
+    task("ses_root", D8_CUT - 60_000, "ses_rev", "Review target: acme/app#41\n\nMap the diff.", REPORT, "explore");
+    expect(read()).toEqual({ events: [], runs: [], links: [] });
   });
 
   test("a Review target: line alone launches nothing (v29, #254)", () => {

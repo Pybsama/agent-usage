@@ -613,6 +613,14 @@ nothing about the browser code knows there are two sources.
 | `patch`, `compaction`, `file` | nothing to render as a step |
 | a **child** session's parts | nothing, in the main loop. An opencode subagent is a separate `session` row, so `part.session_id = <root>` is this schema's spelling of `agent_id IS NULL`. Its *dollars* still reach the session — the ingest files a child's rows under the root — so a delegated run shows up in the prompt's `agentsUSD` / `agentRuns` while its steps stay out of the main-loop feed |
 
+**A merge row can disagree with `/api/pipeline` (markers v35, ruling E5).**
+The merge rows a session shows come from `/api/merges`, which answers by the
+STORED repo key. A composition keyed to its cwd that the ledger moved to the
+PR that landed with its subject (skattehendelser #125–#127, composed from
+meadow-api-claude) reads `merged` under that repo in `/api/pipeline`, and
+here under the cwd's repo, unconfirmed. The ledger's move is the right
+answer; see [the E5 move](./ingest.md#e5-a-cwd-keyed-composition-moves-to-its-landed-pr).
+
 Tool summaries have their own table (`opencodeToolSummary`) rather than reusing
 `toolSummary`: opencode spells every tool name and input key differently
 (`bash`/`read`/`edit` against `Bash`/`Read`/`Edit`, `filePath` against

@@ -79,6 +79,7 @@ import { readBuildInfo, serveCommitLine } from "./buildinfo";
 import {
   CONFIG_PATH_ENV,
   codexRootDir,
+  configKnownRepos,
   defaultConfigPath,
   knownHostsFromConfig,
   opencodeDbPath,
@@ -806,10 +807,17 @@ export function assertOpencodeSource(
   }
 }
 
-/** The derived `repoPaths` as opencode's `repoKeyOf` (`repoKeyResolver`), or nothing. */
-export function opencodeRepoKeys(cfg: SyncConfig | null): { opencodeRepoKeyOf?: (repo: string) => string } {
+/**
+ * The derived `repoPaths` as opencode's `repoKeyOf` (`repoKeyResolver`) and
+ * its known checkouts (`configKnownRepos`, v35), or nothing.
+ */
+export function opencodeRepoKeys(cfg: SyncConfig | null): {
+  opencodeRepoKeyOf?: (repo: string) => string;
+  opencodeKnownRepos?: ReadonlySet<string>;
+} {
   const repoKeyOf = repoKeyResolver(cfg?.repoPaths);
-  return repoKeyOf ? { opencodeRepoKeyOf: repoKeyOf } : {};
+  const known = configKnownRepos(cfg);
+  return { ...(repoKeyOf ? { opencodeRepoKeyOf: repoKeyOf } : {}), ...(known.size ? { opencodeKnownRepos: known } : {}) };
 }
 
 /**

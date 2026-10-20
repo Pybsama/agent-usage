@@ -64,6 +64,21 @@ import {
 import { gitProjectRoot } from "./projectroot";
 import type { IsProjectRoot } from "./project";
 
+/**
+ * opencode's `ParseContext.isKnownRepo` (#267): the configured checkouts
+ * (`configKnownRepos`) and the ledger's confirmation keys
+ * (`knownRepoKeys`), as on a remote Claude root (`knownRepoTest`). Never the
+ * `.git` check: the mini reads a copy of the laptop's database without the
+ * laptop's checkouts, and the two hosts must key one part alike.
+ */
+export function opencodeKnownRepoTest(
+  knownRepos: Iterable<string> | undefined,
+  ledgerKeys: Iterable<string>,
+): (path: string) => boolean {
+  const known = new Set([...(knownRepos ?? []), ...ledgerKeys]);
+  return (path) => known.has(path);
+}
+
 /** What one opencode pipeline read found. */
 export interface OpencodePipeline {
   events: PipelineEvent[];
@@ -154,6 +169,20 @@ function bashFailed(state: any): boolean {
   return typeof state?.output === "string" && KILLED_TRAILER.test(state.output);
 }
 
+/**
+ * A bash part's tool input as the extractor reads it: the command, and its
+ * `workdir` (`state.input.workdir`, on 4,392 of 13,993 bash parts in the
+ * laptop's database 2026-10-19) where it is absolute. The extractor reads it
+ * as the shell's starting directory and compares it by repo
+ * (`ShellReading.workdir`, v35), so a `gh pr view 310` run in another checkout
+ * is a repo hint as `cd … && gh pr view 310` is, and a workdir in the cwd's
+ * own repo is none — but still the directory a relative `cd` starts from.
+ */
+function bashInput(command: string, input: any): { command: string; workdir?: string } {
+  const w = typeof input?.workdir === "string" ? input.workdir.replace(/\/+$/, "") : "";
+  return w.startsWith("/") ? { command, workdir: w } : { command };
+}
+
 /** A message's cwd, else its session's directory; `/` is no cwd. */
 function cwdOf(messageCwd: string | null | undefined, sessionDir: string | undefined): string | undefined {
   const raw = messageCwd && messageCwd !== "/" ? messageCwd : sessionDir;
@@ -197,7 +226,10 @@ function priorHintText(
         type: "assistant",
         uuid: r.id,
         timestamp: iso(start),
-        message: { role: "assistant", content: [{ type: "tool_use", id: r.id, name: "Bash", input: { command } }] },
+        message: {
+          role: "assistant",
+          content: [{ type: "tool_use", id: r.id, name: "Bash", input: bashInput(command, data?.state?.input) }],
+        },
       }),
     );
   }
@@ -244,7 +276,19 @@ function childActivity(db: Database, childId: string): ReviewerActivity {
  */
 export function readOpencodePipeline(
   dbPath: string,
-  opts: { host: string; sinceTimeUpdated?: number; isProjectRoot?: IsProjectRoot; repoKeyOf?: (repo: string) => string },
+  opts: {
+    host: string;
+    sinceTimeUpdated?: number;
+    isProjectRoot?: IsProjectRoot;
+    repoKeyOf?: (repo: string) => string;
+    /**
+     * `ParseContext.isKnownRepo` (#267): the config's `repoPaths` checkouts
+     * and the ledger's confirmation keys, as on a remote Claude root
+     * (`knownRepoTest`), since the mini reads a copy of the laptop's database
+     * and has no acme checkouts. Absent, nothing is known.
+     */
+    isKnownRepo?: (path: string) => boolean;
+  },
 ): OpencodePipeline {
   const since = opts.sinceTimeUpdated ?? 0;
   const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
@@ -252,6 +296,8 @@ export function readOpencodePipeline(
     sourceFile: dbPath,
     isProjectRoot: opts.isProjectRoot ?? gitProjectRoot,
     ...(opts.repoKeyOf ? { repoKeyOf: opts.repoKeyOf } : {}),
+    ...(opts.isKnownRepo ? { isKnownRepo: opts.isKnownRepo } : {}),
+    opencode: true,
     fallbackProject: OPENCODE_UNATTRIBUTED_PROJECT,
     host: opts.host,
   };
@@ -354,7 +400,7 @@ export function readOpencodePipeline(
           timestamp: iso(start),
           message: {
             role: "assistant",
-            content: [{ type: "tool_use", id: r.id, name: "Bash", input: { command } }],
+            content: [{ type: "tool_use", id: r.id, name: "Bash", input: bashInput(command, state?.input) }],
           },
         };
         if (copied) {

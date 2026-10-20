@@ -130,6 +130,10 @@ export const RULE_FILES = [
   "agents/opus-implementer.md",
   "agents/code-reviewer.md",
   "agents/opus-finder.md",
+  // opencode's reviewer agents and its review-floor page (markers v35, D6).
+  "opencode/agents/code-reviewer.md",
+  "opencode/agents/opus-finder.md",
+  "opencode/review-floor.md",
 ] as const;
 
 /** Every file the checker reads: the mandate, then the files that restate it. */
@@ -319,9 +323,11 @@ if (import.meta.main) {
   const missing = READ_FILES.filter((f) => !existsSync(join(root, f)));
   if (missing.length > 0) {
     console.error(
-      `mandate file(s) missing from ${root}: ${missing.join(", ")}\n` +
-        `The checkout exists, so this is the mandate moving, not an absent checkout: find where\n` +
-        `the defining sentences went and update MANDATE_FILES or RULE_FILES.`,
+      `skills file(s) missing from ${root}: ${missing.join(", ")}\n` +
+        `The checkout exists but lacks them. Either it predates the skills commit\n` +
+        `PIPELINE_MARKERS_SOURCE pins (${PIPELINE_MARKERS_SOURCE}): pull it, or point SKILLS_DIR at\n` +
+        `a checkout of the branch that adds them until that branch lands. Or the mandate moved:\n` +
+        `find where the defining sentences went and update MANDATE_FILES or RULE_FILES.`,
     );
     process.exit(1);
   }

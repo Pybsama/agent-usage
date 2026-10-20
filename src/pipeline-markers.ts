@@ -735,8 +735,30 @@ import { dirname, join } from "node:path";
  * A fan-out folds launches only of one target, stated round and batch; one
  * line answers one launch, first one whose brief states the line's batch.
  * Needs `--force --rebuild` for (a)-(e) on stored rows.
+ *
+ * 35 — REVIEW BY TYPE, OPENCODE REVIEWERS, COMPOSE KEYS (round-15 P3,
+ * rulings D6, D8, N4 revised, E5; issues #262, #267, #254).
+ * (a) D6, dated: a Claude launch from `CLAUDE_REVIEWER_TYPE_CUTOFF` on is a
+ * review only by reviewer type (`REVIEWER_AGENT_TYPES`, which skills
+ * `opencode/agents/` gives opencode's reviewers too) or the verify template's
+ * opener; a launch before it keeps the frozen v34 shape rules
+ * (`legacyReviewLaunchPrompt`). The run side reads the subagent's type from
+ * its meta file (`SubagentMeta.agentType`) and the head's timestamp, so it
+ * agrees with the launch side.
+ * (b) D8: an opencode `general` launch whose brief opens with a real `Review
+ * target:` line (`hasRealTargetLine`) counts before
+ * `OPENCODE_GENERAL_REVIEW_CUTOFF`. No opencode launch reads the v34 rules.
+ * (c) An opencode bash part's `workdir` is the shell's starting directory
+ * (`ShellReading.workdir`), compared by repo (`workdirRepo`), for merges,
+ * compositions and repo hints.
+ * (d) opencode's `ParseContext` has `isKnownRepo` from the config's checkouts
+ * and the confirmation keys (`opencodeKnownRepoTest`, #267).
+ * (e) Ledger-side, E5: a composition keyed to its cwd moves to the landed PR
+ * with its number and subject in another repo (`moveToLandedPr`).
+ * Needs `--force --rebuild` for (a)-(d) on stored rows; so does moving
+ * either cut-off constant.
  */
-export const PIPELINE_MARKERS_VERSION = 34;
+export const PIPELINE_MARKERS_VERSION = 35;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -921,9 +943,19 @@ export const PIPELINE_MARKERS_VERSION = 34;
  * 0a3da78 → b8a7ba8 (v34, fix round 2 batch 4): it also names the singular
  * `fix round rebuild`/`patch` and the `any`/`all`/`the` lead `REBUILD_VERB_RE`
  * reads. No grammar change and no pinned count moves.
+ *
+ * b8a7ba8 → 1c6dd58 (v35, branch `r15-p3-opencode-v2` on b8a7ba8): adds
+ * opencode's reviewer agents and `opencode/review-floor.md`, which join
+ * `RULE_FILES` with seven verbatim clauses. The mandate files are unchanged,
+ * so no pinned count moves; the checker needs `SKILLS_DIR` at that branch
+ * until it lands.
+ *
+ * 1c6dd58 → 5478864 (v35, the branch rebased onto skills main 69d6989 and
+ * landed): fix rounds on the opencode files only. No mandate file, anchor or
+ * pinned count moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ b8a7ba8";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 5478864";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1360,21 +1392,50 @@ const PIPELINE_QUOTE_LEAD_BYTES = 64;
 const MAX_MARKER_TEXT_LEN = MAX_NOTIFICATION_LEN;
 
 /**
- * Agent types that are reviewers BY NAME. Necessary and not sufficient: the two
- * types were created 2026-08-03, and every review fan-out before that was
- * dispatched as `general-purpose` (or `Explore`) with a review BRIEF for a
- * prompt — see `isReviewLaunchPrompt`, which is the other half of the gate.
+ * Agent types that are reviewers BY NAME. opencode records a subagent by its
+ * agent file's stem, and skills `opencode/agents/` gives its two reviewer
+ * agents these same names, so one set serves both providers (v35).
  *
- * A closed allowlist here was the single largest hole in the first ledger: 25
- * code-review dispatches inside the audit window were invisible, seven merges
- * (claude-usage #51–#57) scored zero verdicts, and three of the four
- * silent-unreviewed alarms it raised were false — sessions 549de584 and
- * ac2c23a6 had run 18 and 7 finders respectively.
+ * Since v35 (ruling D6, #262) a launch after `CLAUDE_REVIEWER_TYPE_CUTOFF` is
+ * a review only by one of these types or the verify template's opener. Before
+ * it, no launch had a reviewer type, and the frozen v34 shape rules
+ * (`legacyReviewLaunchPrompt`) still decide: the closed allowlist alone was
+ * the first ledger's largest hole (seven merges, claude-usage #51–#57, scored
+ * zero verdicts).
  */
 const REVIEWER_AGENT_TYPES: ReadonlySet<string> = new Set([
   "code-reviewer",
   "opus-finder",
 ]);
+
+/**
+ * The first launch with a reviewer type in the corpus (ruling N4 revised):
+ * `code-reviewer`, session efb4704d (muninn, macpro). Measured 2026-10-20 over
+ * both hosts' transcripts and the mini's `pipeline_event`; the mini's first is
+ * 4 h later (ac2c23a6). A Claude launch strictly before it keeps the v34
+ * classifier; from it on, D6 applies. Moving it needs a markers bump or a
+ * stated `--force --rebuild`.
+ */
+export const CLAUDE_REVIEWER_TYPE_CUTOFF = "2026-07-30T13:20:17.623Z";
+
+/**
+ * Ruling D8: an opencode `general` launch whose brief opens with a real
+ * `Review target:` line (`hasRealTargetLine`) counts as a review when it
+ * started strictly before this instant, the planned merge of markers v35;
+ * from it on, only a reviewer type or the template opener counts. Moving it
+ * needs a markers bump or a stated `--force --rebuild`.
+ */
+export const OPENCODE_GENERAL_REVIEW_CUTOFF = "2026-10-20T06:00:00.000Z";
+
+const CLAUDE_REVIEWER_TYPE_CUTOFF_MS = Date.parse(CLAUDE_REVIEWER_TYPE_CUTOFF);
+const OPENCODE_GENERAL_REVIEW_CUTOFF_MS = Date.parse(OPENCODE_GENERAL_REVIEW_CUTOFF);
+
+// --- The frozen v34 classifier (Claude launches before the cut-off) --------
+//
+// Everything from here to `legacyReviewLaunchPrompt` is the v34 shape rules
+// verbatim, kept for history only (ruling N4 revised): 30 of 30 sampled July
+// rows that D6 alone un-credits are real reviews. Do not widen or patch them;
+// a launch after `CLAUDE_REVIEWER_TYPE_CUTOFF` never reads them.
 
 /**
  * How much of a launch prompt the shape rules read. A brief states its role in
@@ -1673,10 +1734,11 @@ function afterTargetLines(prompt: string): string {
 }
 
 /**
- * Is this launch prompt a CODE-REVIEW brief? The agent-type-independent half of
- * the reviewer gate, applied on both sides of the ledger: to the parent's `Agent`
- * block (`review-launch`) and to the first line of the subagent's own transcript
- * (`review_run`), so the two halves cannot disagree about what a reviewer is.
+ * The v34 answer to "is this launch prompt a CODE-REVIEW brief?", frozen
+ * (v35): read only for a Claude launch before `CLAUDE_REVIEWER_TYPE_CUTOFF`
+ * (`isReviewLaunch`). Applied on both sides of the ledger: to the parent's
+ * `Agent` block (`review-launch`) and to the first line of the subagent's own
+ * transcript (`review_run`), so the two halves cannot disagree.
  *
  * MEASURED 2026-08-07 over the whole local corpus (6,009 `Agent`/`Task`
  * dispatches; 5,787 of them to a non-reviewer agent type):
@@ -1698,7 +1760,7 @@ function afterTargetLines(prompt: string): string {
  * - As a cross-check the shape also matches 188 of the 222 briefs sent to the
  *   two named reviewer types, which the type gate takes anyway.
  */
-export function isReviewLaunchPrompt(prompt: string): boolean {
+export function legacyReviewLaunchPrompt(prompt: string): boolean {
   // The brief OPENS with its role, read after any leading `Review target:`
   // block. The target line alone no longer makes a review (v29, #254): it
   // drives association, and the round-14 audit found it on two implementer
@@ -1722,37 +1784,120 @@ export function isReviewLaunchPrompt(prompt: string): boolean {
   );
 }
 
+// --- The v35 classifier (rulings D6, D8) ------------------------------------
+
+/**
+ * Does this launch prompt open with the verify-brief template
+ * (`VERIFY_TEMPLATE_OPEN_RE`), read after any leading `Review target:` block?
+ * The only shape that makes a review under D6. The E4 openers (`Fresh
+ * verifier`) are not read here (ruling N7): they widen `silenceFlags`' verify
+ * launches only, never review credit.
+ */
+export function isReviewLaunchPrompt(prompt: string): boolean {
+  return VERIFY_TEMPLATE_OPEN_RE.test(afterTargetLines(prompt.slice(0, MAX_MARKER_TEXT_LEN)));
+}
+
+/** A `Review target:` line's text after the label. */
+const TARGET_LINE_REST_RE = /^[ \t]*[*_]*Review[ \t]+target[*_]*:[*_]*[ \t]*(.*)$/i;
+/** `<repo> #N`: a repo name and a PR number, the fourth D8 ref form. */
+const TARGET_REPO_HASH_RE = /^[`*_]*([A-Za-z0-9][\w.-]*)[`*_]*[ \t]+#\d{1,6}(?![\w])/;
+/**
+ * Words that stand before a `#N` without naming a repo (fix round 1 batch 4):
+ * `PR #285`, `Issue #12`, `the #3`, `uncommitted #1`. Measured 2026-10-20: no
+ * real `Review target:` line uses the `<repo> #N` form at all (65 opencode
+ * `task` parts, 3,491 laptop transcripts, the mini's review-launch quotes);
+ * the one hit was the Norwegian `av #3497`. A word with no letter is no repo
+ * either.
+ */
+const TARGET_NON_REPO_WORDS: ReadonlySet<string> = new Set([
+  "a", "an", "the", "this", "that", "these", "those", "its", "my", "our", "your", "their",
+  "pr", "prs", "pull", "mr", "issue", "issues", "ticket", "task", "jira", "item", "no", "nr", "number",
+  "branch", "commit", "uncommitted", "repo", "repository", "head", "base",
+  "fix", "round", "batch", "slice", "phase", "step", "plan", "pass", "finding", "findings", "comment",
+  "review", "verify", "target", "see", "and", "or", "of", "in", "on", "at", "to", "for", "from", "with",
+  "none", "tbd", "todo", "av", "og", "i", "fra", "til", "med", "sak",
+]);
+
+/**
+ * Ruling D8's test: the brief's leading block holds a `Review target:` line
+ * naming a real target — a PR URL, `owner/repo#N`, `<repo> #N` or
+ * `owner/repo@branch` (`parseTargetRef`, plus the `<repo> #N` form, whose
+ * word must not be a `TARGET_NON_REPO_WORDS` word). `none`, an empty line and
+ * a template placeholder (`<PR URL>`) name none.
+ */
+export function hasRealTargetLine(prompt: string): boolean {
+  return leadingTargetBlock(prompt.slice(0, MAX_MARKER_TEXT_LEN)).lines.some((line) => {
+    const rest = (TARGET_LINE_REST_RE.exec(line)?.[1] ?? "").trim();
+    if (parseTargetRef(rest.split(/\s/)[0] ?? "") !== null) return true;
+    // Emphasis and a sentence period are not the word (fix round 2): the
+    // capture keeps `__PR__`'s closing `__`, `_the_`'s `_` and `PR.`'s `.`.
+    const word = TARGET_REPO_HASH_RE.exec(rest)?.[1]?.replace(/[._*]+$/, "");
+    return !!word && /[A-Za-z]/.test(word) && !TARGET_NON_REPO_WORDS.has(word.toLowerCase());
+  });
+}
+
 /** Agent types that implement and never review (v29, ruling E4): `PLAN_IMPLEMENTER_AGENT_TYPES`. */
 const IMPLEMENTER_AGENT_TYPES: ReadonlySet<string> = new Set(PLAN_IMPLEMENTER_AGENT_TYPES);
 
+/** When and where a launch ran, which decides which classifier reads it (v35). */
+export interface ReviewLaunchWhen {
+  /** The launch's ISO start; unknown or unparseable reads as after both cut-offs. */
+  at?: string | null;
+  /** An opencode `task` part (`ParseContext.opencode`). */
+  opencode?: boolean;
+}
+
 /**
- * Is a launch of `type` with this brief a REVIEW launch? A reviewer type, or a
- * brief that opens as a review (`isReviewLaunchPrompt`); an implementer type
- * never, whatever its brief says (v29, ruling E4).
+ * Is a launch of `type` with this brief a REVIEW launch? An implementer type
+ * never, whatever its brief says (v29, ruling E4); a reviewer type always.
+ * Otherwise, by `when`:
+ *
+ * - a Claude launch before `CLAUDE_REVIEWER_TYPE_CUTOFF`: the frozen v34
+ *   shape rules (`legacyReviewLaunchPrompt`, ruling N4 revised);
+ * - any later launch: the verify template's opener only (D6);
+ * - an opencode `general` launch before `OPENCODE_GENERAL_REVIEW_CUTOFF`:
+ *   also a real `Review target:` line (D8).
  */
-export function isReviewLaunch(type: string, prompt: string): boolean {
+export function isReviewLaunch(type: string, prompt: string, when: ReviewLaunchWhen = {}): boolean {
   if (IMPLEMENTER_AGENT_TYPES.has(type)) return false;
-  return REVIEWER_AGENT_TYPES.has(type) || isReviewLaunchPrompt(prompt);
+  if (REVIEWER_AGENT_TYPES.has(type)) return true;
+  // NaN compares false both ways: an unknown start takes the v35 rules.
+  const ms = when.at ? Date.parse(when.at) : Number.NaN;
+  if (!when.opencode && ms < CLAUDE_REVIEWER_TYPE_CUTOFF_MS) return legacyReviewLaunchPrompt(prompt);
+  if (isReviewLaunchPrompt(prompt)) return true;
+  return !!when.opencode && type === "general" && ms < OPENCODE_GENERAL_REVIEW_CUTOFF_MS && hasRealTargetLine(prompt);
 }
 
 /**
  * Was the subagent whose transcript this is launched as a REVIEWER? Answered
- * from the transcript's own FIRST LINE, which is the launch prompt verbatim:
- * 6,240 of the 6,311 subagent transcripts in the corpus open with a `user` entry
- * whose `content` is a plain string, and the 63 that do not are the CLI's own
- * internal agents (`prompt_suggestion`, `compact`, `fork-context-ref`), which
- * are never reviewers.
+ * by `isReviewLaunch` over its agent type (`SubagentMeta.agentType`, from its
+ * meta file) and the transcript's own FIRST LINE, which is the launch prompt
+ * verbatim and carries its timestamp, so the run side and the launch side
+ * agree (v35, #262): an implementer handed a verify brief is no reviewer here
+ * either. They agree on the classifier except across a cut-off: the head is
+ * stamped after the parent's `Agent` entry (laptop, ±3 days of
+ * `CLAUDE_REVIEWER_TYPE_CUTOFF`: p50 60 ms, 3 of 145 gaps over 20 s), so a
+ * launch inside that gap before a cut-off reads the older rules here and the
+ * newer ones there. Measured 2026-10-20: no launch straddles the Claude
+ * cut-off (the last one before it, mini 13:19:57.048Z, has its first
+ * subagent message at 13:20:01.337Z). 6,240 of the 6,311 subagent transcripts in the corpus open with a
+ * `user` entry whose `content` is a plain string; the 63 that do not are the
+ * CLI's own internal agents (`prompt_suggestion`, `compact`,
+ * `fork-context-ref`), which are never reviewers.
  *
  * WHY THE FILE HEAD and not per-read state: the scanner resumes a subagent
  * transcript at its stored offset, so a flag learned from the first line of an
  * INCREMENT would be lost on every read after the first. The head is free — the
  * scanner already has the whole file in memory before it decides where to start.
  */
-export function isReviewerLaunchEntry(entry: unknown): boolean {
+export function isReviewerLaunchEntry(entry: unknown, agentType: string | null = null): boolean {
   const obj = entry as any;
   if (obj?.type !== "user" || obj?.message?.role !== "user") return false;
   const content = obj.message.content;
-  return typeof content === "string" && isReviewLaunchPrompt(content);
+  return (
+    typeof content === "string" &&
+    isReviewLaunch(agentType ?? "", content, { at: typeof obj.timestamp === "string" ? obj.timestamp : null })
+  );
 }
 
 /**
@@ -1766,9 +1911,9 @@ export function isReviewerLaunchEntry(entry: unknown): boolean {
  * JSON object does not parse at all — a silently dropped reviewer, on 9% of
  * headroom (largest real first line: 239,790 bytes).
  */
-export function isReviewerTranscriptHead(firstLine: string): boolean {
+export function isReviewerTranscriptHead(firstLine: string, agentType: string | null = null): boolean {
   try {
-    return isReviewerLaunchEntry(JSON.parse(firstLine));
+    return isReviewerLaunchEntry(JSON.parse(firstLine), agentType);
   } catch {
     return false;
   }
@@ -4577,6 +4722,31 @@ interface ShellReading {
   bodies: { opener: string; body: string[]; tabs: boolean }[];
   /** Offsets (in `outside`) of the newlines inside a quote: no command starts after one. */
   quotedNl: Set<number>;
+  /**
+   * The directory the command ran in when its call states one: an opencode
+   * bash part's `workdir` (v35, `bashWorkdir`). `cdRepo` reads it as the
+   * shell's starting directory.
+   */
+  workdir?: string;
+}
+
+/**
+ * A Bash block's own working directory: `input.workdir`, absolute, which
+ * opencode's bash tool carries (`readOpencodePipeline` passes it whenever it
+ * is absolute, the cwd included: a relative `cd` resolves against it).
+ * Claude Code's Bash input has no such field.
+ */
+function bashWorkdir(block: any): string | undefined {
+  const w = block?.input?.workdir;
+  if (typeof w !== "string" || !w.startsWith("/")) return undefined;
+  return w.replace(/\/+$/, "") || "/";
+}
+
+/** `lexCommand` of a Bash block's command, with the block's `workdir`. */
+function lexBashBlock(block: any, command: string): ShellReading {
+  const reading = lexCommand(command);
+  const workdir = bashWorkdir(block);
+  return workdir ? { ...reading, workdir } : reading;
 }
 
 /**
@@ -4966,7 +5136,7 @@ const HOME_PREFIX_RE = /^\/(?:Users|home)\/[^/]+(?=\/|$)/;
  * at the one it was standing in, not at the first one it visited.
  */
 function mergeRepo(
-  reading: Pick<ShellReading, "view" | "code">,
+  reading: Pick<ShellReading, "view" | "code" | "workdir">,
   at: number,
   pr: number | null,
   ctx: ParseContext,
@@ -4975,25 +5145,101 @@ function mergeRepo(
   // The flag or URL of the merge's OWN segment (v19) — see `segmentSlug`.
   const own = segmentSlug(reading, at, pr);
   if (own) return own;
-  return cdRepo(reading.code, at, ctx, fallback) ?? fallback;
+  return cdRepo(reading.code, at, ctx, fallback, reading.workdir) ?? fallback;
+}
+
+/**
+ * A `cd` to a RELATIVE path (`cd sub`, `cd ../other`, quoted or bare), read
+ * only after a call's `workdir` (v35): without one the shell's directory is
+ * the session's cwd, which the fallback already is. `cd -` and `cd $VAR` are
+ * not read.
+ */
+const RELATIVE_CD_RE =
+  /(?:^|[\n;&|(])[ \t]*cd[ \t]+(?:"([^"/~$-][^"]*)"|'([^'/~$-][^']*)'|([^\s;&|<>()"'/~$-][^\s;&|<>()]*))[ \t]*(?=&&|;|\n|$)/g;
+
+/** `path` with `.` and `..` segments resolved, absolute in, absolute out. */
+function resolveAbsolute(dir: string, rel: string): string {
+  const parts: string[] = [];
+  for (const seg of `${dir}/${rel}`.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") parts.pop();
+    else parts.push(seg);
+  }
+  return `/${parts.join("/")}`;
+}
+
+/**
+ * The REPO a directory reached through a call's `workdir` lies in (v35), or
+ * null when it is the session's own repo or no known repository: the first
+ * ancestor (itself included) that `ctx.isKnownRepo` names, outside a home
+ * container. Never the project-root test (fix round 1): that is a filesystem
+ * check, and the mini, which reads a copy of the laptop's opencode database
+ * without its acme checkouts, must key a workdir as the laptop does. (`cd` to
+ * an absolute path still goes through `pathRepo`, as before v35.) Compared by repo, not
+ * by string: a trailing slash, a subdirectory of the cwd and a path the
+ * `repoPaths` map to the cwd's key are the cwd, not a `cd`; a checkout nested
+ * in the cwd's is its own repo. The directory
+ * itself is never the key (#283 review): on the mini, which has no acme
+ * checkouts, a subdirectory would otherwise key itself.
+ */
+function workdirRepo(path: string, ctx: ParseContext, fallback: string): string | null {
+  if (path === fallback) return null;
+  for (let cur = stripWorktree(path); cur && cur !== "/"; cur = cur.slice(0, cur.lastIndexOf("/"))) {
+    if (isHomeContainer(cur)) return null;
+    // A sibling or `-worktrees/` worktree of a known checkout keys that
+    // checkout (fix round 2): what the ledger folds `pathRepo`'s worktree key
+    // to, reached without asking the filesystem whether the worktree exists.
+    const fold = SIBLING_WORKTREE_RE.exec(cur)?.[1] ?? WORKTREES_DIR_RE.exec(cur)?.[1];
+    const repo = ctx.isKnownRepo?.(cur) ? cur : fold !== undefined && ctx.isKnownRepo?.(fold) ? fold : undefined;
+    if (repo === undefined) continue;
+    const same = repo === fallback || (ctx.repoKeyOf !== undefined && ctx.repoKeyOf(repo) === ctx.repoKeyOf(fallback));
+    return same ? null : repo;
+  }
+  return null;
 }
 
 /**
  * The repo the LAST `cd` before `at` stood in, normalized — or null when no
  * usable `cd` precedes it. The `cd` half of what `mergeRepo` reads, shared with
  * the squash composition and the repo hints (v19).
+ *
+ * `workdir`, a call's own directory (`ShellReading.workdir`, v35), is where
+ * the shell starts: with no `cd` it is the answer, and a relative `cd` after
+ * it resolves against it (or against the absolute `cd` before that). The
+ * workdir, and a relative `cd` resolved against it, go through `workdirRepo`,
+ * so a workdir in the cwd's own repo is no `cd` at all; a relative `cd` after
+ * an absolute one goes through `pathRepo`, as that `cd` does. An unexpandable `~` clears the shell's
+ * directory, and a relative `cd` after that is refused.
  */
 function cdRepo(
   command: string,
   at: number,
   ctx: ParseContext,
   fallback: string,
+  workdir?: string,
 ): string | null {
   const before = command.slice(0, at);
   const home = HOME_PREFIX_RE.exec(fallback)?.[0];
-  let path: string | undefined;
+  let path: string | undefined = workdir;
+  let viaWorkdir = workdir !== undefined;
+  const cds: { index: number; m: RegExpExecArray; relative: boolean }[] = [];
   LEADING_CD_RE.lastIndex = 0;
-  for (let m = LEADING_CD_RE.exec(before); m; m = LEADING_CD_RE.exec(before)) {
+  for (let m = LEADING_CD_RE.exec(before); m; m = LEADING_CD_RE.exec(before)) cds.push({ index: m.index, m, relative: false });
+  if (workdir !== undefined) {
+    RELATIVE_CD_RE.lastIndex = 0;
+    for (let m = RELATIVE_CD_RE.exec(before); m; m = RELATIVE_CD_RE.exec(before)) cds.push({ index: m.index, m, relative: true });
+    cds.sort((a, b) => a.index - b.index);
+  }
+  for (const { m, relative } of cds) {
+    if (relative) {
+      const rel = m[1] ?? m[2] ?? m[3]!;
+      // Keeps `viaWorkdir`: the result has the provenance of the directory
+      // it resolves against (fix round 2), so after an absolute `cd` it is
+      // that `cd`'s and reads the project-root test.
+      path = path === undefined ? undefined : resolveAbsolute(path, rel);
+      continue;
+    }
+    viaWorkdir = false;
     const tilde = m[4];
     // Last cd wins, tilde or absolute — and a tilde this extractor cannot
     // expand CLEARS the previous winner (see HOME_PREFIX_RE). Expandable
@@ -5017,7 +5263,7 @@ function cdRepo(
       : (m[1] ?? m[2] ?? m[3]);
   }
   if (!path) return null;
-  return pathRepo(path, ctx, fallback);
+  return viaWorkdir ? workdirRepo(path, ctx, fallback) : pathRepo(path, ctx, fallback);
 }
 
 /**
@@ -5165,14 +5411,14 @@ function repoHintsOfBlock(
   if (block.name !== "Bash") return [];
   const raw = block.input?.command;
   if (typeof raw !== "string" || !GH_PR_ANY_RE.test(raw)) return [];
-  const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+  const reading = lexBashBlock(block, maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
   const out: { source: RepoHint["source"]; prs: Set<number>; repo: string; verb: string }[] = [];
   for (const g of ghPrInvocations(reading)) {
     if (g.pr === null) continue;
     // Any `gh pr <verb> <N>` whose own segment names the repo (`-R`, a URL)
     // since v31; a `view` also by the `cd` before it, as since v19, unless
     // that `cd` went into a temp directory (`SCRATCH_DIR_RE`).
-    const cd = g.slug || g.verb !== "view" ? null : cdRepo(reading.code, g.at, ctx, fallback());
+    const cd = g.slug || g.verb !== "view" ? null : cdRepo(reading.code, g.at, ctx, fallback(), reading.workdir);
     const repo = g.slug ?? (cd && !SCRATCH_DIR_RE.test(cd) ? cd : null);
     if (repo) out.push({ source: "view", prs: new Set([g.pr]), repo, verb: g.verb });
   }
@@ -5233,7 +5479,7 @@ export function repoHintsFromEntry(obj: any, ctx: ParseContext, state: PipelineS
     // ...and the entry's compositions, which are `compose` hints in turn.
     const raw = block?.type === "tool_use" && block.name === "Bash" ? block.input?.command : null;
     if (typeof raw !== "string" || !(raw.includes("pbcopy") || raw.includes("clip.sh"))) continue;
-    const reading = lexCommand(maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+    const reading = lexBashBlock(block, maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
     const subject = composedSubjectOf(reading);
     if (subject) composedRepo(reading, subject.pr, ctx, state, sessionId, timestamp, project);
   }
@@ -5276,7 +5522,7 @@ function composedSubjectOf(reading: ShellReading): { line: string; pr: number } 
  * gave the path of a `view` hint in the tail.
  */
 function composedRepo(
-  reading: Pick<ShellReading, "view" | "code">,
+  reading: Pick<ShellReading, "view" | "code" | "workdir">,
   pr: number,
   ctx: ParseContext,
   state: PipelineScanState,
@@ -5307,7 +5553,7 @@ function composedRepo(
     return best?.repo;
   };
   const repo =
-    pick("skill") ?? cdRepo(reading.code, reading.code.length, ctx, fallback()) ?? pick("view");
+    pick("skill") ?? cdRepo(reading.code, reading.code.length, ctx, fallback(), reading.workdir) ?? pick("view");
   // A RE-COMPOSITION OF THE SAME PR keeps the key evidence gave the earlier
   // one (fix round 1). With the view hint windowed, session bb58c2da's second
   // compose of meadow-api #3469, 35 min after its `gh pr view`, fell back to
@@ -5981,11 +6227,9 @@ export function pipelineEventsFromEntry(
       // named in the prompt and nowhere else.
       const prompt = typeof block.input?.prompt === "string" ? block.input.prompt : "";
       const text = prompt.slice(0, MAX_MARKER_TEXT_LEN);
-      // A reviewer BY NAME, or by the shape of the brief it was handed — see
-      // `REVIEWER_AGENT_TYPES` and `isReviewLaunchPrompt`. Both halves are
-      // needed: the named types are three days old, and the briefs older than
-      // them went to `general-purpose` and `Explore`.
-      if (!isReviewLaunch(type, text)) continue;
+      // A reviewer BY NAME, or by the brief's shape under the classifier the
+      // launch's date and provider pick (v35) — see `isReviewLaunch`.
+      if (!isReviewLaunch(type, text, { at: timestamp, opencode: ctx.opencode === true })) continue;
       // One event PER candidate ref (fix round 1), the k-th at `seq + k *
       // LAUNCH_REF_SEQ_STRIDE` so the event key stays unique; the ledger folds
       // them back into one launch by `tool_use_id`. A launch naming none is
@@ -6033,7 +6277,7 @@ export function pipelineEventsFromEntry(
     // and before the lexer, because a leading comment is neither. See
     // `maskLeadingComments` for the two merges this lost.
     const { text: uncommented, gateComment } = maskLeadingComments(command);
-    const reading = lexCommand(uncommented);
+    const reading = lexBashBlock(block, uncommented);
     const { outside, bodies } = reading;
 
     // THE VERB IS LOCATED ON THE LEXER'S VIEW (`lexCommand`), which blanks
@@ -6064,7 +6308,7 @@ export function pipelineEventsFromEntry(
         merge.slug ??
         (merge.kind === "pr-merge"
           ? mergeRepo(reading, verbAt, prNumber, ctx, project())
-          : (cdRepo(reading.code, verbAt, ctx, project()) ?? project()));
+          : (cdRepo(reading.code, verbAt, ctx, project(), reading.workdir) ?? project()));
       // Remembered for the result half — see `PipelineScanState`.
       const landed = merge.kind === "pr-merge" ? landedExpectation(outside, verbAt, reading.view) : null;
       if (id) {
@@ -6466,13 +6710,18 @@ export interface SubagentMeta {
    * JSON fragments to the run, and the run's own result is the review.
    */
   inCodeReviewFork?: boolean;
+  /**
+   * The meta file's `agentType` (`opus-finder`, `general-purpose`), or absent
+   * without one: what `isReviewerTranscriptHead` reads the head under (v35).
+   */
+  agentType?: string;
 }
 
 export const NO_SUBAGENT_META: SubagentMeta = { parentAgentId: null, isFork: null };
 
 /**
- * A subagent transcript's `agent-<id>.meta.json` (v22): its `parentAgentId` and
- * `isFork`, or `NO_SUBAGENT_META` (both unknown) for no meta file or an
+ * A subagent transcript's `agent-<id>.meta.json` (v22): its `parentAgentId`,
+ * `isFork` and (v35) `agentType`, or `NO_SUBAGENT_META` (both unknown) for no meta file or an
  * unreadable one. A readable file without `isFork` is a known `false`: the CLI
  * writes the key only when it is true. Read once per FILE by both sinks, the
  * scanner and the backfill.
@@ -6485,6 +6734,7 @@ export function subagentMeta(transcript: string): SubagentMeta {
     return {
       parentAgentId,
       isFork: meta?.isFork === true,
+      ...(typeof meta?.agentType === "string" && meta.agentType ? { agentType: meta.agentType } : {}),
       ...(parentAgentId && isCodeReviewFork(join(dirname(transcript), `agent-${parentAgentId}`))
         ? { inCodeReviewFork: true }
         : {}),

@@ -1,8 +1,15 @@
 // Round-14 R14-3, fix round 1 batch 2: the verdict-line shapes reviewers
 // really write (V4), the quote a verdict-missing report stores (V10), and the
-// launch openers the role family missed or wrongly admitted (V3).
+// launch openers the role family missed or wrongly admitted (V3). Since v35
+// the role family is the frozen v34 classifier, read only for a Claude launch
+// before `CLAUDE_REVIEWER_TYPE_CUTOFF` (ruling N4 revised); every brief it
+// admits is no review after the cut-off (D6).
 import { describe, expect, test } from "bun:test";
-import { isReviewLaunch, parseVerdict } from "../src/pipeline-markers";
+import { CLAUDE_REVIEWER_TYPE_CUTOFF, isReviewLaunch, parseVerdict } from "../src/pipeline-markers";
+
+/** One minute before and exactly at the cut-off: pinned to the constant, not to a date. */
+const PRE = { at: new Date(Date.parse(CLAUDE_REVIEWER_TYPE_CUTOFF) - 60_000).toISOString() };
+const POST = { at: CLAUDE_REVIEWER_TYPE_CUTOFF };
 
 const F = "```";
 const count = (t: string) => parseVerdict(t)?.findingsCount ?? null;
@@ -68,7 +75,7 @@ describe("V10: a verdict-missing report's quote is a prose line", () => {
   });
 });
 
-describe("V3: launch openers", () => {
+describe("V3: launch openers (the frozen v34 classifier, before the cut-off; D6 after it)", () => {
   const T = "Review target: https://github.com/x/y/pull/3\n\n";
   test.each<[string, string]>([
     ["general-purpose", "You are a fresh reviewer. Verify the fix round."],
@@ -79,7 +86,8 @@ describe("V3: launch openers", () => {
     ["general-purpose", "Review this PR for correctness bugs: https://github.com/x/y/pull/3"],
     ["general-purpose", "Review this PR for correctness bugs."],
   ])("a review: %s %s", (type, brief) => {
-    expect(isReviewLaunch(type, T + brief)).toBe(true);
+    expect(isReviewLaunch(type, T + brief, PRE)).toBe(true);
+    expect(isReviewLaunch(type, T + brief, POST)).toBe(false);
   });
 
   test.each([
@@ -87,30 +95,32 @@ describe("V3: launch openers", () => {
     "Code reviewer brief. Fix round 1: implement the findings and push.",
     "You are the code reviewer's fixer: fix the three findings.",
   ])("not a review: %s", (brief) => {
-    expect(isReviewLaunch("general-purpose", T + brief)).toBe(false);
+    expect(isReviewLaunch("general-purpose", T + brief, PRE)).toBe(false);
   });
 
   test("a reviewer told not to apply findings is still a review", () => {
-    expect(isReviewLaunch("general-purpose", `${T}You are a fresh reviewer. Do NOT apply the findings; report only.`)).toBe(true);
+    expect(isReviewLaunch("general-purpose", `${T}You are a fresh reviewer. Do NOT apply the findings; report only.`, PRE)).toBe(true);
+    expect(isReviewLaunch("general-purpose", `${T}You are a fresh reviewer. Do NOT apply the findings; report only.`, POST)).toBe(false);
   });
 
   test("a review imperative whose object is a PR URL needs no target block", () => {
-    expect(isReviewLaunch("general-purpose", "Review this PR for correctness bugs: https://github.com/x/y/pull/3")).toBe(true);
+    expect(isReviewLaunch("general-purpose", "Review this PR for correctness bugs: https://github.com/x/y/pull/3", PRE)).toBe(true);
+    expect(isReviewLaunch("general-purpose", "Review this PR for correctness bugs: https://github.com/x/y/pull/3", POST)).toBe(false);
   });
 
   test("a possessive is not the role", () => {
-    expect(isReviewLaunch("general-purpose", `${T}You are the reviewer's assistant. Summarize the report.`)).toBe(false);
+    expect(isReviewLaunch("general-purpose", `${T}You are the reviewer's assistant. Summarize the report.`, PRE)).toBe(false);
   });
 
   test("without a target block, a bare role noun is no review (plan-review-loop's opener)", () => {
-    expect(isReviewLaunch("general-purpose", "You are an independent, skeptical reviewer. You have NO prior context on this plan.")).toBe(false);
+    expect(isReviewLaunch("general-purpose", "You are an independent, skeptical reviewer. You have NO prior context on this plan.", PRE)).toBe(false);
   });
 });
 
 // Fix round 2, batch 2: the findings veto reads the brief's task, not what it
 // describes (C1); a contraction is a negation (C2); a review opener and a role
 // noun count only as the brief's opening (C3).
-describe("fix round 2: the findings veto and the opener read the brief's opening", () => {
+describe("fix round 2: the findings veto and the opener read the brief's opening (frozen v34, before the cut-off)", () => {
   const T = "Review target: https://github.com/x/y/pull/5\n\n";
   test.each([
     "Code review of PR #5 (diff at /tmp/x.diff). The round was meant to fix F2 and F3; check it did.",
@@ -121,7 +131,8 @@ describe("fix round 2: the findings veto and the opener read the brief's opening
     "You are a fresh reviewer. Don\u2019t apply the findings; report only.",
     "Code review of PR #5. Read the whole diff before you start. Address findings to the author, one per line.",
   ])("C1/C2, a review: %s", (brief) => {
-    expect(isReviewLaunch("general-purpose", T + brief)).toBe(true);
+    expect(isReviewLaunch("general-purpose", T + brief, PRE)).toBe(true);
+    expect(isReviewLaunch("general-purpose", T + brief, POST)).toBe(false);
   });
 
   test.each([
@@ -138,11 +149,11 @@ describe("fix round 2: the findings veto and the opener read the brief's opening
     "Code reviewer brief. Implement the findings and push.",
     "You are an agent shadowing reviewer Bob; write the code.",
   ])("C1/C3, not a review: %s", (brief) => {
-    expect(isReviewLaunch("general-purpose", T + brief)).toBe(false);
+    expect(isReviewLaunch("general-purpose", T + brief, PRE)).toBe(false);
   });
 
   test("a verify pass under a context paragraph is context, not the opening", () => {
-    expect(isReviewLaunch("general-purpose", `${T}Context: the PR changes the parser.\n\nScoped verify pass of fix round 1.`)).toBe(false);
+    expect(isReviewLaunch("general-purpose", `${T}Context: the PR changes the parser.\n\nScoped verify pass of fix round 1.`, PRE)).toBe(false);
   });
 });
 

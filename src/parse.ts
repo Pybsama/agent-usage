@@ -162,6 +162,12 @@ export interface ParseContext {
    */
   repoKeyOf?: (repo: string) => string;
   /**
+   * The entries are opencode parts shaped as transcript lines
+   * (`readOpencodePipeline`): a `task` launch is read under rulings D6 and D8
+   * (`isReviewLaunch`), never under the frozen v34 Claude classifier.
+   */
+  opencode?: boolean;
+  /**
    * Project to attribute to when an entry has no `cwd` (subagent files inherit
    * from their parent session, and a missing cwd falls back to the dir name).
    */

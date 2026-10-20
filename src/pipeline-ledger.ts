@@ -867,13 +867,21 @@ export function repoKeyResolver(repoPaths?: Record<string, string>): ((repo: str
  * whose canonical (repo, PR) no ledger row and no merge event holds. The
  * export's slug resolves through the same `canon` the rows were keyed with,
  * and through `repoUrls` read backwards (a checkout whose slug only
- * `repoUrls` names); a match on any of those keys is a row.
+ * `repoUrls` names), and through `opts.repoOf` (`exportRepoResolver`, the
+ * sha join `landedPrIndex` moves rows by); a match on any of those keys holds
+ * the merge.
  */
 export function landedUnledgeredRows(
   exported: readonly LedgerExportedMerge[],
   ledgered: Iterable<{ repo: string; prNumber: number | null; timestamp?: string; state?: string }>,
   canon: (repo: string) => string,
-  opts: { sinceIso?: string; repoUrls?: Record<string, string>; repoAliases?: Map<string, string> } = {},
+  opts: {
+    sinceIso?: string;
+    repoUrls?: Record<string, string>;
+    repoAliases?: Map<string, string>;
+    /** `exportRepoResolver`: also look the merge up under the slug's resolved repo. */
+    repoOf?: (slug: string, prNumber: number, sha: string) => string;
+  } = {},
 ): PipelineMerge[] {
   const keyOf = (repo: string, pr: number) => `${canon(repo).toLowerCase()}#${pr}`;
   const have = new Set<string>();
@@ -908,6 +916,7 @@ export function landedUnledgeredRows(
     const timestamp = new Date(atMs).toISOString();
     if (opts.sinceIso && timestamp < opts.sinceIso) continue;
     const keys = [x.slug, ...(urlKeys.get(x.slug.toLowerCase()) ?? [])];
+    if (opts.repoOf) keys.push(opts.repoOf(x.slug, x.prNumber, x.sha));
     if (keys.some((k) => have.has(keyOf(k, x.prNumber)) || numberlessNear(k, atMs))) continue;
     const repo = canon(x.slug);
     const own = keyOf(x.slug, x.prNumber);
@@ -2433,6 +2442,11 @@ interface MergeRow {
    * times before it ran is the first composition, not the merge.
    */
   landMs: number;
+  /**
+   * The landed PR a cwd-keyed composition was moved to (`moveToLandedPr`,
+   * ruling E5), which confirms it.
+   */
+  landedBy?: LedgerConfirm;
 }
 
 /** `landMs` of rows folded into one: the earliest landing, else the latest event. */
@@ -2585,6 +2599,35 @@ function reconcileRepos(rows: MergeRow[], anchored: (repo: string) => boolean): 
 }
 
 /**
+ * Two rows of one session under one key are one merge. A command beats a
+ * composition; between two commands the CONFIRMED one wins, and otherwise the
+ * earlier one (`prev`, already held) stays. The FACTS union either way.
+ * `dedupeMerges` folds with it, and so does the E5 move, when a moved
+ * composition lands on a key its session already holds.
+ */
+function foldSameKeyRows(prev: MergeRow, row: MergeRow): MergeRow {
+  const take =
+    row.via === "merge-cmd" && (prev.via !== "merge-cmd" || (!prev.mergeOk && row.mergeOk));
+  const winner = take ? row : prev;
+  return {
+    ...winner,
+    mergeOk: prev.mergeOk || row.mergeOk,
+    mergeQueued: prev.mergeQueued || row.mergeQueued,
+    queuedMs: minMs([prev.queuedMs, row.queuedMs]),
+    subject: prev.subject ?? row.subject,
+    subjects: [...new Set([...prev.subjects, ...row.subjects])],
+    // The ids UNION like every other fact here: a retried merge states its
+    // gate on whichever attempt the author wrote it on.
+    toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
+    mergeCmdToolUseIds: new Set([...prev.mergeCmdToolUseIds, ...row.mergeCmdToolUseIds]),
+    composeToolUseIds: new Set([...prev.composeToolUseIds, ...row.composeToolUseIds]),
+    landMs: foldLandMs([prev, row]),
+    // A moved composition carries the landed PR that confirms it (E5).
+    landedBy: winner.landedBy ?? prev.landedBy ?? row.landedBy,
+  };
+}
+
+/**
  * Deduplicate the merge-shaped events of ONE session into one row per merge.
  *
  * TWO STAGES, and the order is the fix: `tool_use_id` FIRST, then (repo, PR).
@@ -2655,30 +2698,7 @@ function dedupeMerges(
       landMs: msOf(ev.timestamp),
     };
     const prev = byKey.get(row.key);
-    if (!prev) {
-      byKey.set(row.key, row);
-      continue;
-    }
-    // A command beats a composition; between two commands the CONFIRMED one
-    // wins, and otherwise the earlier one (already held) stays. The FACTS union
-    // either way — the key is the same merge.
-    const take =
-      row.via === "merge-cmd" && (prev.via !== "merge-cmd" || (!prev.mergeOk && row.mergeOk));
-    const winner = take ? row : prev;
-    byKey.set(row.key, {
-      ...winner,
-      mergeOk: prev.mergeOk || row.mergeOk,
-      mergeQueued: prev.mergeQueued || row.mergeQueued,
-      queuedMs: minMs([prev.queuedMs, row.queuedMs]),
-      subject: prev.subject ?? row.subject,
-      subjects: [...new Set([...prev.subjects, ...row.subjects])],
-      // The ids UNION like every other fact here: a retried merge states its
-      // gate on whichever attempt the author wrote it on.
-      toolUseIds: new Set([...prev.toolUseIds, ...row.toolUseIds]),
-      mergeCmdToolUseIds: new Set([...prev.mergeCmdToolUseIds, ...row.mergeCmdToolUseIds]),
-      composeToolUseIds: new Set([...prev.composeToolUseIds, ...row.composeToolUseIds]),
-      landMs: foldLandMs([prev, row]),
-    });
+    byKey.set(row.key, prev ? foldSameKeyRows(prev, row) : row);
   }
   // Deterministic order for everything downstream, including the exact
   // assignment's tie-break: time first, then the entry uuid. Two merges with the
@@ -5582,6 +5602,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     return exportConfirm(row.repo, row.prNumber, at);
   };
   const confirmOf = (row: MergeRow) =>
+    row.landedBy ??
     confirmFor(
       confirmIndex,
       row,
@@ -5709,6 +5730,38 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   const rowsBySession = new Map<string, MergeRow[]>();
   for (const [key, b] of sessions) {
     if (b.merges.length) rowsBySession.set(key, dedupeMerges(b.merges, canon, anchored));
+  }
+  // A COMPOSITION KEYED TO ITS CWD MOVES TO THE PR THAT LANDED IT (ruling E5),
+  // see `moveToLandedPr`. Before the absorption below, so a moved row is
+  // absorbed by its merge in another session like any other. A moved row whose
+  // key its own session already holds (a `gh pr merge 125 -R …` beside the
+  // cwd-keyed compose) FOLDS into that row as `dedupeMerges` would have folded
+  // it (fix round 1 batch 2), instead of staying behind under the cwd key.
+  {
+    const landed = landedPrIndex(confirmIndex, input.exportedMerges ?? [], canon, repoUrls);
+    for (const [key, rows] of rowsBySession) {
+      const moved = rows.map((r) => (confirmOf(r) !== null ? null : moveToLandedPr(r, landed)));
+      if (!moved.some(Boolean)) continue;
+      const out: MergeRow[] = [];
+      const at = new Map<string, number>();
+      rows.forEach((r, i) => {
+        if (moved[i]) return;
+        if (!at.has(r.key)) at.set(r.key, out.length);
+        out.push(r);
+      });
+      for (const m of moved) {
+        if (!m) continue;
+        const i = at.get(m.key);
+        if (i === undefined) {
+          at.set(m.key, out.length);
+          out.push(m);
+        } else out[i] = foldSameKeyRows(out[i]!, m);
+      }
+      rowsBySession.set(
+        key,
+        out.sort((a, b) => a.ev.timestamp.localeCompare(b.ev.timestamp) || a.ev.uuid.localeCompare(b.ev.uuid)),
+      );
+    }
   }
   // A COMPOSITION WHOSE MERGE RAN IN ANOTHER SESSION is that merge, not a row
   // of its own (v19, round-12 R12-1): one canonical (repo, PR) merged once is
@@ -6700,7 +6753,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     input.exportedMerges ?? [],
     [...out.filter((m) => !unheld.has(m)), ...(input.ledgeredPrs ?? [])],
     canon,
-    { sinceIso, repoUrls, repoAliases },
+    { sinceIso, repoUrls, repoAliases, repoOf: exportRepoResolver(confirmIndex, canon, repoUrls) },
   );
   // `merges` stays the ledger's own count (fix round 1): the rows sit BESIDE
   // it, so `landed / merges` and every share over `merges` keep their series.
@@ -6859,6 +6912,163 @@ export function subjectDice(a: string, b: string): number {
   let shared = 0;
   for (const w of x) if (y.has(w)) shared++;
   return (2 * shared) / (x.size + y.size);
+}
+
+/** One landed PR `moveToLandedPr` may move a composition to, and when it landed. */
+export interface LandedPr {
+  confirm: LedgerConfirm;
+  /**
+   * When it landed: GitHub's `mergedAt`, from the export, for an exported
+   * merge and for a `merge_confirm` row the export also lists (same canonical
+   * repo and PR). Otherwise a `merge_confirm` row's `confirmedAt`, which is
+   * only an UPPER bound (`upperBoundOnly`): a refresh sees a merge at or after
+   * it, and rewrites `confirmed_at` whenever sha, subject or source change.
+   */
+  landedMs: number;
+  upperBoundOnly: boolean;
+}
+
+/** The confirmations of `index.byKey`, each under the project its key names. */
+function confirmsByProject(index: ConfirmIndex): (LedgerConfirm & { project: string })[] {
+  return [...index.byKey].map(([key, c]) => ({ ...c, project: key.slice(0, key.lastIndexOf("\x1f")) }));
+}
+
+/**
+ * An export slug to its repo key (fix round 1 batch 2): the aliases, the
+ * checkout `repoUrls` names for it, else the one path whose `merge_confirm`
+ * row holds the same PR with the same sha — one merge commit is one repo. A
+ * slug still unresolved stays `canon(slug)`. Shared by `landedPrIndex`, which
+ * files the merge under this key, and `landedUnledgeredRows`, which asks it
+ * only whether a ledger row holds the merge: a row it reports keeps
+ * `canon(slug)`, and `repoKeyUnresolved` is read on that slug.
+ */
+export function exportRepoResolver(
+  index: ConfirmIndex,
+  canon: (repo: string) => string,
+  repoUrls?: Record<string, string>,
+): (slug: string, prNumber: number, sha: string) => string {
+  const urlKeys = slugsToUrlKeys(repoUrls);
+  const pathsBySha = new Map<string, Set<string>>();
+  for (const c of confirmsByProject(index)) {
+    if (!c.project.startsWith("/")) continue;
+    const k = `${c.prNumber}\x1f${c.sha}`;
+    pathsBySha.set(k, (pathsBySha.get(k) ?? new Set()).add(c.project));
+  }
+  return (slug, prNumber, sha) => {
+    const own = canon(slug);
+    if (own.startsWith("/")) return own;
+    const byUrl = (urlKeys.get(slug.toLowerCase()) ?? []).map(canon).find((k) => k.startsWith("/"));
+    if (byUrl) return byUrl;
+    const bySha = pathsBySha.get(`${prNumber}\x1f${sha}`);
+    return bySha?.size === 1 ? [...bySha][0]! : own;
+  };
+}
+
+/**
+ * Every landed PR the ledger knows, by `PR\x1fnormalized subject`: the
+ * confirmations (`ConfirmIndex.byKey`) and the pushed export's merges, each
+ * under its canonical repo. `moveToLandedPr` reads it.
+ *
+ * ONE REPO IS ONE KEY across both sources (fix round 1 batch 2): every slug
+ * resolves through `exportRepoResolver`. A slug still unresolved stays a
+ * slug, and `moveToLandedPr` never moves to it.
+ */
+export function landedPrIndex(
+  index: ConfirmIndex,
+  exported: readonly LedgerExportedMerge[],
+  canon: (repo: string) => string,
+  repoUrls?: Record<string, string>,
+): Map<string, LandedPr[]> {
+  const out = new Map<string, LandedPr[]>();
+  const confirms = confirmsByProject(index);
+  const repoOf = exportRepoResolver(index, canon, repoUrls);
+  const add = (confirm: LedgerConfirm, landedMs: number, upperBoundOnly: boolean) => {
+    if (Number.isNaN(landedMs)) return;
+    const k = `${confirm.prNumber}\x1f${normalizeSubject(confirm.subject)}`;
+    const list = out.get(k) ?? [];
+    list.push({ confirm, landedMs, upperBoundOnly });
+    out.set(k, list);
+  };
+  const mergedAt = new Map<string, number>();
+  for (const x of exported) {
+    const project = repoOf(x.slug, x.prNumber, x.sha);
+    const ms = Date.parse(x.mergedAt);
+    if (!Number.isNaN(ms)) mergedAt.set(`${project}\x1f${x.prNumber}`, ms);
+    const confirm: LedgerConfirm = {
+      project,
+      prNumber: x.prNumber,
+      sha: x.sha,
+      subject: x.subject,
+      confirmedAt: x.listedAt,
+      source: "remote-gh",
+    };
+    add(confirm, ms, false);
+  }
+  for (const c of confirms) {
+    const project = c.project.startsWith("/") ? c.project : repoOf(c.project, c.prNumber, c.sha);
+    const exact = mergedAt.get(`${project}\x1f${c.prNumber}`);
+    add({ ...c, project }, exact ?? Date.parse(c.confirmedAt), exact === undefined);
+  }
+  return out;
+}
+
+/**
+ * How far from a composition E5 looks for the PR that landed it: from 1 h
+ * before the compose (a re-compose after a UI merge) to 24 h after (CI and a
+ * merge queue). Measured 2026-10-20 on the mini snapshot: the four corpus
+ * moves (skattehendelser #125, #126, #127; contribution-beregning #462)
+ * landed 1 min 7 s, 9 min 1 s, 6 h 0 min 3 s and 1 min 52 s after their
+ * compose.
+ */
+export const LANDED_MOVE_REACH_BEFORE_MS = 60 * 60_000;
+export const LANDED_MOVE_REACH_AFTER_MS = 24 * 60 * 60_000;
+
+/**
+ * Ruling E5 (round 15): a composition whose repo FELL BACK to the session's
+ * cwd (`repoExplicit` false) moves to the landed PR with the same number
+ * whose subject equals the composed subject word for word
+ * (`normalizeSubject`: whitespace and case only), in another repo, that
+ * landed inside `LANDED_MOVE_REACH_*` of the compose, when exactly one repo
+ * holds such a PR and that repo is a path key. A landing known only by a
+ * `confirmedAt` (`upperBoundOnly`) never moves a row (fix round 2): that
+ * stamp only bounds the landing from above, and a git-log scan stamps every
+ * commit in its `--since` window, so it places the landing in no window. The
+ * move is not stable in time: the export lists only its `--since` window (90
+ * days by default, `defaultExportSince`), so once a refresh drops the PR at
+ * most an `upperBoundOnly` confirmation is left, and a composition made more
+ * than ~90 days before the last export, which a ledger window can still reach
+ * (`parsePipelineSince` has no 90-day floor), no longer moves. Nor is it
+ * stable in the sha: a re-confirmation that rewrites the sha can change which
+ * repo `exportRepoResolver` joins a slug to, and with it the move. The
+ * landed PR confirms the moved row (`landedBy`). The
+ * caller asks only for a row its own key does not confirm. Measured: example-org
+ * meadow-skattehendelser #125–#127, composed from opencode sessions standing
+ * in meadow-api-claude, were keyed to meadow-api.
+ *
+ * A composition a `cd` or a workdir pointed AT THE CWD's own repo is not
+ * `repoExplicit` either: the event stores the same key a fallback does
+ * (`blockRepo` tells them apart by `repo !== project` only). It moves on the
+ * same evidence; see docs/ingest.md for why that is accepted.
+ */
+export function moveToLandedPr(row: MergeRow, landed: Map<string, LandedPr[]>): MergeRow | null {
+  if (row.via !== "squash-composed" || row.repoExplicit || row.mergeOk || row.prNumber === null || !row.subject) {
+    return null;
+  }
+  const at = msOf(row.ev.timestamp);
+  const hits = (landed.get(`${row.prNumber}\x1f${normalizeSubject(row.subject)}`) ?? []).filter(
+    (l) =>
+      !l.upperBoundOnly &&
+      l.confirm.project !== row.repo &&
+      l.landedMs >= at - LANDED_MOVE_REACH_BEFORE_MS &&
+      l.landedMs <= at + LANDED_MOVE_REACH_AFTER_MS,
+  );
+  if (new Set(hits.map((l) => l.confirm.project)).size !== 1) return null;
+  const c = hits[0]!.confirm;
+  // Never to a slug no path resolves: no checkout key, `repoPaths` entry or
+  // confirmation names that repo, so the move would trade the cwd key for one
+  // the rest of the ledger does not file this repo's rows under.
+  if (!c.project.startsWith("/")) return null;
+  return { ...row, repo: c.project, key: `${c.project}\x1f${row.prNumber}`, landedBy: c };
 }
 
 /** What `confirmFor` reads — see `buildConfirmIndex`. */

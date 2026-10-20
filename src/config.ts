@@ -1004,18 +1004,24 @@ export function codexRootDir(cfg?: SyncConfig | null): string {
 }
 
 /**
+ * The configured checkouts, `repoPaths` keys and values alike: repositories on
+ * any host (`RootConfig.knownRepos`, and opencode's `opencodeKnownRepoTest`).
+ */
+export function configKnownRepos(cfg: SyncConfig | null | undefined): Set<string> {
+  return new Set(
+    Object.entries(cfg?.repoPaths ?? {})
+      .flat()
+      .filter((p) => p.startsWith("/")),
+  );
+}
+
+/**
  * Resolve a config into the `RootConfig[]` an ingest scans: the local tree
  * (default `.git` project detection, local host) followed by each remote tree
  * (data-derived project detection, its own host label).
  */
 export function rootsFromConfig(cfg: SyncConfig): RootConfig[] {
-  // The configured checkouts, keys and values alike, are repositories on any
-  // host (`RootConfig.knownRepos`).
-  const knownRepos = new Set(
-    Object.entries(cfg.repoPaths ?? {})
-      .flat()
-      .filter((p) => p.startsWith("/")),
-  );
+  const knownRepos = configKnownRepos(cfg);
   const repoKeyOf = repoKeyResolver(cfg.repoPaths);
   const known = { ...(knownRepos.size ? { knownRepos } : {}), ...(repoKeyOf ? { repoKeyOf } : {}) };
   const roots: RootConfig[] = [

@@ -28,7 +28,7 @@ import {
   readOpencodeUsage,
   type OpencodeReadOptions,
 } from "./opencode-ingest";
-import { readOpencodePipeline } from "./opencode-pipeline";
+import { opencodeKnownRepoTest, readOpencodePipeline } from "./opencode-pipeline";
 import { SessionFileAggregate } from "./session-files";
 import type { SqliteStore } from "./store";
 
@@ -103,6 +103,11 @@ export interface OpencodeIngestOptions {
   isProjectRoot?: OpencodeReadOptions["isProjectRoot"];
   /** `ParseContext.repoKeyOf` for the pipeline read — `repoKeyResolver` of the derived `repoPaths`. */
   repoKeyOf?: (repo: string) => string;
+  /**
+   * The configured checkouts (`configKnownRepos`): with the store's
+   * confirmation keys, the pipeline read's `isKnownRepo` (`opencodeKnownRepoTest`).
+   */
+  knownRepos?: ReadonlySet<string>;
   /** Where a soft failure is reported. Defaults to `console.warn`. */
   warn?: (line: string) => void;
 }
@@ -243,6 +248,7 @@ export function ingestOpencode(
       ...(since === null ? {} : { sinceTimeUpdated: since }),
       ...(opts.isProjectRoot ? { isProjectRoot: opts.isProjectRoot } : {}),
       ...(opts.repoKeyOf ? { repoKeyOf: opts.repoKeyOf } : {}),
+      isKnownRepo: opencodeKnownRepoTest(opts.knownRepos, store.knownRepoKeys()),
     });
   } catch (err) {
     const reason = (err instanceof Error ? err.message : String(err)) || "unknown error";

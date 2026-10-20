@@ -86,7 +86,7 @@
 
 import { existsSync } from "node:fs";
 import { isSubagentTranscript } from "../src/parse";
-import { readOpencodePipeline, type OpencodePipeline } from "../src/opencode-pipeline";
+import { opencodeKnownRepoTest, readOpencodePipeline, type OpencodePipeline } from "../src/opencode-pipeline";
 import type { IsProjectRoot } from "../src/project";
 import { storeOpencodePipeline } from "../src/opencode-scan";
 import {
@@ -204,8 +204,9 @@ export function markersFromFile(f: PendingFile): FileMarkers {
   // lines are skipped, so on a file whose head is truncated mid-write
   // `entries[0]` is the SECOND entry and the two sinks would disagree about
   // whether the transcript belongs to a reviewer.
-  const launchedAsReviewer = subagent && isReviewerTranscriptHead(read.firstLine);
+  // Under the agent type its meta file names (v35), read once with the rest.
   const agentMeta = subagent ? subagentMeta(f.file) : NO_SUBAGENT_META;
+  const launchedAsReviewer = subagent && isReviewerTranscriptHead(read.firstLine, agentMeta.agentType ?? null);
   // Per FILE, matching the scanner's per-READ state: it is what lets a
   // `merge-ok` be recognised at all (a tool_result carries no reference to the
   // command that produced it), and a whole-file read never splits a pair.
@@ -354,6 +355,7 @@ export function readOpencodeBackfill(
   source: { path: string; host: string } | null,
   isProjectRoot?: IsProjectRoot,
   repoKeyOf?: (repo: string) => string,
+  isKnownRepo?: (path: string) => boolean,
 ): OpencodeBackfillRead {
   if (!source) return null;
   if (!existsSync(source.path)) return { source, skipped: `no opencode database at ${source.path}` };
@@ -364,6 +366,7 @@ export function readOpencodeBackfill(
         host: source.host,
         ...(isProjectRoot ? { isProjectRoot } : {}),
         ...(repoKeyOf ? { repoKeyOf } : {}),
+        ...(isKnownRepo ? { isKnownRepo } : {}),
       }),
     };
   } catch (err) {
@@ -581,7 +584,14 @@ function run(): void {
 
     // The opencode database is read BEFORE any delete, so a `--rebuild` can
     // refuse when it cannot re-derive what it would delete.
-    const opencodeRead = readOpencodeBackfill(cfg ? opencodeSource(cfg) : null, undefined, opencodeRepoKeys(cfg).opencodeRepoKeyOf);
+    // `isKnownRepo` as the serve tick builds it (`ingestOpencode`, v35).
+    const ocKeys = opencodeRepoKeys(cfg);
+    const opencodeRead = readOpencodeBackfill(
+      cfg ? opencodeSource(cfg) : null,
+      undefined,
+      ocKeys.opencodeRepoKeyOf,
+      opencodeKnownRepoTest(ocKeys.opencodeKnownRepos, store.knownRepoKeys()),
+    );
 
     if (rebuild) {
       assertRebuildScope(args);
