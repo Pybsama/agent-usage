@@ -205,6 +205,23 @@ interface Tok {
   /** A word that begins with an unquoted `(`: the depth outside that subshell. */
   open?: number;
   /**
+   * Each `$` in `text` a shell would EXPAND — unquoted or inside double quotes,
+   * never inside single quotes or escaped — and whether it was double-quoted.
+   * `text` cannot tell `"$P"` from `'$P'` or `"\$P"`; only this can. Read by
+   * `expandWord`, for `python3 -` operands only.
+   */
+  dollars?: Array<{ at: number; quoted: boolean }>;
+  /**
+   * Offsets in `text` where a quote opened, a double quote closed, or an
+   * unquoted escaped character began. A shell name ends there (`"$P"_bak`
+   * reads `$P`), and `text` has lost the quotes that say so. (A name cannot
+   * start inside single quotes, and an escape inside double quotes is never a
+   * name character.)
+   */
+  bounds?: number[];
+  /** An unquoted glob, brace or backtick character: the word may split or vanish. */
+  split?: true;
+  /**
    * Produced inside a double-quoted `"$(…)"`. To a shell that whole substitution
    * is ONE argument of the command around it, so its words and separators are
    * not the outer command's; only its redirections and heredocs count.
@@ -278,8 +295,9 @@ function skipHeredocBodies(
  * command separators as tokens OF THEIR OWN KIND, unwrapping one level of
  * quoting, and skipping heredoc bodies.
  *
- * NOT A SHELL, and the gap is the point: no expansion (a leading `~` is only
- * flagged, see `Tok.tilde`), no substitution, no operator precedence. A `$VAR`
+ * NOT A SHELL, and the gap is the point: no expansion (a leading `~` and each
+ * expandable `$` are only flagged, see `Tok.tilde` and `Tok.dollars`), no
+ * substitution, no operator precedence. A `$VAR`
  * or a `$(…)` survives as literal text and is dropped downstream (see
  * `bashWriteTargets`), because a path this cannot resolve is worse than no
  * path — it would file a row under a literal `$TMP/out.txt` that matches
@@ -319,10 +337,29 @@ function tokenize(command: string): Tok[] {
    * interrupted. Its `)` resumes that word, so the whole `"a$(…)b"` stays ONE
    * word of the command around it, as it is to a shell.
    */
-  const quotedSubst: Array<{ depth: number; cur: string; tilde: boolean }> = [];
+  const quotedSubst: Array<{
+    depth: number;
+    cur: string;
+    tilde: boolean;
+    dollars: Tok["dollars"];
+    bounds: Tok["bounds"];
+    split: boolean;
+  }> = [];
+  /** The current word's expandable `$`s. See `Tok.dollars`. */
+  let dollars: Tok["dollars"];
+  /** The current word's quote and escape boundaries. See `Tok.bounds`. */
+  let bounds: Tok["bounds"];
+  /** The current word has an unquoted glob, brace or backtick. See `Tok.split`. */
+  let split = false;
   /** Delimiters whose bodies begin at the next newline, in the order opened. */
   const heredocs: Heredoc[] = [];
   const level = (): number => depth + (backtick ? 1 : 0);
+  const dollar = (quoted: boolean): void => {
+    (dollars ??= []).push({ at: cur.length, quoted });
+  };
+  const bound = (): void => {
+    (bounds ??= []).push(cur.length);
+  };
   const push = () => {
     if (has) {
       const t: Tok = { text: cur, kind: "word", depth: level() };
@@ -330,6 +367,9 @@ function tokenize(command: string): Tok[] {
       if (lit) t.lit = true;
       if (open !== undefined) t.open = open;
       if (quotedSubst.length) t.sub = true;
+      if (dollars) t.dollars = dollars;
+      if (bounds) t.bounds = bounds;
+      if (split) t.split = true;
       out.push(t);
     }
     cur = "";
@@ -337,6 +377,9 @@ function tokenize(command: string): Tok[] {
     tilde = false;
     lit = false;
     open = undefined;
+    dollars = undefined;
+    bounds = undefined;
+    split = false;
   };
   const sep = (text: string, extra: Partial<Tok> = {}): void => {
     out.push({ text, kind: "sep", depth: level(), ...(quotedSubst.length ? { sub: true } : {}), ...extra });
@@ -354,6 +397,7 @@ function tokenize(command: string): Tok[] {
     if (quote === '"') {
       if (c === '"') {
         quote = null;
+        bound();
         continue;
       }
       if (c === "\\" && i + 1 < command.length) {
@@ -369,13 +413,17 @@ function tokenize(command: string): Tok[] {
           continue;
         }
       }
+      if (c === "$") dollar(true);
       if (c === "$" && command[i + 1] === "(" && command[i + 2] !== "(") {
         i++;
         depth++;
-        quotedSubst.push({ depth, cur: `${cur}$(`, tilde });
+        quotedSubst.push({ depth, cur: `${cur}$(`, tilde, dollars, bounds, split });
         cur = "";
         has = false;
         tilde = false;
+        dollars = undefined;
+        bounds = undefined;
+        split = false;
         quote = null;
         continue;
       }
@@ -385,6 +433,7 @@ function tokenize(command: string): Tok[] {
     }
     if (c === '"' || c === "'") {
       quote = c;
+      bound();
       has = true;
       lit = true;
       continue;
@@ -392,6 +441,7 @@ function tokenize(command: string): Tok[] {
     if (c === "\\" && i + 1 < command.length) {
       if (command[i + 1] === "\n") i++;
       else {
+        bound();
         cur += command[++i]!;
         has = true;
         lit = true;
@@ -422,12 +472,18 @@ function tokenize(command: string): Tok[] {
         quote = '"';
         cur = outer.cur;
         tilde = outer.tilde;
+        dollars = outer.dollars;
+        bounds = outer.bounds;
+        split = outer.split;
         lit = true;
       } else if (c === "(") {
         if (!has) open = level();
         depth++;
       } else if (c === ")") depth = Math.max(0, depth - 1);
-      else backtick = !backtick;
+      else {
+        backtick = !backtick;
+        split = true;
+      }
       cur += c;
       has = true;
       continue;
@@ -512,7 +568,21 @@ function tokenize(command: string): Tok[] {
       sep(c);
       continue;
     }
-    if (c === "~" && !has) tilde = true;
+    // An unquoted `~` right after `NAME=` expands too, as bash does in an
+    // assignment (`P=~/x`); `lit` false means nothing before it was quoted.
+    if (c === "~" && (!has || (!lit && ASSIGNMENT_ONLY_RE.test(cur)))) tilde = true;
+    if (c === "$") {
+      dollar(false);
+      // `${NAME}` is `$NAME`, not a brace expansion; with any operator inside
+      // (`${P:-x}`, `${#P}`, `${a[0]}`) the `{` still marks the word `split`.
+      const braced = /^\$\{[A-Za-z_][A-Za-z0-9_]*\}/.exec(command.slice(i, i + 256));
+      if (braced) {
+        cur += braced[0];
+        has = true;
+        i += braced[0].length - 1;
+        continue;
+      }
+    } else if (c === "*" || c === "?" || c === "[" || c === "{") split = true;
     cur += c;
     has = true;
   }
@@ -597,6 +667,8 @@ const RECURSIVE_FLAG_RE = /^-[A-Za-z]*[rRa]/;
  * digits and `_`) so an ordinary filename carrying an `=` is not one.
  */
 const ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** A word that is ONLY `NAME=` so far — the point where bash expands a `~`. */
+const ASSIGNMENT_ONLY_RE = /^[A-Za-z_][A-Za-z0-9_]*=$/;
 
 /**
  * A `cd` argument this may follow — an absolute directory with nothing in it
@@ -674,10 +746,11 @@ function pythonStdinBody(
   toks: Tok[],
   c: number,
   command: string,
-): { body: string; complete: boolean } | null {
+): { body: string; complete: boolean; operands: Tok[] } | null {
   /** The heredoc stdin reads, if the last stdin redirection was one. */
   let heredoc: Heredoc | undefined;
   const args: string[] = [];
+  const argToks: Tok[] = [];
   for (let k = c + 1; k < toks.length; k++) {
     const t = toks[k]!;
     if (t.sub) continue;
@@ -696,14 +769,18 @@ function pythonStdinBody(
       continue;
     }
     args.push(t.text);
+    argToks.push(t);
   }
   if (!heredoc || heredoc.body < 0 || !pythonReadsStdin(args)) return null;
+  // `sys.argv[1]` is the first word after the `-`; with no `-` there is none.
+  const dash = args.indexOf("-");
+  const operands = dash < 0 ? [] : argToks.slice(dash + 1);
   const lines: string[] = [];
-  const read = (complete: boolean): { body: string; complete: boolean } | null => {
+  const read = (complete: boolean): { body: string; complete: boolean; operands: Tok[] } | null => {
     const body = lines.join("\n");
     // Behind an UNQUOTED delimiter the shell rewrites `\` and backticks before
     // python reads the body, so its text is not the program's.
-    return !heredoc!.quoted && /[\\`]/.test(body) ? null : { body, complete };
+    return !heredoc!.quoted && /[\\`]/.test(body) ? null : { body, complete, operands };
   };
   const limit = Math.min(command.length, heredoc.body + PY_BODY_MAX);
   let i = heredoc.body;
@@ -879,14 +956,122 @@ function pyPairs(st: PyTok[]): Int32Array {
   return pair;
 }
 
-/** `Path(X)` or `pathlib.Path(X)` as the WHOLE of `a`, X one token: that token. */
-function pathCallInner(a: PyTok[]): PyTok | null {
-  const j = isName(a[0], "pathlib") && isOp(a[1], ".") ? 2 : 0;
-  if (a.length !== j + 4 || !isName(a[j], "Path") || !isOp(a[j + 1], "(") || !isOp(a[j + 3], ")")) {
+/**
+ * The operand words after `python3 -`, as the shell hands them to python:
+ * `words[N]` is `sys.argv[N]`'s text, null where it is not known. Index 0 is
+ * the `-` and never read. `sure` is the index of the first operand that may
+ * split or vanish, else `words.length`: every `sys.argv[N]` with N < `sure`
+ * exists, and `len(sys.argv)` is known to be `words.length` only when the
+ * two are equal.
+ */
+interface PyArgv {
+  readonly words: ReadonlyArray<string | null>;
+  readonly sure: number;
+}
+
+/** `sys.argv[N]` with N ≥ 1 as the WHOLE of `a`: N, else null. */
+function argvIndex(a: PyTok[]): number | null {
+  if (
+    a.length !== 6 ||
+    !isName(a[0], "sys") ||
+    !isOp(a[1], ".") ||
+    !isName(a[2], "argv") ||
+    !isOp(a[3], "[") ||
+    !isOp(a[5], "]")
+  ) {
     return null;
   }
-  const x = a[j + 2]!;
-  return x.k === "str" || x.k === "name" ? x : null;
+  const n = a[4]!;
+  return n.k === "op" && /^[1-9][0-9]*$/.test(n.v) ? Number(n.v) : null;
+}
+
+/**
+ * A value `a` names on its own: one token (a literal or a name), `sys.argv[N]`
+ * as the literal operand text it holds, or `Path(X)` / `pathlib.Path(X)` of
+ * either. Null for anything else, and for an operand that is not known.
+ */
+function pyValue(a: PyTok[], argv: PyArgv): PyTok | null {
+  if (a.length === 1) return a[0]!.k === "str" || a[0]!.k === "name" ? a[0]! : null;
+  const n = argvIndex(a);
+  if (n !== null) {
+    const v = argv.words[n];
+    return typeof v === "string" ? { k: "str", v } : null;
+  }
+  const x = pathInner(a);
+  return x && (x.length === 1 || argvIndex(x) !== null) ? pyValue(x, argv) : null;
+}
+
+/** The X of `Path(X)` / `pathlib.Path(X)` as the WHOLE of `a`, else null. */
+function pathInner(a: PyTok[]): PyTok[] | null {
+  const j = isName(a[0], "pathlib") && isOp(a[1], ".") ? 2 : 0;
+  if (!isName(a[j], "Path") || !isOp(a[j + 1], "(") || !isOp(a.at(-1), ")")) return null;
+  return a.slice(j + 2, -1);
+}
+
+/** `sys.argv[N]`, or `Path(…)` of it, as the whole of `a`. */
+const isArgvValue = (a: PyTok[]): boolean => argvIndex(pathInner(a) ?? a) !== null;
+
+/** `a` split at its top-level commas (a trailing one ends the last part). */
+function pyTopCommas(a: PyTok[]): PyTok[][] {
+  const parts: PyTok[][] = [[]];
+  let d = 0;
+  for (const t of a) {
+    if (t.k === "op" && PY_OPEN.has(t.v)) d++;
+    else if (t.k === "op" && PY_CLOSE.has(t.v)) d--;
+    if (d === 0 && isOp(t, ",")) parts.push([]);
+    else parts.at(-1)!.push(t);
+  }
+  if (!parts.at(-1)!.length) parts.pop();
+  return parts;
+}
+
+/**
+ * The (name, value) pairs one `lhs = rhs` binds. A single name binds to
+ * `pyValue(rhs)` when that is a literal. A tuple of names binds ONLY from
+ * `sys.argv`, per position: `a, b = sys.argv[1], sys.argv[2]` (each element
+ * through `pyValue`, so `Path(sys.argv[2])` too), or `a, b = sys.argv[1:3]` /
+ * `sys.argv[1:]`. A tuple binds nothing unless `len(sys.argv)` is known and
+ * the unpack succeeds with it: every index exists (an index past it refuses
+ * the whole script first, see `pythonWriteTargets`), and a slice is as long
+ * as the names. Python raises before any sink otherwise.
+ */
+function pyBindings(lhs: PyTok[], rhs: PyTok[], argv: PyArgv): Array<[string, PyTok]> {
+  const out: Array<[string, PyTok]> = [];
+  if (lhs.length === 1 && lhs[0]!.k === "name") {
+    const v = pyValue(rhs, argv);
+    if (v?.k === "str") out.push([lhs[0]!.v, v]);
+    return out;
+  }
+  const names = pyTopCommas(lhs);
+  if (names.length < 2 || !names.every((n) => n.length === 1 && n[0]!.k === "name")) return out;
+  const argc = argv.words.length;
+  if (argv.sure < argc) return out;
+  let values: Array<PyTok | null>;
+  const parts = pyTopCommas(rhs);
+  if (parts.length === names.length) {
+    values = parts.map((p) => (isArgvValue(p) ? pyValue(p, argv) : null));
+  } else {
+    // `sys . argv [ A : B ]` or `sys . argv [ A : ]`.
+    const r = rhs;
+    const head = isName(r[0], "sys") && isOp(r[1], ".") && isName(r[2], "argv") && isOp(r[3], "[");
+    const a = r[4];
+    if (!head || a?.k !== "op" || !/^[1-9][0-9]*$/.test(a.v) || !isOp(r[5], ":")) return out;
+    const from = Number(a.v);
+    const closed = r.length === 8 && r[6]?.k === "op" && /^[0-9]+$/.test(r[6].v) && isOp(r[7], "]");
+    const open = r.length === 7 && isOp(r[6], "]");
+    if (!(closed || open)) return out;
+    const to = closed ? Math.min(Number(r[6]!.v), argc) : argc;
+    if (Math.max(0, to - from) !== names.length) return out;
+    values = names.map((_, i) => {
+      const v = argv.words[from + i];
+      return typeof v === "string" ? { k: "str", v } : null;
+    });
+  }
+  names.forEach((n, i) => {
+    const v = values[i];
+    if (v?.k === "str") out.push([n[0]!.v, v]);
+  });
+  return out;
 }
 
 /**
@@ -945,15 +1130,18 @@ const PY_BINDERS: Record<string, "for" | "as" | "case" | "lambda" | "rest"> = {
  *
  * A NARROW GRAMMAR, not a python parser. Two sinks: `open(ARG, MODE)` with a
  * literal mode holding `w`, `a`, `x` or `+`, and `ARG.write_text(` /
- * `ARG.write_bytes(`. ARG is a string literal, `Path(lit)` /
- * `pathlib.Path(lit)`, `Path(NAME)`, or a NAME bound earlier in the body by a
- * whole statement `NAME = lit` or `NAME = Path(lit)`. The plan's prototype of
+ * `ARG.write_bytes(`. ARG is a string literal, `sys.argv[N]` (the operand
+ * text `argv[N]`, when known), `Path(…)` / `pathlib.Path(…)` of either,
+ * `Path(NAME)`, or a NAME bound earlier in the body by a whole statement
+ * `NAME = lit` or `NAME = Path(lit)`, or by a tuple unpack of `sys.argv`
+ * (`pyBindings`). The plan's prototype of
  * this grammar measured 96.7% of the (session, page) pairs it named followed by
  * a commit to that page within 72 h (mimir
  * `plans/claude-usage-bash-write-attribution.mdx`); this code is stricter.
  *
  * BINDINGS ARE SEQUENTIAL, and any other assignment unbinds: a different
- * right-hand side, an augmented, tuple, attribute or subscript assignment,
+ * right-hand side, an augmented, attribute or subscript assignment, a tuple
+ * one except for its names unpacked from `sys.argv`,
  * `for`, `as`, `:=`, `del`, `import`, a `case` pattern, a `def` or `class` of
  * that name. SCOPE IS APPROXIMATED CONSERVATIVELY, never modelled:
  *
@@ -966,15 +1154,36 @@ const PY_BINDERS: Record<string, "for" | "as" | "case" | "lambda" | "rest"> = {
  *   * A sink inside a `def` or `lambda` body runs when it is CALLED, so it
  *     resolves a name only if nothing assigns that name after the def.
  *
+ * A `sys.argv[N]` read ANYWHERE in the body with N ≥ `argv.sure` refuses
+ * every target: in any block, def, lambda, class or comprehension, and in an
+ * f-string's text. It may raise IndexError before a sink runs, and where or
+ * whether it runs is not read, so a read guarded by `len(sys.argv)` or one
+ * after the sink is a miss.
+ *
  * A body that is a syntax error runs nothing and names nothing. A body cut at
  * `PY_BODY_MAX` is read up to the cut, since a string open at the cut is
  * the cut's doing; a one-line string open at its newline is an error anywhere.
  */
-function pythonWriteTargets(body: string, complete = true): { targets: string[]; chdir: boolean } {
+function pythonWriteTargets(
+  body: string,
+  complete = true,
+  argv: PyArgv = { words: [], sure: 0 },
+): { targets: string[]; chdir: boolean } {
   const { stmts, broken, openAtEnd } = pyStatements(body);
   const targets: string[] = [];
   let chdir = false;
   if (broken || (openAtEnd && complete)) return { targets, chdir };
+  for (const { toks: st } of stmts) {
+    for (let i = 0; i < st.length; i++) {
+      const t = st[i]!;
+      const n = argvIndex(st.slice(i, i + 6));
+      if (n !== null && n >= argv.sure) return { targets, chdir: false };
+      if (t.k !== "str" || !t.f) continue;
+      for (const m of t.v.matchAll(/\bsys\s*\.\s*argv\s*\[\s*([1-9][0-9]*)\s*\]/g)) {
+        if (Number(m[1]) >= argv.sure) return { targets, chdir: false };
+      }
+    }
+  }
   const binds = new Map<string, PyTok>();
   const poisoned = new Set<string>();
   const indentOf = new Map<string, number>();
@@ -1006,7 +1215,7 @@ function pythonWriteTargets(body: string, complete = true): { targets: string[];
     // A lambda's sinks run when it is called, like a def's.
     const sinkSince = since >= 0 ? since : st.some((t) => isName(t, "lambda")) ? k : -1;
     const target = (a: PyTok[]): void => {
-      let one: PyTok | null = a.length === 1 ? a[0]! : pathCallInner(a);
+      let one: PyTok | null = pyValue(a, argv);
       let name: string | null = null;
       if (one?.k === "name") {
         name = one.v;
@@ -1077,10 +1286,11 @@ function pythonWriteTargets(body: string, complete = true): { targets: string[];
         const prev = st[i - 1];
         if (prev?.k === "name" && !isOp(st[i - 2], ".")) target([prev]);
         else if (isOp(prev, ")") && pair[i - 1]! >= 0) {
-          // Back to the matching `(`; `pathCallInner` then checks what calls it.
+          // Back to the matching `(`; `pyValue` then checks what calls it.
           const j = pair[i - 1]!;
           const start = isOp(st[j - 2], ".") ? j - 3 : j - 1;
-          if (start >= 0 && i - start <= 6 && !isOp(st[start - 1], ".")) target(st.slice(start, i));
+          // Up to `pathlib.Path(sys.argv[N])`, eleven tokens.
+          if (start >= 0 && i - start <= 11 && !isOp(st[start - 1], ".")) target(st.slice(start, i));
         }
       }
     }
@@ -1097,20 +1307,18 @@ function pythonWriteTargets(body: string, complete = true): { targets: string[];
     });
     if (segs.length > 1) {
       const rhs = segs.at(-1)!;
-      const lit = rhs.length === 1 ? rhs[0]! : pathCallInner(rhs);
       for (const lhs of segs.slice(0, -1)) {
-        const single = lhs.length === 1 && lhs[0]!.k === "name";
         for (const n of names(lhs)) assign(n);
-        if (!single || lit?.k !== "str") continue;
-        const n = lhs[0]!.v;
-        // Two blocks binding it to different literals (`try`/`except`,
-        // `if`/`else`): which one ran is not known here.
-        if (indent > 0) {
-          const was = blockValue.get(n);
-          if (was !== undefined && was !== lit.v) poisoned.add(n);
-          blockValue.set(n, lit.v);
+        for (const [n, lit] of pyBindings(lhs, rhs, argv)) {
+          // Two blocks binding it to different literals (`try`/`except`,
+          // `if`/`else`): which one ran is not known here.
+          if (indent > 0) {
+            const was = blockValue.get(n);
+            if (was !== undefined && was !== lit.v) poisoned.add(n);
+            blockValue.set(n, lit.v);
+          }
+          if (!poisoned.has(n)) binds.set(n, lit);
         }
-        if (!poisoned.has(n)) binds.set(n, lit);
       }
     } else if (aug >= 0) {
       for (const n of names(st.slice(0, aug))) assign(n);
@@ -1169,9 +1377,11 @@ function pythonWriteTargets(body: string, complete = true): { targets: string[];
  *     operands and no recursive flag. Three operands means the last is a
  *     directory whatever it is spelled like, and so does `-r`.
  *   * `python3 - <<EOF` — a python program read from a stdin heredoc, and only
- *     its LITERAL write targets (`pythonWriteTargets`). A heredoc fed to a
- *     script (`python3 x.py <<EOF`), `python3 -c`, `bun`/`node`, and a target
- *     built from a variable, a join or a loop yield nothing.
+ *     its LITERAL write targets (`pythonWriteTargets`), a `sys.argv[N]`
+ *     operand counting as a literal (`expandOperand`, the only place a shell
+ *     `$VAR` is expanded). A heredoc fed to a script (`python3 x.py <<EOF`),
+ *     `python3 -c`, `bun`/`node`, and a target built from a python variable,
+ *     a join or a loop yield nothing.
  *   * `install`/`rsync` are deliberately NOT here: both routinely name a
  *     DIRECTORY destination, and a directory row would claim the session wrote
  *     a path it only wrote inside of.
@@ -1327,6 +1537,84 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
     groups.push({ here, lost });
   };
 
+  // SHELL VARIABLES, for `python3 -` operands only (`expandOperand`). STRAIGHT
+  // LINE ONLY: a name is known from a plain `NAME=value` among simple
+  // commands joined by `;`, a newline or an `&&` chain. The first compound
+  // keyword, function definition (not `f()(…)` glued to its subshell body),
+  // `{ }` group, `( )` subshell, `[[`, `((`, `!`, `time`, pipe or background
+  // `&` ends that for the rest of the command (`offLine`): which of its
+  // paths ran, and when, is not followed.
+  /** Names with a value this followed. */
+  const vars = new Map<string, string>();
+  /** Off the straight line: no name is known from here on. */
+  let offLine = false;
+  /**
+   * Names a later link of an `&&` chain assigned: certain for the rest of that
+   * chain, which runs only if the assignment did, and forgotten where it ends.
+   */
+  const chainVars = new Set<string>();
+  /** Top-level assignments of the current simple command, applied at its end. */
+  let pendingVars: Array<[string, string | null]> = [];
+  const leaveLine = (): void => {
+    offLine = true;
+    vars.clear();
+  };
+  const applyPendingVars = (): void => {
+    for (const [n, v] of pendingVars) {
+      if (v === null || offLine) vars.delete(n);
+      else vars.set(n, v);
+    }
+    pendingVars = [];
+  };
+  /**
+   * The value a `NAME=value` word assigns, when it is a literal: no `$`
+   * expansion and no backtick in it. An unquoted `~` right after the `=`
+   * expands to the cwd's home (see `Tok.tilde`), else the value is unknown.
+   */
+  const assignedValue = (t: Tok): string | null => {
+    const eq = t.text.indexOf("=");
+    const v = t.text.slice(eq + 1);
+    if (t.dollars?.length || v.includes("`")) return null;
+    if (t.tilde && (v === "~" || v.startsWith("~/"))) return home ? home + v.slice(1) : null;
+    return v;
+  };
+  /**
+   * A `python3 -` operand as python receives it. `text` is null when it is not
+   * known; `risky` when the word may split into several or vanish (an unquoted
+   * glob, brace, backtick or `$` this cannot expand safely, or `$@`, `$*`, an
+   * array's `[@]`/`[*]` or a prefix's `${!P@}`/`${!P*}` anywhere), which
+   * moves every later operand to another `sys.argv` index.
+   */
+  const expandOperand = (t: Tok): { text: string | null; risky: boolean } => {
+    if (t.split) return { text: null, risky: true };
+    let text = "";
+    let from = 0;
+    for (const d of t.dollars ?? []) {
+      // `$@`, `$*`, `${@…}`, `${*…}`, `${arr[@]…}`, and `${!P@}`/`${!P*}` (every
+      // name starting with P): any number of words, quoted or not. `${!P@Q}`
+      // too (bash 3.2: a bad substitution; bash 5: one word), and `${!1@}`
+      // (a bad substitution in both).
+      if (/^\$(?:[@*]|\{[!#]?(?:[@*]|[A-Za-z_][A-Za-z0-9_]*\[[@*]\])|\{![A-Za-z0-9_]*[@*])/.test(t.text.slice(d.at))) {
+        return { text: null, risky: true };
+      }
+      text += t.text.slice(from, d.at);
+      // The name ends at the next quote or escape too (`"$P"_bak`, `$P'x'`);
+      // a `$` right before one (`$"P"`, `$'P'`) matches nothing.
+      const stop = t.bounds?.find((b) => b > d.at) ?? t.text.length;
+      const m = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(t.text.slice(d.at, stop));
+      const v = m ? vars.get(m[1] ?? m[2]!) : undefined;
+      if (v === undefined) return { text: null, risky: !d.quoted };
+      // Unquoted, the value is split on whitespace and globbed: safe only when
+      // it holds nothing either would act on, and is not empty (it would vanish).
+      if (!d.quoted && (v === "" || /[\s*?[]/.test(v))) return { text: null, risky: true };
+      text += v;
+      from = d.at + m![0].length;
+    }
+    text += t.text.slice(from);
+    if (t.tilde && home && text.startsWith("~/")) text = home + text.slice(1);
+    return { text, risky: false };
+  };
+
   // Where the current simple command starts, so `tee`/`sed`/`mv` are recognised
   // as the COMMAND and not as an argument of something else (`echo tee x`).
   let cmdStart = 0;
@@ -1354,6 +1642,16 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
         // A `cd` piped or sent to the background runs in a subshell.
         if (pending && (lone(i, "|") || lone(i, "&"))) pending = { here: null, lost: true };
         applyPending();
+        // A pipe or a background job runs its commands in subshells, a whole
+        // `&&` list included: off the straight line.
+        if (lone(i, "|") || lone(i, "&")) leaveLine();
+        applyPendingVars();
+        // An `&&` chain ends at anything but `&&`: its later links' names are
+        // no longer certain.
+        if (!(t.text === "&" && !lone(i, "&"))) {
+          for (const n of chainVars) vars.delete(n);
+          chainVars.clear();
+        }
         cmdStart = i + 1;
         redirBase = undefined;
       }
@@ -1388,6 +1686,9 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
       c++;
       if (header) break;
     }
+    // Every word stepped over is a compound keyword, `{`, `}`, `(`, `!`,
+    // `time` or a `case` pattern: off the straight line.
+    if (c > i) leaveLine();
     // `for x in …`, `case x in`: the words after are not a command.
     if (header) continue;
     // A FUNCTION HEADER — `f() {`, `f(){`, `f () {`, `function f {` — opens a
@@ -1399,6 +1700,7 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
       const nameTok = toks[nameAt];
       const paren = toks[c + 1]?.kind === "word" && toks[c + 1]!.text === "()";
       if ((fn || paren || /\(\)\{?$/.test(hw.text)) && nameTok?.kind === "word") {
+        leaveLine();
         let b = -1;
         if (nameTok.text.endsWith("{") && nameTok.text !== "{") b = nameAt;
         else {
@@ -1427,7 +1729,9 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
     if (toks[c]?.open !== undefined && cmdWord.startsWith("(")) {
       subshells.push({ here, lost, depth: toks[c]!.open! });
       cmdWord = cmdWord.replace(/^\(+/, "");
+      leaveLine();
     }
+    if (cmdWord === "[[") leaveLine();
     // The command word itself. `/usr/bin/tee` and `tee` are the same program.
     const name = cmdWord.slice(cmdWord.lastIndexOf("/") + 1);
     // The rest of this simple command, up to the next non-word token.
@@ -1439,6 +1743,73 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
     // Resume after the command word. With none (`X=1` alone), the token at
     // `c` is the separator, which the loop must still see.
     i = toks[c]?.kind === "word" ? c : c - 1;
+    // `a || cd /x` — `||` is two `|` separators to the tokenizer, and the
+    // branch after one may never have run at all.
+    const afterOr =
+      cmdStart >= 2 &&
+      toks[cmdStart - 1]?.kind === "sep" &&
+      toks[cmdStart - 1]!.text === "|" &&
+      toks[cmdStart - 2]?.kind === "sep" &&
+      toks[cmdStart - 2]!.text === "|";
+    // Inside a `$(…)` or backtick: a subshell's own. (A block, a `( )` or a
+    // pipe has already left the straight line.)
+    const nested = (toks[bare]?.depth ?? 0) > 0;
+    // After `||`, an assignment may not have run, so it forgets the name.
+    // After `&&` (the tokenizer drops a newline after it) it holds only to
+    // the end of that `&&` chain (`chainVars`).
+    const afterAnd =
+      toks[cmdStart - 1]?.kind === "sep" &&
+      toks[cmdStart - 1]!.text === "&" &&
+      toks[cmdStart - 2]?.kind === "sep" &&
+      toks[cmdStart - 2]!.text === "&";
+    const chained = (n: string): void => {
+      if (afterAnd) chainVars.add(n);
+    };
+    // VARIABLES. A prefix assignment (`P=x cmd`) is the command's own, not
+    // the shell's: forgotten, because before a special builtin POSIX mode
+    // (`sh`, `set -o posix`) keeps it. An assignment alone is followed only
+    // on the straight line.
+    const followable = toks[c]?.kind !== "word" && !nested && !afterOr;
+    for (let k = bare; k < c; k++) {
+      const n = toks[k]!.text.slice(0, toks[k]!.text.indexOf("="));
+      if (followable) {
+        pendingVars.push([n, assignedValue(toks[k]!)]);
+        chained(n);
+      }
+      else vars.delete(n);
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*(?:\+=|=)/.test(cmdWord)) {
+      // `(P=/x`, a subshell's own; `P+=x`, an append.
+      vars.delete(cmdWord.slice(0, cmdWord.search(/\+?=/)));
+    } else if (name === "export" && !argToks.some((a) => a.text.startsWith("-"))) {
+      // `export P=/abs/x` assigns like `P=/abs/x`; `export P` changes nothing.
+      for (const a of argToks) {
+        if (!ASSIGNMENT_RE.test(a.text)) continue;
+        const n = a.text.slice(0, a.text.indexOf("="));
+        if (!nested && !afterOr) {
+          pendingVars.push([n, assignedValue(a)]);
+          chained(n);
+        }
+        else vars.delete(n);
+      }
+    } else if (
+      ["export", "local", "declare", "typeset", "readonly", "read", "unset", "mapfile", "readarray", "let"].includes(
+        name,
+      )
+    ) {
+      // Each may set or clear any name it is handed, from input this cannot see.
+      for (const a of argToks) {
+        const n = /^[A-Za-z_][A-Za-z0-9_]*/.exec(a.text)?.[0];
+        if (n) vars.delete(n);
+      }
+    } else if (name === "printf") {
+      const v = argToks.findIndex((a) => a.text === "-v");
+      const n = /^[A-Za-z_][A-Za-z0-9_]*/.exec(argToks[v + 1]?.text ?? "")?.[0];
+      if (v >= 0 && n) vars.delete(n);
+    } else if (name === "eval" || name === "source" || name === ".") {
+      // Runs code this does not read: any name may have changed.
+      vars.clear();
+    }
     if (name === "pushd" || name === "popd") {
       // A cwd change this does not model. Refuse from here on.
       pending = { here: null, lost: true };
@@ -1449,20 +1820,12 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
       // `sudo cd`, `command cd`: a cwd change this cannot follow as one.
       pending = { here: null, lost: true };
     } else if (name === "cd") {
-      // `a || cd /x` — `||` is two `|` separators to the tokenizer, and the
-      // branch after one may never have run at all.
-      const afterOr =
-        cmdStart >= 2 &&
-        toks[cmdStart - 1]?.kind === "sep" &&
-        toks[cmdStart - 1]!.text === "|" &&
-        toks[cmdStart - 2]?.kind === "sep" &&
-        toks[cmdStart - 2]!.text === "|";
       // Inside a block or a `(…)`/`$(…)`/backtick, or after a lone `|`: the cd
       // may not have run, or ran in a subshell.
-      const nested = blocks.length > 0 || toks[c]!.depth > 0 || lone(cmdStart - 1, "|");
+      const cdNested = blocks.length > 0 || toks[c]!.depth > 0 || lone(cmdStart - 1, "|");
       const only = argToks.filter((a) => !a.text.startsWith("-"));
       const dir =
-        envPrefixed || afterOr || nested
+        envPrefixed || afterOr || cdNested
           ? null
           : only.length === 1
             ? cdTarget(expand(only[0]!, true))
@@ -1499,7 +1862,20 @@ export function bashWriteTargets(command: string, cwd?: string | null): string[]
       if (stdin === null) continue;
       // Resolved like a shell target, against the cwd AT this command. A body
       // that `chdir`s moves python somewhere this does not follow.
-      const py = pythonWriteTargets(stdin.body, stdin.complete);
+      // `sys.argv[N]` is the Nth operand after the `-`, expanded as the shell
+      // would; unknown from the first word that may split or vanish onward.
+      const argv: Array<string | null> = [null];
+      let sure = -1;
+      for (const o of stdin.operands) {
+        const e: { text: string | null; risky: boolean } =
+          sure >= 0 ? { text: null, risky: true } : expandOperand(o);
+        if (e.risky && sure < 0) sure = argv.length;
+        argv.push(e.text);
+      }
+      const py = pythonWriteTargets(stdin.body, stdin.complete, {
+        words: argv,
+        sure: sure < 0 ? argv.length : sure,
+      });
       for (const t of py.targets) if (!py.chdir || isAbsolute(t)) add(t);
     }
   }

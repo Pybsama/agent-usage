@@ -4829,3 +4829,569 @@ describe("fix round 2 — promptTokens stays linear and keeps ~/ and Unicode-wra
     expect(tok(`“${link}”`).links).toEqual(want);
   });
 });
+
+describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to its shell operand", () => {
+  const W = "/w";
+  const targets = (cmd: string, cwd: string | null = MUNINN) => bashWriteTargets(cmd, cwd);
+  /** `python3 - <ops> <<'EOF'` around `body`, after `pre`. */
+  const py = (pre: string, ops: string, body: string): string => `${pre}python3 - ${ops} <<'EOF'\n${body}\nEOF`;
+  const WRITE1 = `import sys\np=sys.argv[1]; s=open(p).read()\nopen(p,"w").write(s)`;
+
+  // The five plan-writing commands of two real sessions, paths and text made
+  // neutral. Each is the shape it is named for; the bodies keep the real
+  // structure (a `def rep` that rebinds a global, asserts, a sink at the end).
+  const REAL: Array<[string, string, string[]]> = [
+    [
+      "`S=…; P=…; python3 - \"$P\" \"$S/final.md\"`, `p,bodyf=sys.argv[1],sys.argv[2]` writes p only",
+      `S=/s/scratch; P=${W}/plans/campaign.mdx; ` +
+        py(
+          "",
+          `"$P" "$S/final.md"`,
+          [
+            "import sys,re",
+            "p,bodyf=sys.argv[1],sys.argv[2]",
+            "t=open(p).read(); body=open(bodyf).read()",
+            'm=re.search(r"^## Decisions\\n(.*?)(?=^## )",body,re.S|re.M)',
+            "def rep(old,new,count=1):",
+            "    global t",
+            "    assert t.count(old)==count, (old[:60], t.count(old))",
+            "    t=t.replace(old,new)",
+            'rep("\\n</Fold>\\n\\n## Sources", "\\n### Run\\n\\n"+m.group(1)+"\\n\\n</Fold>\\n\\n## Sources")',
+            'open(p,"w").write(t)',
+          ].join("\n"),
+        ),
+      [`${W}/plans/campaign.mdx`],
+    ],
+    [
+      "`P=…; python3 - \"$P\"`, `p=sys.argv[1]` and a sink after a `def rep`",
+      `P=${W}/plans/campaign.mdx; ` +
+        py(
+          "",
+          `"$P"`,
+          [
+            "import sys",
+            "p=sys.argv[1]; t=open(p).read()",
+            "def rep(old,new):",
+            "    global t",
+            "    assert t.count(old)==1,(old[:60],t.count(old)); t=t.replace(old,new)",
+            'rep("one","two")',
+            'open(p,"w").write(t)',
+          ].join("\n"),
+        ),
+      [`${W}/plans/campaign.mdx`],
+    ],
+    [
+      "`S=…; cd /abs; python3 - rel.mdx $S/dec.md`: a literal relative operand, an unquoted second one",
+      `S=/s/scratch; cd ${W}; ` +
+        py(
+          "",
+          "plans/campaign.mdx $S/dec.md",
+          [
+            "import sys,re",
+            "p,decp=sys.argv[1],sys.argv[2]",
+            's=open(p,encoding="utf-8").read()',
+            'dec=open(decp,encoding="utf-8").read().strip("\\n")',
+            "def rep(old,new,count=1):",
+            "    global s",
+            "    assert s.count(old)>=1, old[:80]",
+            "    s=s.replace(old,new,count)",
+            'rep("plan_status: in-flight","plan_status: shipped")',
+            'open(p,"w",encoding="utf-8").write(s)',
+          ].join("\n"),
+        ),
+      [`${W}/plans/campaign.mdx`],
+    ],
+    [
+      "`cd /abs; python3 - rel.mdx`, `p=sys.argv[1]` with a pairs loop",
+      `cd ${W}; ` +
+        py(
+          "",
+          "plans/campaign.mdx",
+          [
+            "import sys",
+            'p=sys.argv[1]; s=open(p,encoding="utf-8").read()',
+            'pairs=[("a","b"),("c","d")]',
+            "for a,b in pairs:",
+            "    assert s.count(a)==1,a; s=s.replace(a,b)",
+            'open(p,"w",encoding="utf-8").write(s)',
+          ].join("\n"),
+        ),
+      [`${W}/plans/campaign.mdx`],
+    ],
+    [
+      "`cd /abs; sed -n …; python3 - log.md`: the log entry written through argv",
+      `cd ${W}; sed -n 1,5p log.md | cut -c1-200; ` +
+        py(
+          "",
+          "log.md",
+          [
+            "import sys",
+            'p=sys.argv[1]; s=open(p,encoding="utf-8").read()',
+            "e='''## [2026-10-23] build | entry\\n\\n'''",
+            'i=s.index("## [")',
+            'open(p,"w",encoding="utf-8").write(s[:i]+e+s[i:])',
+          ].join("\n"),
+        ),
+      [`${W}/log.md`],
+    ],
+  ];
+  for (const [name, cmd, want] of REAL) {
+    test(`${name} (real, neutral paths)`, () => {
+      expect(targets(cmd)).toEqual(want);
+    });
+  }
+
+  test("`M=…; python3 - $M/a.md $M/b.md`: unquoted values with no space expand, both written", () => {
+    const body = `import sys\np,idx=sys.argv[1],sys.argv[2]\ns=open(p).read()\nopen(p,"w").write(s)\nopen(idx,"w").write("")`;
+    expect(targets(py("M=/m/memory; ", "$M/a.md $M/b.md", body))).toEqual(["/m/memory/a.md", "/m/memory/b.md"]);
+  });
+
+  test("the expansion table", () => {
+    const one = (pre: string, ops: string) => targets(py(pre, ops, WRITE1));
+    expect(one("P=/abs/x.md; ", `"$P"`)).toEqual(["/abs/x.md"]);
+    expect(one("P=/abs/x.md; ", `"\${P}"`)).toEqual(["/abs/x.md"]);
+    expect(one("P=/abs/x.md; ", "$P")).toEqual(["/abs/x.md"]);
+    expect(one("S=/abs; ", `"$S/x.md"`)).toEqual(["/abs/x.md"]);
+    expect(one("P=/abs/x.md\n", `"$P"`)).toEqual(["/abs/x.md"]);
+    expect(one("A=/a.md B=/abs/x.md; ", `"$B"`)).toEqual(["/abs/x.md"]);
+    expect(one("export P=/abs/x.md; ", `"$P"`)).toEqual(["/abs/x.md"]);
+    // The last plain assignment wins.
+    expect(one("P=/abs/a.md; P=/abs/b.md; ", `"$P"`)).toEqual(["/abs/b.md"]);
+    // Unquoted: split on whitespace and globbed, so only a plain value expands.
+    expect(one(`P="/abs/a b.md"; `, "$P")).toEqual([]);
+    expect(one(`P="/abs/a\tb.md"; `, "$P")).toEqual([]);
+    expect(one(`P="/abs/a\nb.md"; `, "$P")).toEqual([]);
+    expect(one("P=/abs/*.md; ", "$P")).toEqual([]);
+    expect(one("P=/abs/a?.md; ", "$P")).toEqual([]);
+    expect(one("P=/abs/[ab].md; ", "$P")).toEqual([]);
+    expect(one(`P="/abs/a b.md"; `, `"$P"`)).toEqual(["/abs/a b.md"]);
+    // Not expanded by the shell at all.
+    expect(one("P=/abs/x.md; ", `'$P'`)).toEqual([]);
+    expect(one("P=/abs/x.md; ", `"\\$P"`)).toEqual([]);
+    expect(one("P=/abs/x.md; ", "\\$P")).toEqual([]);
+    // A prefix assignment applies after expansion, to the command only.
+    expect(targets(`P=/abs/x.md python3 - "$P" <<'EOF'\n${WRITE1}\nEOF`)).toEqual([]);
+    expect(targets(`P=/abs/a.md; P=/abs/b.md python3 - "$P" <<'EOF'\n${WRITE1}\nEOF`)).toEqual([]);
+    // A value that is not a literal.
+    expect(one("P=$(echo /abs/x.md); ", `"$P"`)).toEqual([]);
+    expect(one("O=/abs; P=$O/x.md; ", `"$P"`)).toEqual([]);
+    expect(one(`P="$(cd /abs && pwd)/x.md"; `, `"$P"`)).toEqual([]);
+    expect(one("P=`echo /abs/x.md`; ", `"$P"`)).toEqual([]);
+    expect(one("", `"$P"`)).toEqual([]);
+    expect(one("", `"$1"`)).toEqual([]);
+    expect(one("P=/abs/x.md; ", `"\${P:-/y.md}"`)).toEqual([]);
+  });
+
+  test("`P=~/x` expands the `~` as bash does after `NAME=`, from the cwd's home", () => {
+    const one = (pre: string, cwd: string | null = MUNINN) => targets(py(pre, `"$P"`, WRITE1), cwd);
+    expect(one("P=~/notes/x.md; ")).toEqual(["/Users/rune/notes/x.md"]);
+    expect(one(`P="~/notes/x.md"; `)).toEqual([]);
+    expect(one("P=~/notes/x.md; ", "/private/tmp/claude-501/scratch")).toEqual([]);
+    expect(one("P=~root/x.md; ")).toEqual([]);
+  });
+
+  test("refused: an assignment inside a block, a subshell, a pipeline or after `||`", () => {
+    const one = (pre: string) => targets(py(pre, `"$P"`, WRITE1));
+    expect(one("if true; then P=/abs/x.md; fi; ")).toEqual([]);
+    expect(one("while false; do P=/abs/x.md; done; ")).toEqual([]);
+    expect(one("{ P=/abs/x.md; }; ")).toEqual([]);
+    expect(one("(P=/abs/x.md); ")).toEqual([]);
+    expect(one("( P=/abs/x.md ); ")).toEqual([]);
+    expect(one("x=$(P=/abs/x.md); ")).toEqual([]);
+    expect(one("P=/abs/x.md | cat; ")).toEqual([]);
+    expect(one("P=/abs/x.md & ")).toEqual([]);
+    expect(one("false || P=/abs/x.md; ")).toEqual([]);
+    // A top-level value is forgotten by a block that reassigns it.
+    expect(one("P=/abs/x.md; if true; then P=/abs/y.md; fi; ")).toEqual([]);
+    // A function body may run at any later call.
+    expect(one("f() { P=/abs/y.md; }; P=/abs/x.md; f; ")).toEqual([]);
+    // A use inside a block leaves the straight line too.
+    expect(targets(`P=/abs/x.md; if true; then ${py("", `"$P"`, WRITE1)}\nfi`)).toEqual([]);
+  });
+
+  test("refused: a reassignment this cannot follow forgets the value", () => {
+    const one = (mid: string) => targets(py(`P=/abs/x.md; ${mid}; `, `"$P"`, WRITE1));
+    for (const mid of [
+      "read P",
+      "read -r P",
+      "local P",
+      "declare P=/abs/y.md",
+      "typeset P",
+      "readonly P",
+      "unset P",
+      "mapfile P",
+      "export -n P",
+      "printf -v P %s /abs/y.md",
+      "for P in /abs/y.md; do :; done",
+      "P=$(echo /abs/y.md)",
+      "P+=.bak",
+      "eval 'P=/abs/y.md'",
+      "source ./env.sh",
+      ". ./env.sh",
+    ]) {
+      expect([mid, one(mid)]).toEqual([mid, []]);
+    }
+    // `export P` alone changes nothing; another name's reassignment neither.
+    expect(one("export P")).toEqual(["/abs/x.md"]);
+    expect(one("read Q")).toEqual(["/abs/x.md"]);
+  });
+
+  test("refused: an earlier unquoted operand that may split or vanish moves every later index", () => {
+    const second = `import sys\nq=sys.argv[2]\nopen(q,"w").write("")`;
+    const two = (pre: string, first: string) => targets(py(pre, `${first} /abs/x.md`, second));
+    expect(two("", "a.txt")).toEqual(["/abs/x.md"]);
+    expect(two("", `"$UNSET"`)).toEqual(["/abs/x.md"]);
+    expect(two("", `"$(date)"`)).toEqual(["/abs/x.md"]);
+    expect(two("A=/a.txt; ", "$A")).toEqual(["/abs/x.md"]);
+    expect(two("", "$UNSET")).toEqual([]);
+    expect(two(`A="a b"; `, "$A")).toEqual([]);
+    expect(two("", "*.txt")).toEqual([]);
+    expect(two("", "a?.txt")).toEqual([]);
+    expect(two("", "{a,b}.txt")).toEqual([]);
+    expect(two("", "$(echo a b)")).toEqual([]);
+    expect(two("", "`echo a b`")).toEqual([]);
+    expect(two("", "${A:-x}")).toEqual([]);
+    // Only operands at or before N matter.
+    expect(targets(py("", "/abs/x.md *.txt", WRITE1))).toEqual(["/abs/x.md"]);
+  });
+
+  test("only writes: an operand the script only reads is no target", () => {
+    const read = `import sys\np=sys.argv[1]\nprint(open(p).read())`;
+    expect(targets(py("P=/abs/x.md; ", `"$P"`, read))).toEqual([]);
+    expect(targets(py("", "/abs/x.md", `import sys\nprint(open(sys.argv[1]).read())`))).toEqual([]);
+    expect(targets(py("", "/abs/x.md", `import sys\nopen(sys.argv[1], "r")`))).toEqual([]);
+    // An index with no operand behind it.
+    expect(targets(py("", "/abs/x.md", `import sys\nopen(sys.argv[2],"w")`))).toEqual([]);
+    // No `-`: python reads stdin, and `sys.argv[1]` has no operand.
+    expect(targets(`python3 <<'EOF'\nimport sys\nopen(sys.argv[1],"w")\nEOF`)).toEqual([]);
+  });
+
+  test("the sink forms that take `sys.argv[N]`", () => {
+    const run = (body: string, ops = "/abs/a.md /abs/b.md") => targets(py("", ops, `import sys, pathlib\nfrom pathlib import Path\n${body}`));
+    expect(run(`open(sys.argv[1], "w").write("")`)).toEqual(["/abs/a.md"]);
+    expect(run(`open(sys.argv[2], mode="a")`)).toEqual(["/abs/b.md"]);
+    expect(run(`Path(sys.argv[1]).write_text("")`)).toEqual(["/abs/a.md"]);
+    expect(run(`pathlib.Path(sys.argv[2]).write_bytes(b"")`)).toEqual(["/abs/b.md"]);
+    expect(run(`open(Path(sys.argv[1]), "w")`)).toEqual(["/abs/a.md"]);
+    expect(run(`p = Path(sys.argv[1])\np.write_text("")`)).toEqual(["/abs/a.md"]);
+    expect(run(`p = pathlib.Path(sys.argv[2])\nopen(p, "w")`)).toEqual(["/abs/b.md"]);
+    expect(run(`a, b = sys.argv[1], sys.argv[2]\nopen(b, "w")`)).toEqual(["/abs/b.md"]);
+    expect(run(`a, b = sys.argv[1], Path(sys.argv[2])\nb.write_text("")`)).toEqual(["/abs/b.md"]);
+    expect(run(`a, b = sys.argv[1:3]\nopen(a, "w")`)).toEqual(["/abs/a.md"]);
+    expect(run(`a, b = sys.argv[1:]\nopen(b, "w")`)).toEqual(["/abs/b.md"]);
+    // A slice whose length disagrees with the names raises before any sink;
+    // python clips `[1:4]` to the operands there are.
+    expect(run(`a, b = sys.argv[1:4]\nopen(a, "w")`, "/abs/a.md /abs/b.md /abs/c.md")).toEqual([]);
+    expect(run(`a, b = sys.argv[1:4]\nopen(a, "w")`)).toEqual(["/abs/a.md"]);
+    // A tuple binds only from argv, and a rebinding still unbinds.
+    expect(run(`a, b = "x.md", sys.argv[2]\nopen(a, "w")`)).toEqual([]);
+    expect(run(`p = sys.argv[1]\np = p + ".bak"\nopen(p, "w")`)).toEqual([]);
+    expect(run(`p = sys.argv[1]\ndef f(p):\n    open(p, "w")`)).toEqual([]);
+    expect(run(`open(sys.argv[0], "w")`)).toEqual([]);
+    expect(run(`open(sys.argv[-1], "w")`)).toEqual([]);
+  });
+
+  test("an operand resolves where the shell stands, and not after the body `chdir`s", () => {
+    expect(targets(py("cd /w && ", "a.md", WRITE1))).toEqual(["/w/a.md"]);
+    expect(targets(py("", "a.md", WRITE1), "/w")).toEqual(["/w/a.md"]);
+    expect(targets(py("cd sub && ", "a.md", WRITE1))).toEqual([]);
+    expect(targets(py("cd /w && ", "a.md", `import os, sys\nos.chdir("/x")\nopen(sys.argv[1],"w")`))).toEqual([]);
+    expect(targets(py("cd /w && ", "/abs/a.md", `import os, sys\nos.chdir("/x")\nopen(sys.argv[1],"w")`))).toEqual([
+      "/abs/a.md",
+    ]);
+  });
+
+  test("expansion is for `python3 -` operands only: redirects, tee, sed -i, cp, mv keep today's rule", () => {
+    expect(targets(`P=/abs/x.md; echo hi > "$P"`)).toEqual([]);
+    expect(targets(`P=/abs/x.md; echo hi | tee "$P"`)).toEqual([]);
+    expect(targets(`P=/abs/x.md; sed -i '' 's/a/b/' "$P"`)).toEqual([]);
+    expect(targets(`P=/abs/x.md; cp /tmp/y.md "$P"`)).toEqual([]);
+    expect(targets(`P=/abs/x.md; mv /tmp/y.md "$P"`)).toEqual([]);
+  });
+
+  // Fix round 1. Each row is [what, command, targets].
+  const UNPACK: Array<[string, string, string[]]> = [
+    ["`a, b = sys.argv[1:]` with three operands", py("", "/a/x.md /a/y.md /a/z.md", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), []],
+    ["`a, b = sys.argv[1:3]` with one operand", py("", "/a/x.md", `import sys\na, b = sys.argv[1:3]\nopen(a, "w")`), []],
+    ["`a, b = sys.argv[1], sys.argv[2]` with one operand", py("", "/a/x.md", `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), []],
+    ["`a, b = sys.argv[1:]` after an operand that may vanish", py("", "/a/x.md $UNSET", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), []],
+    ["`a, b = sys.argv[1], sys.argv[2]` after an operand that may vanish", py("", "/a/x.md $UNSET", `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), []],
+    ["`a, b = sys.argv[1:]` with two operands", py("", "/a/x.md /a/y.md", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), ["/a/x.md"]],
+    ["`a, b = sys.argv[1:3]` with three operands", py("", "/a/x.md /a/y.md /a/z.md", `import sys\na, b = sys.argv[1:3]\nopen(a, "w")`), ["/a/x.md"]],
+    ["`a, b = sys.argv[1], sys.argv[2]` with an unknown third operand", py("", `/a/x.md /a/y.md "$U"`, `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), ["/a/x.md"]],
+  ];
+  test.each(UNPACK)("refused: an unpack whose lengths disagree raises before the sink — %s", (_, cmd, want) => {
+    expect(targets(cmd)).toEqual(want);
+  });
+
+  const MAYBE: Array<[string, string, string[]]> = [
+    ["after `&&`, over a known value", `P=/abs/x.md; [ -f q ] && P=/abs/y.md; `, []],
+    ["after `false &&`", `P=/abs/x.md; false && P=/abs/y.md; `, []],
+    ["after `true &&`, with no earlier value", `true && P=/abs/y.md; `, []],
+    ["under `!`", `P=/abs/x.md; ! P=/abs/y.md; `, []],
+    ["under `time`", `P=/abs/x.md; time P=/abs/y.md; `, []],
+    ["an `export` after `&&`", `P=/abs/x.md; [ -f q ] && export P=/abs/y.md; `, []],
+    ["after `&&` and a newline", `P=/abs/x.md; [ -f q ] &&\nP=/abs/y.md; `, []],
+    ["after `|| … &&`", `P=/abs/x.md; true || false && P=/abs/y.md; `, []],
+    ["first in an `&&` list", `P=/abs/y.md && true; `, ["/abs/y.md"]],
+    ["after `&&`, then `||`", `P=/abs/x.md; false && P=/abs/y.md || `, []],
+    ["after `&&`, then `&& … ||`", `P=/abs/x.md; false && P=/abs/y.md && true || `, []],
+    ["after `&&`, then a background `&`", `P=/abs/x.md; false && P=/abs/y.md & `, []],
+    ["after `&&`, then a newline", `P=/abs/x.md; false && P=/abs/y.md\n`, []],
+    // Later in the same `&&` chain, the command runs only if the assignment did.
+    ["after `&&`, used later in the same chain", `cd /w && P=/abs/y.md && `, ["/abs/y.md"]],
+    ["an `export` after `&&`, used later in the same chain", `true && export P=/abs/y.md && true && `, ["/abs/y.md"]],
+  ];
+  test.each(MAYBE)("refused: an assignment that may not run forgets the name — %s", (_, pre, want) => {
+    expect(targets(py(pre, `"$P"`, WRITE1))).toEqual(want);
+  });
+
+  const SECOND = `import sys\nq=sys.argv[2]\nopen(q,"w").write("")`;
+  const MANY: Array<[string, string, string[]]> = [
+    ["`\"$@\"`", `"$@" /abs/y.md /abs/z.md`, []],
+    ["`\"\${@}\"`", `"\${@}" /abs/y.md /abs/z.md`, []],
+    ["`\"$*\"`", `"$*" /abs/y.md /abs/z.md`, []],
+    ["`\"\${*}\"`", `"\${*}" /abs/y.md /abs/z.md`, []],
+    ["`$@` unquoted", `$@ /abs/y.md /abs/z.md`, []],
+    ["`\"\${arr[@]}\"`", `"\${arr[@]}" /abs/y.md /abs/z.md`, []],
+    ["`\"\${arr[*]}\"`", `"\${arr[*]}" /abs/y.md /abs/z.md`, []],
+    ["`\"x\${arr[@]}y\"`", `"x\${arr[@]}y" /abs/y.md /abs/z.md`, []],
+    ["`\"\${@:2}\"`", `"\${@:2}" /abs/y.md /abs/z.md`, []],
+    ["a later `\"$@\"` leaves earlier indices", `/abs/w.md /abs/y.md "$@"`, ["/abs/y.md"]],
+  ];
+  test.each(MANY)("refused: an operand that expands to any number of words moves every later index — %s", (_, ops, want) => {
+    expect(targets(py("", ops, SECOND))).toEqual(want);
+  });
+  test("an operand that expands to any number of words is no target itself", () => {
+    expect(targets(py("", `"$@"`, `import sys\nopen(sys.argv[1],"w")`))).toEqual([]);
+    expect(targets(py("arr=/abs/x.md; ", `"\${arr[@]}"`, `import sys\nopen(sys.argv[1],"w")`))).toEqual([]);
+  });
+});
+
+// Fix round 1, batch 2: a name ends where bash ends it, `${P}` unquoted, and
+// compound commands that run an assignment or a `python3 -` at another time.
+describe("bash write attribution — `python3 -` operands: quote boundaries, `${P}`, functions and `case`", () => {
+  const CWD = "/Users/u/cwd";
+  const BODY = `import sys\nopen(sys.argv[1],"w").write("x")`;
+  const SECOND = `import sys\nopen(sys.argv[2],"w").write("x")`;
+  const py = (ops: string, body = BODY): string => `python3 - ${ops} <<'EOF'\n${body}\nEOF`;
+  const run = (cmd: string) => bashWriteTargets(cmd, CWD);
+
+  // [what, command, targets]. A "red" row failed on d8ff1f1 for the reason it names.
+  const BOUNDARY: Array<[string, string, string[]]> = [
+    ['`"$P"_bak` reads `$P`, not `$P_bak`', `P=/abs/a; P_bak=/abs/zz.md; ${py(`"$P"_bak`)}`, ["/abs/a_bak"]],
+    ['`$P"_bak"` reads `$P`', `P=/abs/a; P_bak=/abs/zz.md; ${py(`$P"_bak"`)}`, ["/abs/a_bak"]],
+    ["`$P'x'` reads `$P`", `P=/abs/a; Px=/abs/zz.md; ${py(`$P'x'`)}`, ["/abs/ax"]],
+    ["`$P\\_bak` reads `$P`", `P=/abs/a; P_bak=/abs/zz.md; ${py("$P\\_bak")}`, ["/abs/a_bak"]],
+    ["`${P}_bak` reads `$P`", `P=/abs/a; P_bak=/abs/zz.md; ${py("${P}_bak")}`, ["/abs/a_bak"]],
+    ['`$"P"` is a locale string, never `$P`', `P=/abs/x.md; ${py(`$"P"`)}`, []],
+    ["`$'P'` is an ANSI-C string, never `$P`", `P=/abs/x.md; ${py(`$'P'`)}`, []],
+    ['`"$P"_bak` with no `$P` known', `P_bak=/abs/zz.md; ${py(`"$P"_bak`)}`, []],
+  ];
+  test.each(BOUNDARY)("a name ends at a quote or an escape — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+
+  const BRACE: Array<[string, string, string[]]> = [
+    ["`${P}`", `P=/abs/x.md; ${py("${P}")}`, ["/abs/x.md"]],
+    ["`${S}/y.md`", `S=/abs; ${py("${S}/y.md")}`, ["/abs/y.md"]],
+    ["`${P}` keeps later operands known", `P=/abs/x.md; ${py("${P} /abs/y.md", SECOND)}`, ["/abs/y.md"]],
+    ["`${P}` with a space in the value", `P="/abs/a b.md"; ${py("${P}")}`, []],
+    ["`${P}` with a glob in the value", `P=/abs/*.md; ${py("${P}")}`, []],
+    ["`${P}` with an empty value", `P=; ${py("${P} /abs/y.md", SECOND)}`, []],
+    ["`${P:-x}`", `P=/abs/x.md; ${py("${P:-/abs/q.md} /abs/y.md", SECOND)}`, []],
+    ["`${P%.md}`", `P=/abs/x.md; ${py("${P%.md} /abs/y.md", SECOND)}`, []],
+    ["`${#P}`", `P=/abs/x.md; ${py("${#P} /abs/y.md", SECOND)}`, []],
+    ["`${!P}`", `P=/abs/x.md; ${py("${!P} /abs/y.md", SECOND)}`, []],
+    ["`${a[0]}`", `a=/abs/x.md; ${py("${a[0]} /abs/y.md", SECOND)}`, []],
+    ["`{a,b}` is still brace expansion", py("{a,b}.md /abs/y.md", SECOND), []],
+  ];
+  test.each(BRACE)("unquoted `${NAME}` expands like `$NAME`, any operator stays unknown — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+
+  const FN: Array<[string, string, string[]]> = [
+    ["`f(){ … }` uses `$F` at call time", `F=/a/x.md; f(){ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
+    ["`function f { … }` uses `$F` at call time", `F=/a/x.md; function f { ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
+    ["`f()` with `{` on the next line", `F=/a/x.md; f()\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
+    ["`function f` with `{` on the next line", `F=/a/x.md; function f\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
+    ["`f()` + next-line `{`: its assignment may run at any call", `f()\n{ F=/b/y.md; }; F=/a/x.md; f; ${py(`"$F"`)}`, []],
+    ["`function f` + next-line `{`: its assignment may run at any call", `function f\n{ F=/b/y.md; }; F=/a/x.md; f; ${py(`"$F"`)}`, []],
+    ["a literal operand in a function body still counts", `f(){ ${py("/abs/x.md")}\n}; f`, ["/abs/x.md"]],
+    ["a plain `{ }` group after a function: off the straight line", `f()\n{ :; }; F=/a/x.md; { ${py(`"$F"`)}\n}`, []],
+  ];
+  test.each(FN)("a `python3 -` in a function body expands no `$VAR` — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+
+  const CASE: Array<[string, string, string[]]> = [
+    ["one-line `a) F=…;;`", `F=/a/x.md; case $X in a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["one-line `(a) F=…;;`", `F=/a/x.md; case $X in (a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["one-line, second arm", `F=/a/x.md; case $X in a) :;; b) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["one-line `a|b) F=…;;`", `F=/a/x.md; case $X in a|b) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["multi-line arm", `F=/a/x.md; case $X in\n  a) F=/b/y.md;;\nesac\n${py(`"$F"`)}`, []],
+    // Any `case` leaves the straight line, whatever its arms assign.
+    ["an arm that assigns nothing", `F=/a/x.md; case $X in a) :;; esac; ${py(`"$F"`)}`, []],
+    ["an arm that assigns another name", `F=/a/x.md; case $X in a) G=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+  ];
+  test.each(CASE)("an assignment in a `case` arm forgets the name — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+});
+
+// Fix round 2, batch 1: a `$VAR` operand expands only on a straight-line path
+// from its assignment. Any compound command, function, group, subshell, `!`,
+// `time`, pipe or background `&` before the operand forgets every name.
+describe("bash write attribution — `python3 -` operands: straight-line variables only", () => {
+  const CWD = "/Users/u/cwd";
+  const py = (ops: string): string =>
+    `python3 - ${ops} <<'EOF'\nimport sys\nopen(sys.argv[1],"w").write("x")\nEOF`;
+  const run = (cmd: string) => bashWriteTargets(cmd, CWD);
+
+  // [what, command, targets]. Each row reported the first value on 225e804.
+  const ROWS: Array<[string, string, string[]]> = [
+    ["`case` arm `a )`", `F=/a/x.md; case $X in a ) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["`case` arm `a)F=…`", `F=/a/x.md; case $X in a)F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ['`case` arm `"a")`', `F=/a/x.md; case $X in "a") F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["`case $(…) in`", `F=/a/x.md; case $(echo a) in a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["`case $X` with `in` on the next line", `F=/a/x.md; case $X\nin a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
+    ["`f() if …; fi`, a body without braces", `F=/a/x.md; f() if true; then ${py(`"$F"`)}\nfi; F=/b/y.md; f`, []],
+    ["`f ( )` with `{` on the next line", `F=/a/x.md; f ( )\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
+    ["the first link of a backgrounded `&&` list", `P=/abs/y.md && true & ${py(`"$P"`)}`, []],
+    // Regression (passed on 225e804 too): a block nested in a function body.
+    ["a block nested in a function body", `F=/a/x.md; f(){ if true; then ${py(`"$F"`)}\nfi; }; F=/b/y.md; f`, []],
+  ];
+  test.each(ROWS)("no `$VAR` expands past a non-straight-line construct — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+
+  // The rule itself: each construct between `P=…` and the operand forgets
+  // `P`, even one that cannot assign it. The cost is a miss, never a target.
+  const OFF = [
+    "[[ -f q ]]",
+    "((n++))",
+    "! true",
+    "time true",
+    "{ :; }",
+    "( : )",
+    "(:)",
+    "true | cat",
+    "if true; then :; fi",
+    "while false; do :; done",
+    "until true; do :; done",
+    "for x in a; do :; done",
+    "select x in a; do break; done",
+    "case a in a) :;; esac",
+    "f(){ :; }",
+    "function f { :; }",
+    "f() ( : )",
+    "x=$(echo a | cat)",
+  ];
+  test.each(OFF)("`P=…; %s; python3 - \"$P\"` expands nothing", (mid) => {
+    expect(run(`P=/abs/x.md; ${mid}; ${py(`"$P"`)}`)).toEqual([]);
+  });
+  // Straight-line: these keep `P`.
+  const ON = [
+    "true",
+    "true && true",
+    "true || true",
+    "echo if case { } '|' '&'",
+    "x=$(echo a)",
+    'x="$(echo a | cat)"',
+    "cd /w && ls",
+  ];
+  test.each(ON)("`P=…; %s; python3 - \"$P\"` expands `$P`", (mid) => {
+    expect(run(`P=/abs/x.md; ${mid}; ${py(`"$P"`)}`)).toEqual(["/abs/x.md"]);
+  });
+  test("a background `&` ending its line forgets `P`", () => {
+    expect(run(`P=/abs/x.md; true &\n${py(`"$P"`)}`)).toEqual([]);
+  });
+  // bash passes `/a/x.md`; an assignment inside a `$(…)` forgets the name,
+  // so this is a miss. Following it would report `/b/y.md`.
+  test("an assignment inside a `$(…)` is not followed", () => {
+    expect(run(`P=/a/x.md; x=$(\nP=/b/y.md\n); ${py(`"$P"`)}`)).toEqual([]);
+  });
+  test("a pipe or `&` after the `python3 -` leaves its operand alone", () => {
+    expect(run(`P=/abs/x.md; ${py(`"$P"`)} | cat`)).toEqual(["/abs/x.md"]);
+    expect(run(`P=/abs/x.md; ${py(`"$P"`)} &`)).toEqual(["/abs/x.md"]);
+  });
+  test("off the straight line for good: a later plain assignment is not followed", () => {
+    expect(run(`if true; then :; fi; P=/abs/x.md; ${py(`"$P"`)}`)).toEqual([]);
+    expect(run(`true | cat; P=/abs/x.md; ${py(`"$P"`)}`)).toEqual([]);
+  });
+});
+
+// Fix round 2, batch 2: `${!P@}` is any number of words, an out-of-range
+// `sys.argv[N]` raises before a later sink, and an operator `${…}` after a
+// quoted unknown still splits its word.
+describe("bash write attribution — `python3 -` operands: prefix names, argc, operator braces", () => {
+  const CWD = "/Users/u/cwd";
+  const SECOND = `import sys\nopen(sys.argv[2],"w").write("x")`;
+  const py = (ops: string, body = SECOND): string => `python3 - ${ops} <<'EOF'\n${body}\nEOF`;
+  const run = (cmd: string) => bashWriteTargets(cmd, CWD);
+
+  const PREFIX: Array<[string, string, string[]]> = [
+    ['`"${!P@}"` moves every later index', py(`"\${!P@}" /abs/y.md`), []],
+    ['`"${!P*}"` moves every later index', py(`"\${!P*}" /abs/y.md`), []],
+    ["`${!P@}` unquoted moves every later index", py(`\${!P@} /abs/y.md`), []],
+    ['`"${!P@}"` is no target itself', py(`"\${!P@}"`, `import sys\nopen(sys.argv[1],"w")`), []],
+    ['`"${!P@Q}"`: bash 3.2 refuses it, so it is refused too', py(`"\${!P@Q}" /abs/y.md`), []],
+    ['`"${!1@}"`: a bad substitution, so the command never runs', py(`"\${!1@}" /abs/y.md`), []],
+    ['a later `"${!P@}"` leaves earlier indices', py(`/abs/w.md /abs/y.md "\${!P@}"`), ["/abs/y.md"]],
+  ];
+  test.each(PREFIX)("`${!NAME@}` / `${!NAME*}` expand to any number of names — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+
+  // [what, operands, body, targets]. One whole-script rule: a `sys.argv[N]`
+  // read ANYWHERE, with N at or past the first operand that may split or
+  // vanish (else the operand count), refuses every target of the script.
+  const ARGC: Array<[string, string, string, string[]]> = [
+    ["a top-level read past argc before the sink", "/abs/a.md", `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
+    ["a read past argc before a `def` sink is called", "/abs/a.md", `import sys\np = sys.argv[1]\ndef w():\n    open(p,"w")\nq = sys.argv[2]\nw()`, []],
+    ["a read past argc in the sink's own statement", "/abs/a.md", `import sys\nopen(sys.argv[1],"w").write(sys.argv[2])`, []],
+    ["the first read past argc counts, not the last", "/abs/a.md", `import sys\nb = sys.argv[2]\nopen(sys.argv[1],"w")\nc = sys.argv[3]`, []],
+    ["a read past the count when an operand may vanish", "/abs/a.md $U", `import sys\na = sys.argv[1]\nb = sys.argv[3]\nopen(a,"w")`, []],
+    ["the last index that exists", `/abs/a.md "$U"`, `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, ["/abs/a.md"]],
+    // A direct-valued sink inside a def or lambda, called after the raise.
+    ["a `sys.argv` sink in a `def`", "/abs/a.md", `import sys\ndef w():\n    open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
+    ["a literal sink in a `def`", "/abs/a.md", `import sys\ndef w():\n    open("/abs/a.md","w")\nq = sys.argv[2]\nw()`, []],
+    ["a `Path(sys.argv[1]).write_text` sink in a `def`", "/abs/a.md", `import sys\nfrom pathlib import Path\ndef w():\n    Path(sys.argv[1]).write_text("x")\nq = sys.argv[2]\nw()`, []],
+    ["a sink in a one-line `def`", "/abs/a.md", `import sys\ndef w(): open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
+    ["a sink in a `lambda`", "/abs/a.md", `import sys\nw = lambda: open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
+    // An operand that may vanish: the read is past the first such index.
+    ["an unquoted `$U` that may vanish", "/abs/a.md $U", `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
+    ['a `"$@"` that may vanish', '/abs/a.md "$@"', `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
+    // Blocks that always run.
+    ["a read under `if __name__ == \"__main__\":`", "/abs/a.md", `import sys\nif __name__ == "__main__":\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["a read under `with`", "/abs/a.md", `import sys\nwith open("/dev/null") as f:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["a read under `while True:`", "/abs/a.md", `import sys\nwhile True:\n    b = sys.argv[2]\n    break\nopen(sys.argv[1],"w")`, []],
+    ["a read under `if True:`", "/abs/a.md", `import sys\nif True:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["a read in a class body", "/abs/a.md", `import sys\nclass C:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["a read in a `def` called before the sink", "/abs/a.md", `import sys\ndef f():\n    return sys.argv[2]\nf()\nopen(sys.argv[1],"w")`, []],
+    ["a read in a comprehension in a `def`", "/abs/a.md", `import sys\ndef f():\n    return [sys.argv[2] for _ in "x"]\nf()\nopen(sys.argv[1],"w")`, []],
+    ["a read in an f-string", "/abs/a.md", `import sys\nb = f"{sys.argv[2]}"\nopen(sys.argv[1],"w")`, []],
+    ["a statement that starts with the read", "/abs/a.md", `import sys\nsys.argv[2] = "x"\nopen(sys.argv[1],"w")`, []],
+    // Accepted misses: python writes `a.md` in each, the rule refuses it.
+    ["miss: a read guarded by `len(sys.argv)`", "/abs/a.md", `import sys\nif len(sys.argv) > 2:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["miss: a read under `try`/`except IndexError`", "/abs/a.md", `import sys\ntry:\n    b = sys.argv[2]\nexcept IndexError:\n    pass\nopen(sys.argv[1],"w")`, []],
+    ["miss: a read in a guarded conditional expression", "/abs/a.md", `import sys\nb = sys.argv[2] if len(sys.argv) > 2 else None\nopen(sys.argv[1],"w")`, []],
+    ["miss: a read in a `def` never called", "/abs/a.md", `import sys\ndef f(): return sys.argv[2]\nopen(sys.argv[1],"w")`, []],
+    ["miss: a read after the sink", "/abs/a.md", `import sys\nopen(sys.argv[1],"w")\nb = sys.argv[2]`, []],
+    // Not a read past the count: these keep their target.
+    ["a read of `sys.argv[0]`", "/abs/a.md", `import sys\nb = sys.argv[0]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
+    ["a slice past the count does not raise", "/abs/a.md", `import sys\nb = sys.argv[2:]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
+    ["`sys.argv[2]` in a plain string is no read", "/abs/a.md", `import sys\nb = "sys.argv[2]"\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
+    ["`sys.argv[2]` in a comment is no read", "/abs/a.md", `import sys\n# sys.argv[2]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
+  ];
+  test.each(ARGC)("a `sys.argv[N]` read past the safe count refuses the script — %s", (_, ops, body, want) => {
+    expect(run(py(ops, body))).toEqual(want);
+  });
+  const OPERATOR: Array<[string, string, string[]]> = [
+    ['`"$Q"${P:-x}` still splits', py(`"$Q"\${P:-x} /abs/y.md`), []],
+    ['`"$Q"${P%.md}` still splits', `P=/abs/x.md; ${py(`"$Q"\${P%.md} /abs/y.md`)}`, []],
+  ];
+  test.each(OPERATOR)("an operator `${…}` after a quoted unknown moves every later index — %s", (_, cmd, want) => {
+    expect(run(cmd)).toEqual(want);
+  });
+});

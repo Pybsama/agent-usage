@@ -764,16 +764,19 @@ extractor exists at all:
 an `apply_patch` entry of type `delete` is not a write and a `move` files the
 NEW path); `bash` is the **target of a write-shaped shell command** — a
 `>`/`>>`/`>|` redirection, a `tee`, a `sed -i`, an `mv`/`cp` destination, or a
-literal write target in a `python3 - <<EOF` heredoc. That list is a pinned
+literal or `sys.argv` write target in a `python3 - <<EOF` heredoc. That list is a pinned
 marker list and the op is **best effort by construction**: this does not run a
-shell, so a `$VAR`, a glob or a program that opens a file any other way yields
-nothing. What it buys is a NEGATIVE signal — a page a session may have
-written through a shell is a page whose provenance cannot be trusted, and a
-downstream recall measurement excludes it rather than scoring it wrong. False
-negatives are the designed failure direction; the refusals (directory targets,
-unexpanded shell syntax, a `~` it cannot expand, a `sed` script with no file
-operand, an `mv`/`cp` with more than two operands or `-r`) were each measured as
-false positives on the corpus replay before they were added.
+shell. A `$VAR` expands only in a `python3 -` operand, and only from a value this
+followed (see below); in any other target, and for a glob or a program that
+opens a file any other way, it yields nothing. What it buys is a NEGATIVE
+signal — a page a session may have written through a shell is a page whose
+provenance cannot be trusted, and a downstream recall measurement excludes it
+rather than scoring it wrong. A false target (a path filed as written that the
+command did not write) is worse than a miss, so where the reading is uncertain
+it refuses; the refusals (directory targets, unexpanded shell syntax, a `~` it
+cannot expand, a `sed` script with no file operand, an `mv`/`cp` with more than
+two operands or `-r`) were each measured as false positives on the corpus
+replay before they were added.
 
 **`~` expands to the home the entry's own `cwd` names** (`/Users/<u>` or
 `/home/<u>`, never `/Users/Shared`), unquoted and at the start of a target or a
@@ -794,6 +797,58 @@ last; the `<<` operator and the newline after it must still fall inside the
 first 8 KB. A body with an unterminated string is a syntax error, so python runs
 none of it and it names nothing. Behind an unquoted delimiter (`<<EOF`) the shell
 rewrites `\` and backticks first, so such a body holding either is not read.
+
+**`sys.argv[N]` binds to the Nth operand after the `-`.** `p = sys.argv[N]`
+(N ≥ 1), a tuple of names unpacked from `sys.argv[A], sys.argv[B]` or a
+`sys.argv[A:B]`/`sys.argv[A:]` slice, `Path(sys.argv[N])`, and a direct
+`open(sys.argv[N], "w")` resolve to that operand, which then resolves like a
+literal target (a relative one against the command's cwd). An operand the script
+only reads files nothing. Each operand is expanded the way the shell would: a
+`"$VAR"`, `"${VAR}"`, unquoted `$VAR` or unquoted `${VAR}` takes its value from a
+plain `VAR=value` (or `export VAR=value`) earlier in the same command, and an
+unquoted `~` right after `VAR=` expands like a target's. A name ends where bash
+ends it, at a quote or an escape too: `"$P"_bak` is `$P` then `_bak`. A `${…}`
+with any operator (`${P:-x}`, `${P%.md}`, `${#P}`, `${!P}`, `${a[0]}`), `$"…"`
+and `$'…'` stay unknown.
+
+**Variables are followed on a straight line only.** The path from the
+assignment to the `python3 -` must be simple commands joined by `;`, a newline
+or `&&`; an assignment after `&&` holds only to the end of its `&&` chain. The
+first compound keyword (`if`, `case`, any loop, `then`, `do`, `fi`, `esac`,
+`done` …), function definition (but not `f()(…)` glued to its subshell body,
+which cannot change a name), `{ }` group, `( )` subshell, `[[`, `((`, `!`,
+`time`, pipe `|` or background `&` anywhere before the operand, one inside an
+unquoted `$(…)` included (a quoted `"$(…)"` is one word and is not looked
+into), forgets every name for the rest of the command, even one that construct
+cannot assign: which branch ran, how often, and when a function body runs are
+not followed. Measured on transcripts since 2026-09-24 (re-run 2026-10-24),
+this loses 42 of 22,923 targets against per-construct tracking, about 30 of
+them to an earlier pipe in the same command (`| grep`, `| head`, `| tail`,
+`| tar`, a `jq` filter; only 2 are `2>&1 | tail`) and most of the rest to a
+`for` loop or a function definition, and closes the 8 false targets a review
+found in that tracking. On the line, a name is still
+forgotten where it may have changed: an assignment after `||`, or one inside a
+`$(…)` or backticks, except one glued to the opening `$(` or backtick
+(`x=$(P=…)`), which stays part of the word and leaves the name as it was, as
+bash does; a prefix assignment (`VAR=x cmd`);
+`read`, `local`, `declare`, `typeset`, `readonly`, `unset`, `mapfile`, `let`,
+`printf -v`, `export -n`, `VAR+=`; `eval`, `source` and `.`; and a value
+holding `$(…)`, `$OTHER` or a backtick.
+An unquoted operand expands only when its value is not empty (an empty one
+vanishes) and holds no whitespace or glob character. An operand that may split
+or vanish (an unquoted unknown `$VAR`, a glob, a brace, a backtick, `$(…)`, and
+`$@`, `$*`, an array's `[@]`/`[*]` or a prefix's `${!P@}`/`${!P*}` quoted or
+not) leaves every LATER index unknown, since `sys.argv[N]` would then name
+another word. This expansion is for `python3 -` operands only: redirections,
+`tee`, `sed -i`, `cp` and `mv` keep refusing `$`.
+
+**A read past the known operands refuses the whole script.** If the body reads
+`sys.argv[N]` anywhere (any block, `def`, `lambda`, class, comprehension or
+f-string) with N past the last operand, or at or past the first operand that
+may split or vanish, python may raise `IndexError` before a sink runs, so the
+script files no target at all. Where that read sits and whether it runs are
+not read: a read guarded by `len(sys.argv)` or `try`, or one after the sink, is
+a miss.
 
 **A relative target resolves against the COMMAND's cwd, not the entry's.** A
 `cd /elsewhere && … > docs/page.md` moves the base, and a `cd` this cannot follow
