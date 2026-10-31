@@ -312,6 +312,12 @@ describe("trap 4b — `step` gets its own extraction, not the round rule's strip
     // ...but a real verb still rejects, including inside parentheses — that is the
     // spec's rule and it stays.
     ["Implement PR 2 (fix the layout)", null],
+    // The `P<n>` slice token is a step too; its review and fix labels still reject.
+    ["Implement P3 theme page", 3],
+    ["P3 fix round 1", null],
+    ["P3 review: correctness", null],
+    ["Implement P2P relay", null],
+    ["Implement PR 2 (P3)", 2],
   ];
   for (const [description, expected] of table) {
     test(`${description} -> ${expected}`, () => {
@@ -342,6 +348,83 @@ describe("trap 4b — `step` gets its own extraction, not the round rule's strip
     const b: DispatchLabel = { ...a, description: "Implement PR 3 route" };
     expect(stepForSession([a, b])).toBe(3);
     expect(stepForSession([b, a])).toBe(3);
+  });
+});
+
+test("a P-labelled campaign reports its step and that step's round", () => {
+  // muninn-wiki-theme-map leg 2 read `round 1 · leg 2 of 2` with no step: the
+  // round of an unnamed PR.
+  const labels: DispatchLabel[] = [
+    { at: "2026-10-31T13:58:40.000Z", agentType: "opus-implementer", description: "P2 fix round 2 batch 2" },
+    { at: "2026-10-31T14:16:26.000Z", agentType: "opus-implementer", description: "Implement P3 theme page" },
+    { at: "2026-10-31T14:54:53.000Z", agentType: "opus-implementer", description: "P3 fix round 1" },
+  ];
+  expect(stepForSession(labels)).toBe(3);
+  expect(roundForSession(labels)).toBe(1);
+  expect(roundForSession(labels.slice(0, 2))).toBeNull();
+});
+
+describe("a P-labelled campaign's round belongs to its own slice", () => {
+  const at = (m: number) => `2026-10-31T14:${String(m).padStart(2, "0")}:00.000Z`;
+  const d = (m: number, description: string): DispatchLabel => ({ at: at(m), agentType: "opus-implementer", description });
+
+  test("a pipelined round naming the PREVIOUS slice is not the new step's round", () => {
+    // Session 34e229d1: `P3 merge stamp` then `P2 fix round 1` read `PR 3 · round 1`.
+    const labels = [d(1, "Implement P2 card"), d(2, "Implement P3 stamp"), d(3, "P2 fix round 1")];
+    expect(stepForSession(labels)).toBe(3);
+    expect(roundForSession(labels)).toBeNull();
+    expect(roundForSession([...labels, d(4, "P3 fix round 1")])).toBe(1);
+  });
+
+  test("a same-slice label after a round does not blank it", () => {
+    // Session 48de5adc: `P1 class check` after `Verify P1 fix round 2` dropped the round.
+    const labels = [d(1, "Implement P1 run"), d(2, "Verify P1 fix round 2"), d(3, "P1 class check: dry-run guard")];
+    expect(roundForSession(labels)).toBe(2);
+  });
+
+  test("returning to an earlier slice still drops that slice's old round", () => {
+    const labels = [d(1, "Implement P1 a"), d(2, "P1 fix round 2"), d(3, "Implement P2 b"), d(4, "Rebuild P1 c")];
+    expect(stepForSession(labels)).toBe(1);
+    expect(roundForSession(labels)).toBeNull();
+  });
+
+  test("the next sub-slice starts its own round", () => {
+    // Session b6f1b7e0: `Implement PR 1b` read `PR 1 · round 2`, PR 1a's round.
+    const labels = [d(1, "Implement PR 1a reader"), d(2, "PR 1a fix round 2"), d(3, "Implement PR 1b header")];
+    expect(stepForSession(labels)).toBe(1);
+    expect(roundForSession(labels)).toBeNull();
+    expect(roundForSession([d(1, "Implement muninn PR 5"), d(2, "Fix round 2 PR 5"), d(3, "Implement PR 5b sweep")])).toBeNull();
+  });
+
+  test("a same-instant fan-out and any array order give the step's own round", () => {
+    const labels = [d(1, "Implement P3 c"), d(1, "Implement P2 b"), d(5, "P3 fix round 1")];
+    expect(stepForSession(labels)).toBe(3);
+    expect(roundForSession(labels)).toBe(1);
+    expect(roundForSession([...labels].reverse())).toBe(1);
+    const ordered = [d(1, "Implement P1 a"), d(2, "P1 fix round 2"), d(3, "Implement P2 b")];
+    expect(roundForSession([ordered[2], ordered[0], ordered[1]])).toBeNull();
+  });
+
+  test("class check: slice identity is one token, number and letter together", () => {
+    const step = (labels: DispatchLabel[]) => [stepForSession(labels), roundForSession(labels)];
+    // P-form sub-slice (session 8cafb312: `Implement P4b` read P4's round 2).
+    expect(step([d(1, "Implement P4 rail"), d(2, "P4 fix round 2"), d(3, "Implement P4b rail")])).toEqual([4, null]);
+    expect(step([d(1, "Implement P4b rail"), d(2, "P4b fix round 1")])).toEqual([4, 1]);
+    // A pipelined round naming a sibling sub-slice is skipped; one naming only the number is kept.
+    expect(step([d(1, "Implement PR 1a"), d(2, "Implement PR 1b"), d(3, "PR 1a fix round 2")])).toEqual([1, null]);
+    expect(step([d(1, "Implement PR 1b"), d(2, "Fix round 2 PR 1")])).toEqual([1, 2]);
+    // Same-instant sub-slices give one answer in either order.
+    const tie = [d(1, "Implement PR 1a x"), d(1, "Implement PR 1b y"), d(2, "Fix round 2 PR 1"), d(3, "Implement PR 1a again")];
+    expect(roundForSession(tie)).toBe(roundForSession([tie[1], tie[0], tie[2], tie[3]]));
+    // The letter comes from the token the number came from, never another one.
+    expect(step([d(1, "Implement PR 2 (after PR 1a)"), d(2, "Fix round 2 PR 2"), d(3, "Implement PR 2 rebuild")])).toEqual([2, 2]);
+    expect(step([d(1, "Implement P3 (PR #312a)"), d(2, "P3 fix round 1"), d(3, "Rebuild P3 (PR #312)")])).toEqual([3, 1]);
+    expect(step([d(1, "Implement P2 x"), d(2, "P2 fix round 1"), d(3, "Rebuild P2 per p1a notes")])).toEqual([2, 1]);
+    expect(step([d(1, "Implement PR 2 x"), d(2, "PR 2 fix round 1"), d(3, "Implement PR 2a11y pass")])).toEqual([2, 1]);
+  });
+
+  test("a slice label that also carries a GitHub PR number keeps its slice", () => {
+    expect(stepFromLabel("Implement P3 (PR #312)")).toBe(3);
   });
 });
 

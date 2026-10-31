@@ -1245,18 +1245,22 @@ half the qualifying sessions never number a PR (17 of those 34 sessions do,
 17 do not — an even split) and a strip gated on the step would be absent
 exactly when it is most useful.
 
+**The step reads `PR n` or `P<n>`, with an optional sub-slice letter.** A campaign that labels its slices
+`Implement P3 theme page` renders `PR 3`; before 2026-10-31 it rendered no step,
+and the strip showed a bare `round 1` with no PR to belong to.
+
 **The round belongs to the step, not to the session.** Only round labels
-dispatched *at or after* the newest PR-numbered label are candidates, so moving
-on to the next PR clears the previous one's round rather than carrying it along —
-the live dashboard read `PR 2 of 6 · round 2` on this campaign's own session,
-where round 2 was PR 1's. A session with no PR-numbered label at all keeps every
-round it has, since there is no step to scope to. Over the corpus the scoping
-changes one session of the 34 (9 carried a round before, 8 after), and it changes
-it the safe way: `30c3107a` **loses** a round that belonged to its previous step
-rather than gaining a corrected one. The same edge under-reports when a campaign
-re-dispatches an implementer for the PR it is already on — the round blanks until
-the next review wave is labelled. It is a correctness rule about the live moment,
-not a coverage lever.
+dispatched *at or after* the instant the step last changed value are candidates,
+so moving on to the next PR clears the previous one's round rather than carrying
+it along — the live dashboard read `PR 2 of 6 · round 2` on this campaign's own
+session, where round 2 was PR 1's. A sub-slice letter is a change (`PR 1b` after
+`PR 1a`); a same-slice label is not (`P1 class check`, `Rebuild P2 v3`, a second
+implementer on the same PR), so the round survives it. A round label that names
+another slice is skipped, because pipelined campaigns dispatch `P2 fix round 1`
+after `Implement P3` and `PR 1a fix round 2` after `Implement PR 1b`. A round
+label the skip cannot tell apart from the current slice still counts: one naming
+no slice, or a letter on only one side (`Fix round 2 PR 1` while on `PR 1b`). A session with no step label keeps every round it has, since there
+is no step to scope to.
 
 ### How a live session is matched to a plan
 

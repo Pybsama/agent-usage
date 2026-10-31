@@ -1096,14 +1096,39 @@ const STEP_REVIEW_VERB = /\b(review\w*|verif\w*|fix|finder\w*)\b/i;
  * - **Position is deliberately NOT part of the rule.** The dominant orchestrator
  *   label is `Implement PR 2 uniform row`, where the coordinate is not leading;
  *   requiring leading position dropped availability from 17 of 34 sessions to 6.
+ * - **`P<n>` counts when no in-bound `PR n` does** (`Implement P3 theme page`).
  *
  * The verb clause is a per-LABEL guard, not a coverage lever: at session level
- * `bound` and `verb+bound` both give 17 of 34.
+ * `bound` and `verb+bound` both give 17 of 34 (`PR n` labels only, 2026-08-14).
  */
 export function stepFromLabel(description: string): number | null {
   if (STEP_REVIEW_VERB.test(description)) return null;
-  const n = prCoordinateInLabel(description);
-  return n !== null && n >= 1 && n <= PLAN_MAX_LABEL_ORDINAL ? n : null;
+  return sliceInLabel(description)?.n ?? null;
+}
+
+/** A plan slice a label names: `PR 3` / `P3` → { n: 3, sub: "" }, `P4b` → { n: 4, sub: "b" }. */
+interface LabelSlice {
+  n: number;
+  sub: string;
+}
+
+/**
+ * THE ONE PARSER for which slice a label names, so the step, the round's change
+ * point and its other-slice skip cannot disagree: the number and its letter come
+ * from ONE match. The first `PR n` wins when in bound; an out-of-bound one is a
+ * GitHub number, so `Implement P3 (PR #312a)` falls back to `P3`. `P<n>` is
+ * case-sensitive and word-bounded, so `P2P` and `p1a` stay out; a letter counts
+ * only when a non-alphanumeric follows it, so `PR 2a11y` is plain 2.
+ */
+function sliceInLabel(description: string): LabelSlice | null {
+  const inBound = (m: RegExpExecArray | null): LabelSlice | null => {
+    const n = m ? Number(m[1]) : NaN;
+    return n >= 1 && n <= PLAN_MAX_LABEL_ORDINAL ? { n, sub: (m?.[2] ?? "").toLowerCase() } : null;
+  };
+  return (
+    inBound(/PR\s*#?(\d+)(?:([a-z])(?![a-z0-9]))?/i.exec(description)) ??
+    inBound(/\bP(\d+)(?:([a-z])(?![a-z0-9]))?\b/.exec(description))
+  );
 }
 
 /**
@@ -1163,7 +1188,7 @@ export function stepForSession(labels: readonly DispatchLabel[]): number | null 
  *
  * SCOPED TO THE STEP, which is the whole of what makes it "right now" rather
  * than "at some point". A round is a coordinate INSIDE a PR, so only the labels
- * at or after the newest step-bearing one are candidates: this session dispatched
+ * at or after the instant the step last CHANGED value are candidates: this session dispatched
  * `Fix round 2 PR 156` at 17:34 and `Implement PR 2: live strip` at 18:02, and
  * the live dashboard then read `PR 2 of 6 · round 2` — round 2 of the PR before
  * it, on the line that says which PR this is. When the session has NO step label
@@ -1172,30 +1197,49 @@ export function stepForSession(labels: readonly DispatchLabel[]): number | null 
  * scoping to a step that does not exist would blank the round for half the
  * sessions that have one.
  *
- * THE KNOWN LIMITATION, stated because it is a real shape rather than a corner:
- * a step label is any implement-shaped label, so RE-DISPATCHING one for the SAME
- * PR — a second implementer on PR 2 after its first fix round — moves the step
- * boundary past that round and blanks it. The strip then says `PR 2` with no
- * round until the next review wave is labelled. It UNDER-REPORTS and never lies,
- * which is the direction this whole surface is tuned in, and the alternative
- * (scoping to the newest step label with a DIFFERENT ordinal) would resurrect
- * the original defect whenever a campaign genuinely returns to an earlier PR.
- * Over the corpus the scoping moves exactly one session, `30c3107a`, and it
- * moves it the safe way: it LOSES a round that belonged to the previous step,
- * rather than gaining a corrected one.
+ * A same-slice label (`P1 class check`, `Rebuild P2 v3`, a second implementer on
+ * PR 2) does not move the boundary, so the round survives it. A sub-slice letter
+ * does (`PR 1b` after `PR 1a`), and so does a return to an earlier slice: the
+ * change point is the newest one, so that slice's old round stays dropped.
+ *
+ * A round label naming ANOTHER slice is skipped: pipelined campaigns dispatch
+ * `P2 fix round 1` after `Implement P3`, or `PR 1a fix round 2` after
+ * `Implement PR 1b`. Every slice reading goes through `sliceInLabel`. A round
+ * label the skip cannot tell apart from the current slice still counts and can
+ * OVER-report: one naming no slice (`Verify orientation-cost round 2`), or a
+ * letter on only one side (`Fix round 2 PR 1` while on 1b).
  */
 export function roundForSession(labels: readonly DispatchLabel[]): number | null {
   // At-or-AFTER, not after: an orchestrator that launches the next implement and
   // a review wave in one fan-out writes both inside a millisecond, and the tie
   // rule everywhere else here is that the same instant is the same wave.
+  // The boundary is where the step last CHANGED to its current value, so a
+  // same-slice label (`P1 class check`, `Rebuild P2 v3`) does not blank the round.
+  // The sub-slice letter is part of that value: `PR 1b` is a new slice after `PR 1a`.
+  // Ties sort by number then letter, so the answer does not depend on row order.
+  const steps = labels
+    .map((l) => ({ at: l.at, slice: stepFromLabel(l.description) === null ? null : sliceInLabel(l.description) }))
+    .filter((l): l is { at: string; slice: LabelSlice } => l.slice !== null)
+    .sort((a, b) =>
+      a.at < b.at ? -1 : a.at > b.at ? 1 : a.slice.n - b.slice.n || (a.slice.sub < b.slice.sub ? -1 : a.slice.sub > b.slice.sub ? 1 : 0),
+    );
   let stepAt: string | null = null;
-  for (const l of labels) {
-    if (stepFromLabel(l.description) === null) continue;
-    if (stepAt === null || l.at > stepAt) stepAt = l.at;
+  let current: LabelSlice | null = null;
+  for (const l of steps) {
+    if (current === null || l.slice.n !== current.n || l.slice.sub !== current.sub) stepAt = l.at;
+    current = l.slice;
   }
   let best: { at: string; round: number } | null = null;
   for (const l of labels) {
     if (stepAt !== null && l.at < stepAt) continue;
+    // A round label naming ANOTHER slice belongs to it: pipelined campaigns
+    // dispatch `P2 fix round 1` after `Implement P3`, and `PR 1a fix round 2`
+    // after `Implement PR 1b`. A bare number (`Fix round 2 PR 1`) matches any letter.
+    const names = sliceInLabel(l.description);
+    if (current !== null && names !== null) {
+      if (names.n !== current.n) continue;
+      if (names.sub && current.sub && names.sub !== current.sub) continue;
+    }
     const round = roundOrdinalFromLabel(l.description);
     if (round === null) continue;
     if (best === null || l.at > best.at || (l.at === best.at && round > best.round)) {
