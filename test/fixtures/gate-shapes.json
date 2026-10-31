@@ -708,9 +708,9 @@
       "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed>` (`N` = 0 when clean). A verify pass adds its slots: `Verdict: X findings, D defects (I injected) — what you executed`, where D counts findings that are a production defect, an inert fix or a partial remedy, and I how many of those D the fix round introduced. The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`)."
     },
     {
-      "name": "opencode code-reviewer: verdict line the ledger reads the count from (v35)",
+      "name": "opencode code-reviewer: verdict line the ledger reads the count from (v35, re-pinned after skills 15e9878)",
       "file": "opencode/agents/code-reviewer.md",
-      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean). A verify pass adds its slots: `Verdict: X findings, D defects (I injected) — what you executed`, where D counts findings that are a production defect, an inert fix or a partial remedy, and I how many of those D the fix round introduced. The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`)."
+      "text": "- End with ONE closing line in exactly this shape: `Verdict: N findings — <what you executed in the empirical pass>` (`N` = 0 when clean). A verify pass adds its slots: `Verdict: X findings, D defects (I injected) — what you executed`, where D counts findings that are a production defect, an inert fix or a partial remedy, and I how many of those D the fix round introduced. The pipeline ledger reads the count from that line only: a report without it is a review with no count (`verdict-missing`), never a count guessed from the prose."
     },
     {
       "name": "opencode review floor: a review launch is a reviewer type or the template opener (v35, D6)",

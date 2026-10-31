@@ -1470,6 +1470,12 @@ export interface PipelineCompliance {
    * about them, and `merges` divides the landed and unconfirmed shares.
    */
   landedUnledgered?: number;
+  /**
+   * Review launches in the window credited to no row although a PR their
+   * target names landed (round-16 R16-2, `placeOnUnledgered`). Absent from an
+   * older payload.
+   */
+  reviewLaunchesUncredited?: number;
   /** The floor stated in any of its forms — see `reviewFloorStated`, the predicate. */
   reviewFloorStated: number;
   /** ...and the floor's stated EXEMPTION ("review skipped: docs-only"), separately. */
@@ -3262,6 +3268,46 @@ const collapseAdjacentRefs = <T extends { pr: number; repo: string | null; at: n
 };
 
 export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
+  const out = closingItems(quote);
+  // DISTINCT BY (token, number), not by number: a slate that lands `#21` in two
+  // repositories names two merges, and counting the number alone read that as
+  // one item and refused the whole line.
+  const named = new Set(out.map(closingItemKey));
+  const withMechanism = new Set(out.filter((e) => e.mechanism).map(closingItemKey));
+  // TWO NAMED MERGES AND AT LEAST ONE MECHANISM (fix round 2). The first cut
+  // demanded two mechanisms, which made one negated item cost the WHOLE line:
+  // `widget #21 — no CI — reviewed by code-reviewer; widget #22 — reviewed by
+  // opus-finder angles` dropped to one mechanism and returned null, so #22 lost
+  // a gate its own item states plainly.
+  //
+  // Lowering it is safe because the gate is decided PER PR further down: an item
+  // with no mechanism takes the quote and not the verdict, whatever the rest of
+  // the line says. What the threshold separates is an enumeration from a handoff
+  // list or a slate recap — lines that name several PRs and no mechanism at all
+  // — and one mechanism is enough to tell those apart. A line naming ONE PR is
+  // still not an enumeration: that is the `closing-single` shape, whose own
+  // session conditions are untouched.
+  return named.size >= 2 && withMechanism.size >= 1 ? out : null;
+}
+
+const closingItemKey = (e: EnumeratedPr) => `${e.repoTokens[0]?.toLowerCase() ?? ""}\x1f${e.pr}`;
+
+/**
+ * The ONE PR a closing gate names and whether it states a mechanism for it
+ * (round-16 R16-2), or null when the line names none or several. grocerybot
+ * #22, #24 and #25 stated their review only as `closing gate (campaign
+ * session): PR 2/2 — RuneLind/nm-ai-grocerybot #24 — reviewed by 3
+ * opus-finder angles …`, in sessions no campaign declared. Truncation cannot
+ * invent the PR: the item names it, as an enumeration's items do.
+ */
+export function soleClosingItem(quote: string): EnumeratedPr | null {
+  const items = closingItems(quote);
+  if (new Set(items.map(closingItemKey)).size !== 1) return null;
+  return { ...items[0]!, mechanism: items.some((e) => e.mechanism) };
+}
+
+/** Every PR a closing gate names, in text order, with its tokens and mechanism. */
+function closingItems(quote: string): EnumeratedPr[] {
   const out: EnumeratedPr[] = [];
   for (const seg of enumerationSegments(quote)) {
     GATE_PR_RE.lastIndex = 0;
@@ -3288,26 +3334,7 @@ export function enumeratedClosingPrs(quote: string): EnumeratedPr[] | null {
       });
     }
   }
-  // DISTINCT BY (token, number), not by number: a slate that lands `#21` in two
-  // repositories names two merges, and counting the number alone read that as
-  // one item and refused the whole line.
-  const key = (e: EnumeratedPr) => `${e.repoTokens[0]?.toLowerCase() ?? ""}\x1f${e.pr}`;
-  const named = new Set(out.map(key));
-  const withMechanism = new Set(out.filter((e) => e.mechanism).map(key));
-  // TWO NAMED MERGES AND AT LEAST ONE MECHANISM (fix round 2). The first cut
-  // demanded two mechanisms, which made one negated item cost the WHOLE line:
-  // `widget #21 — no CI — reviewed by code-reviewer; widget #22 — reviewed by
-  // opus-finder angles` dropped to one mechanism and returned null, so #22 lost
-  // a gate its own item states plainly.
-  //
-  // Lowering it is safe because the gate is decided PER PR further down: an item
-  // with no mechanism takes the quote and not the verdict, whatever the rest of
-  // the line says. What the threshold separates is an enumeration from a handoff
-  // list or a slate recap — lines that name several PRs and no mechanism at all
-  // — and one mechanism is enough to tell those apart. A line naming ONE PR is
-  // still not an enumeration: that is the `closing-single` shape, whose own
-  // session conditions are untouched.
-  return named.size >= 2 && withMechanism.size >= 1 ? out : null;
+  return out;
 }
 
 export function soleNamedPr(quote: string): number | null {
@@ -5041,6 +5068,83 @@ export type InheritedPlacement =
   | { kind: "clock"; at: string; sessionId: string | null };
 
 /**
+ * What `associateReviews` reports beside its placement, for the pass that
+ * runs after the `landed-unledgered` rows exist (round-16 R16-2): each launch
+ * group and its time, the groups that reached a row (reported or reach), and
+ * every declared or strong ref that reached none.
+ */
+interface ReviewTrack {
+  launches: Map<string, string>;
+  credited: Set<string>;
+  /** `slug`: the `owner/repo` the brief wrote, which `placeOnUnledgered` matches before `named`. */
+  missed: { r: LedgerReview; named: string | undefined; slug?: string; at: number; group: string; how: ReviewPlacement }[];
+}
+
+/**
+ * The review launches whose ref reached no row, placed on the
+ * `landed-unledgered` row of that (repo, PR) by the rule `placeRef` uses: the
+ * row's merge inside `[launch, launch + PIPELINE_REVIEW_CROSS_SESSION_DAYS]`,
+ * a ref with no repo read as the launch's project. A slug the brief wrote
+ * must be the export's own (fix round 1: `RuneLind/meadow-api` is not
+ * `example-org/meadow-api`); a ref with no owner matches by canonical key or last
+ * segment, as `placeRef` does (fix round 2). Round 16 lost 20 launches on 5 example-org UI merges this way.
+ * Returns how many launches in the window still credit no row although a PR
+ * they target is in the export.
+ */
+function placeOnUnledgered(
+  track: ReviewTrack,
+  unledgered: PipelineMerge[],
+  exported: readonly LedgerExportedMerge[],
+  canon: (repo: string) => string,
+  sinceIso: string | undefined,
+): number {
+  const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
+  // A slug the brief wrote must BE the export's slug, case aside; a ref with
+  // no owner keeps `placeRef`'s rule, the canonical key or the last segment.
+  const isRepoOf = (x: LedgerExportedMerge, repo: string | undefined, slug: string | undefined) =>
+    slug !== undefined
+      ? x.slug.toLowerCase() === slug.toLowerCase()
+      : repo !== undefined && (canon(x.slug) === repo || repoLeaf(canon(x.slug)) === repoLeaf(repo));
+  const placed = new Set<string>();
+  const landedMissed = new Set<string>();
+  for (const m of track.missed) {
+    // A written slug is matched as written: `named` may have been reached
+    // from it by a last segment alone (fix round 1).
+    const repo = m.named ?? (m.r.project ? canon(m.r.project) : undefined);
+    if (repo === undefined && m.slug === undefined) continue;
+    const row = unledgered.find((u) => {
+      const ms = msOf(u.timestamp);
+      return (
+        u.prNumber === m.r.prNumber &&
+        exported.some((x) => x.prNumber === u.prNumber && canon(x.slug) === u.repo && isRepoOf(x, repo, m.slug)) &&
+        ms >= m.at &&
+        ms - m.at <= reachMs
+      );
+    });
+    if (!row) {
+      if (exported.some((x) => x.prNumber === m.r.prNumber && isRepoOf(x, repo, m.slug))) landedMissed.add(m.group);
+      continue;
+    }
+    track.credited.add(m.group);
+    const k = `${m.group}\x1f${row.repo}#${row.prNumber}`;
+    if (placed.has(k)) continue;
+    placed.add(k);
+    const rv = row.review;
+    if (m.r.hasVerdict) {
+      rv.verdicts++;
+      rv.findings += m.r.findingsCount ?? 0;
+      if (m.r.findingsCount === null) rv.verdictMissing++;
+      if (m.r.empirical) rv.empirical = true;
+    } else rv.launchedNoVerdict++;
+    rv.placedBy[m.how] = (rv.placedBy[m.how] ?? 0) + 1;
+    row.reviewed = rv.verdicts > 0;
+  }
+  return [...landedMissed].filter(
+    (g) => !track.credited.has(g) && (!sinceIso || (track.launches.get(g) ?? "") >= sinceIso),
+  ).length;
+}
+
+/**
  * Every review launch placed on the merge row it reviewed (markers v16,
  * round-11 R11-2, rebuilt as ONE rule in fix round 1), keyed session → row
  * index.
@@ -5105,10 +5209,12 @@ function associateReviews(
   inherited: Map<string, InheritedPlacement> = new Map(),
   checkoutOf: (path: string) => string | undefined = () => undefined,
   branchPr: (target: string, at: number) => BranchTargetHit | undefined = () => undefined,
+  track?: ReviewTrack,
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
   const placed = new Set<string>();
   const place = (sessionKey: string, i: number, r: LedgerReview, group: string, how: ReviewPlacement) => {
+    track?.credited.add(group);
     // One launch, several refs resolving to one row: counted once there.
     const k = `${group}\x1f${sessionKey}\x1f${i}`;
     if (placed.has(k)) return;
@@ -5187,7 +5293,20 @@ function associateReviews(
     // muninn). A (repo, PR) row that exists elsewhere always wins.
     if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
     if (hit && hit.i >= 0) place(hit.key, hit.i, r, group, how);
+    if (hit) track?.credited.add(group);
     return hit !== null;
+  };
+  /** `placeRef`, recording a ref that reached no row for `placeOnUnledgered`. */
+  const placeOrMiss = (
+    r: LedgerReview,
+    named: string | undefined,
+    at: number,
+    group: string,
+    how: ReviewPlacement,
+    word?: string | null,
+  ) => {
+    if (placeRef(r, named, at, group, how)) return;
+    track?.missed.push({ r, named, ...(word?.includes("/") ? { slug: word } : {}), at, group, how });
   };
 
   /**
@@ -5225,6 +5344,7 @@ function associateReviews(
     // fork that inherited a target line from the session's first message — and
     // credits nothing of its own (fix round 1).
     if (!first.toolUseId && first.isFork) continue;
+    track?.launches.set(group, first.timestamp);
     // An orphan run a forked `/code-review` launched — or the forked run's own
     // verdict — takes the run's placement: its PRs, its clock row, or the clock
     // from its launch.
@@ -5278,16 +5398,22 @@ function associateReviews(
             const i = clockRow(t.r, at, veto);
             const pick = i === undefined ? undefined : rowsBySession.get(t.r.sessionId ?? "")![i]!;
             if (pick && !(pick.prNumber !== null && hit.openPrs.has(pick.prNumber))) placeByClock(t.r, at, group, veto);
-            else if (hit.prNumber !== null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
-          } else if (hit?.prNumber != null) placeRef({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
+            else if (hit.prNumber !== null) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
+          } else if (hit?.prNumber != null) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
           else if (hit) placeByClock(t.r, at, group, veto);
           continue;
         }
         let named = t.word === null ? undefined : resolveRepo(t.word);
         // A declared repo the corpus does not know reaches nothing; a HINT
         // word that resolves to none is no repo at all (`the diff for #632`).
-        if (t.word !== null && named === undefined && !t.hint) continue;
-        placeRef(t.r, named, at, group, "url");
+        // ...but a declared slug no row names may still be a landed-unledgered
+        // merge's repo (example-org/meadow-api #3556, round 16): its miss keeps
+        // the slug for `placeOnUnledgered`.
+        if (t.word !== null && named === undefined && !t.hint) {
+          if (t.word.includes("/")) track?.missed.push({ r: t.r, named: t.word, slug: t.word, at, group, how: "url" });
+          continue;
+        }
+        placeOrMiss(t.r, named, at, group, "url", t.word);
       }
       continue;
     }
@@ -5320,13 +5446,18 @@ function associateReviews(
     const target = strong ?? lists.find(([h]) => !isSlug(h!))?.slice(0, 1);
     if (!target) continue;
     const refs = target
-      .map((x) => ({ r: x.r, named: x.word === null ? undefined : resolveRepo(x.word), slug: isSlug(x) }))
+      .map((x) => ({ r: x.r, word: x.word, named: x.word === null ? undefined : resolveRepo(x.word), slug: isSlug(x) }))
       // A slug that names no known repo reaches nothing; a bare word that
       // resolves to none means no repo.
       .filter((x) => !x.slug || x.named !== undefined);
 
     let reached = false;
-    for (const { r, named } of refs) reached = placeRef(r, named, at, group, "ref") || reached;
+    for (const { r, word, named } of refs) {
+      // Only a STRONG target's miss goes on to the landed-unledgered rows: a
+      // weak one falls to the clock below, as a launch naming no PR does.
+      if (strong) placeOrMiss(r, named, at, group, "ref", word);
+      else reached = placeRef(r, named, at, group, "ref") || reached;
+    }
     // THE WEAK-TARGET FALLBACK (v22): a target that is only a guess — a bare
     // `#N` whose word resolves to no repo and that no `PR` mark backs — and
     // that reached no row at all was no PR of this work. Such a launch is
@@ -5951,9 +6082,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     canon,
     input.nowIso !== undefined ? msOf(input.nowIso) : ledgerNowMs(input),
   );
-  const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>) =>
-    associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf, branchPr);
-  const reviewsBySession = associate(reviews, inherited);
+  const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>, track?: ReviewTrack) =>
+    associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf, branchPr, track);
+  const reviewTrack: ReviewTrack = { launches: new Map(), credited: new Set(), missed: [] };
+  const reviewsBySession = associate(reviews, inherited, reviewTrack);
   const typedBySession = associate(typedRuns);
   const skillBySession = associate(skillRuns);
 
@@ -6344,6 +6476,36 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       }
     }
 
+    // A CLOSING GATE ON THE MERGE COMMAND (or compose) OF THE ONE PR IT NAMES,
+    // with a mechanism for it (round-16 R16-2), states that PR's review floor
+    // whatever the session's shape: the line says which merge it covers, and
+    // rides on that merge. grocerybot #22, #24 and #25 stated their review
+    // only this way, in sessions that declared no campaign, so `closingCovers`
+    // never read them. A PROSE line naming one PR keeps the session conditions
+    // (a two-merge session must not have them waived by a line naming one).
+    // Resolved like an enumeration's item, plus a token's last segment
+    // (`RuneLind/nm-ai-grocerybot` for a row keyed by its checkout path).
+    const closingNamed = new Set<number>();
+    for (const gate of b.gates) {
+      if (gate.kind !== "gate-closing" || !gate.toolUseId || enumeratedClosingPrs(gate.quote)) continue;
+      const item = soleClosingItem(gate.quote);
+      if (!item?.mechanism) continue;
+      const resolveToken = (t: string) => {
+        const full = repoByName.get(t.toLowerCase());
+        return full ?? (t.includes("/") ? repoByName.get(t.slice(t.lastIndexOf("/") + 1).toLowerCase()) : undefined);
+      };
+      const resolved = new Set(
+        item.repoTokens.map(resolveToken).filter((r): r is string => r !== undefined && r !== AMBIGUOUS_REPO),
+      );
+      if (item.repoTokens.length && resolved.size !== 1) continue;
+      const repo = item.repoTokens.length ? [...resolved][0]! : canon(gate.project);
+      const hits = rows.flatMap((r, i) => (r.prNumber === item.pr && r.repo === repo ? [i] : []));
+      if (hits.length !== 1) continue;
+      const m = hits[0]!;
+      if (rowByMergeCmd.get(gate.toolUseId) !== m) continue;
+      closingNamed.add(m);
+    }
+
     // --- typed-review association --------------------------------------------
     // Same machinery, its own window, and BEFORE the merge only. A session fact
     // here — "someone typed /code-review at some point today" — would clear the
@@ -6629,7 +6791,8 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       // apart.
       const closingChannelCounts = creditedChannels(closingChannel).length > 0;
       const closingCovers =
-        soleMergeOfSession && campaignDeclared && closingStated && closingChannelCounts;
+        (soleMergeOfSession && campaignDeclared && closingStated && closingChannelCounts) ||
+        (closingNamed.has(i) && closingChannelCounts);
       // ...and the enumeration, which names its own mechanism per PR and so
       // needs no session shape at all. See `PipelineMerge.gatedBy`.
       const closingEnumeratedCovers = closingEnumerated.has(i) && closingChannelCounts;
@@ -6763,6 +6926,15 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   );
   const compliance = complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences, windowRechecks);
   compliance.landedUnledgered = unledgered.length;
+  // ...and the review launches that reached no row, placed on those rows
+  // (round-16 R16-2). The rows sit beside `merges`, so no count above moves.
+  compliance.reviewLaunchesUncredited = placeOnUnledgered(
+    reviewTrack,
+    unledgered,
+    input.exportedMerges ?? [],
+    canon,
+    sinceIso,
+  );
   return {
     merges: unledgered.length
       ? [...reported, ...unledgered].sort((a, b) => b.timestamp.localeCompare(a.timestamp))
@@ -8408,6 +8580,7 @@ export function renderPipelineMarkdown(
   // BESIDE the total, not a share of it: these rows are not in `merges` (fix
   // round 1). Absent from an older payload; such a ledger reads none.
   out.push(`| Plus landed with no ledger row (confirm export) | ${c.landedUnledgered ?? 0} | | |`);
+  out.push(`| Review launches credited to no row, their PR landed | ${c.reviewLaunchesUncredited ?? 0} | | |`);
   // The review rows are counted over LANDED merges, numerator and denominator
   // alike — see `PipelineCompliance.landed`.
   // The label names all THREE forms the numerator counts. It said "long form or

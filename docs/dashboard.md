@@ -536,8 +536,10 @@ rather than "not stated" in danger ink, and says on the card why — those campa
 `**Pre-merge gate**` / `Landing gate:`, so a zero there is an absent *channel*, not an
 absent statement. The long-form floor count is still printed. **Floor stated** on a card
 counts the same four forms the window's own number does — long form, compressed
-campaign line, a single-merge campaign session's combined closing gate, or (since
-markers v12) an ENUMERATING closing gate that names this PR and a mechanism for it —
+campaign line, a single-merge campaign session's combined closing gate, (since
+markers v12) an ENUMERATING closing gate that names this PR and a mechanism for it, or
+(since markers v36) a closing gate on this PR's own merge or compose command that names
+this PR alone and a mechanism for it, in a session of any shape (grocerybot #22, #24, #25) —
 from one shared predicate (`reviewFloorStated` in `src/pipeline-ledger.ts`). Until PR5 the card
 kept its own copy that dropped the third, so five PR-per-session campaigns read
 `Floor stated 0/1` while the compliance tile counted those same merges as stated. A

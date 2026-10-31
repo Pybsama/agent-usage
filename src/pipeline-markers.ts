@@ -757,8 +757,22 @@ import { dirname, join } from "node:path";
  * with its number and subject in another repo (`moveToLandedPr`).
  * Needs `--force --rebuild` for (a)-(d) on stored rows; so does moving
  * either cut-off constant.
+ *
+ * 36 — EXAMPLE-ORG UI-MERGE EVIDENCE (round-16 R16-2, ruling D2).
+ * (a) A literal `printf`/`echo` piped into `pbcopy` or `clip.sh` composes a
+ * squash message (`printedComposeText`): the command right before the `|`,
+ * or the first command of a `{ …; }` or `( … )` group there. meadow-e2e-tests
+ * #393, #397, #398 and meadow-web #3165 used it and minted no
+ * `squash-composed` row; the merge-gate hook reads the same shape.
+ * (b) Ledger-side: a review launch whose declared or strong target reached no
+ * row goes to the `landed-unledgered` row of that PR (`placeOnUnledgered`),
+ * and the store loads launches naming an exported merge from any session;
+ * `reviewLaunchesUncredited` counts what still credits nothing.
+ * (c) Ledger-side: a closing gate naming ONE PR and a mechanism for it states
+ * that PR's floor (`soleClosingItem`), whatever the session's shape.
+ * Needs `--force --rebuild` for (a) on stored rows.
  */
-export const PIPELINE_MARKERS_VERSION = 35;
+export const PIPELINE_MARKERS_VERSION = 36;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -953,9 +967,15 @@ export const PIPELINE_MARKERS_VERSION = 35;
  * 1c6dd58 → 5478864 (v35, the branch rebased onto skills main 69d6989 and
  * landed): fix rounds on the opencode files only. No mandate file, anchor or
  * pinned count moves.
+ *
+ * 5478864 → bce607a (v36, round-16 R16-2): `15e9878` appended ", never a
+ * count guessed from the prose." to the opencode code-reviewer's verdict
+ * clause, so that anchor is re-pinned on the same terms; `bea1b1b` added the
+ * round-16 rule text and `bce607a` the hook's printed compose. No grammar
+ * change from the mandate, and no pinned count moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 5478864";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ bce607a";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -5487,8 +5507,99 @@ export function repoHintsFromEntry(obj: any, ctx: ParseContext, state: PipelineS
 
 /** The squash subject a lexed command composes onto the clipboard, or null. */
 function composedSubjectOf(reading: ShellReading): { line: string; pr: number } | null {
-  return COPY_AT_COMMAND_RE.test(reading.view) ? squashSubjectIn(reading.bodies) : null;
+  if (!COPY_AT_COMMAND_RE.test(reading.view)) return null;
+  const printed = printedComposeText(reading);
+  return (
+    squashSubjectIn(reading.bodies) ??
+    (printed === null ? null : squashSubjectIn([{ opener: "", body: printed.split("\n") }]))
+  );
 }
+
+/** `pbcopy` or `clip.sh` as the command word at an offset of the view. */
+const COPY_WORD_AT_RE = /(?:[^\s;&|()<>]*\/)?(?:pbcopy|[Cc][Ll][Ii][Pp]\.[Ss][Hh])(?![\w.-])/y;
+
+/**
+ * What a `printf`/`echo` pipes into a copy command, as the clipboard receives
+ * it (v36, round-16 R16-2), or null. The producer is the command right before
+ * the copy's `|`, or the FIRST command of a `{ …; }` or `( … )` group there:
+ * `{ printf 'S (#393)\n\n'; cat "$B"; } | pbcopy` and `printf '%s' 'S (#N)' |
+ * clip.sh` (example-org meadow-e2e-tests #393, #397, #398, meadow-web #3165).
+ * Only literal words are read; a word with an expansion makes it null. The
+ * merge-gate hook's `printed_compose_text` is the same rule.
+ */
+function printedComposeText(reading: ShellReading): string | null {
+  const { view, code, quotedNl } = reading;
+  const starts = commandStarts(view, code, quotedNl);
+  const back = (p: number) => {
+    while (p >= 0 && (code[p] === " " || code[p] === "\t")) p--;
+    return p;
+  };
+  for (const p of starts) {
+    COPY_WORD_AT_RE.lastIndex = p;
+    if (!COPY_WORD_AT_RE.test(view)) continue;
+    const bar = back(p - 1);
+    if (bar < 1 || view[bar] !== "|" || view[bar - 1] === "|") continue;
+    const end = back(bar - 1);
+    let producer: number | undefined;
+    const close = view[end];
+    if (close === "}" || close === ")") {
+      const open = close === "}" ? "{" : "(";
+      let depth = 0;
+      let o = end;
+      for (; o >= 0; o--) {
+        if (view[o] === close) depth++;
+        else if (view[o] === open && --depth === 0) break;
+      }
+      if (o < 0) continue;
+      producer = starts.find((s) => s > o && s < end && !ASSIGN_WORD_RE.test(code.slice(s, scanWordEnd(code, s))));
+    } else {
+      producer = starts.filter((s) => s < bar).at(-1);
+    }
+    if (producer === undefined) continue;
+    const text = printedText(code, producer);
+    if (text !== null) return text;
+  }
+  return null;
+}
+
+/** The output of the `printf` or `echo` at `p` when its words are literal, else null. */
+function printedText(code: string, p: number): string | null {
+  const q = scanWordEnd(code, p);
+  const cmd = (literalWord(code.slice(p, q)) ?? "").split("/").pop();
+  if (cmd !== "printf" && cmd !== "echo") return null;
+  const words: string[] = [];
+  for (const w of codeWords(code, q)) {
+    const lit = literalWord(w);
+    if (lit === null) return null;
+    words.push(lit);
+  }
+  if (cmd === "echo") {
+    while (words.length && /^-[neE]+$/.test(words[0]!)) words.shift();
+    return printfEscapes(words.join(" "));
+  }
+  if (words[0] === "--") words.shift();
+  const fmt = words.shift();
+  if (fmt === undefined || fmt.startsWith("-")) return null;
+  // The format's escapes are expanded, a `%s` argument's are not, and the
+  // format is reused while arguments remain, as printf does.
+  let out = "";
+  let a = 0;
+  for (;;) {
+    const start = a;
+    for (const part of fmt.split(/(%.?)/)) {
+      if (!part.startsWith("%")) out += printfEscapes(part);
+      else if (part === "%%") out += "%";
+      else if (part === "%s" || part === "%d") out += words[a++] ?? "";
+      else if (part === "%b") out += printfEscapes(words[a++] ?? "");
+      else return null;
+    }
+    if (a === start || a >= words.length) return out;
+  }
+}
+
+/** `\n`, `\t` and `\\` as printf (and zsh's echo) print them. */
+const printfEscapes = (s: string): string =>
+  s.replace(/\\([nt\\])/g, (_, c: string) => (c === "n" ? "\n" : c === "t" ? "\t" : "\\"));
 
 /**
  * The repo a `squash-composed` row is filed under (v19, round-12 R12-1), in

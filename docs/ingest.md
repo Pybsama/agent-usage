@@ -1279,7 +1279,13 @@ Two columns to read carefully:
   `clip.sh` (in any case; `pbcopy` in lower case only, since `PbCopy` pastes)
   at command position with a heredoc whose first line — after a
   leading `# gate:` line, and with `<<-` tabs stripped — is a squash subject:
-  the merge-gate hook's own rule.
+  the merge-gate hook's own rule. Since markers v36 (round-16 R16-2) a literal
+  `printf` or `echo` piped into the copy is read the same way, on what it
+  prints: the command right before the `|`, or the first command of a
+  `{ …; }` or `( … )` group there (`{ printf '<subject (#N)>\n\n'; cat body;
+  } | pbcopy`, `printf '%s' '<subject (#N)>' | clip.sh`). printf's `%s`, `%d`,
+  `%b` and `%%` are read and its format is reused while arguments remain; any
+  other conversion, or a word with an expansion, reads as no composition.
 - **`pr_number` on a `merge-cmd` row has two sources, both in the command
   itself, and the second one is SCOPED.** The verb's own argument first
   (`gh pr merge 113 …`), and it always wins. When there is none — `gh pr merge
@@ -1844,7 +1850,10 @@ themselves live in one place, `PIPELINE_CORPUS_MEASURED` in
   prompts this pipeline mandates copying and the `git log … | pbcopy` class. It
   finds 125 of the 126; the one it misses puts its subject in a shell variable
   outside the heredoc, and an unconfirmed `squash-composed` never renders as a
-  merge on its own.
+  merge on its own. Since markers v36 the printed text of a literal `printf` or
+  `echo` piped into the copy counts as a body (see the composition rule above):
+  example-org meadow-e2e-tests #393, #397 and #398 were composed that way, and the
+  merge-gate hook let them through ungated.
 
 #### opencode merges (markers v23)
 
@@ -2344,6 +2353,20 @@ shared compose, the merges inside a script, and the ones nobody stated. They
 are counted in `landedUnledgered` only, beside `merges` and never in it, in
 `landed` or in a review share. No marker or rebuild is involved: the ledger reads the export at
 report time.
+
+Since round-16 R16-2 such a row carries the reviews of its PR. A review launch
+whose declared target or named ref reached no ledger row is placed on the
+`landed-unledgered` row of that (repo, PR) by the rule a named ref follows: the
+merge inside `[launch, launch + 14 days]`, the repo compared by name or last
+segment, so a declared slug that no ledger row names (`example-org/meadow-api`)
+still reaches its row. A weak bare `#N` is not placed there. The store loads
+the launches that name an exported merge of the window, by number or by its
+head branch, from any session, so a session that merged nothing still brings
+its reviews (meadow-api #3556). Round 16 credited 20 launches on 5 example-org UI
+merges nowhere. `compliance.reviewLaunchesUncredited` counts the launches of
+the window that still reach no row although a PR they target is in the export:
+a review launched after its merge, or past the reach. No count over `merges`
+moves.
 
 A `# gate:` first line on the `pbcopy` command that composes a squash message
 for a UI merge (skills `16b2888`) mints its gate kinds on that block, read with

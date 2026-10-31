@@ -6266,7 +6266,10 @@ export class SqliteStore
           .all() as { repo: string; prNumber: number }[])
       : [];
     return {
-      ...this.ledgerInputForSessions(sessionIds, opts),
+      ...this.ledgerInputForSessions(sessionIds, {
+        ...opts,
+        ...(opts.exportedMerges?.length ? { landedSince: { exportedMerges: opts.exportedMerges, sinceIso } } : {}),
+      }),
       ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges, ledgeredPrs } : {}),
       verifyEvents,
       fixLoopEvents,
@@ -6315,6 +6318,12 @@ export class SqliteStore
       headRefs?: PrHeadRef[];
       /** The pushed export's PR node ids (`indexPrNodeIds`, v31). */
       prNodeIds?: LedgerPrNodeId[];
+      /**
+       * The export's merges landed since this time, whose review launches are
+       * loaded from any session (round-16 R16-2) — `pipelineLedgerInput`'s
+       * window. Absent, none are.
+       */
+      landedSince?: { exportedMerges: readonly LedgerExportedMerge[]; sinceIso: string };
     } = {},
   ): LedgerInput {
     const evCols =
@@ -6447,6 +6456,41 @@ export class SqliteStore
             .all(...([reachFrom, ...branches, ...sessionIds] as never[])) as LaunchRow[]),
         );
       }
+    }
+    // ...and launches naming a PR the confirm export says landed in the window,
+    // by number or by its head branch (round-16 R16-2): a UI merge no session
+    // recorded has no session above, so its reviews were never loaded
+    // (example-org/meadow-api #3556, #3584). `placeOnUnledgered` places them on
+    // its `landed-unledgered` row. Same reach, and a launch loaded above is
+    // not loaded twice.
+    const since = opts.landedSince;
+    const exported = since ? since.exportedMerges.filter((x) => x.mergedAt >= since.sinceIso) : [];
+    if (exported.length) {
+      const prs = [...new Set(exported.map((x) => x.prNumber))];
+      const landedPrs = new Set(prs);
+      const heads = [...new Set(headRefs.filter((h) => h.mergedAt && landedPrs.has(h.prNumber)).map((h) => h.headRef))];
+      const firstMerged = exported.reduce((m, x) => (x.mergedAt < m ? x.mergedAt : m), exported[0]!.mergedAt);
+      const reachFrom = new Date(Date.parse(firstMerged) - reachMs).toISOString();
+      const loaded = new Set(launches.map((l) => l.toolUseId));
+      const headClause = heads.length
+        ? `OR (q.pr_number IS NULL AND q.repo LIKE '=%@%'
+               AND substr(q.repo, instr(q.repo, '@') + 1) IN (${heads.map(() => "?").join(", ")}))`
+        : "";
+      launches.push(
+        ...(
+          this.db
+            .query(
+              `SELECT ${launchCols}
+                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+                  AND p.tool_use_id IN (
+                    SELECT q.tool_use_id FROM pipeline_event q
+                     WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''
+                       AND (q.pr_number IN (${prs.map(() => "?").join(", ")}) ${headClause}))
+                  AND p.session_id NOT IN (${holes})`,
+            )
+            .all(...([reachFrom, ...prs, ...heads, ...sessionIds] as never[])) as LaunchRow[]
+        ).filter((l) => !loaded.has(l.toolUseId)),
+      );
     }
     // ...and the PR heads every loaded branch target names: the ledger credits
     // a branch only when ONE merged PR had it.

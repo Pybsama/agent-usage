@@ -126,7 +126,7 @@ const composed = (events: PipelineEvent[]) =>
 const merged = (events: PipelineEvent[]) => events.filter((e) => e.kind === "merge-cmd").map((e) => [e.prNumber, e.repo]);
 
 test("markers v35; the opencode cut-off is the one the brief set", () => {
-  expect(PIPELINE_MARKERS_VERSION).toBe(35);
+  expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(35);
   expect(OPENCODE_GENERAL_REVIEW_CUTOFF).toBe("2026-10-20T06:00:00.000Z");
   // The Claude cut-off is measured, not ruled: the first reviewer-typed launch
   // in the corpus. Before the opencode one, and a parseable instant.
