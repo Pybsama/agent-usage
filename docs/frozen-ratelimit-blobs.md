@@ -130,9 +130,25 @@ timestamps. Two layers again:
    every 10 s while the live session reported 3 %, and the 90 % held the
    mini's file.
 
+   Since 2026-11-01 a `five_hour`-less blob is dated by its session's last
+   assistant row, kept in the file as `turned_at`, and the newest turn in the
+   weekly window wins whatever its percentage. Ultra has no 5-hour limit, so
+   blobs carry `seven_day` alone, and only the holder could write: macpro's file
+   sat at 72 % through nine hours of active use. The transcript's mtime cannot do
+   this job: a running session touches it hourly. A long turn whose row lands
+   after another session's can show a slightly older reading until the next
+   turn. Two sessions with turns in one second and different readings alternate
+   until either turns again. A blob with no assistant row never replaces a
+   clocked file, so if every blob went undated the file would freeze and show
+   the stale badge. Over a file with no clock it falls back to the holder and
+   tuple rules. A dated blob over such a file writes unless it is lower and its
+   turn is no newer than the file's last write. Across
+   hosts, `bestSnapshotFor` applies the same rule (step 3c in `rate-limits.md`).
+
 Same MacBook rollout note applies: pull there so its capture script stops
 writing regressions into the synced snapshot; the mini's read side is
-protected either way as long as any machine has a live session.
+protected either way as long as any machine has a live session (since
+2026-11-01, once every host writes a clock: see step 3c in `rate-limits.md`).
 
 Rolled out to the MacBook 2026-07-07: pulled, regression-skip verified
 against a scratch dir (write 40/14 → skip 0/6 → write 42/15). Note the

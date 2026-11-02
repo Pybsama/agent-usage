@@ -205,6 +205,7 @@ describe("GET /api/limits pacing", () => {
     });
     const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
     expect(body.snapshot.fiveHour).toBeNull();
+    expect(body.snapshot.fiveHourReported).toBe(false);
     expect(body.snapshot.sevenDay.pace).not.toBeNull();
     // The weekly reset still anchors Fable's pacing.
     expect(body.fable.estimate.pace).not.toBeNull();
@@ -2489,8 +2490,31 @@ describe("the shipped gate matches win()'s rule and reads its own source", () =>
     );
     const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
     expect(s.fiveHour).toBeNull(); // edge's 5h resets exactly now
+    expect(s.fiveHourReported).toBe(true); // ...which is expired, not unreported
     expect(s.sevenDay!.usedPercentage).toBe(8); // ...so only `live` ships
     expect(s.host).toBe("live");
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  test("a five_hour long past its window still counts as reported", () => {
+    const d = mkdtempSync(join(tmpdir(), "cu-limits-"));
+    const store = new SqliteStore(join(d, "usage.db"));
+    const nowSec = 1_800_000_000;
+    writeFileSync(
+      join(d, "idle.json"),
+      JSON.stringify({
+        ts: nowSec - 60,
+        host: "idle",
+        model_id: "m",
+        model_display: "M",
+        five_hour: { used_percentage: 40, resets_at: nowSec - 7200 },
+        seven_day: { used_percentage: 50, resets_at: nowSec + 86400 },
+      }),
+    );
+    const s = buildLimits(store, [d], new Date(nowSec * 1000)).snapshot!;
+    expect(s.fiveHour).toBeNull();
+    expect(s.fiveHourReported).toBe(true);
+    store.close();
     rmSync(d, { recursive: true, force: true });
   });
 });

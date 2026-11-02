@@ -7854,6 +7854,23 @@ describe("the Codex · weekly card can be switched off", () => {
     expect(switchIn(panel)!.getAttribute("aria-pressed")).toBe("true");
   });
 
+  test("the 5-hour card names the Ultra plan only when the server reports no window", () => {
+    const base = limitsWith(CODEX);
+    const render = (fiveHourReported: boolean | undefined) =>
+      cardNamed(
+        client.renderLimits(
+          { ...base, snapshot: { ...base.snapshot!, fiveHourReported } } as Limits,
+          null,
+        ) as HTMLElement,
+        "5-hour session",
+      ).querySelector(".limit-note")?.textContent;
+    expect(render(false)).toBe("No 5-hour limit on Ultra");
+    // A reported window that has merely expired ships fiveHour: null too.
+    expect(render(true)).toBeUndefined();
+    // A payload from an older server says nothing.
+    expect(render(undefined)).toBeUndefined();
+  });
+
   test("OFF: no column, no `has-codex`, and the switch is still there", () => {
     client.setCodexCard(false);
     const panel = client.renderLimits(limitsWith(CODEX), null) as HTMLElement;

@@ -173,8 +173,8 @@ function verdict(
   // Its capture must move forward — checked BEFORE the drop below: a stale
   // reading under an older capture opened a run on every tick (139 runs on the
   // production record), since its run never became the latest and the next
-  // tick saw the same drop again. The selector picks the most ADVANCED payload,
-  // never the most recently written one, so with two hosts a higher percentage
+  // tick saw the same drop again. The selector picks by advancement or newest API
+  // turn, not by which file was written last, so with two hosts a higher percentage
   // can also arrive under an older capture ts — and recording that would pair
   // a bigger `pct` with a SMALLER `spentUSD`, since spend is measured to the
   // capture. Skipping costs one step and self-heals on the next fresher tick.

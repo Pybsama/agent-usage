@@ -1479,8 +1479,10 @@ export function windowCard(
   w: LimitWindow | null,
   when?: Node | null,
   legend?: Node | null,
+  emptyNote?: string,
 ): HTMLElement {
   const notes: (string | Node)[] = [];
+  if (!w && emptyNote) notes.push(emptyNote);
   if (when && legend) notes.push(legend);
   if (w?.estimate) {
     notes.push(

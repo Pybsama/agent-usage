@@ -605,7 +605,7 @@ export interface ServerContext {
   readonly mainLoopByteBudget?: number;
   /** See `StartServerOptions.opencodePartByteBudget` — test-only. */
   readonly opencodePartByteBudget?: number;
-  /** Snapshot dirs folded into the most-advanced-wins pool (local + synced remotes). */
+  /** Snapshot dirs folded into the per-window selection pool (local + synced remotes). */
   rateLimitsDirs: string[];
   /** Local Codex rollout root; null/undefined keeps the optional card absent. */
   readonly codexSessionsDir?: string | null;

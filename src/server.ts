@@ -799,7 +799,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     pipelineExports: confirmExports,
   });
 
-  // Snapshot dirs to fold into the most-advanced-wins pool: this host's own local
+  // Snapshot dirs to fold into the per-window selection pool: this host's own local
   // capture dir, plus the synced snapshot subdir under every remote transcript
   // tree (a push-only machine's capture rides its transcript rsync into
   // `data/remote/<host>/`). Read fresh on each `/api/limits` hit.

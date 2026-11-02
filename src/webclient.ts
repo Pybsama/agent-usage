@@ -1911,6 +1911,8 @@ export function renderLimits(
       five,
       fiveChart?.node ?? null,
       fiveChart ? whenLegend(fiveChart.marks) : null,
+      // A bare `n/a` beside a live weekly reads as a capture failure.
+      s.fiveHourReported === false ? "No 5-hour limit on Ultra" : undefined,
     ),
     fableCard(l.fable, weekly, l.quietHours, series),
     weeklyCard,

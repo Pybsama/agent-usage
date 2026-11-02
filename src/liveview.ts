@@ -343,6 +343,8 @@ export interface Limits {
     stale: boolean;
     modelId: string;
     modelDisplay: string;
+    /** Absent on a payload from an older server. */
+    fiveHourReported?: boolean;
     fiveHour: LimitWindow | null;
     sevenDay: LimitWindow | null;
   } | null;

@@ -50,7 +50,7 @@ export const DEFAULT_WEEKLY_GAUGE_PATH = "data/weekly-gauge.json";
  * Push-only machines (e.g. the MDM-managed Mac Pro) can't be served from, so
  * they point `capture-ratelimits.sh` at `~/.claude/projects/<this subdir>`; the
  * existing transcript rsync carries it into `data/remote/<host>/<this subdir>`,
- * and the dashboard folds it into the most-advanced-wins pool. See the wiring notes
+ * and the dashboard folds it into the per-window selection pool. See the wiring notes
  * in `scripts/capture-ratelimits.sh`.
  */
 export const SYNCED_RATELIMITS_SUBDIR = ".claude-usage-ratelimits";
@@ -1083,9 +1083,9 @@ export function buildLimits(
     spendSince: (basisISO: string) => number,
   ) => number | null,
 ) {
-  // Fold every host's snapshots into one most-advanced-wins pool PER WINDOW:
-  // the limit is account-wide, so whichever machine carries the furthest-along
-  // reading of a window is authoritative for it — idle sessions' lagging blobs
+  // Fold every host's snapshots into one pool PER WINDOW: the limit is
+  // account-wide, so whichever machine `bestSnapshotFor` selects is
+  // authoritative for it — idle sessions' lagging blobs
   // lose even when written later, and a payload whose copy of THAT window has
   // expired loses to any live one regardless of how advanced it looks. The two
   // windows are chosen independently and may come from different machines; see
@@ -1226,6 +1226,12 @@ export function buildLimits(
   const snapshot = meta
     ? {
         ...meta,
+        /**
+         * False when no snapshot carries a five_hour at all (measured
+         * 2026-11-01), which `fiveHour: null` alone cannot say: a reported
+         * window that has merely expired ships null too.
+         */
+        fiveHourReported: !!fiveSrc?.fiveHour,
         fiveHour: win(
           fiveSrc?.fiveHour ?? null,
           fiveHourUsage,

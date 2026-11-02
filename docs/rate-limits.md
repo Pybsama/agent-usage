@@ -25,7 +25,7 @@ captures them from the status line rather than the ingest pipeline:
 2. **Serve.** `GET /api/limits` folds together the snapshots from the local dir
    (default `data/ratelimits`, override via `startServer({ rateLimitsDir })`)
    **plus** the `.claude-usage-ratelimits/` subdir of every configured remote
-   root, picks the **most advanced** across all of them (see below), and returns
+   root, selects one per window across all of them (see below), and returns
    the two gauges plus reset countdowns, the snapshot's age, and a `stale` flag.
    The overview page renders them above the tabs, flagging a snapshot older than
    15 min as stale.
@@ -65,7 +65,7 @@ B(UNKNOWN, weekly 82%) > C(CURRENT, weekly 40%)   advancement
 C(CURRENT, weekly 40%) > A(OLD, weekly 95%)       provenance
 ```
 
-`bestSnapshotFor` (`src/ratelimits.ts`) selects one window at a time in four
+`bestSnapshotFor` (`src/ratelimits.ts`) selects one window at a time in these
 steps, and the shape is what makes the answer well-defined — every provenance
 decision is a **filter** over a pool and the final choice is a **lexicographic
 max**, neither of which can cycle:
@@ -82,6 +82,11 @@ max**, neither of which can cycle:
    a downward mid-window recalculation is a real event, after which the highest
    percentage on disk is the pre-reset number. With no CURRENT payload in the
    pool there is no such evidence and nothing is dropped.
+   **Newest turn (3c), weekly only** — within the latest weekly window, the
+   newest `turned_at` wins whatever its percentage. Ultra has no 5-hour limit,
+   so nothing else dates a reading. A file with no clock stands the step aside
+   only if it was written at or after that turn, because it may then hold the
+   higher reading; written before it, it drops out.
 4. **Advancement** — later `resets_at`, then higher `used_percentage`, on this
    window alone; capture ts breaks exact ties.
 
@@ -127,7 +132,7 @@ long-dead one — so no rule separates them from the evidence the selector has.
 
 Because the limit is account-global, one fresh snapshot from **any** machine is
 authoritative for the whole account. The catch: the gauge is only as current as
-the *most advanced live snapshot the dashboard host can see*. A snapshot captured on the
+the *selected live snapshot the dashboard host can see*. A snapshot captured on the
 dashboard host itself is served directly; a snapshot from a **push-only** machine
 (one that rsyncs its transcripts in but can't be served from — e.g. a MDM
 laptop) only arrives if its capture writes into the synced transcript tree. Point
@@ -1302,7 +1307,9 @@ real window under **`five_hour_last`** when the weekly reading is the same
 window at the same or a higher percentage (higher too: the limit is
 account-wide, so another machine's spend moves this host's number without a
 turn here); a lower reading (a possible counter-reset drop that window
-predates) or a new window is written plain. `producedAfter` reads
+predates) or a new window is written plain. Since 2026-11-01 a blob dated by
+its last API turn inherits the window only when that turn provably came later:
+over a file's `turned_at`, past the window's end, or from the holder itself. `producedAfter` reads
 `five_hour ?? five_hour_last`, and it is the ONLY reader: the carried window
 proves when this host last turned, which is not a currentness claim — step 3,
 `frozenByAnchorWindow` and the five-hour card never see it (so the weekly
@@ -1315,11 +1322,12 @@ two review rounds measured both alternatives failing (refusing the blob froze
 idle host lose to any peer with a running window, declared reset or not). And
 `/metrics` selects under the same declared reset `/api/limits` reads. Still
 open: a file that is five_hour-less already (a host's first capture, or one
-written plain) loses step 3b for the rest of the window, and an active session
-that reports no `five_hour` has still not been seen: on 2026-10-19, after a
+written plain) loses step 3b for the rest of the window. On 2026-10-19, after a
 mid-window counter reset, the live session carried a fresh five-hour window,
 and the five_hour-less readings were other sessions' fossils, which the
-capture script now refuses (see `frozen-ratelimit-blobs.md`). A
+capture script refuses. Since 2026-11-01, active sessions report no `five_hour`
+at all: the newest API turn decides instead, and the 5-hour card says the
+window is unreported (see `frozen-ratelimit-blobs.md`). A
 24 h bound was tried instead and refuted by execution:
 nothing reaps the fossil and its `ts` refreshes while idle, so at the bound the
 card jumped back to the pre-reset percentage, the gauge tick ingested it and

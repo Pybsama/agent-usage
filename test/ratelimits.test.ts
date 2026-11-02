@@ -9,6 +9,7 @@ import {
   bestSnapshots,
   frozenByAnchorWindow,
   predatesCurrentFiveHour,
+  type RateLimitSnapshot,
   FIVE_HOUR_SPAN_SECONDS,
   SEVEN_DAY_SPAN_SECONDS,
 } from "../src/ratelimits";
@@ -772,5 +773,86 @@ describe("a carried five_hour_last: proof for step 3b, no currentness claim", ()
     )!;
     expect(bestSnapshotFor([running, oldPeer], now, "sevenDay")!.host).toBe("macpro");
     expect(bestSnapshotFor([oldPeer, running], now, "sevenDay")!.host).toBe("macpro");
+  });
+});
+
+describe("the weekly window picks the newest API turn across hosts", () => {
+  const NOW = 1_800_000_000;
+  const RESET = NOW + 86400;
+  const snap = (
+    host: string,
+    pct: number,
+    turnedAt: number | null,
+    resetsAt = RESET,
+  ): RateLimitSnapshot => ({
+    ts: NOW - 5,
+    host,
+    modelId: "m",
+    modelDisplay: "M",
+    fiveHour: null,
+    fiveHourLast: null,
+    sevenDay: { usedPercentage: pct, resetsAt },
+    turnedAt,
+  });
+
+  test("parseSnapshot reads turned_at, and anything but a number is no clock", () => {
+    const text = (turned_at: unknown) =>
+      JSON.stringify({ ts: NOW, seven_day: { used_percentage: 1, resets_at: RESET }, turned_at });
+    expect(parseSnapshot(text(NOW - 3))!.turnedAt).toBe(NOW - 3);
+    expect(parseSnapshot(text("soon"))!.turnedAt).toBeNull();
+    expect(parseSnapshot(text(undefined))!.turnedAt).toBeNull();
+  });
+
+  test("a mid-window reset on one host beats an idle host's higher reading", () => {
+    const best = bestSnapshotFor([snap("macpro", 72, NOW - 9000), snap("mini", 3, NOW - 10)], NOW, "sevenDay")!;
+    expect(best.host).toBe("mini");
+  });
+
+  test("a host with no clock suspends the rule, so its higher reading is not hidden during rollout", () => {
+    const hosts = [snap("macpro", 85, null), snap("mini", 78, NOW - 10)];
+    expect(bestSnapshotFor(hosts, NOW, "sevenDay")!.host).toBe("macpro");
+    const lower = [snap("macpro", 70, null), snap("mini", 78, NOW - 9000)];
+    expect(bestSnapshotFor(lower, NOW, "sevenDay")!.host).toBe("mini");
+  });
+
+  test("a clockless file last written BEFORE the newest turn cannot hold a newer reading, so a reset still lands", () => {
+    const idle = { ...snap("macpro", 72, null), ts: NOW - 40000 };
+    expect(bestSnapshotFor([idle, snap("mini", 3, NOW - 10)], NOW, "sevenDay")!.host).toBe("mini");
+    // In the turn's own second it may have, so the step stands aside.
+    const same = { ...snap("macpro", 72, null), ts: NOW - 10 };
+    expect(bestSnapshotFor([same, snap("mini", 3, NOW - 10)], NOW, "sevenDay")!.host).toBe("macpro");
+    const before = { ...snap("macpro", 72, null), ts: NOW - 11 };
+    expect(bestSnapshotFor([before, snap("mini", 3, NOW - 10)], NOW, "sevenDay")!.host).toBe("mini");
+  });
+
+  test("a clockless file in an OLDER weekly window does not suspend it", () => {
+    const hosts = [
+      snap("old", 99, null, RESET - 3600),
+      snap("macpro", 72, NOW - 9000),
+      snap("mini", 3, NOW - 10),
+    ];
+    expect(bestSnapshotFor(hosts, NOW, "sevenDay")!.host).toBe("mini");
+  });
+
+  test("an older weekly window's newer turn cannot beat the latest window", () => {
+    const hosts = [snap("old", 90, NOW - 5, RESET - 3600), snap("mini", 2, NOW - 500)];
+    expect(bestSnapshotFor(hosts, NOW, "sevenDay")!.host).toBe("mini");
+  });
+
+  test("a newer weekly window still wins, dated or not", () => {
+    const best = bestSnapshotFor([snap("mini", 80, NOW - 10), snap("macpro", 1, null, RESET + 7 * 86400)], NOW, "sevenDay")!;
+    expect(best.host).toBe("macpro");
+  });
+
+  test("the same turn second falls back to the higher reading, and no clocks at all to advancement", () => {
+    expect(bestSnapshotFor([snap("a", 70, NOW - 10), snap("b", 71, NOW - 10)], NOW, "sevenDay")!.host).toBe("b");
+    expect(bestSnapshotFor([snap("a", 70, null), snap("b", 71, null)], NOW, "sevenDay")!.host).toBe("b");
+  });
+
+  test("the five-hour window ignores the clock", () => {
+    const five = { usedPercentage: 10, resetsAt: NOW + 3600 };
+    const older = { ...snap("a", 70, NOW - 9000), fiveHour: { ...five, usedPercentage: 40 } };
+    const newer = { ...snap("b", 71, NOW - 10), fiveHour: five };
+    expect(bestSnapshotFor([older, newer], NOW, "fiveHour")!.host).toBe("a");
   });
 });

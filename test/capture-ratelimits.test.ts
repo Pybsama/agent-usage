@@ -444,6 +444,369 @@ describe("...and refuses to write when the blob cannot be trusted", () => {
     expect(snapshot(dir)!.five_hour_session).toBeNull();
   });
 
+  describe("a five_hour-less blob is dated by its session's last API turn", () => {
+    // Ultra has no 5-hour limit, so blobs carry no five_hour and only the
+    // holder could write, and macpro's file sat at 72 % through nine hours of
+    // active use. A running session also touches its transcript hourly, so
+    // mtime dates nothing: the last assistant row does.
+    const iso = (sec: number) => new Date(sec * 1000).toISOString();
+    const assistant = (sec: number, over: Record<string, unknown> = {}) =>
+      JSON.stringify({
+        type: "assistant",
+        timestamp: iso(sec),
+        message: { model: "claude-opus-5-5", content: [] },
+        ...over,
+      });
+    const transcript = (rows: string[]) => {
+      const path = join(tempDir("cu-rl-tr-"), "session.jsonl");
+      writeFileSync(path, rows.join("\n") + "\n");
+      return path;
+    };
+    const setup = (over: Record<string, unknown> = {}) => {
+      const t = nowSec();
+      const dir = freshSnapshotDir();
+      const held = {
+        ts: t - 60,
+        host: HOST,
+        five_hour: null,
+        five_hour_last: { used_percentage: 8, resets_at: t - 3600 },
+        five_hour_session: "holder",
+        turned_at: t - 100,
+        seven_day: { used_percentage: 74, resets_at: t + 86400 },
+        ...over,
+      };
+      writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+      const blob = (session_id: string, used_percentage: number, rows: string[], resets_at = t + 86400) =>
+        JSON.stringify({
+          session_id,
+          transcript_path: transcript(rows),
+          rate_limits: { seven_day: { used_percentage, resets_at } },
+        });
+      return { t, dir, held, blob };
+    };
+    const pct = (dir: string) => (snapshot(dir)!.seven_day as Record<string, unknown>).used_percentage;
+
+    test("a newer turn writes even when LOWER: a mid-window counter reset lands at once", async () => {
+      const { t, dir, blob } = setup();
+      await run(blob("live", 3, [assistant(t - 10)]), {}, dir);
+      expect(pct(dir)).toBe(3);
+      expect(snapshot(dir)!.turned_at).toBe(t - 10);
+      expect(snapshot(dir)!.five_hour_last).toBeNull();
+    });
+
+    test("an older turn is refused, higher or lower, fresh ts or past the 30-minute override", async () => {
+      const { t, dir, held, blob } = setup();
+      for (const reading of [90, 58]) {
+        await run(blob("idle", reading, [assistant(t - 5000)]), {}, dir);
+        expect(snapshot(dir)).toEqual(held);
+      }
+      const stale = { ...held, ts: t - 3600 };
+      writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(stale));
+      for (const reading of [90, 58]) {
+        await run(blob("idle", reading, [assistant(t - 5000)]), {}, dir);
+        expect(snapshot(dir)).toEqual(stale);
+      }
+    });
+
+    test("a transcript's fresh mtime proves nothing: only the row's timestamp counts", async () => {
+      const { t, dir, held, blob } = setup();
+      // writeFileSync gave the transcript a current mtime; its last turn is old.
+      await run(blob("touched", 90, [assistant(t - 5000)]), {}, dir);
+      expect(snapshot(dir)).toEqual(held);
+    });
+
+    test("the same turn re-rendered refreshes ts; a newer turn at the same reading carries the window", async () => {
+      const { t, dir, held, blob } = setup();
+      await run(blob("holder", 74, [assistant(t - 100)]), {}, dir);
+      expect(snapshot(dir)!.ts as number).toBeGreaterThanOrEqual(t);
+      await run(blob("second", 74, [assistant(t - 5)]), {}, dir);
+      expect(snapshot(dir)!.five_hour_last).toEqual(held.five_hour_last);
+      expect(snapshot(dir)!.five_hour_session).toBe("second");
+      expect(snapshot(dir)!.turned_at).toBe(t - 5);
+    });
+
+    test("a file with no clock: a lower turn older than the file is refused, however stale", async () => {
+      const { t, dir, held, blob } = setup({ turned_at: undefined });
+      await run(blob("idle", 60, [assistant(t - 5000)]), {}, dir);
+      expect(snapshot(dir)).toEqual(JSON.parse(JSON.stringify(held)));
+      const stale = { ...JSON.parse(JSON.stringify(held)), ts: t - 3600 };
+      writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(stale));
+      await run(blob("idle", 50, [assistant(t - 5000)]), {}, dir);
+      expect(snapshot(dir)).toEqual(stale);
+    });
+
+    test("a file with no clock: a lower turn newer than the file writes, so a reset cannot wedge it", async () => {
+      const { t, dir, blob } = setup({ turned_at: undefined });
+      await run(blob("live", 60, [assistant(t - 10)]), {}, dir);
+      expect(pct(dir)).toBe(60);
+      expect(snapshot(dir)!.turned_at).toBe(t - 10);
+      expect(snapshot(dir)!.five_hour_last).toBeNull();
+    });
+
+    test("a file with no clock: an idle higher reading seeds one without the window's proof, and the next turn heals it", async () => {
+      const { t, dir, blob } = setup({ turned_at: undefined });
+      await run(blob("idle", 90, [assistant(t - 5000)]), {}, dir);
+      expect(pct(dir)).toBe(90);
+      expect(snapshot(dir)!.turned_at).toBe(t - 5000);
+      expect(snapshot(dir)!.five_hour_last).toBeNull();
+      await run(blob("live", 60, [assistant(t - 10)]), {}, dir);
+      expect(pct(dir)).toBe(60);
+    });
+
+    // The write decision for one weekly window with no five_hour in the blob or
+    // the file. Each row runs the real script, and `decide` restates the rule.
+    // `turned_at` and `five_hour_last` after a write have their own tests.
+    describe("the decision table", () => {
+      type Row = {
+        clock: boolean;
+        turn: "newer" | "same" | "older" | "none";
+        reading: "higher" | "equal" | "lower";
+        age: "fresh" | "stale";
+        session: "holder" | "other" | "absent";
+        heldBy: "someone" | "nobody";
+      };
+      const decide = (r: Row): boolean => {
+        const lower = r.reading === "lower";
+        const stale = r.age === "stale";
+        if (r.turn !== "none") {
+          // A dated blob: the newest turn wins whatever its percentage.
+          if (r.clock) return r.turn !== "older";
+          // No clock: a lower reading needs a turn newer than the file's last write.
+          if (!lower) return true;
+          if (r.turn === "older") return false;
+          return r.turn === "newer" || stale;
+        }
+        // An undated blob never replaces a clocked file.
+        if (r.clock) return false;
+        // Undated over no clock: the rules from before the clock.
+        if (r.heldBy === "someone") {
+          if (r.session === "other") return false;
+          if (r.session === "absent") return stale;
+        }
+        return !lower || stale;
+      };
+      const rows: Row[] = [];
+      for (const clock of [true, false])
+        for (const turn of ["newer", "same", "older", "none"] as const)
+          for (const reading of ["higher", "equal", "lower"] as const)
+            for (const age of ["fresh", "stale"] as const)
+              for (const session of ["holder", "other", "absent"] as const)
+                for (const heldBy of ["someone", "nobody"] as const)
+                  rows.push({ clock, turn, reading, age, session, heldBy });
+
+      test(`${rows.length} rows match the rule`, async () => {
+        const wrong: string[] = [];
+        // Eight at a time: 288 concurrent script runs each wrote nothing on the CI runner.
+        const check = async (r: Row) => {
+            const t = nowSec();
+            const dir = freshSnapshotDir();
+            const held = {
+              ts: r.age === "fresh" ? t - 60 : t - 3600,
+              host: HOST,
+              five_hour: null,
+              five_hour_last: r.heldBy === "someone" ? { used_percentage: 8, resets_at: t - 7200 } : null,
+              five_hour_session: r.heldBy === "someone" ? "holder" : null,
+              ...(r.clock ? { turned_at: t - 100 } : {}),
+              seven_day: { used_percentage: 74, resets_at: t + 86400 },
+            };
+            writeFileSync(join(dir, `${HOST}.json`), JSON.stringify(held));
+            const turnAt = { newer: t - 10, same: t - 100, older: t - 5000 };
+            const rowsIn =
+              r.turn === "none"
+                ? [JSON.stringify({ type: "user", timestamp: iso(t - 5) })]
+                : [assistant(turnAt[r.turn])];
+            const used = { higher: 90, equal: 74, lower: 40 }[r.reading];
+            await run(
+              JSON.stringify({
+                session_id: r.session === "absent" ? undefined : r.session,
+                transcript_path: transcript(rowsIn),
+                rate_limits: { seven_day: { used_percentage: used, resets_at: t + 86400 } },
+              }),
+              {},
+              dir,
+            );
+            const after = snapshot(dir)!;
+            const wrote = (after.ts as number) !== held.ts;
+            if (wrote !== decide(r)) wrong.push(`${JSON.stringify(r)} wrote=${wrote}`);
+            if (!wrote) expect(after).toEqual(held);
+            else expect(pct(dir)).toBe(used);
+        };
+        for (let i = 0; i < rows.length; i += 8) await Promise.all(rows.slice(i, i + 8).map(check));
+        expect(wrong).toEqual([]);
+      }, 120_000);
+    });
+
+    test("a written undated blob over no clock starts none; a dated one over a clock keeps the newest", async () => {
+      const { t, dir, blob } = setup();
+      await run(blob("second", 75, [assistant(t - 5)]), {}, dir);
+      expect(snapshot(dir)!.turned_at).toBe(t - 5);
+      const bare = setup({ turned_at: undefined, five_hour_session: null, five_hour_last: null });
+      await run(
+        JSON.stringify({
+          session_id: "x",
+          rate_limits: { seven_day: { used_percentage: 80, resets_at: bare.t + 86400 } },
+        }),
+        {},
+        bare.dir,
+      );
+      expect(pct(bare.dir)).toBe(80);
+      expect(snapshot(bare.dir)!.turned_at).toBeNull();
+    });
+
+    test("the 30-minute override: an undated lower reading over no clock waits for it", async () => {
+      const lower = (t: number) =>
+        JSON.stringify({ rate_limits: { seven_day: { used_percentage: 40, resets_at: t + 86400 } } });
+      const bare = { turned_at: undefined, five_hour_session: null, five_hour_last: null };
+      const inside = setup({ ...bare });
+      writeFileSync(join(inside.dir, `${HOST}.json`), JSON.stringify({ ...inside.held, ts: inside.t - 1790 }));
+      await run(lower(inside.t), {}, inside.dir);
+      expect(pct(inside.dir)).toBe(74);
+      const past = setup({ ...bare });
+      writeFileSync(join(past.dir, `${HOST}.json`), JSON.stringify({ ...past.held, ts: past.t - 1810 }));
+      await run(lower(past.t), {}, past.dir);
+      expect(pct(past.dir)).toBe(40);
+    });
+
+    test("a file with no clock: a lower turn in the file's own second is refused, one second later writes", async () => {
+      const refused = setup({ turned_at: undefined });
+      await run(refused.blob("x", 60, [assistant(refused.t - 60)]), {}, refused.dir);
+      expect(pct(refused.dir)).toBe(74);
+      const written = setup({ turned_at: undefined });
+      await run(written.blob("x", 60, [assistant(written.t - 59)]), {}, written.dir);
+      expect(pct(written.dir)).toBe(60);
+    });
+
+    test("a turn exactly at the window's end inherits it; a session-less blob keeps it too", async () => {
+      const edge = setup({ turned_at: undefined });
+      const end = (edge.held.five_hour_last as { resets_at: number }).resets_at;
+      await run(edge.blob("x", 75, [assistant(end)]), {}, edge.dir);
+      expect(snapshot(edge.dir)!.five_hour_last).toEqual(edge.held.five_hour_last);
+      const noSession = setup({ turned_at: undefined });
+      writeFileSync(join(noSession.dir, `${HOST}.json`), JSON.stringify({ ...noSession.held, ts: noSession.t - 3600 }));
+      await run(
+        JSON.stringify({ rate_limits: { seven_day: { used_percentage: 80, resets_at: noSession.t + 86400 } } }),
+        {},
+        noSession.dir,
+      );
+      expect(snapshot(noSession.dir)!.five_hour_last).toEqual(noSession.held.five_hour_last);
+    });
+
+    test("a file with no clock past its holder's window: a later turn inherits the window", async () => {
+      const { t, dir, held, blob } = setup({ turned_at: undefined });
+      await run(blob("live", 77, [assistant(t - 10)]), {}, dir);
+      expect(pct(dir)).toBe(77);
+      expect(snapshot(dir)!.five_hour_last).toEqual(held.five_hour_last);
+      expect(snapshot(dir)!.five_hour_session).toBe("live");
+    });
+
+    test("synthetic, API-error and sidechain rows are not turns, so the older real row dates the blob", async () => {
+      const { t, dir, held, blob } = setup();
+      const old = assistant(t - 5000);
+      for (const row of [
+        assistant(t - 5, { message: { model: "<synthetic>", content: [] } }),
+        assistant(t - 5, { isApiErrorMessage: true }),
+        assistant(t - 5, { isSidechain: true }),
+      ]) {
+        await run(blob("idle", 90, [old, row]), {}, dir);
+        expect(snapshot(dir)).toEqual(held);
+      }
+    });
+
+    test("the turn is found behind more trailing bytes than the first read covers", async () => {
+      const { t, dir, blob } = setup();
+      const filler = JSON.stringify({ type: "attachment", body: "x".repeat(200_000) });
+      await run(blob("live", 80, [assistant(t - 10), filler]), {}, dir);
+      expect(pct(dir)).toBe(80);
+    });
+
+    test("a transcript with no real turn is refused by a clocked file", async () => {
+      const { t, dir, held, blob } = setup();
+      await run(blob("idle", 90, [assistant(t - 5, { message: { model: "<synthetic>" } })]), {}, dir);
+      expect(snapshot(dir)).toEqual(held);
+      await run(JSON.stringify({ session_id: "gone", transcript_path: join(dir, "missing.jsonl"), rate_limits: { seven_day: { used_percentage: 90, resets_at: t + 86400 } } }), {}, dir);
+      expect(snapshot(dir)).toEqual(held);
+    });
+
+    test("the clock reads the NEWEST real row, past trailing non-turns", async () => {
+      const { t, dir, blob } = setup();
+      const synthetic = assistant(t - 5, { message: { model: "<synthetic>" } });
+      await run(blob("live", 75, [assistant(t - 50), assistant(t - 10), synthetic]), {}, dir);
+      expect(snapshot(dir)!.turned_at).toBe(t - 10);
+    });
+
+    test("a non-assistant row that merely mentions the type is not a turn", async () => {
+      const { t, dir, held, blob } = setup();
+      const mention = JSON.stringify({ type: "progress", timestamp: iso(t - 5), data: { type: "assistant" } });
+      await run(blob("idle", 90, [assistant(t - 5000), mention]), {}, dir);
+      expect(snapshot(dir)).toEqual(held);
+    });
+
+    test("the last rung of the read reaches a turn behind more than a megabyte", async () => {
+      const { t, dir, blob } = setup();
+      const filler = JSON.stringify({ type: "attachment", body: "x".repeat(2_000_000) });
+      await run(blob("live", 80, [assistant(t - 10), filler]), {}, dir);
+      expect(pct(dir)).toBe(80);
+    });
+
+    test("a lower reading at the clock's own second writes: a reset can arrive with no new row", async () => {
+      const { t, dir, blob } = setup();
+      await run(blob("holder", 3, [assistant(t - 100)]), {}, dir);
+      expect(pct(dir)).toBe(3);
+    });
+
+    test("a running window passes to a newer turn over a clock, and to its holder with none", async () => {
+      const running = { used_percentage: 8, resets_at: nowSec() + 3600 };
+      const clocked = setup({ five_hour_last: running });
+      await run(clocked.blob("second", 75, [assistant(clocked.t - 5)]), {}, clocked.dir);
+      expect(snapshot(clocked.dir)!.five_hour_last).toEqual(running);
+      const own = setup({ five_hour_last: running, turned_at: undefined });
+      await run(own.blob("holder", 75, [assistant(own.t - 5)]), {}, own.dir);
+      expect(snapshot(own.dir)!.five_hour_last).toEqual(running);
+      // No clock and another session: its turn inside the window proves nothing.
+      const other = setup({ five_hour_last: running, turned_at: undefined });
+      await run(other.blob("other", 75, [assistant(other.t - 5)]), {}, other.dir);
+      expect(snapshot(other.dir)!.five_hour_last).toBeNull();
+    });
+
+    test("a real five_hour goes through the tuple rule and cannot move the clock back", async () => {
+      const { t, dir } = setup();
+      await run(
+        JSON.stringify({
+          session_id: "windowed",
+          transcript_path: transcript([assistant(t - 9000)]),
+          rate_limits: {
+            five_hour: { used_percentage: 4, resets_at: t + 3600 },
+            seven_day: { used_percentage: 80, resets_at: t + 86400 },
+          },
+        }),
+        {},
+        dir,
+      );
+      expect(pct(dir)).toBe(80);
+      expect(snapshot(dir)!.turned_at).toBe(t - 100);
+    });
+
+    test("a new weekly window restarts the clock, and a real five_hour records one", async () => {
+      const { t, dir, blob } = setup();
+      await run(blob("idle", 1, [assistant(t - 5000)], t + 8 * 86400), {}, dir);
+      expect(pct(dir)).toBe(1);
+      expect(snapshot(dir)!.turned_at).toBe(t - 5000);
+      await run(
+        JSON.stringify({
+          session_id: "live",
+          transcript_path: transcript([assistant(t - 2)]),
+          rate_limits: {
+            five_hour: { used_percentage: 4, resets_at: t + 3600 },
+            seven_day: { used_percentage: 2, resets_at: t + 8 * 86400 },
+          },
+        }),
+        {},
+        dir,
+      );
+      expect(snapshot(dir)!.turned_at).toBe(t - 2);
+    });
+  });
+
   test("a CORRUPT existing file is replaced by a live blob", async () => {
     // The carry reads the existing file; a file it cannot parse must not wedge
     // the host (jq aborting on a bad --argjson would exit 2 and write nothing).

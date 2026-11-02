@@ -7,7 +7,7 @@
 // account-wide across models — there is no separate Fable-5 bucket; Fable 5 just
 // drains these windows ~2x faster (see README). `scripts/capture-ratelimits.sh`,
 // wired into the status line, writes one snapshot file per host into a snapshots
-// dir; this module reads them back and picks the most advanced payload PER WINDOW (see
+// dir; this module reads them back and picks one payload PER WINDOW (see
 // bestSnapshotFor). Because the limit is
 // account-global, any one machine's fresh snapshot is authoritative for the
 // whole account.
@@ -45,6 +45,12 @@ export interface RateLimitSnapshot {
    * demotable class is exactly what an expired window here would be.
    */
   fiveHourLast?: RateWindow | null;
+  /**
+   * The newest API turn behind this reading, in epoch seconds (`turned_at`,
+   * written by the capture script). Absent on a file no dated blob has written:
+   * one from an older script, or a new window's first undated write.
+   */
+  turnedAt?: number | null;
 }
 
 function parseWindow(v: unknown): RateWindow | null {
@@ -81,6 +87,7 @@ export function parseSnapshot(text: string): RateLimitSnapshot | null {
     fiveHour,
     sevenDay,
     fiveHourLast: parseWindow(o.five_hour_last),
+    turnedAt: typeof o.turned_at === "number" ? o.turned_at : null,
   };
 }
 
@@ -118,7 +125,7 @@ export function readSnapshots(dir: string): RateLimitSnapshot[] {
 
 /**
  * Read snapshots across several dirs at once (missing/unreadable dirs skipped).
- * The rate limit is account-wide, so the most advanced snapshot from ANY machine is
+ * The rate limit is account-wide, so a snapshot from ANY machine can be
  * authoritative — this is how the dashboard host folds in snapshots that other
  * machines sync in (e.g. `data/remote/<host>/…`) alongside its own local ones.
  */
@@ -249,6 +256,10 @@ function resetInsideWindow(w: RateWindow, resetSec: number): boolean {
  * fossil outlives any bound — nothing reaps it and its ts refreshes while
  * idle — so at the bound the card jumped back to the pre-reset percentage and
  * the gauge tick opened a second false drop-run.
+ *
+ * Since 2026-11-01 active sessions report none either, because Ultra has no
+ * 5-hour limit. With no peer proving, this filter drops nothing, and step 3c in
+ * `bestSnapshotFor` handles a reset instead.
  */
 function producedAfter(s: RateLimitSnapshot, resetSec: number): boolean {
   // The carried `fiveHourLast` counts here and only here — see its doc.
@@ -294,8 +305,8 @@ export interface WindowSnapshots {
 
 /**
  * The payload that should supply ONE window, chosen from every host's
- * snapshots. The limit is account-wide, so whichever machine carries the
- * furthest-along reading of that window is authoritative.
+ * snapshots. The limit is account-wide, so the machine these steps select is
+ * authoritative for that window.
  *
  * PER WINDOW, and that is the whole design. A single "best snapshot" that had
  * to supply both cards is not a well-defined thing to ask for: the rule it
@@ -323,7 +334,7 @@ export interface WindowSnapshots {
  * host name, and two payloads from one host still tie. `readSnapshots` sorting
  * is what makes such a tie resolve the same way twice. See both.
  *
- * The four steps:
+ * The steps:
  *
  *   1. BEARING — only payloads that actually carry this window compete. This is
  *      the step that fixes round 3: a 5h-only blob has no opinion about the
@@ -348,6 +359,7 @@ export interface WindowSnapshots {
  *      highest weekly percentage is the pre-reset one. See `producedAfter` for
  *      why a payload with no window to read counts against itself here and
  *      nowhere else, and why a carried `fiveHourLast` counts only here.
+ *   3c. NEWEST TURN (weekly only) — see the comment at the step below.
  *   4. ADVANCEMENT — a later `resets_at` (a newer window) and then a higher
  *      percentage within the same window order two readings by when the API
  *      produced them, regardless of the ts stamped on the file. Capture ts and
@@ -390,6 +402,23 @@ export function bestSnapshotFor(
       (s) => !resetInsideWindow(s.sevenDay!, resetSec) || producedAfter(s, resetSec),
     );
     if (proven.length) candidates = proven;
+  }
+  // 3c. NEWEST TURN — with no five_hour reported (Ultra has no 5-hour limit), a
+  // host's `turned_at` is the only date on its reading. Within the latest weekly
+  // window the newest turn wins whatever its percentage, so one host's post-reset
+  // reading beats an idle host's pre-reset one. A file with no clock stands the
+  // step aside only if it was written at or after that turn: it may then hold a
+  // newer reading. Written before it, it cannot.
+  if (window === "sevenDay") {
+    const top = Math.max(...candidates.map((s) => s.sevenDay!.resetsAt));
+    const latest = candidates.filter((s) => s.sevenDay!.resetsAt === top);
+    const dated = latest.filter((s) => s.turnedAt != null);
+    if (dated.length) {
+      const newest = Math.max(...dated.map((s) => s.turnedAt!));
+      if (!latest.some((s) => s.turnedAt == null && s.ts >= newest)) {
+        candidates = dated.filter((s) => s.turnedAt === newest);
+      }
+    }
   }
   let best: RateLimitSnapshot | null = null;
   for (const s of candidates) {

@@ -6,7 +6,7 @@
 # (`.rate_limits.five_hour` / `.rate_limits.seven_day`) — never in the
 # transcripts the rest of the pipeline parses. This script reads that blob on
 # stdin and writes a compact per-host snapshot into the dashboard's
-# data/ratelimits/ dir, which the server reads back (most-advanced wins).
+# data/ratelimits/ dir, which the server reads back (one winner per window; see bestSnapshotFor).
 #
 # Wire it into ~/.claude/statusline.sh with a single backgrounded line right
 # after `input=$(cat)` (backgrounded so it never adds latency to the prompt):
@@ -18,7 +18,7 @@
 #
 # The limits are account-wide (shared across all models — Fable 5 just drains
 # them faster), so a snapshot from any one machine is authoritative for the whole
-# account. The dashboard folds together the most advanced snapshot from EVERY machine
+# account. The dashboard selects among the snapshots from EVERY machine
 # it can see, so the gauge tracks whichever host you're actively using — but only
 # machines whose snapshots reach the dashboard host count.
 #
@@ -89,18 +89,46 @@ mkdir -p "$DIR"
 # every live write would regress forever — a stale-by-ts existing file means
 # nothing fresher is coming.
 #
-# One refusal ignores that override: a blob with no five_hour, carrying a
+# Two refusals ignore that override. The first: a blob with no five_hour, carrying a
 # session_id other than the one whose five_hour the file holds or carries
 # (`five_hour_session`), in the same weekly window. Such a session last turned
 # in an earlier window, so its weekly % adds nothing, and after a counter reset
 # it is the pre-reset number. Measured 2026-10-19: four idle sessions
 # re-rendered 90/64/62/58 % every 10 s while the live one reported 3 %, and the
 # 90 % held the file.
+#
+# Ultra has no 5-hour limit, so blobs carry no five_hour and only the holder could
+# write: macpro's file sat at 72 % through nine hours of active use (2026-11-01).
+# So a session's last API turn dates its blob, and the newest turn wins whatever
+# its percentage. The transcript's mtime dates nothing: a running session touches
+# it hourly. A dated blob over a file with no clock writes unless it is lower and
+# its turn is no newer than the file's last write. The second refusal: an undated
+# blob never replaces a clocked file in the same weekly window. If every blob ever
+# went undated, the file would freeze, and its ts would raise the stale badge.
 out="$DIR/$HOST.json"
 carry=null
 carry_sid=null
+
+# The newest real assistant row's time, or 0. The ladder stops at the first read
+# that finds one: request-dump lines can fill the last 64 KB of a transcript.
+last_turn() {
+  [ -f "$1" ] || { echo 0; return 0; }
+  local bytes found
+  for bytes in 65536 1048576 16777216; do
+    found=$(tail -c "$bytes" "$1" | grep -a '"type":"assistant"' | tail -n 50 | jq -Rr '
+      fromjson? | select(.type == "assistant" and (.isSidechain | not)
+        and (.isApiErrorMessage | not) and (.message.model != "<synthetic>"))
+      | .timestamp | sub("\\.[0-9]+Z$"; "Z") | fromdate
+    ' 2>/dev/null | tail -n 1) || true
+    [ -n "$found" ] && { echo "$found"; return 0; }
+  done
+  echo 0
+}
+transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null || true)
+turned=$(last_turn "$transcript")
+
 if [ -f "$out" ]; then
-  behind=$(printf '%s' "$input" | jq -r --argjson now "$now" \
+  behind=$(printf '%s' "$input" | jq -r --argjson now "$now" --argjson turned "$turned" \
     --slurpfile old "$out" '
     # The 5h term is the window each side last turned in: a file with a
     # holder counts its carried one, and the holder'"'"'s own five_hour-less blob
@@ -112,11 +140,19 @@ if [ -f "$out" ]; then
     | (if $o.five_hour_session != null then ($o.five_hour // $o.five_hour_last) else $o.five_hour end) as $ow
     | (($sid != null) and ($sid == $o.five_hour_session)) as $holder
     | (.rate_limits.five_hour // (if $holder then $ow else null end)) as $nw
-    | ((.rate_limits.five_hour == null) and ($sid != null)
-        and ($o.five_hour_session != null) and ($holder | not)
-        and (($o.five_hour // $o.five_hour_last) != null)
-        and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at))
-      or ((($o.ts // 0) >= ($now - 1800)) and ((.rate_limits | key($nw)) < ($o | key($ow))))
+    | ((.rate_limits.seven_day.used_percentage // -1) < ($o.seven_day.used_percentage // -1)) as $lower
+    | (($o.ts // 0) >= ($now - 1800)) as $fresh
+    | if (.rate_limits.five_hour == null) and ($turned > 0)
+         and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at)
+      then (if $o.turned_at != null then $turned < $o.turned_at else $lower and ($turned <= ($o.ts // 0)) end)
+      else ((.rate_limits.five_hour == null) and ($o.turned_at != null)
+            and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at))
+           or ((.rate_limits.five_hour == null) and ($sid != null)
+            and ($o.five_hour_session != null) and ($holder | not)
+            and (($o.five_hour // $o.five_hour_last) != null)
+            and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at))
+           or ($fresh and ((.rate_limits | key($nw)) < ($o | key($ow))))
+      end
   ' 2>/dev/null || echo false)
   [ "$behind" = "true" ] && exit 0
   # Carry the host's last real five_hour under a blob that offers none. The
@@ -134,23 +170,29 @@ if [ -f "$out" ]; then
   # too: the counter is monotone within a window, so a higher reading came
   # from a later turn than the carried one, and is post-reset if that was.
   # A LOWER reading is a possible counter reset that window predates, and a
-  # new window is one it says nothing about: both go through plain.
-  carry=$(printf '%s' "$input" | jq -c --slurpfile old "$out" '
+  # new window is one it says nothing about: both go through plain. A dated blob
+  # inherits the window only when its turn provably came later: over a clock, or
+  # past the window's end. Without that, a session idle since before the window
+  # would gain proof of a turn it never made.
+  carry=$(printf '%s' "$input" | jq -c --argjson turned "$turned" --slurpfile old "$out" '
     ($old[0] // {}) as $o
     | ($o.five_hour // $o.five_hour_last) as $last
     | if ($last != null) and (.rate_limits.five_hour == null)
          and (.rate_limits.seven_day.resets_at == $o.seven_day.resets_at)
          and ((.rate_limits.seven_day.used_percentage // -1) >= ($o.seven_day.used_percentage // -1))
+         and (($turned == 0) or ($o.turned_at != null) or (.session_id == $o.five_hour_session)
+              or ($turned >= $last.resets_at))
       then $last else null end
   ' 2>/dev/null) || carry=null
   [ -n "$carry" ] || carry=null
-  # The carried window keeps its holder only under the holder's own blob: any
-  # other writer (a session-less blob, a legacy file's) cannot prove it is that
-  # window's continuation.
+  # The carried window keeps its holder under the holder's own blob, and passes
+  # to a dated blob that inherited it. Any other writer (a session-less blob, a
+  # legacy file's) cannot prove it is that window's continuation.
   if [ "$carry" != null ]; then
-    carry_sid=$(printf '%s' "$input" | jq -c --slurpfile old "$out" '
+    carry_sid=$(printf '%s' "$input" | jq -c --argjson turned "$turned" --slurpfile old "$out" '
       ($old[0].five_hour_session // null) as $h
-      | if ($h != null) and (.session_id == $h) then $h else null end
+      | if (.session_id != null) and (($turned > 0) or (.session_id == $h))
+        then .session_id else null end
     ' 2>/dev/null) || carry_sid=null
     [ -n "$carry_sid" ] || carry_sid=null
   fi
@@ -162,7 +204,16 @@ fi
 find "$DIR" -maxdepth 1 -name ".$HOST.json.tmp.*" -mmin +5 -delete 2>/dev/null || true
 
 tmp="$DIR/.$HOST.json.tmp.$$"
-if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson carry "$carry" --argjson carry_sid "$carry_sid" '
+# The clock: a window's newest turn, kept across a blob that cannot date itself.
+old_clock=null
+if [ -f "$out" ]; then
+  old_clock=$(printf '%s' "$input" | jq -c --slurpfile old "$out" '
+    if .rate_limits.seven_day.resets_at == $old[0].seven_day.resets_at
+    then ($old[0].turned_at // null) else null end
+  ' 2>/dev/null) || old_clock=null
+  [ -n "$old_clock" ] || old_clock=null
+fi
+if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson carry "$carry" --argjson carry_sid "$carry_sid" --argjson turned "$turned" --argjson old_clock "$old_clock" '
   {
     ts: $ts,
     host: $host,
@@ -171,6 +222,7 @@ if printf '%s' "$input" | jq -c --arg host "$HOST" --argjson ts "$now" --argjson
     five_hour: (.rate_limits.five_hour // null),
     five_hour_last: $carry,
     five_hour_session: (if .rate_limits.five_hour != null then (.session_id // null) else $carry_sid end),
+    turned_at: ([$old_clock, (if $turned > 0 then $turned else null end)] | map(select(. != null)) | max),
     seven_day: (.rate_limits.seven_day // null),
     rate_limits: .rate_limits
   }' > "$tmp" 2>/dev/null; then
