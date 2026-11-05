@@ -7,9 +7,9 @@
   SSO-authorized gh), NOT the mini: `make install-confirm-export`, which renders
   __BUN__, __REPO__, __LOGDIR__, __CONFIG_PATH__ and __HOME__.
 
-  Every 10 minutes it runs two `gh pr list` calls (a probe, then the search) per exported repo (the config's
+  Every 10 minutes it runs a `gh pr list` probe and a plain merged list per exported repo (the config's
   repoPaths/repoUrls slugs whose owner is in `confirmExportOwners`, default
-  example-org, plus `confirmExportRepos`), limited to your own PRs (author:@me),
+  example-org, plus `confirmExportRepos`), limited to the PRs you authored or merged,
   and writes the merged PRs to
   ~/.claude/projects/.claude-usage-confirm-export.json, atomically. That file is
   INSIDE the tree com.rune.claude-usage-push already rsyncs to the mini's

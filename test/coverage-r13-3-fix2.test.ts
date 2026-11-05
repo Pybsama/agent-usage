@@ -1,5 +1,5 @@
-// Round-13 R13-3, fix round 2: a branch target no head names falls to the
-// clock (same repo only), the plan rollup reads the same head refs as
+// Round-13 R13-3, fix round 2: a branch target no head names credits nothing
+// (v37; it fell to the clock until then), the plan rollup reads the same head refs as
 // `/api/pipeline`, and the numberless window's `repoUrls` keys are pinned.
 import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -73,7 +73,7 @@ const ledger = (over: Partial<LedgerInput>) =>
   });
 const reviewed = (l: ReturnType<typeof ledger>) => l.merges.filter((m) => m.reviewed).map((m) => m.prNumber);
 
-describe("item 1: a branch target no head names is placed by the clock, onto its own repo only", () => {
+describe("item 1: a branch target credits by head or not at all (v37, was the clock)", () => {
   test("a resolved head wins over the clock: #636, not the first merge after the launch", () => {
     const l = ledger({
       merges: [merged(0, 635), merged(600, 636)],
@@ -83,42 +83,39 @@ describe("item 1: a branch target no head names is placed by the clock, onto its
     expect(reviewed(l)).toEqual([636]);
   });
 
-  test("no head names the branch: the clock credits the next merge of the target's repo", () => {
-    // RuneLind/claude-usage@r13-fix-loop: the export lists example-org only, so no head.
+  test("no head names the branch: nothing, though #635 is the next merge of the target's repo", () => {
     // #600's head is another branch; #635 has no known head (r15 fix round 2).
     const l = ledger({
       merges: [merged(0, 635)],
       prHeads: [head(-60, 600, "other-branch")],
       reviews: [review("RuneLind/muninn@feat-x")],
     });
-    expect(reviewed(l)).toEqual([635]);
+    expect(reviewed(l)).toEqual([]);
   });
 
-  test("...and never another repo's merge, even the one the clock picks", () => {
-    // The clock's pick is huginn #12: vetoed, and no later muninn row is sought.
+  test("...and never another repo's merge", () => {
     const l = ledger({
       merges: [merged(0, 12, HUGINN), merged(300, 635)],
       reviews: [review("RuneLind/muninn@feat-x")],
     });
     expect(reviewed(l)).toEqual([]);
-    // Same session, the clock's pick IS muninn: credited.
     const l2 = ledger({
       merges: [merged(0, 635), merged(300, 12, HUGINN)],
       reviews: [review("RuneLind/muninn@feat-x")],
     });
-    expect(reviewed(l2)).toEqual([635]);
+    expect(reviewed(l2)).toEqual([]);
   });
 
-  test("heads that name the branch decide: ambiguous or out of reach credits nothing, never the clock", () => {
+  test("heads decide: ambiguous, out of reach or none credits nothing", () => {
     const reviews = [review("RuneLind/muninn@feat-x")];
-    // Two PRs had that head: nothing, though #635 is the clock's pick.
+    // Two PRs had that head: nothing.
     expect(
       reviewed(ledger({ merges: [merged(0, 635), merged(60, 636)], prHeads: [head(0, 635, "feat-x"), head(60, 636, "feat-x")], reviews })),
     ).toEqual([]);
-    // The one head merged before the launch: nothing, though #635 is in the clock's backward reach.
+    // The one head merged before the launch: nothing.
     expect(reviewed(ledger({ merges: [merged(-1000, 635)], prHeads: [head(-1000, 635, "feat-x")], reviews }))).toEqual([]);
-    // No head names it at all: the clock reaches back to #635.
-    expect(reviewed(ledger({ merges: [merged(-1000, 635)], reviews }))).toEqual([635]);
+    // No head names it at all: nothing, a merge before the launch included.
+    expect(reviewed(ledger({ merges: [merged(-1000, 635)], reviews }))).toEqual([]);
   });
 });
 

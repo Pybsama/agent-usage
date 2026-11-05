@@ -1,6 +1,5 @@
 // Round-15 P4, fix round 1 batch 1: an open head obeys the merged head's
-// reach rule (the ledger's generation time standing in for the merge) and
-// never displaces the clock's pick of another PR; stale OPEN rows are
+// reach rule (the ledger's generation time standing in for the merge); stale OPEN rows are
 // re-asked, cleared by NOT_FOUND, aged out; both gh halves count alike.
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -84,11 +83,11 @@ describe("item 1: an open head's reach and precedence", () => {
   // three days later.
   const merges = [attempt(2640, 10, true), attempt(3 * DAY, 20, false)];
 
-  test("(a) an open #20 never takes the launch the clock places on #10", () => {
-    expect(reviewed({ merges })).toEqual([10]);
-    expect(reviewed({ merges, prHeads: [open(20)], nowIso: at(3 * DAY + 3600) })).toEqual([10]);
-    // Out of the open head's reach: the clock's #10 still stands.
-    expect(reviewed({ merges, prHeads: [open(20)], nowIso: at(20 * DAY) })).toEqual([10]);
+  test("(a) an open #20 credits only itself, and #10, with no head on the branch, nothing (v37)", () => {
+    expect(reviewed({ merges })).toEqual([]);
+    expect(reviewed({ merges, prHeads: [open(20)], nowIso: at(3 * DAY + 3600) })).toEqual([20]);
+    // Out of the open head's reach: nothing.
+    expect(reviewed({ merges, prHeads: [open(20)], nowIso: at(20 * DAY) })).toEqual([]);
   });
 
   test("(a) a merged #10 credited by head keeps it when an open #20 reuses the branch", () => {
@@ -116,9 +115,9 @@ describe("item 1: an open head's reach and precedence", () => {
   });
 });
 
-// Fix round 2 batch 1, item 1: the clock never places a branch target on a
-// row whose PR has a known head (merged or open) on another branch.
-describe("fix round 2 item 1: a known head on another branch vetoes the clock", () => {
+// Fix round 2 batch 1, item 1: a known head on another branch credits nothing.
+// Since v37 no clock runs for a branch target, so these pin that it stays so.
+describe("fix round 2 item 1: a known head on another branch takes no credit", () => {
   const other = (pr: number, mergedSec: number | null): PrHeadRef => ({
     repo: MEADOW,
     prNumber: pr,
@@ -139,16 +138,15 @@ describe("fix round 2 item 1: a known head on another branch vetoes the clock", 
     expect(reviewed({ merges, prHeads: [other(15, 2640), open(20)], nowIso: at(DAY) })).toEqual([]);
   });
 
-  test("an OPEN head on another branch vetoes the clock's row too", () => {
+  test("an OPEN head on another branch takes no credit either", () => {
     const merges = [attempt(2640, 15, false), attempt(3600, 20, false)];
     expect(reviewed({ merges, prHeads: [other(15, null), open(20)], nowIso: at(DAY) })).toEqual([20]);
   });
 
-  test("no head names the branch: the clock skips a row whose PR's head is another branch", () => {
+  test("no head names the branch: nothing, whether the row's PR has a head on another branch or none (v37)", () => {
     const merges = [attempt(2640, 15, true)];
     expect(reviewed({ merges, prHeads: [other(15, 2640)], nowIso: at(DAY) })).toEqual([]);
-    // A row of a PR with no known head still takes the clock.
-    expect(reviewed({ merges: [attempt(2640, 16, true)], prHeads: [other(15, 2640)], nowIso: at(DAY) })).toEqual([16]);
+    expect(reviewed({ merges: [attempt(2640, 16, true)], prHeads: [other(15, 2640)], nowIso: at(DAY) })).toEqual([]);
   });
 });
 

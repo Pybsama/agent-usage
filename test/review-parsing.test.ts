@@ -459,13 +459,9 @@ describe("C3: a branch target credits the PR whose head that branch was", () => 
     }
   });
 
-  test("a branch that headed several merged PRs, or none in reach, credits nothing; the clock never runs", () => {
+  test("a branch that headed several merged PRs, none in reach, or no PR at all credits nothing", () => {
     const reviews = [review({ repo: "=RuneLind/muninn@felles-wiki-publish" })];
-    // A branch NO head names falls to the clock instead (fix round 2,
-    // test/coverage-r13-3-fix2.test.ts), onto a PR with no known head.
-    expect(reviewedPrs(ledger({ merges: [merged(0, 635)], prHeads: [head(-60, 600, "other")], reviews }))).toEqual([
-      [635, 1],
-    ]);
+    expect(reviewedPrs(ledger({ merges: [merged(0, 635)], prHeads: [head(-60, 600, "other")], reviews }))).toEqual([]);
     expect(
       reviewedPrs(
         ledger({
@@ -572,9 +568,7 @@ describe("C3 and the fork filter, read through the store", () => {
       source: "handback",
       markersVersion: PIPELINE_MARKERS_VERSION,
     });
-    // In s_merge the clock fallback credits #635 (fix round 2: no head names
-    // the branch); s_review, which merged nothing, pins that the row is no head.
-    expect(verdicts(store)).toBe(sessionId === "s_merge" ? 1 : 0);
+    expect(verdicts(store)).toBe(0);
     store.close();
   });
 

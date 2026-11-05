@@ -710,10 +710,16 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    bun run src/main.ts confirm-export --config claude-usage.json \
        --out ~/.claude/projects/.claude-usage-confirm-export.json
    ```
-   Two `gh pr list` calls per repo: a reachability probe without `--search`
+   Two `gh pr list` calls per repo, three when the list is asked again: a reachability probe
    (`--state open --json number,state,headRefName,author`, whose answer is also
    the repo's open PRs, round 15), then
-   `gh pr list -R <slug> --state merged --search "merged:>=<since>" --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id`,
+   `gh pr list -R <slug> --state merged --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id --limit 300`,
+   asked again at `--limit 1000` when the first answer ends inside the window,
+   and cut to the window on this side. Neither call may use `--search`, or
+   `--author`, which gh turns into a search: on 2026-11-04 search returned 0 of
+   meadow-web's 96 merged PRs since Oct 5 and 2 of meadow-api's 58. gh lists by
+   creation, newest first, so a repo past the limit reads as truncated only when
+   its deepest entry is still inside the window. The call runs
    for every `repoPaths` key (configured or derived from a checkout's remote,
    see `repoPaths` above) or `repoUrls` value whose owner is in
    `confirmExportOwners` (default `example-org`), plus every `confirmExportRepos`
@@ -736,14 +742,14 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    written atomically. `paths` lists the laptop's checkout of every repo it
    knows one of, at any owner, so the mini learns slug ↔ path pairs without a
    `repoPaths` entry; a file without it (an older build) reads as no pairs. A successful call replaces that repo's list with the
-   window; a repo whose call fails keeps the previous file's list **and its
+   window, logging once any PR the previous file held inside the window and the
+   answer lacks, since a silent replace is how two repos went to 0; the next
+   complete answer restores them. A repo whose call fails keeps the previous file's list **and its
    `listedAt`**, so the mini can tell how old that list is; when every repo
    fails nothing is written. Each run logs one summary line with the per-repo
-   counts, plus one line per failing repo. Before trusting a repo's list, the
-   export probes the repo with `gh pr list -R <slug> --state merged --limit 1`
-   (no `--search`): search answers `[]` with exit 0 for a repo the token cannot
-   read — a nonexistent slug, or a example-org repo once SSO lapses — while the
-   probe fails, so the repo counts as failed and keeps its previous list.
+   counts, plus one line per failing repo. A repo the token cannot read, a
+   nonexistent slug or a example-org repo once SSO lapses, fails the probe, so it
+   counts as failed and keeps its previous list.
    A example-org repo the laptop has a checkout of, and has run a session in, is
    listed without config; one it has none of must be named in `repoUrls` or
    `confirmExportRepos`. The mini's refresh names a gap as `not in any export`.

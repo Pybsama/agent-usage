@@ -6,8 +6,8 @@
 // SAML SSO, so both of `merge-confirm.ts`'s paths are closed there — `git log`
 // has no checkout, and `gh pr view` answers "Resource protected by organization
 // SAML enforcement". The laptop has both. So the laptop lists the merged PRs of
-// those repos with two `gh pr list` calls per repo (a reachability probe, then
-// the search), after one `gh api user` per run, and writes them to a file; the
+// those repos with a `gh pr list` reachability probe and a plain merged list per
+// repo, after one `gh api user` per run, and writes them to a file; the
 // existing transcript push carries the file to the mini (it lives inside the
 // pushed tree, `~/.claude/projects/`, and is not a `.jsonl`, so no transcript
 // walker reads it; the transport-freshness walk, which reads every file's
@@ -43,10 +43,23 @@ export const CONFIRM_EXPORT_FILE = ".claude-usage-confirm-export.json";
 /** Owners exported when the config names none. */
 export const CONFIRM_EXPORT_DEFAULT_OWNERS = ["example-org"] as const;
 
-/** `--limit` for one `gh pr list`; a repo that hits it is reported as truncated. */
+/**
+ * The most a repo's merged list asks `gh pr list` for. A repo that hits it is
+ * truncated only when the list ends inside the window (`parseGhPrListCounted`):
+ * meadow-api and meadow-web hold 3237 and 3072 merged PRs (GraphQL `totalCount`,
+ * 2026-11-05), and neither loses anything to it.
+ */
 export const CONFIRM_EXPORT_GH_LIMIT = 1000;
 
-/** Timeout for each `gh pr list` call (the probe and the search, so a repo's worst case is twice this) — a paginated call, so longer than a `view`. */
+/**
+ * The first ask for a repo's merged list; `spawnGhPrList` asks for
+ * `CONFIRM_EXPORT_GH_LIMIT` only when this one ends inside the window. Measured
+ * 2026-11-05: 1000 from meadow-api took 22 s (10 GraphQL pages), against a run
+ * every 10 minutes, and its 90-day window holds 151.
+ */
+export const CONFIRM_EXPORT_GH_FIRST_LIMIT = 300;
+
+/** Timeout for each `gh pr list` call — a paginated call, so longer than a `view`. */
 export const CONFIRM_EXPORT_GH_TIMEOUT_MS = 60_000;
 
 /**
@@ -160,13 +173,14 @@ export function exportSlugs(
 }
 
 /**
- * The reachability probe before each list: `gh pr list` WITHOUT `--search`
- * fails on a repo the token cannot read. With `--search` it does not — measured
- * 2026-10-03, a nonexistent slug answers `[]` exit 0, and GitHub search drops
- * SAML-protected results silently — so a lapsed example-org SSO would otherwise
- * replace every list with `[]`. Same GraphQL `repository` query as the `gh pr
- * view` the mini saw fail with "Resource protected by organization SAML
- * enforcement".
+ * The reachability probe before each list, a plain `gh pr list`: it fails on a
+ * repo the token cannot read, with the same GraphQL `repository` query as the
+ * `gh pr view` the mini saw fail with "Resource protected by organization SAML
+ * enforcement". Nothing here may go through `--search` (or `--author`, which
+ * gh turns into a search): a nonexistent slug answers `[]` exit 0, GitHub search
+ * drops SAML-protected results silently (measured 2026-10-03), and it returned
+ * 0 of meadow-web's 96 merged PRs since Oct 5 and 2 of meadow-api's 58
+ * (2026-11-04, cause on GitHub's side not established).
  *
  * THE OPEN LIST, too (round 15): the probe lists the repo's open PRs, every
  * author, so their heads cost no extra call; `parseGhOpenList` keeps the
@@ -178,7 +192,7 @@ const ghRepoProbeArgv = (gh: string, slug: string, limit: number) =>
 /** The fields the probe's open list asks for; `parseGhOpenList` reads them. */
 export const CONFIRM_EXPORT_GH_OPEN_FIELDS = "number,state,headRefName,author";
 
-/** One repo's lists: `out` the merged search, `openOut` the probe's open list (absent from a runner that has none). */
+/** One repo's lists: `out` its merged list, not yet cut to the window, `openOut` the probe's open list (absent from a runner that has none). */
 export type GhListRunner = (
   slug: string,
   sinceDate: string,
@@ -207,10 +221,12 @@ async function spawnGh(argv: string[]): ReturnType<GhListRunner> {
 export const CONFIRM_EXPORT_GH_FIELDS = "number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id";
 
 /**
- * `gh pr list` of one repo's PRs merged since a date — EVERY author, one call
- * (R13-3) — after the reachability probe (`ghRepoProbeArgv`); a failing probe
- * fails the repo. The caller filters to the user's own PRs (`parseGhPrList`)
- * before anything is written, so colleagues' PRs never reach the file.
+ * `gh pr list` of one repo's merged PRs, newest first and EVERY author (R13-3),
+ * after the reachability probe (`ghRepoProbeArgv`); a failing probe fails the
+ * repo. gh has no date filter without search, so the caller cuts the list to the
+ * window and to the user's own PRs (`parseGhPrListCounted`) before anything is
+ * written, and colleagues' PRs never reach the file. Asks for
+ * `CONFIRM_EXPORT_GH_FIRST_LIMIT`, then `limit` when that ends inside the window.
  */
 export async function spawnGhPrList(
   slug: string,
@@ -221,12 +237,14 @@ export async function spawnGhPrList(
   if (!gh) return { ok: false, out: "", error: `gh not found on PATH or at ${GH_FALLBACK_PATHS.join(", ")}` };
   const probe = await spawnGh(ghRepoProbeArgv(gh, slug, limit));
   if (!probe.ok) return { ok: false, out: "", error: `repo not reachable: ${probe.error}` };
-  const list = await spawnGh([
-    gh, "pr", "list", "-R", slug, "--state", "merged",
-    "--search", `merged:>=${sinceDate}`,
-    "--json", CONFIRM_EXPORT_GH_FIELDS,
-    "--limit", String(limit),
-  ]);
+  const listUpTo = (n: number) =>
+    spawnGh([gh, "pr", "list", "-R", slug, "--state", "merged", "--json", CONFIRM_EXPORT_GH_FIELDS, "--limit", String(n)]);
+  const first = Math.min(CONFIRM_EXPORT_GH_FIRST_LIMIT, limit);
+  let list = await listUpTo(first);
+  if (list.ok && first < limit) {
+    const parsed = parseGhPrListCounted(list.out, undefined, sinceDate);
+    if (parsed && parsed.listed >= first && parsed.endsInWindow) list = await listUpTo(limit);
+  }
   return list.ok ? { ...list, openOut: probe.out } : list;
 }
 
@@ -279,17 +297,33 @@ const loginOf = (x: unknown): string | undefined => {
 /**
  * A `gh pr list --json CONFIRM_EXPORT_GH_FIELDS` answer, or null when it is not
  * one. With `user`, only the PRs that user authored or merged (case-insensitive
- * login) are kept — the export's privacy rule; without it, every PR.
+ * login) are kept — the export's privacy rule; without it, every PR. See
+ * `parseGhPrListCounted` for the window.
  */
 export function parseGhPrList(out: string, user?: string): ExportedPr[] | null {
   return parseGhPrListCounted(out, user)?.prs ?? null;
 }
 
 /**
- * `parseGhPrList`, plus `listed`: how many entries gh returned BEFORE the user
- * filter — what `--limit` truncates, so what the truncation check compares.
+ * `parseGhPrList`, plus `listed`: how many entries gh returned BEFORE any filter
+ * — what `--limit` truncates. With `sinceDate` (`YYYY-MM-DD`, UTC, the date
+ * granularity the search qualifier had), a PR merged before it is dropped, and
+ * `endsInWindow` says the list's deepest entry, the lowest PR number, is still
+ * inside the window.
+ *
+ * THE TRUNCATION TEST IS `listed >= limit && endsInWindow`. gh lists by creation,
+ * newest first, so a list that ends before the window has walked past every PR
+ * but one created before that entry and merged after it. `spawnGhPrList` stops at
+ * its first ask when that one's deepest entry is old, so such a PR is missed from
+ * rank 300 on, and the file does not try to catch it. Measured 2026-11-05 on a
+ * 1000-long list: the deepest PR merged inside 90 days sits at rank 184 in
+ * meadow-api and 189 in meadow-web.
  */
-export function parseGhPrListCounted(out: string, user?: string): { prs: ExportedPr[]; listed: number } | null {
+export function parseGhPrListCounted(
+  out: string,
+  user?: string,
+  sinceDate?: string,
+): { prs: ExportedPr[]; listed: number; endsInWindow: boolean } | null {
   let j: unknown;
   try {
     j = JSON.parse(out);
@@ -297,10 +331,17 @@ export function parseGhPrListCounted(out: string, user?: string): { prs: Exporte
     return null;
   }
   if (!Array.isArray(j)) return null;
+  const sinceMs = sinceDate === undefined ? null : Date.parse(sinceDate);
+  const inWindow = (mergedAt: string) => sinceMs === null || Date.parse(mergedAt) >= sinceMs;
   const prs: ExportedPr[] = [];
+  // The deepest entry, read before anything is filtered. One with no readable date
+  // counts as in the window: "truncated" is the alarm's safe side.
+  let deepest: any = null;
   for (const p of j as any[]) {
+    if (Number.isInteger(p?.number) && (deepest === null || p.number < deepest.number)) deepest = p;
     const oid = p?.mergeCommit?.oid;
     if (!Number.isInteger(p?.number) || typeof oid !== "string" || !oid || typeof p.mergedAt !== "string") continue;
+    if (!inWindow(p.mergedAt)) continue;
     const author = loginOf(p.author);
     const mergedBy = loginOf(p.mergedBy);
     if (user !== undefined) {
@@ -321,18 +362,26 @@ export function parseGhPrListCounted(out: string, user?: string): { prs: Exporte
       ...(nodeId ? { nodeId } : {}),
     });
   }
-  return { prs: prs.sort((a, b) => b.pr - a.pr), listed: j.length };
+  const endsInWindow = typeof deepest?.mergedAt !== "string" || Number.isNaN(Date.parse(deepest.mergedAt)) || inWindow(deepest.mergedAt);
+  return { prs: prs.sort((a, b) => b.pr - a.pr), listed: j.length, endsInWindow };
 }
 
 export interface ConfirmExportRepoResult {
   slug: string;
   ok: boolean;
   prs: number;
-  /** The repo hit `--limit`: older merges in the window are missing. */
+  /** The repo hit `--limit` with its list still inside the window: older merges in it are missing. */
   truncated?: boolean;
+  /**
+   * Merges the previous file held inside the window that this list did not return:
+   * the alarm that gh answered short, which is how meadow-web went to 0 unnoticed.
+   * The file takes the answer, so the alarm fires once, and the next complete list
+   * restores them.
+   */
+  dropped?: number[];
   /** The probe's open list hit `--limit` (gh's raw count, here): open heads past it are missing. */
   openTruncated?: number;
-  /** The `--limit` both lists were asked with; set when either hit it, for the log lines. */
+  /** The `--limit` the list that hit it was asked with, set for the log lines: the most either list may ask. */
   limit?: number;
   /** Its failed `gh` call's message; the previous file's list was kept, if any. */
   error?: string;
@@ -364,8 +413,9 @@ function readPrevious(path: string): ConfirmExportFile | null {
  * `writeJsonAtomic`), so the push never carries half a file.
  *
  * A successful call REPLACES that repo's list with the `--since` window (90
- * days by default, the ledger's own horizon, so what drops out is a merge the
- * mini no longer asks about). A repo whose call fails is reported, never fatal,
+ * days by default, the ledger's own horizon, so what ages out is a merge the
+ * mini no longer asks about), reporting what the previous file held inside the
+ * window and the answer lacks (`dropped`). A repo whose call fails is reported, never fatal,
  * and keeps the PREVIOUS file's list and its `listedAt` — a merge does not
  * un-merge, and dropping a repo for one failed call would make the mini's
  * confirmations depend on the last run's luck; `listedAt` is what tells the
@@ -401,11 +451,18 @@ export async function runConfirmExport(opts: {
   let anyOk = false;
   for (const slug of opts.slugs) {
     const res = await runGh(slug, sinceDate, limit);
-    const parsed = res.ok ? parseGhPrListCounted(res.out, user) : null;
-    const prs = parsed?.prs;
-    if (parsed && prs) {
+    const parsed = res.ok ? parseGhPrListCounted(res.out, user, sinceDate) : null;
+    if (parsed) {
       anyOk = true;
+      const prs = parsed.prs;
+      const listedPrs = new Set(prs.map((p) => p.pr));
+      // Another login's file holds other PRs by design, so only one's own can alarm.
+      const dropped =
+        previous?.user === user
+          ? (previous.repos[slug] ?? []).filter((p) => Date.parse(p.mergedAt) >= Date.parse(sinceDate) && !listedPrs.has(p.pr))
+          : [];
       repos[slug] = prs;
+      const truncated = parsed.listed >= limit && parsed.endsInWindow;
       const openParsed = res.openOut === undefined ? null : parseGhOpenListCounted(res.openOut, user);
       if (openParsed?.prs.length) open[slug] = openParsed.prs;
       listedAt[slug] = generatedAt;
@@ -416,10 +473,11 @@ export async function runConfirmExport(opts: {
         listedAt: generatedAt,
         // gh's raw count, not the user's slice of it: `--limit` cuts the list
         // before the filter runs (fix round 1).
-        ...(parsed.listed >= limit ? { truncated: true } : {}),
+        ...(truncated ? { truncated: true } : {}),
+        ...(dropped.length ? { dropped: dropped.map((p) => p.pr) } : {}),
         // The open list rides the probe with the same `--limit` (fix round 1 batch 3).
         ...(openParsed && openParsed.listed >= limit ? { openTruncated: openParsed.listed } : {}),
-        ...(parsed.listed >= limit || (openParsed && openParsed.listed >= limit) ? { limit } : {}),
+        ...(truncated || (openParsed && openParsed.listed >= limit) ? { limit } : {}),
       });
       continue;
     }
@@ -488,7 +546,8 @@ export function exportPaths(repoPaths: Record<string, string> | undefined): { sl
 
 /**
  * The export's log output: ONE summary line per run, plus one per failing or
- * truncated repo — the job runs every 10 minutes into a log nothing rotates.
+ * truncated repo and one per repo whose answer lacks a merge the file held — the
+ * job runs every 10 minutes into a log nothing rotates.
  */
 export function formatExportLog(result: ConfirmExportResult, out: string, sinceIso: string, nowIso: string): string[] {
   const ok = result.repos.filter((r) => r.ok);
@@ -510,6 +569,12 @@ export function formatExportLog(result: ConfirmExportResult, out: string, sinceI
       );
     } else if (r.truncated) {
       lines.push(`${nowIso} confirm-export: ${r.slug}: TRUNCATED at --limit ${r.limit}`);
+    }
+    if (r.ok && r.dropped?.length) {
+      lines.push(
+        `${nowIso} confirm-export: ${r.slug}: gh's list lacks ${r.dropped.length} merge(s) the previous file held: ` +
+          r.dropped.map((n) => `#${n}`).join(", "),
+      );
     }
     if (r.ok && r.openTruncated) lines.push(`${nowIso} confirm-export: ${r.slug}: open list TRUNCATED at --limit ${r.limit}`);
   }

@@ -1,6 +1,6 @@
 // Round-15 P4 (R15-5, #254, ruling E6): a `<known>-<suffix>` checkout folds
-// onto its repo, the branch-target clock veto compares canonical keys, and a
-// branch whose head is on an OPEN PR credits that PR by head.
+// onto its repo, and a branch whose head is on an OPEN PR credits that PR by head.
+// The clock veto this also pinned went with the clock arms (v37).
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -117,12 +117,12 @@ describe("meadow-api #3564: a worktree-keyed row of an open PR (#254)", () => {
     }
   };
 
-  test("no head: the row folds onto meadow-api and the clock veto lets the review through", () =>
+  test("no head: the row folds onto meadow-api, and the review credits nothing until its head is known (v37)", () =>
     withStore((store) => {
       const m = ledgerOf(store).merges.find((r) => r.prNumber === 3564)!;
       expect(m.repo).toBe(API);
-      expect(m.reviewed).toBe(true);
-      expect(m.review.placedBy).toEqual({ clock: 1 });
+      expect(m.reviewed).toBe(false);
+      expect(m.review.placedBy).toEqual({});
     }));
 
   test("an OPEN head in the export credits #3564 by head", () =>
@@ -145,17 +145,19 @@ describe("meadow-api #3564: a worktree-keyed row of an open PR (#254)", () => {
     }));
 });
 
-describe("the clock veto compares canonical keys on both sides (#254)", () => {
-  test("a `-wt-` sibling row passes a branch target's veto; another repo's row does not", () => {
-    for (const [repo, credited] of [
-      [`${API}-wt-hotfix`, true],
-      [`${EMPLOYER}/meadow-web`, false],
+describe("a branch target reaches a `-wt-` sibling's row (#254)", () => {
+  test("a `-wt-` sibling row takes a branch target by its head; with no head, no row does", () => {
+    const head: PrHeadRef = { repo: "example-org/meadow-api", prNumber: 77, headRef: "some-branch", mergedAt: "2026-10-17T12:00:00.000Z" };
+    for (const [repo, heads, credited] of [
+      [`${API}-wt-hotfix`, [head], true],
+      [`${API}-wt-hotfix`, [], false],
+      [`${EMPLOYER}/meadow-web`, [], false],
     ] as const) {
       const dir = scratch();
       const store = new SqliteStore(join(dir, "s.db"), { host: "mini" });
       try {
         seed(store, { kind: "merge-cmd", pr: 77, repo, project: API, target: "example-org/meadow-api@some-branch" });
-        const m = ledgerOf(store).merges.find((r) => r.prNumber === 77)!;
+        const m = ledgerOf(store, [...heads]).merges.find((r) => r.prNumber === 77)!;
         expect([repo, m.reviewed]).toEqual([repo, credited]);
       } finally {
         store.close();

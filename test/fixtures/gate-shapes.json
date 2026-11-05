@@ -443,7 +443,7 @@
           "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
         }
       ],
-      "expectCount": 17,
+      "expectCount": 19,
       "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the ledger's gate association — enumerating the state space."
@@ -489,7 +489,7 @@
           "text": "- **Class check at round 3:** at the third fix round touching the SAME surface, stop patching findings and state one line — enumerate the state space or defer to follow-up — then do that, not a fourth per-finding patch."
         }
       ],
-      "expectCount": 17,
+      "expectCount": 19,
       "kinds": ["class-check"],
       "channels": ["prose"],
       "line": "class check: round 3 on the merge-command shell lexer — deferring to follow-up, merging."
@@ -736,6 +736,71 @@
       "name": "opencode review floor: the rebuild-check line and its two decisions (E3)",
       "file": "opencode/review-floor.md",
       "text": "*\"rebuild check: PR N — D decisions, S slice-changing — rebuilding because …\"*. The disposition is one of two decisions, rebuild (`rebuilding`, `rebuilt`, `bygger om`, `bygget om`, or `fix round rebuild`) or patch (`patching`, `patched`, `patcher`, `lapper`, `lappet`, or `fix round patch`); any other word reads as no rebuild-check line."
+    },
+    {
+      "name": "page correction: the disposition the ledger reads, and its scope token (global, v37, parseVerifyStatements)",
+      "file": "global/CLAUDE.md",
+      "text": "That sweep's line keeps the normal shape with `no test surface: documentation` in the red→green slot, `page correction` as the disposition and a `<scope>` naming the page in one token the parser reads: letter first, only letters, digits and hyphens, at most 6 parts, no path, extension or leading date, no leading `no`, `not`, `non`, `never` or `skipped` part and no empty part (each of those leaves no row), and a digit in it (`how-we-build-1`), because a digitless token mints a weak scope and two with one tally fold into one row."
+    },
+    {
+      "name": "page correction: counted apart from injection per item (global, v37)",
+      "file": "global/CLAUDE.md",
+      "text": "The ledger reads the tag and counts these rounds apart from injection per item (markers v37)."
+    },
+    {
+      "name": "page correction: the disposition the ledger reads, and its scope token (review-floor, v37, parseVerifyStatements)",
+      "file": "review-floor/SKILL.md",
+      "text": "That sweep's line keeps the normal shape with `no test surface: documentation` in the red→green slot, `page correction` as the disposition and a `<scope>` naming the page in one token the parser reads: letter first, only letters, digits and hyphens, at most 6 parts, no path, extension or leading date, no leading `no`, `not`, `non`, `never` or `skipped` part and no empty part (each of those leaves no row), and a digit in it (`how-we-build-1`), because a digitless token mints a weak scope and two with one tally fold into one row."
+    },
+    {
+      "name": "page correction: counted apart from injection per item (review-floor, v37)",
+      "file": "review-floor/SKILL.md",
+      "text": "The ledger reads the tag and counts these rounds apart from injection per item (markers v37)."
+    },
+    {
+      "name": "page correction: the disposition the ledger reads, and its scope token (opencode, v37)",
+      "file": "opencode/review-floor.md",
+      "text": "That sweep's verify line keeps the shape above with `no test surface: documentation` in the red→green slot, `page correction` as the disposition and a `<scope>` naming the page in one token: letter first, only letters, digits and hyphens, at most 6 parts, no path, extension or leading date, no leading `no`, `not`, `non`, `never` or `skipped` part and no empty part (each of those leaves no row), and a digit in it (`how-we-build-1`), because a digitless token mints a weak scope and two with one tally fold into one row."
+    },
+    {
+      "name": "@uncommitted: names no ref and credits no merge (global, v37, branchTargetPr)",
+      "file": "global/CLAUDE.md",
+      "text": "Uncommitted work bound for a default branch with no PR has no head branch: its target reads `<owner>/<repo>@uncommitted`."
+    },
+    {
+      "name": "local/: a repo with no remote keeps the owner slot (global, v37, branchTargetPr)",
+      "file": "global/CLAUDE.md",
+      "text": "A repo with no remote reads `local/<repo>@<branch, sha or uncommitted>` and never drops the owner slot"
+    },
+    {
+      "name": "@uncommitted: names no ref and credits no merge (review-floor, v37, branchTargetPr)",
+      "file": "review-floor/SKILL.md",
+      "text": "Uncommitted work bound for a default branch with no PR has no head branch: its target reads `<owner>/<repo>@uncommitted`."
+    },
+    {
+      "name": "local/: a repo with no remote keeps the owner slot (review-floor, v37, branchTargetPr)",
+      "file": "review-floor/SKILL.md",
+      "text": "A repo with no remote reads `local/<repo>@<branch, sha or uncommitted>` and never drops the owner slot"
+    },
+    {
+      "name": "@uncommitted: names no ref and credits no merge (opencode, v37, branchTargetPr)",
+      "file": "opencode/review-floor.md",
+      "text": "Uncommitted work bound for a default branch with no PR has no head branch: its target reads `<owner>/<repo>@uncommitted`."
+    },
+    {
+      "name": "local/: a repo with no remote keeps the owner slot (opencode, v37, branchTargetPr)",
+      "file": "opencode/review-floor.md",
+      "text": "A repo with no remote reads `local/<repo>@<branch, sha or uncommitted>` and never drops the owner slot"
+    },
+    {
+      "name": "what a target credits (global, v37, branchTargetPr and the extractor)",
+      "file": "global/CLAUDE.md",
+      "text": "The ledger credits a branch form only through a PR head it names, so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
+    },
+    {
+      "name": "what a target credits (review-floor, v37, branchTargetPr and the extractor)",
+      "file": "review-floor/SKILL.md",
+      "text": "The ledger credits a branch form only through a PR head it names, so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
     }
   ]
 }

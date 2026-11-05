@@ -1766,8 +1766,7 @@ describe("the mandated statements still mint (markers v12)", () => {
         ["review-launch", 1, "=o/r"],
       ]);
       expect(briefEvents(`${phrase} the local branch`).map((e) => [e.kind, e.prNumber, e.repo])).toEqual([
-        ["review-launch", 9, "RuneLind/huginn"],
-        ["review-launch", 5, "muninn"],
+        ["review-launch", null, "="],
         ["review-target-malformed", null, null],
       ]);
     },
@@ -4312,10 +4311,10 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
     expect(refsOf("Review target: RuneLind/muninn@wiki-ref-links\nAlso see muninn #631.")).toEqual([
       [null, "=RuneLind/muninn@wiki-ref-links"],
     ]);
-    // The template's placeholder, or free text after the label, declares
-    // nothing, and the brief keeps the prose rules.
+    // The template's placeholder, or free text after the label, declares no
+    // ref, and since v37 the brief does not fall back to the prose rules.
     expect(reviewTargetLines("Review target: <PR URL>\n")).toBeNull();
-    expect(refsOf("Review target: the local branch\nReview muninn #5.")).toEqual([[5, "muninn"]]);
+    expect(refsOf("Review target: the local branch\nReview muninn #5.")).toEqual([[null, "="]]);
   });
 
   test("the verify template's opening makes a review launch; a role opener no longer does (v35, D6)", () => {
@@ -4376,7 +4375,7 @@ describe("v22: the declared review target (round-12 R12-4)", () => {
     ["medium the local branch `review-bench` (one commit 7dc19295 on top of b23792b5), line 42", "clock"],
     ["and fix what you recomend then /squash-pr-message", "clock"],
     ["high RuneLind/muninn@wiki-ref-links", "clock"],
-    ["medium\nReview target: RuneLind/muninn@wiki-ref-links", "clock"],
+    ["medium\nReview target: RuneLind/muninn@wiki-ref-links", "none"],
   ])("codeReviewArgsTarget(%p) → %s", (args, want) => {
     const t = codeReviewArgsTarget(args);
     expect(t.kind === "prs" ? t.prs.map((p) => `${p.pr} ${p.repo ?? "-"}`).join(", ") : t.kind).toBe(want);

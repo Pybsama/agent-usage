@@ -5,6 +5,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, u
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  CONFIRM_EXPORT_GH_FIRST_LIMIT,
+  parseGhPrListCounted,
+  spawnGhPrList,
   CONFIRM_EXPORT_FILE,
   exportSlugs,
   formatExportLog,
@@ -473,14 +476,15 @@ describe("confirm-export fix round 1", () => {
     try {
       const r = runCli(dir, { repoPaths: { "example-org/meadow-api": "/nowhere/a", "example-org/meadow-web": "/nowhere/b" } });
       expect(r.code).toBe(0);
-      // Per repo: the reachability probe (no --search), then the search list.
-      const lists = r.ghCalls.filter((c) => c.includes("--search"));
+      // Per repo: the reachability probe (the open list), then the merged list.
+      const lists = r.ghCalls.filter((c) => c.includes("--state merged"));
       expect(lists).toHaveLength(2);
       // One login lookup per run, then two calls per repo.
       expect(r.ghCalls).toHaveLength(5);
       expect(r.ghCalls[0]).toBe("api user --jq .login");
       for (const call of lists) {
-        expect(call).toMatch(/--search merged:>=\d{4}-\d{2}-\d{2} --json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id /);
+        expect(call).toContain("--json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id ");
+        expect(call).not.toContain("--search");
       }
       // ...and the file carries this host's checkout of each repo (round-13 R13-2).
       expect((JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile).paths).toEqual([
@@ -681,7 +685,7 @@ describe("confirm-export fix round 2", () => {
       [
         "#!/bin/sh",
         `printf '%s\\n' "$*" >> '${log}'`,
-        `case "$*" in *gone*--search*) echo '[]'; exit 0;; *gone*) echo "GraphQL: Could not resolve to a Repository with the name 'example-org/gone'. (repository)" >&2; exit 1;; esac`,
+        `case "$*" in *gone*) echo "GraphQL: Could not resolve to a Repository with the name 'example-org/gone'. (repository)" >&2; exit 1;; esac`,
         `case "$*" in "api user"*) echo RuneLind; exit 0;; esac`,
         `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"},"author":{"login":"RuneLind"},"mergedBy":{"login":"RuneLind"},"headRefName":"b"}]'`,
         "",
@@ -701,7 +705,7 @@ describe("confirm-export fix round 2", () => {
     return { code: proc.exitCode, stdout: proc.stdout.toString().trim().split("\n").filter(Boolean), out };
   };
 
-  test("a repo whose probe fails is a FAILED repo that keeps its list, even when search answers [] exit 0", () => {
+  test("a repo whose probe fails is a FAILED repo that keeps its list", () => {
     const dir = scratch();
     try {
       const r = runCli(
@@ -784,5 +788,238 @@ describe("confirm-export fix round 2", () => {
     );
     expect(lines).toHaveLength(2);
     expect(lines[1]).toBe(`${T0} confirm-export: example-org/meadow-api: TRUNCATED at --limit 1000`);
+  });
+});
+
+describe("round 17 R17-2: a plain list, cut to the window on this side", () => {
+  const entry = (n: number, mergedAt: string, login = "RuneLind") => ({
+    number: n,
+    title: `t${n}`,
+    mergedAt,
+    mergeCommit: { oid: `abcdef${n}` },
+    author: { login },
+    mergedBy: { login },
+    headRefName: `b${n}`,
+  });
+  const run = async (
+    out: string,
+    answer: object[],
+    opts: { limit?: number; slug?: string; sinceIso?: string } = {},
+  ) =>
+    runConfirmExport({
+      whoami: me,
+      out,
+      slugs: [opts.slug ?? "example-org/meadow-api"],
+      owners: ["example-org"],
+      host: "h",
+      sinceIso: opts.sinceIso ?? "2026-10-05T10:00:00.000Z",
+      runGh: async () => ({ ok: true, out: JSON.stringify(answer) }),
+      now: () => Date.parse("2026-11-05T12:00:00Z"),
+      ...(opts.limit !== undefined ? { limit: opts.limit } : {}),
+    });
+
+  test("a merge before the window stays out, and one on its first day stays in", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      const res = await run(out, [entry(30, "2026-10-05T00:00:01Z"), entry(29, "2026-10-04T23:59:59Z")]);
+      expect(res.written!.repos["example-org/meadow-api"]!.map((p) => p.pr)).toEqual([30]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a repo past the limit whose list ends before the window is not truncated", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      const res = await run(out, [entry(30, "2026-11-01T00:00:00Z"), entry(29, "2024-07-17T00:00:00Z")], { limit: 2 });
+      expect(res.repos[0]!.truncated).toBeUndefined();
+      expect(res.repos[0]!.limit).toBeUndefined();
+      expect(formatExportLog(res, out, "2026-10-05T10:00:00.000Z", "2026-11-05T12:00:00.000Z").join("\n")).not.toContain("TRUNCATED");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a repo at the limit whose list ends inside the window IS truncated, whatever order gh answered in", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      const res = await run(out, [entry(29, "2026-10-20T00:00:00Z"), entry(30, "2026-10-21T00:00:00Z")], { limit: 2 });
+      expect(res.repos[0]).toMatchObject({ truncated: true, limit: 2, prs: 2 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the deepest entry decides, whoever authored it: a colleague's old PR ends the walk", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      const res = await run(out, [entry(30, "2026-11-01T00:00:00Z"), entry(29, "2024-07-17T00:00:00Z", "colleague")], { limit: 2 });
+      expect(res.repos[0]!.truncated).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a successful list that lacks a held merge replaces it and raises the alarm once; an aged-out one goes quietly", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      await run(out, [entry(31, "2026-11-01T00:00:00Z"), entry(30, "2026-10-20T00:00:00Z"), entry(29, "2026-10-05T01:00:00Z")], {
+        sinceIso: "2026-10-01T00:00:00.000Z",
+      });
+      const res = await run(out, [entry(31, "2026-11-01T00:00:00Z")], { sinceIso: "2026-10-10T00:00:00.000Z" });
+      expect(res.written!.repos["example-org/meadow-api"]!.map((p) => p.pr)).toEqual([31]);
+      expect(res.repos[0]).toMatchObject({ ok: true, prs: 1, dropped: [30] });
+      const log = formatExportLog(res, out, "2026-10-10T00:00:00.000Z", "2026-11-05T12:00:00.000Z");
+      expect(log.some((l) => l.includes("example-org/meadow-api") && l.includes("lacks 1 merge") && l.includes("#30"))).toBe(true);
+      const again = await run(out, [entry(31, "2026-11-01T00:00:00Z")], { sinceIso: "2026-10-10T00:00:00.000Z" });
+      expect(again.repos[0]!.dropped).toBeUndefined();
+      expect(formatExportLog(again, out, "2026-10-10T00:00:00.000Z", "2026-11-05T12:00:00.000Z").join("\n")).not.toContain("lacks");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a merge held on the window's first instant still alarms", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      await run(out, [entry(30, "2026-10-05T00:00:00Z")]);
+      expect((await run(out, [entry(31, "2026-11-01T00:00:00Z")])).repos[0]!.dropped).toEqual([30]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a file another login wrote raises no alarm: it held other PRs by design", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      await run(out, [entry(30, "2026-10-20T00:00:00Z")]);
+      const file = JSON.parse(readFileSync(out, "utf8")) as ConfirmExportFile;
+      writeFileSync(out, JSON.stringify({ ...file, user: "colleague" }));
+      const res = await run(out, [entry(31, "2026-11-01T00:00:00Z")]);
+      expect(res.written!.repos["example-org/meadow-api"]!.map((p) => p.pr)).toEqual([31]);
+      expect(res.repos[0]!.dropped).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a repo whose call fails keeps its previous list as it stood, and raises no alarm", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      await run(out, [entry(30, "2026-10-20T00:00:00Z")]);
+      const res = await runConfirmExport({
+        whoami: me,
+        out,
+        slugs: ["example-org/meadow-api", "example-org/ok"],
+        owners: ["example-org"],
+        host: "h",
+        sinceIso: "2026-10-05T10:00:00.000Z",
+        runGh: async (slug) => (slug === "example-org/ok" ? { ok: true, out: JSON.stringify([entry(9, "2026-11-01T00:00:00Z")]) } : { ok: false, out: "", error: "SAML" }),
+        now: () => Date.parse("2026-11-05T12:00:00Z"),
+      });
+      expect(res.written!.repos["example-org/meadow-api"]!.map((p) => p.pr)).toEqual([30]);
+      expect(res.repos[0]).toMatchObject({ ok: false, keptPrevious: true, prs: 1 });
+      expect(res.repos[0]!.dropped).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    ["an old non-ISO date", "Nov 1 2000"],
+    ["a number Date.parse reads", "3"],
+    ["junk", "zzzz"],
+    ["empty", ""],
+  ])("a listed entry with %s stays out of the file, and a string compare would have let some in", (_name, mergedAt) => {
+    const answer = [entry(31, "2026-11-01T00:00:00Z"), { ...entry(30, "2026-11-01T00:00:00Z"), mergedAt }];
+    expect(parseGhPrListCounted(JSON.stringify(answer), undefined, "2026-10-05")!.prs.map((p) => p.pr)).toEqual([31]);
+  });
+
+  test.each([["null", null], ["empty", ""], ["junk that sorts low", "!!"], ["junk that sorts high", "zzzz"]])(
+    "a deepest entry with no readable date (%s) counts as inside the window, the alarm's safe side",
+    (_name, mergedAt) => {
+      const answer = [entry(30, "2026-11-01T00:00:00Z"), { ...entry(29, "2026-11-01T00:00:00Z"), mergedAt }];
+      expect(parseGhPrListCounted(JSON.stringify(answer), undefined, "2026-10-05")!.endsInWindow).toBe(true);
+    },
+  );
+
+  test("an empty answer parses and ends inside the window, and a merge at the window's first instant is in it", () => {
+    expect(parseGhPrListCounted("[]", undefined, "2026-10-05")).toEqual({ prs: [], listed: 0, endsInWindow: true });
+    const first = [entry(30, "2026-10-05T00:00:00Z")];
+    expect(parseGhPrListCounted(JSON.stringify(first), undefined, "2026-10-05")!.prs.map((p) => p.pr)).toEqual([30]);
+  });
+
+  test("a failing repo the previous file never held stays out of the new file", async () => {
+    const dir = scratch();
+    try {
+      const out = join(dir, CONFIRM_EXPORT_FILE);
+      await run(out, [entry(30, "2026-10-20T00:00:00Z")]);
+      const res = await runConfirmExport({
+        whoami: me,
+        out,
+        slugs: ["example-org/meadow-api", "example-org/new"],
+        owners: ["example-org"],
+        host: "h",
+        sinceIso: "2026-10-05T10:00:00.000Z",
+        runGh: async (slug) => (slug === "example-org/new" ? { ok: false, out: "", error: "SAML" } : { ok: true, out: JSON.stringify([entry(30, "2026-10-20T00:00:00Z")]) }),
+        now: () => Date.parse("2026-11-05T12:00:00Z"),
+      });
+      expect(Object.keys(res.written!.repos)).toEqual(["example-org/meadow-api"]);
+      expect(res.repos[1]).toEqual({ slug: "example-org/new", ok: false, prs: 0, error: "SAML" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a deepest entry before the window ends the walk", () => {
+    const old = [entry(30, "2026-11-01T00:00:00Z"), entry(29, "2024-01-01T00:00:00Z")];
+    expect(parseGhPrListCounted(JSON.stringify(old), undefined, "2026-10-05")!.endsInWindow).toBe(false);
+  });
+
+  test("spawnGhPrList never searches, and widens to the limit only when the first ask ends inside the window", async () => {
+    const dir = scratch();
+    try {
+      const log = join(dir, "gh.log");
+      const gh = join(dir, "gh");
+      // 300 entries newest-first, the deepest merged on the date the script is told.
+      writeFileSync(
+        gh,
+        [
+          "#!/bin/sh",
+          `printf '%s\\n' "$*" >> '${log}'`,
+          `case "$*" in *--state\\ open*) echo '[]'; exit 0;; esac`,
+          `cat "${dir}/answer.json"`,
+          "",
+        ].join("\n"),
+      );
+      chmodSync(gh, 0o755);
+      const page = (deepestMergedAt: string) =>
+        Array.from({ length: CONFIRM_EXPORT_GH_FIRST_LIMIT }, (_, k) =>
+          entry(1000 - k, k === CONFIRM_EXPORT_GH_FIRST_LIMIT - 1 ? deepestMergedAt : "2026-11-01T00:00:00Z"),
+        );
+      const lists = () => readFileSync(log, "utf8").trim().split("\n").filter((l) => l.includes("--state merged"));
+
+      writeFileSync(join(dir, "answer.json"), JSON.stringify(page("2024-01-01T00:00:00Z")));
+      expect((await spawnGhPrList("example-org/a", "2026-10-05", 1000, gh)).ok).toBe(true);
+      expect(lists()).toHaveLength(1);
+      expect(lists()[0]).toContain(`--limit ${CONFIRM_EXPORT_GH_FIRST_LIMIT}`);
+      expect(readFileSync(log, "utf8")).not.toContain("--search");
+      expect(readFileSync(log, "utf8")).not.toContain("--author");
+
+      writeFileSync(log, "");
+      writeFileSync(join(dir, "answer.json"), JSON.stringify(page("2026-10-20T00:00:00Z")));
+      await spawnGhPrList("example-org/a", "2026-10-05", 1000, gh);
+      expect(lists().map((l) => /--limit (\d+)/.exec(l)![1])).toEqual([String(CONFIRM_EXPORT_GH_FIRST_LIMIT), "1000"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

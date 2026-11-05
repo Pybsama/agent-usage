@@ -125,7 +125,7 @@ describe("branch targets credit through stored GitHub heads (migration 18)", () 
     mergedAt,
   });
 
-  test("parallel same-repo PRs: the branch's own PR, by head, not the clock's first merge", () => {
+  test("parallel same-repo PRs: the branch's own PR, by head, and nothing before its head is known", () => {
     const dir = scratch();
     try {
       const store = new SqliteStore(join(dir, "s.db"), { host: "mini" });
@@ -137,10 +137,8 @@ describe("branch targets credit through stored GitHub heads (migration 18)", () 
         target: "RuneLind/muninn@feat-b",
         findings: 2,
       });
-      // No head stored: the clock credits the first merge after the launch.
-      const before = ledgerOf(store).merges.filter((m) => m.reviewed);
-      expect(before.map((m) => m.prNumber)).toEqual([635]);
-      expect(before.map((m) => m.review.placedBy)).toEqual([{ clock: 1 }]);
+      // No head stored: nothing (v37), though #635 is the first merge after the launch.
+      expect(ledgerOf(store).merges.filter((m) => m.reviewed)).toEqual([]);
       // The heads `gh` recorded: the review lands on #636, placed by head.
       expect(store.upsertPrHeadRef(head(635, "feat-a", "2026-10-08T12:00:00.000Z"))).toBe(true);
       expect(store.upsertPrHeadRef(head(636, "feat-b", "2026-10-08T12:01:00.000Z"))).toBe(true);

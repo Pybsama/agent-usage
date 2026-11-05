@@ -131,8 +131,9 @@ export const CAMPAIGN_SKILL = "fable-orchestrate";
  * one typed review across a session — it can only reach further back for the one
  * merge that has no nearer candidate.
  *
- * Since markers v22 the window holds only runs whose arguments named no PR. A
- * run naming a PR is placed on that PR's row (`codeReviewArgsTarget`).
+ * Since markers v22 the window holds only runs whose arguments named no PR, and
+ * since v37 no run with a target block. A run naming a PR is placed on that PR's
+ * row (`codeReviewArgsTarget`).
  */
 export const PIPELINE_REVIEW_TYPED_WINDOW_SEC = 3600;
 
@@ -586,8 +587,9 @@ export interface LedgerInput {
   gates: LedgerEvent[];
   /**
    * `review-typed` events — the typed `/code-review`. Placed by the PRs its
-   * arguments name, or by the clock when they name none (v22,
-   * `codeReviewArgsTarget`).
+   * arguments name, by the clock when they name none (v22,
+   * `codeReviewArgsTarget`), and nowhere when a target block declares nothing
+   * (v37, `TARGET_DECLARES_NOTHING`).
    */
   reviewTyped: LedgerEvent[];
   /**
@@ -599,7 +601,7 @@ export interface LedgerInput {
   /**
    * `review-skill-target` events (v22): what a model-started `/code-review`'s
    * `args` named, joined to its `review-skill` by `toolUseId`. A run with none
-   * is placed by the clock.
+   * is placed by the clock; one whose target declares nothing, nowhere (v37).
    */
   reviewSkillTargets?: LedgerEvent[];
   /**
@@ -1615,12 +1617,20 @@ export interface PipelineCompliance {
    * undefined while ΣK is 0. The two breakdowns split the same population by
    * `batch B` (`none`, `1`–`4`, `5+`) and by K (`1`, `2`, `3`, `4–6`, `7+`).
    * The per-round rate above is unchanged.
+   *
+   * A PAGE CORRECTION (v37, round-17 D2) stays out of ΣK, ΣI and both breakdowns:
+   * its K counts claims with no cap, not findings a fix set out to close. It stays
+   * in every per-round count above, as any stated pass does, and is counted apart
+   * in `verifyPageCorrectionRounds`, with its ΣK and ΣI over the lines stating them.
    */
   verifyItemRounds: number;
   verifyItemsSum: number;
   verifyInjectedSum: number;
   verifyByBatch: InjectionBucket[];
   verifyByItems: InjectionBucket[];
+  verifyPageCorrectionRounds: number;
+  verifyPageCorrectionItems: number;
+  verifyPageCorrectionInjected: number;
   /**
    * The fix loop's two stated decisions (v21, round-12 R12-5), each counted
    * per DECISION over the window (`countFixLoopDecisions`): a reworded
@@ -4010,6 +4020,13 @@ export interface VerifyStatement {
   /** The first 60 characters of what follows the counts, folded for the key. */
   disposition: string;
   /**
+   * The disposition states `page correction` (v37, round-17 D2): a one-page
+   * correction sweep, whose K counts claims with no cap. Present only when true,
+   * and read from the line rather than from `disposition`, which a long red→green
+   * clause can push the tag out of. A restatement never loses it (`fold`).
+   */
+  pageCorrection?: true;
+  /**
    * The statement opens its line (v21) — nothing but space, emphasis or a
    * heading mark before it. A bulleted or mid-line statement is shaped like a
    * recap, and the dedup never splits one off a round across a merge.
@@ -4406,6 +4423,7 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
       inertFixes: inert ? Number(inert[1]) : null,
       injected,
       disposition: foldDisposition(inert ? afterDefects.slice(inert[0].length) : afterDefects),
+      ...(VERIFY_PAGE_CORRECTION_RE.test(afterDefects.split("\n", 1)[0]!) ? { pageCorrection: true as const } : {}),
       opensLine,
       opensSentence,
     });
@@ -4413,6 +4431,20 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
   return out;
 }
 
+
+/**
+ * `page correction` as a disposition: a slot of its own, after a dash or the
+ * semicolon session 0f97a4fd wrote (`documentation; page correction`), with
+ * nothing but emphasis before it and the slot ending right after it, so prose
+ * that merely says the words (`— not a page correction`, `This is a page
+ * correction`, `— page correction not needed`) is no tag. The limit is stated: a
+ * slot that ends in punctuation and then denies itself (`page correction: not
+ * needed`) still tags, since `page correction, no code changed` is a real line and
+ * a regex cannot read the denial; 0 corpus lines do it. The plural and a bracket
+ * read as no tag, and such a round counts as ordinary.
+ */
+const VERIFY_PAGE_CORRECTION_RE =
+  /(?:^|[—–;]|--|[ \t]-[ \t])[ \t*_]*page[ \t]+correction[*_]*(?=[ \t]*(?:$|[,;.:—–(]|--|-[ \t]))/i;
 
 /** A skip's round before its terminator: `skipped (fix round 4):`, `skipped runde 2:`. */
 const VERIFY_SKIP_ROUND_HEAD_RE = /\bskipped\b(?:[^\n:—–]|:\/\/)*?\b(?:round|runde)[ \t]+(\d{1,4})\b/i;
@@ -4709,7 +4741,14 @@ export function dedupVerifyStatements(
   // rounds (`restatesVerifyTally`), and a D-less line keeps the round's D too (`keepD`).
   const fold = (r: Round, st: VerifyStatement, at: string | null, keepD = false) => {
     // ...and keep a scope and items an unscoped restatement does not repeat (v24).
-    const next = { ...st, scope: st.scope ?? r.st.scope, items: st.items ?? r.st.items };
+    // ...and the page-correction tag (v37): a later untagged restatement of the
+    // same tally is that round, and last-wins would put it back in ΣI/ΣK.
+    const next = {
+      ...st,
+      scope: st.scope ?? r.st.scope,
+      items: st.items ?? r.st.items,
+      ...(st.pageCorrection || r.st.pageCorrection ? { pageCorrection: true as const } : {}),
+    };
     if (keepD && st.defects === null && r.st.defects !== null) next.defects = r.st.defects;
     // ...and the inert-fix count of the same D, whichever line stated it (fix round 2 batch 2).
     next.inertFixes = keptInert(r.st.defects, r.st.inertFixes, next.defects, st.inertFixes);
@@ -5065,7 +5104,9 @@ export type InheritedPlacement =
       project: string | null;
     }
   | { kind: "row"; sessionKey: string; i: number }
-  | { kind: "clock"; at: string; sessionId: string | null };
+  | { kind: "clock"; at: string; sessionId: string | null }
+  /** The run declared nothing a merge can take (v37): its verdicts credit nothing. */
+  | { kind: "none" };
 
 /**
  * What `associateReviews` reports beside its placement, for the pass that
@@ -5186,9 +5227,9 @@ function placeOnUnledgered(
  * arguments named a PR (`codeReviewArgsTarget`). Each declared PR is placed
  * like a named ref. A BRANCH target (`owner/repo@branch`, v26, ruling C3) is
  * placed as the PR whose head that branch was (`branchPr`), and places
- * nothing when no PR in reach, or more than one, had that head. A branch no
- * known head names at all is placed by the clock, onto a merge of the target's
- * repo only (fix round 2); no other declaration runs the clock. A brief with no target line keeps the clock. The finders a forked `/code-review` launched, and the
+ * nothing when no PR in reach, or more than one, had that head, whatever the ref
+ * (v37). No declaration runs the clock, and a target block whose lines all fail to
+ * parse is a declaration of nothing (v37). A brief with no target line keeps the clock. The finders a forked `/code-review` launched, and the
  * forked run's own verdict, are orphans: they take the run's placement through
  * `inherited`, keyed by the run's agent id — its PRs from its launch time, the
  * clock row it took, or the orphan clock from its launch. A FORK agent's
@@ -5352,6 +5393,7 @@ function associateReviews(
       ? undefined
       : ((first.parentAgentId ? inherited.get(first.parentAgentId) : undefined) ??
         (first.agentId ? inherited.get(first.agentId) : undefined));
+    if (from?.kind === "none") continue;
     if (from?.kind === "row") {
       place(from.sessionKey, from.i, first, group, "inherited");
       continue;
@@ -5380,27 +5422,10 @@ function associateReviews(
       for (const t of tokens) {
         if (!t.declared) continue;
         if (t.r.prNumber === null) {
-          // A BRANCH target (v26, ruling C3): the PR whose head that branch
-          // was. A branch no head names (the heads come from the example-org export
-          // only) falls to the clock, onto a merge of the target's repo alone.
-          // The veto compares canonical keys on both sides (round 15, #254),
-          // so a `<repo>-<suffix>` checkout's row (`foldSuffixedCheckout`)
-          // passes it.
-          // The veto also refuses a row of a PR whose known head is another
-          // branch (fix round 2): that PR was not the target, by its head.
+          // A BRANCH target (v26, ruling C3): the PR whose head that ref was, or
+          // nothing (v37, `branchTargetPr`). A bare `=` declares no ref at all.
           const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
-          const veto = (row: MergeRow) =>
-            canon(row.repo) === canon(hit!.repo) && !(row.prNumber !== null && hit!.otherPrs.has(row.prNumber));
-          if (hit?.open) {
-            // OPEN heads (fix round 1): the clock's pick stands when the veto
-            // passes it and it is no open PR of this branch; else the open PR
-            // in reach, by head; else nothing.
-            const i = clockRow(t.r, at, veto);
-            const pick = i === undefined ? undefined : rowsBySession.get(t.r.sessionId ?? "")![i]!;
-            if (pick && !(pick.prNumber !== null && hit.openPrs.has(pick.prNumber))) placeByClock(t.r, at, group, veto);
-            else if (hit.prNumber !== null) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
-          } else if (hit?.prNumber != null) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
-          else if (hit) placeByClock(t.r, at, group, veto);
+          if (hit) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
           continue;
         }
         let named = t.word === null ? undefined : resolveRepo(t.word);
@@ -5492,22 +5517,8 @@ export interface PrHeadRef {
   seenAt?: string;
 }
 
-/**
- * What a branch target resolves to: the PR whose head it was, or `prNumber:
- * null` when no known head names that branch in that repo at all, which the
- * caller places by the clock onto a merge of `repo` only. `otherPrs` (fix
- * round 2), on both arms: the PRs of that repo with a known head (merged or
- * open, stale or fresh) on another branch.
- */
-export type BranchTargetHit =
-  | { prNumber: number | null; repo: string; open?: undefined; otherPrs: Set<number> }
-  /**
-   * Open heads name the branch and no merged head is in reach (fix round 1):
-   * `prNumber` the one open PR in reach, else null; `openPrs` every open PR
-   * naming it. The caller lets the clock's pick stand unless it is one of
-   * `openPrs` or `otherPrs`.
-   */
-  | { prNumber: number | null; repo: string; open: true; openPrs: Set<number>; otherPrs: Set<number> };
+/** What a branch target resolves to: the PR whose head it was (`branchTargetPr`). */
+export type BranchTargetHit = { prNumber: number; repo: string };
 
 /**
  * The ledger's default "now" when `LedgerInput.nowIso` is absent (round 15,
@@ -5543,27 +5554,31 @@ export function ledgerNowMs(input: LedgerInput): number {
 }
 
 /**
- * The PR a branch target names (v26, ruling C3): `owner/repo@branch` → the
- * one PR of that repo whose head was that branch (`PrHeadRef`), merged inside
- * `[launch, launch + PIPELINE_REVIEW_CROSS_SESSION_DAYS]`. Undefined when the
- * repo does not resolve, when heads name the branch but none merged in reach,
- * or when several did (a reused branch name): guessing among them would credit
- * a PR nobody reviewed. `prNumber: null` when no head names the branch (fix
- * round 2: the heads cover the example-org export only).
+ * The repo token of a `/code-review` run whose arguments declare nothing a merge
+ * can take (`codeReviewArgsTarget`). Not `=`: a typed row stored `=` with no PR is
+ * a pre-v22 fix round's "names none", which keeps the clock.
+ */
+export const TARGET_DECLARES_NOTHING = "=!";
+
+/**
+ * The PR a branch target names (v26, ruling C3; v37, ruled 2026-11-05):
+ * `owner/repo@ref` → the one PR of that repo whose head was that ref (`PrHeadRef`),
+ * or nothing. HEAD MATCH OR NOTHING: there is no clock arm, so a commit,
+ * `@uncommitted`, a base branch or any other ref no PR's head names takes no merge,
+ * however it is spelled, and a develop→main PR keeps its credit. Before v37 such a
+ * ref fell to the session's next merge of that repo, which is how
+ * `RuneLind/mimir@31b748c` credited mimir #11, a merge 86 minutes later.
  *
- * OPEN heads (round 15, fix round 1) count only when no merged head is in
- * reach. One seen more than `PIPELINE_OPEN_HEAD_MAX_AGE_DAYS` before `nowMs`
- * is ignored outright; one is "in reach" when `nowMs` lies in the launch's
- * reach. The caller's precedence for a branch target, in order:
- * 1. exactly one merged head of the branch in reach: that PR, by head;
- * 2. else fresh open heads name the branch: the clock's pick, unless it is an
- *    open PR of the branch or a PR in `otherPrs`; else the one open PR in
- *    reach, by head; else nothing;
- * 3. else heads name the branch (none in reach, or several): nothing;
- * 4. else the clock, onto a row of the target repo whose PR is not in
- *    `otherPrs`.
- * A merged head in reach therefore beats the clock, and an open one yields to
- * it. The clock never takes a row in `otherPrs` (fix round 2).
+ * Merged heads first: one inside `[launch, launch + PIPELINE_REVIEW_CROSS_SESSION_DAYS]`
+ * is that PR, and several (a reused branch name) are nothing, since guessing among
+ * them would credit a PR nobody reviewed. With none in reach, an open head (round 15)
+ * counts when `nowMs` lies in the launch's reach and it was seen within
+ * `PIPELINE_OPEN_HEAD_MAX_AGE_DAYS`; again exactly one or nothing.
+ *
+ * The cost is a head that lags its merge: until a refresh records it, the review
+ * credits nothing and the row can read unreviewed. Heads come from the example-org export
+ * and from `gh` for `ghConfirmOwners` (RuneLind); a repo in neither credits no branch
+ * target at all. `local/` has no PR, so it takes nothing on any ref.
  */
 export function branchTargetPr(
   heads: PrHeadRef[],
@@ -5575,37 +5590,25 @@ export function branchTargetPr(
   const maxAgeMs = PIPELINE_OPEN_HEAD_MAX_AGE_DAYS * 86_400_000;
   const inReach = (ms: number, at: number) => ms >= at && ms - at <= reachMs;
   return (target, at) => {
+    if (/^local\//i.test(target)) return undefined;
     const cut = target.indexOf("@");
     const repo = resolveRepo(target.slice(0, cut));
     const branch = target.slice(cut + 1);
     if (repo === undefined || !branch) return undefined;
-    const prs = new Set<number>();
-    const openPrs = new Set<number>();
-    const openInReach = new Set<number>();
-    const otherPrs = new Set<number>();
-    let named = false;
+    const merged = new Set<number>();
+    const open = new Set<number>();
     for (const h of heads) {
-      if (!h.repo) continue;
+      if (!h.repo || h.headRef !== branch) continue;
       const head = canon(h.repo);
       if (head !== repo && repoLeaf(head) !== repoLeaf(repo)) continue;
-      if (h.headRef !== branch) {
-        otherPrs.add(h.prNumber);
-        continue;
+      if (h.mergedAt !== null) {
+        if (inReach(msOf(h.mergedAt), at)) merged.add(h.prNumber);
+      } else if (!(h.seenAt !== undefined && nowMs - msOf(h.seenAt) > maxAgeMs) && inReach(nowMs, at)) {
+        open.add(h.prNumber);
       }
-      if (h.mergedAt === null) {
-        if (h.seenAt !== undefined && nowMs - msOf(h.seenAt) > maxAgeMs) continue;
-        openPrs.add(h.prNumber);
-        if (inReach(nowMs, at)) openInReach.add(h.prNumber);
-        continue;
-      }
-      named = true;
-      if (inReach(msOf(h.mergedAt), at)) prs.add(h.prNumber);
     }
-    if (prs.size) return prs.size === 1 ? { prNumber: [...prs][0]!, repo, otherPrs } : undefined;
-    if (openPrs.size) {
-      return { prNumber: openInReach.size === 1 ? [...openInReach][0]! : null, repo, open: true, openPrs, otherPrs };
-    }
-    return named ? undefined : { prNumber: null, repo, otherPrs };
+    const pick = merged.size ? merged : open;
+    return pick.size === 1 ? { prNumber: [...pick][0]!, repo } : undefined;
   };
 }
 
@@ -5778,6 +5781,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   const typedRuns: LedgerReview[] = [];
   const typedByUuid = new Map<string, LedgerEvent[]>();
   for (const e of reviewTyped) {
+    if (e.repo === TARGET_DECLARES_NOTHING) continue;
     // A declared token with no PR is a pre-fix-round row's "names none": the
     // clock, as ruled.
     if (e.repo?.startsWith("=") && e.prNumber !== null) {
@@ -5817,6 +5821,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   };
   for (const e of reviewSkill) {
     const targets = e.toolUseId ? skillTargets.get(`${e.sessionId ?? ""}\x1f${e.toolUseId}`) : undefined;
+    if (targets?.some((t) => t.repo === TARGET_DECLARES_NOTHING)) {
+      if (e.agentId) inherited.set(e.agentId, { kind: "none" });
+      continue;
+    }
     if (!targets?.some((t) => t.prNumber !== null)) {
       bucket(e.sessionId).modelRun.push(e);
       if (e.agentId) clockInherit.push({ agentId: e.agentId, pool: "modelRun", e });
@@ -5851,6 +5859,10 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       if (!run || e.timestamp > run.timestamp || (e.timestamp === run.timestamp && e.uuid > run.uuid)) run = e;
     }
     if (!run) continue;
+    if (run.repo === TARGET_DECLARES_NOTHING) {
+      inherited.set(f.toolUseId, { kind: "none" });
+      continue;
+    }
     if (run.repo?.startsWith("=") && run.prNumber !== null) {
       declaredInherit(f.toolUseId, run, typedByUuid.get(`${run.sessionId ?? ""}\x1f${run.uuid}`) ?? [run]);
     } else clockInherit.push({ agentId: f.toolUseId, pool: "typed", e: run });
@@ -7474,6 +7486,9 @@ function complianceOf(
   let verifyItemRounds = 0;
   let verifyItemsSum = 0;
   let verifyInjectedSum = 0;
+  let verifyPageCorrectionRounds = 0;
+  let verifyPageCorrectionItems = 0;
+  let verifyPageCorrectionInjected = 0;
   for (const st of byStatement) {
     if (isScoped(st)) verifyScoped++;
     if (st.items !== null) verifyWithItems++;
@@ -7482,6 +7497,11 @@ function complianceOf(
       continue;
     }
     verifyRounds++;
+    if (st.pageCorrection) {
+      verifyPageCorrectionRounds++;
+      verifyPageCorrectionItems += st.items ?? 0;
+      verifyPageCorrectionInjected += st.injected ?? 0;
+    }
     if (st.defects === null) continue;
     verifyWithDefectSlot++;
     if (st.defects > 0) verifyDefectRounds++;
@@ -7492,7 +7512,7 @@ function complianceOf(
     verifyWithInjectedSlot++;
     if (st.injected > 0) verifyInjectedRounds++;
     // E2: a round that states no K has no per-item share (`0 items` neither).
-    if (st.items === null || st.items === 0) continue;
+    if (st.items === null || st.items === 0 || st.pageCorrection) continue;
     verifyItemRounds++;
     verifyItemsSum += st.items;
     verifyInjectedSum += st.injected;
@@ -7572,6 +7592,9 @@ function complianceOf(
     verifyItemRounds,
     verifyItemsSum,
     verifyInjectedSum,
+    verifyPageCorrectionRounds,
+    verifyPageCorrectionItems,
+    verifyPageCorrectionInjected,
     verifyByBatch: [...byBatch.values()],
     verifyByItems: [...byItems.values()],
     classChecks: countFixLoopDecisions(fixLoopEvents, "class-check", merges),
@@ -8716,6 +8739,11 @@ export function renderPipelineMarkdown(
     c.verifyItemsSum,
     ` item${c.verifyItemsSum === 1 ? "" : "s"} in ${c.verifyItemRounds} round${c.verifyItemRounds === 1 ? "" : "s"}`,
     perItem(c.verifyInjectedSum, c.verifyItemsSum),
+  );
+  // v37 (D2): apart from that rate, since their K counts claims with no cap.
+  out.push(
+    `| ...page corrections, outside ΣI over ΣK | ${c.verifyPageCorrectionRounds} | | ` +
+      `${c.verifyPageCorrectionInjected} injected over ${c.verifyPageCorrectionItems} claims |`,
   );
   // The fix loop's two stated decisions (v21): counts, beside the rounds they
   // stop, never shares.

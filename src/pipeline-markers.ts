@@ -71,6 +71,7 @@ import {
   RECHECK_STATEMENT_RE,
   normalizeFixLoopText,
   leadingTargetBlock,
+  TARGET_DECLARES_NOTHING,
   VERIFY_TEMPLATE_OPEN_RE,
   type FixLoopStatement,
 } from "./pipeline-ledger";
@@ -771,8 +772,22 @@ import { dirname, join } from "node:path";
  * (c) Ledger-side: a closing gate naming ONE PR and a mechanism for it states
  * that PR's floor (`soleClosingItem`), whatever the session's shape.
  * Needs `--force --rebuild` for (a) on stored rows.
+ *
+ * v37 (round-17 R17-3, ruling D2). (a) A launch's leading target block none of
+ * whose lines parses is stored as a declaration of nothing (`=`), and a
+ * `/code-review` run's block naming no PR as `TARGET_DECLARES_NOTHING` (`=!`), so a
+ * target line reaches neither the clock nor the prose fallback; needs `--force
+ * --rebuild` on stored rows. Ledger-side, needing no rebuild: (b) a branch target
+ * credits by head match or not at all, so a commit, `@uncommitted` and a base
+ * branch no head names take no merge, and `local/` takes none on any ref
+ * (`branchTargetPr`); (c) `page correction` as a verify line's disposition keeps
+ * that round out of injection per item (`PipelineCompliance`). Before v37, mimir
+ * #11 read 17 launches and 91 findings where the true figures are 10 and 68.
+ * `PIPELINE_MARKERS_SOURCE` moves bce607a → d764b7f in the same bump, the skills
+ * round-17 rule text: `class check` occurs 19 times, up 2 for the sweep's "so the
+ * class check still sees it".
  */
-export const PIPELINE_MARKERS_VERSION = 36;
+export const PIPELINE_MARKERS_VERSION = 37;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -975,7 +990,7 @@ export const PIPELINE_MARKERS_VERSION = 36;
  * change from the mandate, and no pinned count moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ bce607a";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ d764b7f";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -1705,7 +1720,8 @@ function parseTargetRef(raw: string): ReviewTargetPr | { branch: string } | null
  * or null when it has none. A line counts
  * only when its ref parses — a PR URL, `owner/repo#N` or `owner/repo@branch` —
  * so the template's own `Review target: <PR URL>`, pasted into a brief that
- * asks for it, is no declaration. One entry per (repo, PR), at most
+ * asks for it, names no ref (the extractor then stores a declaration of nothing,
+ * v37). One entry per (repo, PR), at most
  * `LAUNCH_REFS_MAX`.
  */
 export function reviewTargetLines(text: string): ReviewTargets | null {
@@ -1740,7 +1756,8 @@ export function malformedTargetLines(text: string): string[] {
  * The repo token a DECLARED target is stored under (v22): `=` before the
  * `owner/repo`, `=` alone for a bare number or for a declaration naming no PR,
  * `=owner/repo@branch` for a branch, and `=~word` for a `/code-review`
- * argument's hint word (`ReviewTargetPr.hint`). Nothing `launchPrRefs` stores
+ * argument's hint word (`ReviewTargetPr.hint`). `TARGET_DECLARES_NOTHING` (`=!`,
+ * v37) is written directly, for a `/code-review` block naming no PR. Nothing `launchPrRefs` stores
  * starts with `=`, so the ledger tells a declared ref from a guessed one by the
  * column alone (`parseLaunchRepoToken`).
  */
@@ -2779,11 +2796,14 @@ const CODE_REVIEW_BARE_NUMBER_RE = /^#?(\d{1,5})$/;
  *
  * - `prs`: the arguments name a PR. Read in this order, the first form that
  *   names any wins: the leading `Review target:` lines; PR URLs and
- *   `owner/repo#N` anywhere; bare `#N` and `PR N` anywhere (`medium PR #237`,
+ *   `owner/repo#N` anywhere, unless a target line parsed; bare `#N` and `PR N` anywhere (`medium PR #237`,
  *   `medium pr 237`, `low the diff for #632`, `medium review muninn #632`),
  *   each with the word before it as a repo HINT; a leading bare number of at
  *   most 5 digits after the level and the `--flags` (`/code-review high 237`).
  *   The run reviews those PRs, in any session within the cross-session reach.
+ * - `none` (v37): a leading target block naming no PR. Stored as
+ *   `TARGET_DECLARES_NOTHING`; the run credits no merge, and only `pipeline_event`
+ *   holds it, so no ledger row or count shows it.
  * - `clock`: anything else — empty, a level and flags, a branch, instructions.
  *   It keeps origin/main's clock window to the session's next merge. Measured
  *   on both machines: of the 19 typed/model-run credits and 9
@@ -2792,7 +2812,7 @@ const CODE_REVIEW_BARE_NUMBER_RE = /^#?(\d{1,5})$/;
  *   merged PR. #237's (the `review-bench` branch runs) is the accepted
  *   residual.
  */
-export type CodeReviewArgsTarget = { kind: "prs"; prs: ReviewTargetPr[] } | { kind: "clock" };
+export type CodeReviewArgsTarget = { kind: "prs"; prs: ReviewTargetPr[] } | { kind: "clock" } | { kind: "none" };
 
 /** The level words and `--flags` (with their values) that lead `/code-review`'s arguments. */
 const CODE_REVIEW_ARGS_LEAD_RE =
@@ -2800,11 +2820,17 @@ const CODE_REVIEW_ARGS_LEAD_RE =
 
 export function codeReviewArgsTarget(args: string): CodeReviewArgsTarget {
   // Target lines lead the arguments once the level and flags are off.
-  const lines = reviewTargetLines(args.replace(CODE_REVIEW_ARGS_LEAD_RE, ""));
+  const body = args.replace(CODE_REVIEW_ARGS_LEAD_RE, "");
+  const lines = reviewTargetLines(body);
   if (lines?.prs.length) return { kind: "prs", prs: lines.prs };
   const refs = launchPrRefs(args);
   const strong: ReviewTargetPr[] = refs.filter((r) => r.form !== "bare").map((r) => ({ pr: r.pr, repo: r.repo }));
-  if (strong.length) return { kind: "prs", prs: strong };
+  // A block that parsed says what was reviewed, so nothing later overrides it. Only
+  // one that parsed to nothing lets a strong ref stand, since `/code-review` takes
+  // its PR as an argument (`Review target:\n<URL>`). The table in
+  // test/round-17-targets-tag.test.ts enumerates these states.
+  if (strong.length && !lines) return { kind: "prs", prs: strong };
+  if (leadingTargetBlock(body).refs.length) return { kind: "none" };
   // The weak forms, in text order, one entry per number.
   const weak: [number, ReviewTargetPr][] = [];
   const hintOf = (word: string | null | undefined): string | null => {
@@ -6202,10 +6228,12 @@ export function pipelineEventsFromEntry(
     if (typed && (REVIEW_TYPED_TAG_RE.test(typed) || REVIEW_TYPED_BARE_RE.test(typed))) {
       // Placed by its own arguments (v22, `codeReviewArgsTarget`): one event per
       // PR named, the k-th at `k * LAUNCH_REF_SEQ_STRIDE`, each with a declared
-      // repo token; anything else is one event with no token, which the ledger
+      // repo token; a target block naming no PR is one `=!` event, which credits
+      // nothing (v37); anything else is one event with no token, which the ledger
       // places by the clock as before.
       const target = codeReviewArgsTarget(typedReviewArgs(typed));
       if (target.kind === "clock") push("review-typed", 0, quote(typed));
+      else if (target.kind === "none") push("review-typed", 0, quote(typed), { prNumber: null, repo: TARGET_DECLARES_NOTHING });
       else
         target.prs.forEach((t, k) =>
           push("review-typed", k * LAUNCH_REF_SEQ_STRIDE, quote(typed), {
@@ -6318,7 +6346,9 @@ export function pipelineEventsFromEntry(
     if (block.name === "Skill" && String(block.input?.skill ?? "").replace(/^\//, "") === REVIEW_SKILL_NAME) {
       const args = typeof block.input?.args === "string" ? block.input.args.slice(0, MAX_MARKER_TEXT_LEN) : "";
       const target = codeReviewArgsTarget(args);
-      if (target.kind === "prs") {
+      if (target.kind === "none") {
+        push("review-skill-target", seq, quote(args), { toolUseId: id, prNumber: null, repo: TARGET_DECLARES_NOTHING });
+      } else if (target.kind === "prs") {
         target.prs.forEach((t, k) =>
           push("review-skill-target", seq + k * LAUNCH_REF_SEQ_STRIDE, quote(args), {
             toolUseId: id,
@@ -6352,7 +6382,10 @@ export function pipelineEventsFromEntry(
       // branch with its declared token and no PR, which the ledger credits to
       // the PR whose head that branch was (v26, `PrHeadRef`).
       const launchQuote = quote(text || type);
-      const declared = reviewTargetLines(text);
+      // A target block whose lines ALL fail to parse declares nothing (v37): it
+      // reaches neither the clock nor the prose rules, which read an owner-less
+      // `meadow-kode-wiki@main` brief as #799, #788, #291 and #2267.
+      const declared = reviewTargetLines(text) ?? (leadingTargetBlock(text).refs.length ? { prs: [], branches: [] } : null);
       const events: [number | null, string | null][] = declared
         ? declared.prs.length
           ? declared.prs.map((t) => [t.pr, declaredRepoToken(t.repo)])

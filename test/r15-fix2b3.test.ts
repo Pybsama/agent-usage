@@ -1,7 +1,7 @@
 // Round-15 P4, fix round 2 batch 3: pins for wiring and guards no test held.
 // (1) the serve trigger hands stored OPEN head rows to the head half; (2a) the
 // confirm half's NOT_FOUND drops a head only for a `ghConfirmOwners` owner;
-// (2b) a stale open head reads as no head, so the clock still places.
+// (2b) a stale open head reads as no head, which since v37 credits nothing.
 import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -95,7 +95,7 @@ describe("item 2a: the confirm half's NOT_FOUND writes a head miss for a ghConfi
   });
 });
 
-describe("item 2b: a stale open head is no head, so the clock places the launch", () => {
+describe("item 2b: a stale open head is no head, so the launch credits nothing", () => {
   let n = 0;
   const attempt = (sec: number, pr: number): LedgerEvent => ({
     host: "macpro",
@@ -146,9 +146,9 @@ describe("item 2b: a stale open head is no head, so the clock places the launch"
       .merges.filter((m) => m.reviewed)
       .map((m) => m.prNumber);
 
-  test("#20's only head, open and last seen 15 d before now, out of reach: the clock credits #20", () => {
-    expect(reviewed([], 20 * DAY)).toEqual([20]);
-    expect(reviewed([open(20, 5 * DAY)], 20 * DAY)).toEqual([20]);
+  test("#20's only head, open and last seen 15 d before now, out of reach: nothing (v37)", () => {
+    expect(reviewed([], 20 * DAY)).toEqual([]);
+    expect(reviewed([open(20, 5 * DAY)], 20 * DAY)).toEqual([]);
   });
 
   test("the same head seen 6 d before now is fresh and out of reach: nothing", () => {
