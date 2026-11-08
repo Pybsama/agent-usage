@@ -138,7 +138,7 @@ Tailscale yes, LAN **refused**, phone over Tailscale yes.
 order is load-bearing:
 
 ```bash
-make backup             # ~201 MiB; see Backups below before you run this twice
+make backup             # ~1.1 GiB snapshot; keeps the newest 3, see Backups below
 make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # the new code creates the (empty) table
 make backfill-search    # IMMEDIATELY after — see below
 ```
@@ -251,8 +251,11 @@ Two things to know about the guardrails:
   files are deleted; each is a full copy of the DB (~1.1 GiB as of 2026-11), and 41
   of them had filled 31 GB of the mini by 2026-10-26. Retention counts runs, not
   age: three `make backup && <migration>` retries evict the last good snapshot. To
-  pin one, rename it out of the pattern first (`keep-usage-….db`). Nothing else
-  holds older copies; the mini runs no restic of its own.
+  pin one, rename it out of the pattern first (`keep-usage-….db`). No local copy
+  survives a prune (the restic repo on the mini holds the laptop's backups, not this
+  dir);
+  `data/backups/` is a Telia Sky (jotta-cli) backup root, so a pruned snapshot may
+  still be found among its deleted files.
 - **The overwrite refusal is minute-resolution.** It stops the realistic
   accident — running `make backup` twice in a row — but two runs either side of
   a minute boundary get different filenames and both succeed. It is a

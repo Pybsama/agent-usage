@@ -568,13 +568,15 @@ migration that touches ingest cursors or host labels**; it is deliberately not
 wired into `make deploy`.
 
 Two limits worth knowing: **only the newest 3 snapshots are kept** — each is a
-full copy, so after a successful backup older `usage-*.db` files are deleted (by
-count, not age; rename one out of the pattern to pin it) — and the overwrite
+full copy, so once the `VACUUM INTO` succeeds older `usage-YYYY-MM-DD-HHMM.db`
+files are deleted, even if a state-file copy then fails (by count, not age;
+rename one out of the pattern to pin it) — and the overwrite
 refusal is **minute-resolution**, so it catches the realistic double-tap but not
 two runs either side of a minute boundary.
 
 A snapshot here is **~1.1 GiB** (2026-11), so with retention `data/backups/`
-holds about 3.3 GiB of snapshots (3 × 1.1 GiB).
+holds about 3.3 GiB of snapshots (3 × 1.1 GiB), and briefly a 4th during a run,
+since the prune comes after the new `VACUUM INTO`: leave ~4.4 GiB free.
 
 ### Searchable transcript text (`message_text` + FTS5)
 

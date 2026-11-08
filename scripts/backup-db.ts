@@ -1,6 +1,6 @@
 // Take a consistent, dated snapshot of the usage DB.
 //
-//   bun run scripts/backup-db.ts [--db data/usage.db] [--out data/backups]
+//   bun run scripts/backup-db.ts [--db data/usage.db] [--out data/backups] [--keep 3]
 //   make backup                        # the same thing, with the repo's paths
 //
 // WHY `VACUUM INTO` AND NOT `cp`. The database runs in WAL mode with a live
@@ -23,13 +23,14 @@
 // boundary get different filenames and both succeed, so it stops the double-tap
 // accident, not a determined operator.
 //
-// RETENTION: after a successful VACUUM, all but the newest 3 `usage-*.db`
-// snapshots are deleted (`--keep N` to change it). Each one is a full copy of
+// RETENTION: after a successful VACUUM, all but the newest 3
+// `usage-YYYY-MM-DD-HHMM.db` snapshots are deleted (`--keep N` to change it). Each one is a full copy of
 // the DB — ~1.1 GiB as of 2026-11 — and 41 of them had filled 31 GB of the
 // mini's disk by 2026-10-26. Snapshots exist to undo a migration, so only the
-// last few are ever restored. Nothing else keeps older copies: the mini runs no
-// restic of its own (restic here backs up the laptop), so a pruned snapshot is
-// gone. Only names this script writes are touched, the one just written is
+// last few are ever restored. No local copy survives a prune (the restic repo on
+// the mini holds the laptop's backups, not this dir); `data/backups/` is a Telia Sky (jotta-cli)
+// backup root, so a pruned snapshot may still be found among its deleted files.
+// Only names this script writes are touched, the one just written is
 // never deleted, and the JSON state-file copies (kilobytes) are left alone.
 //
 // COUNT, NOT AGE. Retrying `make backup && <migration>` three times while
