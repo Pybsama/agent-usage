@@ -246,13 +246,13 @@ reason it exists. It is deliberately not wired into `make deploy`.
 
 Two things to know about the guardrails:
 
-- **There is no retention or pruning.** Every run leaves a full copy of the DB in
-  `data/backups/` forever — **201 MiB** today, **~500 MiB** once the search
-  backfill has run (it adds a measured 298 MB). The `make backup` →
-  `make backfill-search` → `make backup` sequence therefore costs **~700 MiB** of
-  that directory on its own. Deleting old ones is a manual chore, deliberately:
-  an automatic pruner is a thing that can delete the backup you were about to
-  need.
+- **It keeps the newest 3 snapshots** (`--keep N` via `bun run scripts/backup-db.ts`
+  to change it). After a successful `VACUUM INTO`, older `usage-YYYY-MM-DD-HHMM.db`
+  files are deleted; each is a full copy of the DB (~1.1 GiB as of 2026-11), and 41
+  of them had filled 31 GB of the mini by 2026-10-26. Retention counts runs, not
+  age: three `make backup && <migration>` retries evict the last good snapshot. To
+  pin one, rename it out of the pattern first (`keep-usage-….db`). Nothing else
+  holds older copies; the mini runs no restic of its own.
 - **The overwrite refusal is minute-resolution.** It stops the realistic
   accident — running `make backup` twice in a row — but two runs either side of
   a minute boundary get different filenames and both succeed. It is a

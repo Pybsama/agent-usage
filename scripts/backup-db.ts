@@ -23,12 +23,19 @@
 // boundary get different filenames and both succeed, so it stops the double-tap
 // accident, not a determined operator.
 //
-// THERE IS NO RETENTION. Nothing here prunes `data/backups/`, and each snapshot
-// is a full copy of the DB — 201 MiB on this deployment as of 2026-08-04, and
-// ~500 MiB once the search backfill has run (scripts/backfill-search.ts adds a
-// measured 298 MB) — so N runs cost N × that. Deleting old ones is a manual
-// chore on purpose: an automatic pruner is a thing that can delete the backup
-// you were about to need.
+// RETENTION: after a successful VACUUM, all but the newest 3 `usage-*.db`
+// snapshots are deleted (`--keep N` to change it). Each one is a full copy of
+// the DB — ~1.1 GiB as of 2026-11 — and 41 of them had filled 31 GB of the
+// mini's disk by 2026-10-26. Snapshots exist to undo a migration, so only the
+// last few are ever restored. Nothing else keeps older copies: the mini runs no
+// restic of its own (restic here backs up the laptop), so a pruned snapshot is
+// gone. Only names this script writes are touched, the one just written is
+// never deleted, and the JSON state-file copies (kilobytes) are left alone.
+//
+// COUNT, NOT AGE. Retrying `make backup && <migration>` three times while
+// debugging a bad migration evicts the last good snapshot. To pin one, rename
+// it out of the pattern first (e.g. `keep-usage-2026-11-05-1347.db`): only
+// exact `usage-YYYY-MM-DD-HHMM.db` names are ever deleted.
 
 import {
   copyFileSync,
@@ -48,6 +55,7 @@ import { absPath, flagValue } from "./argv";
 const REPO = dirname(import.meta.dir);
 const DEFAULT_DB = join(REPO, "data", "usage.db");
 const DEFAULT_OUT = join(REPO, "data", "backups");
+export const DEFAULT_KEEP = 3;
 
 export interface BackupResult {
   path: string;
@@ -194,6 +202,39 @@ export function backupStateFiles(
   return { written, failed };
 }
 
+/** Exactly the names `backupName` produces — nothing else in the dir is ours to delete. */
+const SNAPSHOT_RE = /^usage-\d{4}-\d{2}-\d{2}-\d{4}\.db$/;
+
+/**
+ * Delete all but the newest `keep` snapshots in `outDir`. The stamp sorts by
+ * name, so "newest" is the lexically largest. `justWritten` is never deleted,
+ * even if a clock change made an older name sort above it. Returns the paths
+ * removed; a failed unlink is reported and counted, not thrown, because the
+ * new snapshot is already safe.
+ */
+export function pruneBackups(
+  outDir: string,
+  keep: number,
+  justWritten: string,
+): { removed: string[]; failed: number } {
+  if (!Number.isInteger(keep) || keep < 1) throw new Error(`keep must be >= 1 (got ${keep})`);
+  const names = readdirSync(outDir).filter((f) => SNAPSHOT_RE.test(f)).sort().reverse();
+  const removed: string[] = [];
+  let failed = 0;
+  for (const name of names.slice(keep)) {
+    const p = join(outDir, name);
+    if (p === justWritten) continue;
+    try {
+      unlinkSync(p);
+      removed.push(p);
+    } catch (e) {
+      console.error(`old snapshot ${name} not removed: ${(e as Error).message}`);
+      failed++;
+    }
+  }
+  return { removed, failed };
+}
+
 /** Human-sized bytes — the printed line is for a person, not a parser. */
 export function humanBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -211,26 +252,39 @@ export function humanBytes(n: number): string {
  * Parse `--db` / `--out`. A missing value is a usage error rather than a silent
  * default — see `flagValue` in scripts/argv.ts for the two ways that bit.
  */
-export function parseArgs(argv: string[]): { db: string; out: string } {
+export function parseArgs(argv: string[]): { db: string; out: string; keep: number } {
   let db = DEFAULT_DB;
   let out = DEFAULT_OUT;
+  let keep = DEFAULT_KEEP;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--db") db = flagValue("--db", argv[++i]);
     else if (argv[i] === "--out") out = flagValue("--out", argv[++i]);
-    else throw new Error(`unknown argument ${argv[i]}`);
+    else if (argv[i] === "--keep") {
+      const v = argv[++i];
+      if (v === undefined || !/^[1-9]\d*$/.test(v)) {
+        throw new Error(`--keep needs a whole number >= 1 (got ${v ?? "nothing"})`);
+      }
+      keep = Number(v);
+    } else throw new Error(`unknown argument ${argv[i]}`);
   }
-  return { db: absPath(db), out: absPath(out) };
+  return { db: absPath(db), out: absPath(out), keep };
 }
 
 function main(): void {
   let result: BackupResult;
   let state: { written: string[]; failed: number } = { written: [], failed: 0 };
+  let pruned: { removed: string[]; failed: number } = { removed: [], failed: 0 };
   try {
-    const { db, out } = parseArgs(process.argv.slice(2));
+    const { db, out, keep } = parseArgs(process.argv.slice(2));
     const stamp = backupStamp(new Date());
     const dest = join(out, `usage-${stamp}.db`);
     result = backupDb(db, dest);
     state = backupStateFiles(db, dest, stamp);
+    // Pruning depends on the DB snapshot only. A state-copy failure is not
+    // one-off: an already-copied .corrupt- aside fails every later run, and
+    // gating on it would turn retention off for good. State copies are never
+    // pruned, so their history is not at risk here.
+    pruned = pruneBackups(out, keep, dest);
   } catch (e) {
     // One directed line, no stack: every failure here is operational (wrong
     // path, ran it twice, disk full) and a stack trace hides which.
@@ -239,6 +293,7 @@ function main(): void {
   }
   console.log(`Backup: ${result.path} (${humanBytes(result.bytes)})`);
   for (const p of state.written) console.log(`        ${p}`);
+  for (const p of pruned.removed) console.log(`Pruned: ${p}`);
   if (state.failed) {
     // The DB snapshot is real and stays; the exit code is what stops a script —
     // or an operator about to run a migration — from reading a green backup as
@@ -246,6 +301,10 @@ function main(): void {
     console.error(
       `backup INCOMPLETE: ${state.failed} state file(s) not copied (the DB snapshot is fine)`,
     );
+    process.exit(1);
+  }
+  if (pruned.failed) {
+    console.error(`backup OK, but ${pruned.failed} old snapshot(s) could not be removed`);
     process.exit(1);
   }
 }

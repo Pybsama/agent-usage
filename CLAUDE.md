@@ -19,7 +19,7 @@ make restart     # typecheck-only, restart the dashboard, smoke it
 make lint        # shellcheck scripts/+deploy/ and plutil -lint (as CI does)
 make logs        # tail the dashboard's logs (log files / journalctl)
 make run         # foreground, Ctrl-C to stop
-make backup      # VACUUM INTO data/backups/ — run before ANY migration
+make backup      # VACUUM INTO data/backups/, keeps the newest 3 — run before ANY migration
 bun test test/search.test.ts   # single suite
 ```
 

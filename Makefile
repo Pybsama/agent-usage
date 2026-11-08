@@ -672,7 +672,7 @@ endif
 # before something risky, and a backup that runs automatically on every deploy
 # is a backup nobody checks.
 .PHONY: backup
-backup: ## VACUUM INTO a dated snapshot under data/backups/ (run before a migration)
+backup: ## VACUUM INTO a dated snapshot under data/backups/, prune to the newest 3 (run before a migration)
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backup-db.ts --db $(DB) --out $(BACKUPDIR)
 

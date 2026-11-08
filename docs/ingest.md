@@ -567,15 +567,14 @@ committed transactions are still in `usage.db-wal`. Run it **by hand before any
 migration that touches ingest cursors or host labels**; it is deliberately not
 wired into `make deploy`.
 
-Two limits worth knowing: **nothing prunes `data/backups/`** — each snapshot is a
-full copy and deleting old ones is a manual chore, on purpose — and the overwrite
+Two limits worth knowing: **only the newest 3 snapshots are kept** — each is a
+full copy, so after a successful backup older `usage-*.db` files are deleted (by
+count, not age; rename one out of the pattern to pin it) — and the overwrite
 refusal is **minute-resolution**, so it catches the realistic double-tap but not
 two runs either side of a minute boundary.
 
-A snapshot here is **201 MiB** today and **~500 MiB** once the search backfill
-below has run (it adds a measured 298 MB). Budget for the cycle, not the file:
-the documented `make backup` → `make backfill-search` → `make backup` sequence
-leaves **~700 MiB** in `data/backups/` by itself.
+A snapshot here is **~1.1 GiB** (2026-11), so with retention `data/backups/`
+holds about 3.3 GiB of snapshots (3 × 1.1 GiB).
 
 ### Searchable transcript text (`message_text` + FTS5)
 

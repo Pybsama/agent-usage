@@ -27,6 +27,7 @@ import {
   backupStateFiles,
   humanBytes,
   parseArgs,
+  pruneBackups,
 } from "../scripts/backup-db";
 import type { UsageRow } from "../src/parse";
 
@@ -285,6 +286,66 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--dbb", "/x"])).toThrow("unknown argument --dbb");
     expect(() => parseArgs(["/stray/positional"])).toThrow("unknown argument");
   });
+
+  test("--keep defaults to 3 and takes only a whole number >= 1", () => {
+    expect(parseArgs([]).keep).toBe(3);
+    expect(parseArgs(["--keep", "5"]).keep).toBe(5);
+    for (const bad of [["--keep"], ["--keep", "0"], ["--keep", "-1"], ["--keep", "2.5"], ["--keep", "--db"]]) {
+      expect(() => parseArgs(bad)).toThrow("--keep needs a whole number >= 1");
+    }
+  });
+});
+
+describe("pruneBackups", () => {
+  const touch = (out: string, names: string[]) => {
+    mkdirSync(out, { recursive: true });
+    for (const n of names) writeFileSync(join(out, n), "x");
+  };
+
+  test("keeps the newest N snapshots and leaves everything else alone", () => {
+    const out = join(dir, "b");
+    const snaps = [
+      "usage-2026-10-01-0900.db",
+      "usage-2026-10-20-0602.db",
+      "usage-2026-10-20-1130.db",
+      "usage-2026-11-04-0824.db",
+      "usage-2026-11-05-1347.db",
+    ];
+    const others = [
+      "weekly-gauge-2026-10-01-0900.json",
+      "usage.db",
+      "usage-2026-10-01-0900.db-journal",
+      "usage-manual-copy.db",
+      "pre-mig-usage-2026-07-07-0000.db",
+      "claude-usage.json.pre-opencode-2026-09-15",
+    ];
+    touch(out, [...snaps, ...others]);
+    const r = pruneBackups(out, 3, join(out, snaps[4]));
+    expect(r.failed).toBe(0);
+    expect(r.removed.sort()).toEqual([join(out, snaps[0]), join(out, snaps[1])]);
+    expect(readdirSync(out).sort()).toEqual([...snaps.slice(2), ...others].sort());
+  });
+
+  test("never deletes the snapshot just written, even if it sorts as old", () => {
+    const out = join(dir, "b");
+    touch(out, ["usage-2026-01-01-0000.db", "usage-2026-11-01-0000.db", "usage-2026-11-02-0000.db"]);
+    const r = pruneBackups(out, 1, join(out, "usage-2026-01-01-0000.db"));
+    expect(readdirSync(out).sort()).toEqual(["usage-2026-01-01-0000.db", "usage-2026-11-02-0000.db"]);
+    expect(r.removed).toEqual([join(out, "usage-2026-11-01-0000.db")]);
+  });
+
+  test("fewer snapshots than keep is a no-op", () => {
+    const out = join(dir, "b");
+    touch(out, ["usage-2026-11-01-0000.db"]);
+    expect(pruneBackups(out, 3, join(out, "usage-2026-11-01-0000.db")).removed).toEqual([]);
+  });
+
+  test("refuses keep < 1 rather than deleting every snapshot", () => {
+    const out = join(dir, "b");
+    touch(out, ["usage-2026-11-01-0000.db"]);
+    expect(() => pruneBackups(out, 0, join(out, "x"))).toThrow("keep must be >= 1");
+    expect(readdirSync(out)).toEqual(["usage-2026-11-01-0000.db"]);
+  });
 });
 
 describe("humanBytes", () => {
@@ -319,6 +380,63 @@ describe("the CLI wrapper", () => {
     expect(second.stderr.toString()).toContain("backup failed: refusing to overwrite");
     expect(second.stderr.toString()).not.toContain("at <anonymous>");
     expect(readdirSync(out)).toHaveLength(1);
+  });
+
+  test("prunes older snapshots after a good backup, keeping --keep of them", () => {
+    const out = join(dir, "backups");
+    mkdirSync(out);
+    for (const n of ["usage-2020-01-01-0000.db", "usage-2020-01-02-0000.db"]) {
+      writeFileSync(join(out, n), "old");
+    }
+    const r = run("--db", db, "--out", out, "--keep", "2");
+    expect(r.exitCode).toBe(0);
+    expect(r.stdout.toString()).toContain(`Pruned: ${join(out, "usage-2020-01-01-0000.db")}`);
+    const left = readdirSync(out).filter((f) => f.endsWith(".db")).sort();
+    expect(left).toHaveLength(2);
+    expect(left[0]).toBe("usage-2020-01-02-0000.db");
+  });
+
+  test("a failed backup prunes nothing", () => {
+    const out = join(dir, "backups");
+    mkdirSync(out);
+    for (const n of ["usage-2020-01-01-0000.db", "usage-2020-01-02-0000.db"]) {
+      writeFileSync(join(out, n), "old");
+    }
+    const r = run("--db", join(dir, "absent.db"), "--out", out, "--keep", "1");
+    expect(r.exitCode).toBe(1);
+    expect(readdirSync(out)).toHaveLength(2);
+  });
+
+  test("a state-copy failure still prunes: an already-copied .corrupt- aside must not stop retention", () => {
+    // backupStateFiles copies .corrupt- asides under their own name and refuses
+    // to overwrite, so once one has been copied EVERY later run reports a state
+    // failure. Gating the prune on that would switch retention off for good.
+    const out = join(dir, "backups");
+    mkdirSync(out);
+    const aside = "weekly-gauge.json.corrupt-2026-10-01T00-00-00";
+    writeFileSync(join(dir, aside), "{");
+    writeFileSync(join(out, aside), "{");
+    const old = ["01", "02", "03", "04", "05"].map((d) => `usage-2020-01-${d}-0000.db`);
+    for (const n of old) writeFileSync(join(out, n), "old");
+    const r = run("--db", db, "--out", out, "--keep", "3");
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr.toString()).toContain("backup INCOMPLETE");
+    const left = readdirSync(out).filter((f) => /^usage-.*\.db$/.test(f)).sort();
+    expect(left).toHaveLength(3);
+    expect(left.slice(0, 2)).toEqual(old.slice(3));
+    expect(existsSync(join(out, aside))).toBe(true);
+  });
+
+  test("an old snapshot that cannot be removed exits 1, backup kept", () => {
+    const out = join(dir, "backups");
+    // A directory with a snapshot's name: unlink fails with EPERM/EISDIR.
+    mkdirSync(join(out, "usage-2019-01-01-0000.db"), { recursive: true });
+    const r = run("--db", db, "--out", out, "--keep", "1");
+    expect(r.exitCode).toBe(1);
+    expect(r.stderr.toString()).toContain("1 old snapshot(s) could not be removed");
+    expect(r.stdout.toString()).toMatch(/^Backup: .*usage-\d{4}-\d{2}-\d{2}-\d{4}\.db/);
+    const fresh = r.stdout.toString().match(/^Backup: (\S+) /)![1];
+    expect(existsSync(fresh)).toBe(true);
   });
 
   test("reports a missing DB as one line, not a stack", () => {

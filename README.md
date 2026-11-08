@@ -108,7 +108,7 @@ make test        # typecheck (pinned tsc) + bun test  <- the real gate
 make restart     # restart the dashboard service and smoke it
 make lint        # shellcheck scripts/ + deploy/, plutil -lint
 make logs        # tail the dashboard's logs (log files / journalctl)
-make backup      # VACUUM INTO data/backups/ — run before ANY migration
+make backup      # VACUUM INTO data/backups/, keeps the newest 3 — run before ANY migration
 ```
 
 Every service verb dispatches on `uname -s`, so `make restart` is the answer to
