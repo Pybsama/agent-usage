@@ -150,13 +150,15 @@ answers with a directed message rather than a raw exec failure:
 No pinned tsc at <repo>/node_modules/.bin/tsc — run `make typecheck` once to install it.
 ```
 
-`smoke` **polls for 30 seconds** — bounded on the wall clock (`$SECONDS`), not
+`smoke` **polls for 60 seconds** — bounded on the wall clock (`$SECONDS`), not
 on an attempt count, so the label is true whether each attempt fails fast
 (connection refused, ~0 s) or slowly (`--max-time 2`). `launchctl kickstart -k`
 returns once the job is *spawned*, not once its listener is *bound*, so a single
 curl fails intermittently on a perfectly healthy deploy; measured on the
 reference host, the first attempt is refused and the second answers, and a total
-failure takes ~27 s to report. Every attempt but the last is `-fs` (an expected
+failure takes ~57 s to report. The budget was 30 s until 2026-11-16, when
+serve's boot (store open, first ingest, plans rollup, all before the bind)
+measured ~33 s on a 762k-row database and healthy restarts false-failed. Every attempt but the last is `-fs` (an expected
 refusal on the way to a green restart is not worth printing); the last is
 `-fsS`, so the one failure you do see says *why* — refused, timed out, or a 500.
 `restart` and `deploy` both end in it.

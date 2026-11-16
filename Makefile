@@ -573,7 +573,7 @@ endif
 # attempt costs a curl (up to `--max-time 2`) plus a 1s sleep, so a 30-ITERATION
 # loop is a ~90s worst case wearing a "30s" label — and it also polls for only
 # ~30s of real time when the connection is refused outright (a fast failure) and
-# ~90s when it hangs. A deadline is the same 30s in both.
+# ~90s when it hangs. A deadline is the same budget in both.
 #
 # `-fs` and not `-fsS` on every attempt BUT THE LAST: the early ones are
 # EXPECTED to fail, and `curl: (7) Failed to connect` on the way to a green
@@ -581,9 +581,12 @@ endif
 # because it is the one that ends in a failure message, and "connection refused"
 # (job never came up) vs "operation timed out" (up but wedged) vs a 500 are
 # three different mornings.
+#
+# 60, not 30: serve binds only after its boot ingest and plans rollup, measured
+# at ~33s on 2026-11-16 (762k rows), so 30s false-failed healthy restarts.
 .PHONY: smoke
-smoke: ## Curl the running dashboard until it answers (up to 30s)
-	@budget=30; \
+smoke: ## Curl the running dashboard until it answers (up to 60s)
+	@budget=60; \
 	while :; do \
 		if [ $$((SECONDS + 3)) -ge $$budget ]; then \
 			if curl -fsS --max-time 2 -o /dev/null $(SMOKE_URL); then \
