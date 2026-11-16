@@ -100,7 +100,7 @@ export {
   DEFAULT_WEEKLY_GAUGE_PATH,
   SYNCED_RATELIMITS_SUBDIR,
 } from "./limits";
-export { DEFAULT_WEEKLY_RESET_PATH } from "./weeklyreset";
+export { DEFAULT_FABLE_RESET_PATH, DEFAULT_WEEKLY_RESET_PATH } from "./weeklyreset";
 export {
   bucketPromptCosts,
   collectAgentDescriptions,
@@ -253,6 +253,8 @@ export interface StartServerOptions {
    * `weeklyGaugePath`: no test server should write the production record.
    */
   weeklyResetPath?: string;
+  /** Where declared Fable-only resets persist (same rule as `weeklyResetPath`). */
+  fableResetPath?: string;
   /**
    * The commit this process runs (`buildinfo.ts`), for `/api/version` and
    * `/metrics`. Passed by `main.ts` so no test server shells out to git.
@@ -1252,6 +1254,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
     weeklyResetPath,
+    fableResetPath: opts.fableResetPath,
     calibrationPath,
     calibration,
     weeklyGauge,

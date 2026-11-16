@@ -2620,7 +2620,13 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     ],
   };
 
-  async function serverWithRecord(opts: { resetPath?: string; record?: unknown }) {
+  async function serverWithRecord(opts: {
+    resetPath?: string;
+    record?: unknown;
+    fableResetPath?: string;
+    calibrationPath?: string;
+    store?: SqliteStore;
+  }) {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-"));
     const gaugePath = join(d, "weekly-gauge.json");
     writeFileSync(gaugePath, JSON.stringify(opts.record ?? record));
@@ -2657,6 +2663,9 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
       fableWeeklyBudgetUSD: 0.1,
       weeklyGaugePath: gaugePath,
       ...(opts.resetPath ? { weeklyResetPath: opts.resetPath } : {}),
+      ...(opts.fableResetPath ? { fableResetPath: opts.fableResetPath } : {}),
+      ...(opts.calibrationPath ? { calibrationPath: opts.calibrationPath } : {}),
+      ...(opts.store ? { store: opts.store } : {}),
     });
     return { d, r, b: `http://127.0.0.1:${r.port}` };
   }
@@ -2669,6 +2678,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
       expect(body.weeklyReset).toEqual({
         declared: null,
         suggested: { at: iso(basisSec), seenAt: iso(basisSec + 600), fromPct: 58, toPct: 1 },
+        fableDeclared: null,
       });
       expect(body.fable.windowStartOverridden).toBe(false);
       expect(body.snapshot.sevenDay.windowStartSec).toBe(windowStartSec);
@@ -2736,6 +2746,128 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     } finally {
       r.stop();
       rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  test("a Fable-only reset narrows the Fable gauge alone and retires the suggestion", async () => {
+    // 2026-11-16: Anthropic restarted the Fable meter alone; the all-models
+    // counter fell by Fable's share. Fable spend $0.05 before the reset and
+    // $0.05 after, against a $0.10 budget: 100% before, 50% after.
+    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-reset-"));
+    const own = new SqliteStore(join(d0, "f.db"), { host: "test" });
+    own.upsert(row("claude-fable-5", "pre", 1000, iso(basisSec - 1800)));
+    own.upsert(row("claude-fable-5", "post", 1000, iso(nowSec - 60)));
+    own.upsert(row("claude-opus-4-8", "opus", 1000, iso(nowSec - 60)));
+    const resetPath = join(d0, "weekly-reset.json");
+    const fableResetPath = join(d0, "fable-reset.json");
+    const calibrationPath = join(d0, "cal.json");
+    const { d, r, b } = await serverWithRecord({ resetPath, fableResetPath, calibrationPath, store: own });
+    const post = (body: unknown) =>
+      fetch(b + "/api/limits/reset", { method: "POST", body: JSON.stringify(body) });
+    try {
+      let body = await (await fetch(b + "/api/limits")).json();
+      expect(body.fable.fableReset).toBe(false);
+      expect(body.fable.estimate.estimatedUsedPercentage).toBeCloseTo(100, 6);
+
+      expect((await post({ at: iso(basisSec), scope: "bogus" })).status).toBe(400);
+      // At or before the weekly start it would narrow nothing.
+      expect((await post({ at: iso(windowStartSec), scope: "fable" })).status).toBe(409);
+
+      const res = await post({ at: iso(basisSec), scope: "fable" });
+      expect(res.status).toBe(200);
+      body = await res.json();
+      expect(body.fable.windowStart).toBe(iso(basisSec));
+      expect(body.fable.fableReset).toBe(true);
+      expect(body.fable.fableCostUSD).toBeCloseTo(0.05, 9);
+      expect(body.fable.estimate.estimatedUsedPercentage).toBeCloseTo(50, 6);
+      // The share narrows with it: $0.05 Fable of $0.075 since the reset.
+      expect(body.fable.costShare).toBeCloseTo(0.05 / 0.075, 9);
+      // The pace spans the narrowed window (~1 h), not the weekly one (~6 d).
+      // A range: `nowSec` is fixed at file load and a full suite runs minutes.
+      const elapsed = body.fable.estimate.pace.elapsedSeconds;
+      expect(elapsed).toBeGreaterThanOrEqual(nowSec - basisSec);
+      expect(elapsed).toBeLessThan(nowSec - basisSec + 1800);
+      // Every all-models figure is untouched…
+      expect(body.snapshot.sevenDay.windowStartSec).toBe(windowStartSec);
+      expect(body.fable.windowStartOverridden).toBe(false);
+      expect(body.weeklyReset.declared).toBeNull();
+      expect(existsSync(resetPath)).toBe(false);
+      // …and the drop it explains is no longer offered as a weekly reset.
+      expect(body.weeklyReset.suggested).toBeNull();
+      expect(body.weeklyReset.fableDeclared.at).toBe(iso(basisSec));
+      expect(JSON.parse(readFileSync(fableResetPath, "utf8")).resets[0].at).toBe(iso(basisSec));
+
+      // A Desktop reading now is measured from, and keyed by, the Fable start.
+      const cal = await fetch(b + "/api/limits/calibrate", {
+        method: "POST",
+        body: JSON.stringify({ pct: 50 }),
+      });
+      expect(cal.status).toBe(200);
+      const week = loadCalibrationHistory(calibrationPath).weeks.at(-1)!;
+      expect(week.windowStart).toBe(iso(basisSec));
+      expect(week.points[0]!.spentUSD).toBeCloseTo(0.05, 9);
+    } finally {
+      r.stop();
+      own.close();
+      rmSync(d, { recursive: true, force: true });
+      rmSync(d0, { recursive: true, force: true });
+    }
+  });
+
+  test("a Fable reset an all-models reset already covers is refused, not a silent no-op", async () => {
+    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-covered-"));
+    const resetPath = join(d0, "weekly-reset.json");
+    const fableResetPath = join(d0, "fable-reset.json");
+    writeFileSync(
+      resetPath,
+      JSON.stringify({ resets: [{ at: iso(basisSec), declaredAt: iso(basisSec + 900), resetsAt: null }] }),
+    );
+    const { d, r, b } = await serverWithRecord({ resetPath, fableResetPath });
+    try {
+      // Inside the derived window, but before the declared weekly start…
+      const res = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(basisSec - 1800), scope: "fable" }),
+      });
+      expect(res.status).toBe(409);
+      // …or exactly AT it: still narrows nothing.
+      const same = await fetch(b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(basisSec), scope: "fable" }),
+      });
+      expect(same.status).toBe(409);
+      expect(existsSync(fableResetPath)).toBe(false);
+    } finally {
+      r.stop();
+      rmSync(d, { recursive: true, force: true });
+      rmSync(d0, { recursive: true, force: true });
+    }
+  });
+
+  test("a Fable reset from a PAST window lapses, and no path means no Fable scope", async () => {
+    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-stale-"));
+    const fableResetPath = join(d0, "fable-reset.json");
+    const old = iso(windowStartSec - 3 * 86400);
+    writeFileSync(fableResetPath, JSON.stringify({ resets: [{ at: old, declaredAt: old, resetsAt: null }] }));
+    const { d, r, b } = await serverWithRecord({ fableResetPath });
+    const bare = await serverWithRecord({});
+    try {
+      const body = await (await fetch(b + "/api/limits")).json();
+      expect(body.fable.fableReset).toBe(false);
+      expect(body.fable.windowStart).toBe(iso(windowStartSec));
+      expect(body.weeklyReset.fableDeclared).toBeNull();
+      expect(body.weeklyReset.suggested.at).toBe(iso(basisSec));
+      const refused = await fetch(bare.b + "/api/limits/reset", {
+        method: "POST",
+        body: JSON.stringify({ at: iso(basisSec), scope: "fable" }),
+      });
+      expect(refused.status).toBe(400);
+    } finally {
+      r.stop();
+      bare.r.stop();
+      rmSync(d, { recursive: true, force: true });
+      rmSync(bare.d, { recursive: true, force: true });
+      rmSync(d0, { recursive: true, force: true });
     }
   });
 
@@ -2816,7 +2948,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     });
     try {
       const body = await (await fetch(`http://127.0.0.1:${r.port}/api/limits`)).json();
-      expect(body.weeklyReset).toEqual({ declared: null, suggested: null });
+      expect(body.weeklyReset).toEqual({ declared: null, suggested: null, fableDeclared: null });
     } finally {
       r.stop();
       rmSync(d, { recursive: true, force: true });

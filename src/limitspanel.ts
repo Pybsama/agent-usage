@@ -576,6 +576,12 @@ export interface WhenChartOptions {
    * One request, two curves.
    */
   modelFilter?: string;
+  /**
+   * Epoch ms before which the curve counts no spend: a window narrowed past the
+   * series' own start (a declared Fable-only reset) must not draw discarded
+   * spend scaled up to the gauge. Omitted, every bucket counts.
+   */
+  fromMs?: number;
   /** Shade the hours you normally do not work (needs ranges — `dark` below). */
   shading?: boolean;
   /**
@@ -699,11 +705,14 @@ export function whenChart(
 
   const bucketMs = series.bucketMinutes * 60_000;
   const filter = opts.modelFilter;
+  const fromMs = opts.fromMs;
   const costs = series.buckets.map((b) =>
-    Object.entries(b.models).reduce(
-      (a, [model, m]) => (filter === undefined || model.startsWith(filter) ? a + m.costUSD : a),
-      0,
-    ),
+    fromMs !== undefined && Date.parse(b.start) + bucketMs <= fromMs
+      ? 0
+      : Object.entries(b.models).reduce(
+          (a, [model, m]) => (filter === undefined || model.startsWith(filter) ? a + m.costUSD : a),
+          0,
+        ),
   );
   const total = costs.reduce((a, c) => a + c, 0);
   const maxCost = Math.max(...costs);
@@ -992,9 +1001,12 @@ export function whenChart(
   // Drawn OVER the band, where the prototype draws it under: it is the one fixed
   // reference on the chart, and a 0.22 fill crossing it is exactly the moment a
   // reader needs to see which side of budget the band sits on.
+  // From `fromMs` when the window was narrowed past the series' start: the
+  // pace notes measure against that window, so the reference does too.
+  const evenX0 = fromMs !== undefined ? Math.max(0, Math.min(WHEN_W, x(fromMs))) : 0;
   svg.append(
     svgEl("line", {
-      x1: "0", x2: String(WHEN_W), y1: String(y(0)), y2: String(y(100)),
+      x1: String(evenX0), x2: String(WHEN_W), y1: String(y(0)), y2: String(y(100)),
       stroke: "var(--fg)", opacity: "0.3", "stroke-width": "1",
       "stroke-dasharray": "3 3", "vector-effect": "non-scaling-stroke",
     }),

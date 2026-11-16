@@ -68,6 +68,7 @@ import {
 import {
   DEFAULT_CALIBRATION_PATH,
   DEFAULT_WEEKLY_GAUGE_PATH,
+  DEFAULT_FABLE_RESET_PATH,
   DEFAULT_WEEKLY_RESET_PATH,
   runIngest,
   startServer,
@@ -1354,6 +1355,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     weeklyGaugePath: DEFAULT_WEEKLY_GAUGE_PATH,
     // ...and where a counter reset declared on the card persists (same rule).
     weeklyResetPath: DEFAULT_WEEKLY_RESET_PATH,
+    fableResetPath: DEFAULT_FABLE_RESET_PATH,
     // The PR 7 pid reaper, swept in-process every 60 s: sessions whose claude
     // process is gone (kill -9 and Ctrl-C emit no `SessionEnd` on either host)
     // are tombstoned off the LIVE panel. Passed HERE rather than defaulted

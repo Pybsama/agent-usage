@@ -765,6 +765,9 @@ function fableCard(
           usedPct: est.estimatedUsedPercentage,
           pace: est.pace,
           modelFilter: FABLE_MODEL_PREFIX,
+          // A Fable-only reset narrows this window past the shared series'
+          // start; the spend before it is no longer on Anthropic's meter.
+          fromMs: f.fableReset ? Date.parse(f.windowStart) : undefined,
           shading: true,
           // The ranges are ACCOUNT-level — whether you were at the keyboard is
           // not a per-model fact — so this card shades the same nights as the
@@ -800,8 +803,12 @@ function fableCard(
         // Fable shares the all-models weekly reset, so it paces the same way —
         // against the same countdown, on its own (estimated) budget line.
         ...(est.pace ? paceNotes(est.pace) : []),
+        // Why this window is shorter than the weekly one beside it.
+        ...(f.fableReset ? [`Fable reset ${formatRelative(f.windowStart)} · its window starts there`] : []),
       ],
-      title: `${formatTokens(f.fableTokens)} tokens · ${share}% of your weekly spend`,
+      title:
+        `${formatTokens(f.fableTokens)} tokens · ${share}% of your ` +
+        (f.fableReset ? "spend since the Fable reset" : "weekly spend"),
     });
   } else {
     card = limitCard({
@@ -810,7 +817,10 @@ function fableCard(
       value: formatUsd(f.fableCostUSD),
       notes:
         f.fableCostUSD > 0
-          ? [`${formatTokens(f.fableTokens)} tok · ${share}% of weekly spend`]
+          ? [
+              `${formatTokens(f.fableTokens)} tok · ${share}% of ` +
+                (f.fableReset ? "spend since the Fable reset" : "weekly spend"),
+            ]
           : ["No Fable 5 usage this window."],
     });
   }
@@ -872,19 +882,33 @@ function resetNotice(l: Limits): HTMLElement | null {
     btn.title =
       `Restart the weekly window at ${new Date(sug.at).toLocaleString()} ` +
       `(the last reading before the drop). Confirm against Claude Desktop first.`;
+    // The other reading of the same drop: Anthropic restarted the FABLE meter
+    // alone, and the all-models counter fell by Fable's share. Declaring that
+    // narrows only the Fable gauge's window and retires this suggestion.
+    // Only from a server that knows the scope (it ships `fableDeclared`): an
+    // older one ignores `scope` and would declare an ALL-MODELS reset.
+    const fableBtn = el("button", { class: "cal-btn", type: "button" }, "Fable reset");
+    fableBtn.title =
+      `Only Fable was reset: restart the Fable gauge at ${new Date(sug.at).toLocaleString()} ` +
+      `and leave the weekly window alone. Confirm against Claude Desktop first.`;
     const err = el("span", { class: "cal-err" });
-    btn.onclick = async (ev) => {
-      ev.stopPropagation();
-      btn.disabled = true;
-      err.textContent = "";
-      try {
-        await submitReset(sug.at);
-      } catch (e) {
-        err.textContent = (e as Error).message;
-        btn.disabled = false;
-      }
+    const wire = (b: HTMLButtonElement, scope: "weekly" | "fable") => {
+      b.onclick = async (ev) => {
+        ev.stopPropagation();
+        btn.disabled = fableBtn.disabled = true;
+        err.textContent = "";
+        try {
+          await submitReset(sug.at, scope);
+        } catch (e) {
+          err.textContent = (e as Error).message;
+          btn.disabled = fableBtn.disabled = false;
+        }
+      };
     };
-    note.append(btn, " ", err);
+    wire(btn as HTMLButtonElement, "weekly");
+    wire(fableBtn as HTMLButtonElement, "fable");
+    if ("fableDeclared" in r) note.append(btn, " ", fableBtn, " ", err);
+    else note.append(btn, " ", err);
     return note;
   }
   if (r.declared) {
@@ -907,11 +931,11 @@ function resetNotice(l: Limits): HTMLElement | null {
  * `submitCalibration` on purpose: there is no draft to carry, and a second
  * click while one is in flight is refused by the disabled button.
  */
-async function submitReset(at: string): Promise<void> {
+async function submitReset(at: string, scope: "weekly" | "fable" = "weekly"): Promise<void> {
   const r = await fetch("/api/limits/reset", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ at }),
+    body: JSON.stringify({ at, scope }),
   });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error((body as any)?.error ?? `HTTP ${r.status}`);

@@ -37,6 +37,11 @@ export interface WeeklyResetHistory {
 }
 
 export const DEFAULT_WEEKLY_RESET_PATH = "data/weekly-reset.json";
+/**
+ * Fable-only resets, same schema: Anthropic can restart the Fable meter alone,
+ * which narrows the Fable gauge's window (`fableWindowFor`) and nothing else.
+ */
+export const DEFAULT_FABLE_RESET_PATH = "data/fable-reset.json";
 
 export function emptyResetHistory(): WeeklyResetHistory {
   return { resets: [] };

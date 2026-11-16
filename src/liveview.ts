@@ -356,12 +356,16 @@ export interface Limits {
   weeklyReset?: {
     declared: { at: string; declaredAt: string } | null;
     suggested: { at: string; seenAt: string; fromPct: number | null; toPct: number } | null;
+    /** A declared Fable-only reset that narrows this window. Absent on an older server. */
+    fableDeclared?: { at: string; declaredAt: string } | null;
   };
   fable: {
     windowStart: string;
     alignedToLimit: boolean;
     /** True when the window start is clamped past `resetsAt - 7d` by a declared reset. */
     windowStartOverridden?: boolean;
+    /** True when a declared Fable-only reset narrowed `windowStart` past the weekly start. */
+    fableReset?: boolean;
     totalTokens: number;
     totalCostUSD: number;
     fableTokens: number;

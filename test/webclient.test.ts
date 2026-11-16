@@ -7321,6 +7321,44 @@ describe("whenChart's model filter", () => {
     expect(curve(mixed(split), "claude-fable-5-2")).not.toBe(curve(mixed(split), "claude-fable"));
   });
 
+  test("`fromMs` drops the spend before a Fable-only reset, and only that", () => {
+    const from = (fromMs: number) => {
+      const drawn = limits.whenChart(mixed(week), {
+        reset: RESET,
+        usedPct: 50,
+        pace: null,
+        modelFilter: "claude-fable",
+        fromMs,
+      })!;
+      return (drawn.node as HTMLElement)
+        .querySelector<SVGPathElement>('path[fill="none"]')!
+        .getAttribute("d");
+    };
+    // A reset at bucket 2's start draws the week with buckets 0–1's Fable gone…
+    const zeroed = week.map((b, i) => (i < 2 ? { ...b, "claude-fable-5": 0 } : b));
+    expect(from(START + 2 * BUCKET_MIN * 60_000)).toBe(curve(mixed(zeroed), "claude-fable"));
+    // …a reset INSIDE bucket 1 keeps that bucket (hourly granularity)…
+    const keep1 = week.map((b, i) => (i < 1 ? { ...b, "claude-fable-5": 0 } : b));
+    expect(from(START + 1.5 * BUCKET_MIN * 60_000)).toBe(curve(mixed(keep1), "claude-fable"));
+    // …and a start at the series' own start changes nothing.
+    expect(from(START)).toBe(curve(mixed(week), "claude-fable"));
+    // The even-burn reference starts where the narrowed window does, the
+    // window the card's pace notes measure against.
+    const fromAt = START + 2 * BUCKET_MIN * 60_000;
+    const svg = limits.whenChart(mixed(week), {
+      reset: RESET,
+      usedPct: 50,
+      pace: null,
+      modelFilter: "claude-fable",
+      fromMs: fromAt,
+    })!.node as HTMLElement;
+    const line = svg.querySelector<SVGLineElement>('line[stroke-dasharray="3 3"]')!;
+    const box = svg.matches("svg.when") ? svg : svg.querySelector("svg.when")!;
+    const width = Number(box.getAttribute("viewBox")!.split(" ")[2]);
+    const expectX = ((fromAt - START) / (RESET - START)) * width;
+    expect(Number(line.getAttribute("x1"))).toBeCloseTo(expectX, 6);
+  });
+
   test("a filter that matches nothing draws no chart at all", () => {
     // The `!(total > 0)` bail. Null is the honest answer — a flat bar beats a
     // curve scaled to a percentage none of the drawn spend belongs to.
@@ -7498,7 +7536,19 @@ describe("quiet hours reach the charts from the payload", () => {
     const at = new Date(NOW - 12 * HOUR_).toISOString();
     const seenAt = new Date(NOW - 11 * HOUR_).toISOString();
     const suggested = gatedLimits();
-    suggested.weeklyReset = { declared: null, suggested: { at, seenAt, fromPct: 57.99, toPct: 1 } };
+    suggested.weeklyReset = {
+      declared: null,
+      suggested: { at, seenAt, fromPct: 57.99, toPct: 1 },
+      fableDeclared: null,
+    };
+    // A server that predates Fable-only resets ships no `fableDeclared` and
+    // ignores `scope`, so a Fable button there would declare an ALL-MODELS
+    // reset: it is not offered.
+    const legacy = gatedLimits();
+    legacy.weeklyReset = { declared: null, suggested: { at, seenAt, fromPct: 57.99, toPct: 1 } };
+    expect(
+      [...note(legacy)!.querySelectorAll("button.cal-btn")].map((b) => b.textContent),
+    ).toEqual(["Mark reset"]);
     const s = note(suggested)!;
     expect(s.textContent).toContain("counter dropped 58% → 1%");
     expect(s.textContent).toContain("a mid-window reset?");
@@ -7524,10 +7574,22 @@ describe("quiet hours reach the charts from the payload", () => {
     try {
       btn.click();
       await new Promise((r) => setTimeout(r, 0));
+      // The second reading of the same drop: only Fable was reset. Same
+      // instant, its own scope — re-rendered, since the first click disabled
+      // both buttons.
+      const fableBtn = [...note(suggested)!.querySelectorAll<HTMLButtonElement>("button.cal-btn")].find(
+        (b) => b.textContent === "Fable reset",
+      )!;
+      expect(fableBtn.title).toContain("leave the weekly window alone");
+      fableBtn.click();
+      await new Promise((r) => setTimeout(r, 0));
     } finally {
       globalThis.fetch = realFetch;
     }
-    expect(bodies).toEqual([JSON.stringify({ at })]);
+    expect(bodies).toEqual([
+      JSON.stringify({ at, scope: "weekly" }),
+      JSON.stringify({ at, scope: "fable" }),
+    ]);
     // Declared: the line says so and carries no control.
     const declared = gatedLimits();
     declared.weeklyReset = { declared: { at, declaredAt: at }, suggested: null };
@@ -7682,6 +7744,50 @@ describe("quiet hours reach the charts from the payload", () => {
     )];
     const fable = cards.find((c) => c.textContent?.includes("Fable"))!;
     expect(nights(fable)).toBe(1);
+  });
+
+  test("a Fable-only reset reaches the Fable card's curve and says so", () => {
+    // Driven through `renderLimits`, so deleting the card's `fromMs` wiring
+    // fails here even though `whenChart`'s own test stays green.
+    const fableCurveOf = (reset: boolean) => {
+      const l = gatedLimits();
+      l.fable = {
+        ...l.fable,
+        windowStart: new Date(reset ? START + 72 * HOUR_ : START).toISOString(),
+        fableReset: reset,
+        fableCostUSD: 40,
+        estimate: {
+          budgetUSD: 400,
+          source: "config",
+          estimatedUsedPercentage: 10,
+          estimatedRemainingUSD: 360,
+          pace: l.snapshot!.sevenDay!.pace!,
+        },
+      } as Limits["fable"];
+      const card = [...(client.renderLimits(l, series()) as HTMLElement).querySelectorAll<HTMLElement>(
+        ".limit-card",
+      )].find((c) => c.textContent?.includes("Fable"))!;
+      return {
+        d: card.querySelector<SVGPathElement>('svg.when path[fill="none"]')!.getAttribute("d"),
+        text: card.textContent ?? "",
+        title: card.title,
+      };
+    };
+    const plain = fableCurveOf(false);
+    const narrowed = fableCurveOf(true);
+    expect(narrowed.d).not.toBe(plain.d);
+    expect(narrowed.text).toContain("Fable reset");
+    expect(plain.text).not.toContain("Fable reset");
+    // The share is of spend since the reset, and the label says so.
+    expect(narrowed.title).toContain("of your spend since the Fable reset");
+    expect(plain.title).toContain("of your weekly spend");
+    // The bootstrap card (no estimate) words its share line the same way.
+    const bare = gatedLimits();
+    bare.fable = { ...bare.fable, fableReset: true, fableCostUSD: 40, fableTokens: 1000, estimate: null } as Limits["fable"];
+    const bareCard = [...(client.renderLimits(bare, series()) as HTMLElement).querySelectorAll<HTMLElement>(
+      ".limit-card",
+    )].find((c) => c.textContent?.includes("Fable"))!;
+    expect(bareCard.textContent).toContain("of spend since the Fable reset");
   });
 });
 

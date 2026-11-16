@@ -1350,6 +1350,48 @@ fossil — the 2026-09-01 shape) would move all three.
 > low post-reset reading IS accepted and bends the fit — declare the reset
 > first.)
 
+### Fable-only resets (`data/fable-reset.json`)
+
+Anthropic can also restart the **Fable meter alone**. On 2026-11-16 it did:
+Desktop's Fable bar went to 0 and the all-models counter fell 99 % → 61 % as
+Fable's ~43 % share of the week left it. The record sees that fall as an
+ordinary drop and the weekly card offers **Mark reset**, which is the wrong
+reading: the all-models window did not restart, and declaring it would
+re-base every all-models figure at the wrong instant.
+
+The suggestion line therefore carries a second button, **Fable reset**. It
+sends `POST /api/limits/reset` with `"scope": "fable"` and the same instant.
+That appends to its own file, `data/fable-reset.json`, which has the same
+schema as the weekly one but is never read as a weekly clamp. The reset then
+narrows **only** the Fable gauge's window (`fableWindowFor`, `src/limits.ts`):
+Fable spend, the share line (whose denominator narrows with it), the pace span
+and recent burn, the projection's start, the calibration window (a new reading
+is measured from, and keyed by, the Fable start), and the Fable card's curve
+(`whenChart`'s `fromMs` zeroes the buckets that end before it and starts the
+even-burn line there). Nothing else moves: not the all-models window, the
+selector, or the gauge record. The button appears only on a payload that
+carries `weeklyReset.fableDeclared`: a cached `app.js` talking to an older
+server, which ignores `scope`, would otherwise declare an all-models reset.
+
+Three consequences match the weekly declaration's. The calibration window is
+re-keyed, so a fit already recorded for the week stops applying, and the first
+reading after the reset must be 10 % or more. The ±6 h `findWeek` tolerance
+means a Fable reset within six hours of the weekly start keeps the weekly
+points. And once a Fable reset retires the suggestion, reversing that choice
+takes a hand `POST` with an explicit `at`. The offset still applies in the
+narrowed window, since it models where our `$` starts against a fresh meter.
+So never combine a Fable reset with a hand-raised `fableWeeklyOffsetUSD` used as
+a stand-in for one: the offset is subtracted from post-reset spend, so the gauge
+reads 0 % until that spend passes it and low after.
+
+A Fable reset at or after the suggested drop also retires that suggestion,
+because it explains the drop. Like the weekly clamp it only narrows, so it
+lapses once a rollover carries the weekly start past it, and nothing needs
+reverting next week. A Fable instant at or before the effective weekly start
+(say a later all-models reset already covers it) is refused with `409` rather
+than recorded as a no-op. With no drop on offer, declare one by hand:
+`curl -X POST localhost:8787/api/limits/reset -d '{"at":"<ISO>","scope":"fable"}'`.
+
 
 ## The per-week gauge record (`data/weekly-gauge.json`)
 

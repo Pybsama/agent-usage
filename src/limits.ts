@@ -805,6 +805,26 @@ export function weeklyWindowFor(
   };
 }
 
+/**
+ * The Fable gauge's window: the weekly one, narrowed further by a declared
+ * FABLE-ONLY reset (`data/fable-reset.json`) when that instant falls after the
+ * weekly start. Anthropic can restart the Fable meter alone (2026-11-16: Fable
+ * to 0, all-models 99% → 61% as Fable's share left it), and the all-models
+ * window must not move for that. Like the weekly clamp it only narrows, so it
+ * lapses once a rollover carries the weekly start past it. Shared by
+ * `buildLimits` and the calibrate endpoint so a calibration point is measured
+ * over, and keyed by, the start the gauge reads.
+ */
+export function fableWindowFor(
+  weeklyStartSec: number,
+  fableResetISO: string | undefined,
+): { startSec: number; startIso: string; narrowed: boolean } {
+  const resetSec = fableResetISO ? Math.floor(Date.parse(fableResetISO) / 1000) : NaN;
+  const narrowed = resetSec > weeklyStartSec;
+  const startSec = narrowed ? resetSec : weeklyStartSec;
+  return { startSec, startIso: new Date(startSec * 1000).toISOString(), narrowed };
+}
+
 interface FiveHourWindow {
   /** Symmetry: `weeklyWindowFor` returns its start both ways too. */
   startSec: number;
@@ -1082,6 +1102,8 @@ export function buildLimits(
     reportedPct: number,
     spendSince: (basisISO: string) => number,
   ) => number | null,
+  /** The newest declared Fable-only reset's instant, if any (`fableWindowFor`). */
+  fableResetISO?: string,
 ) {
   // Fold every host's snapshots into one pool PER WINDOW: the limit is
   // account-wide, so whichever machine `bestSnapshotFor` selects is
@@ -1105,7 +1127,12 @@ export function buildLimits(
   } = weeklyWindowFor(weekSrc, nowSec, weeklyWindowStartISO);
 
   const total = store.usageSince(weeklyStartIso);
-  const fable = store.usageSince(weeklyStartIso, FABLE_MODEL_LIKE);
+  const fableWin = fableWindowFor(weeklyStartSec, fableResetISO);
+  const fableStartSec = fableWin.startSec;
+  const fable = store.usageSince(fableWin.startIso, FABLE_MODEL_LIKE);
+  // The share line compares like with like: over a narrowed Fable window the
+  // denominator narrows with it.
+  const fableTotal = fableWin.narrowed ? store.usageSince(fableWin.startIso) : total;
 
   // The 5-hour window's own consumption (a different, shorter span than
   // weekly). Through `fiveHourWindowFor` so this figure and the `?window=
@@ -1346,7 +1373,7 @@ export function buildLimits(
   // Estimated Fable weekly limit from the calibrated budget (Desktop-derived).
   // A GUI calibration fitted for THIS window (see calibrate.ts) beats the
   // static config values; the config keys remain the pre-calibration seed.
-  const week = calibration ? findWeek(calibration, weeklyStartIso) : null;
+  const week = calibration ? findWeek(calibration, fableWin.startIso) : null;
   const fit = week?.fit ?? null;
   const budget = fit?.budgetUSD ?? fableWeeklyBudgetUSD;
   // Two-point model: the gauge maps spend onto Anthropic's % along the line
@@ -1383,14 +1410,14 @@ export function buildLimits(
           pace: weeklyResetSec
             ? computePace({
                 usedPercentage: fableUsedPct,
-                windowSeconds: weeklyResetSec - weeklyStartSec,
+                windowSeconds: weeklyResetSec - fableStartSec,
                 remainingSeconds: Math.max(0, weeklyResetSec - nowSec),
                 budgetUSD: budget - offset,
                 recent: recentBurn(
                   store,
                   nowSec,
                   nowIso,
-                  nowSec - weeklyStartSec,
+                  nowSec - fableStartSec,
                   RECENT_BURN_WEEKLY_SECONDS,
                   FABLE_MODEL_LIKE,
                 ),
@@ -1430,7 +1457,7 @@ export function buildLimits(
                   ? project({
                       hourly: weeklyHourly(),
                       nowMs: now.getTime(),
-                      windowStartMs: weeklyStartSec * 1000,
+                      windowStartMs: fableStartSec * 1000,
                       resetMs: weeklyResetSec * 1000,
                       usdPerPct: (budget - offset) / 100,
                       usedPercentage: fableUsedPct,
@@ -1486,7 +1513,9 @@ export function buildLimits(
     snapshot,
     quietHours,
     fable: {
-      windowStart: weeklyStartIso,
+      windowStart: fableWin.startIso,
+      /** True when a declared Fable-only reset narrowed this window past the weekly one. */
+      fableReset: fableWin.narrowed,
       /** True when the window is pinned to the real limit reset, not a guess. */
       alignedToLimit: !!weekSrc?.sevenDay,
       /**
@@ -1496,12 +1525,12 @@ export function buildLimits(
        */
       windowStartOverridden:
         overrideStartSec !== null && overrideStartSec > derivedStartSec,
-      totalTokens: total.totalTokens,
-      totalCostUSD: total.costUSD,
+      totalTokens: fableTotal.totalTokens,
+      totalCostUSD: fableTotal.costUSD,
       fableTokens: fable.totalTokens,
       fableCostUSD: fable.costUSD,
-      tokenShare: total.totalTokens > 0 ? fable.totalTokens / total.totalTokens : 0,
-      costShare: total.costUSD > 0 ? fable.costUSD / total.costUSD : 0,
+      tokenShare: fableTotal.totalTokens > 0 ? fable.totalTokens / fableTotal.totalTokens : 0,
+      costShare: fableTotal.costUSD > 0 ? fable.costUSD / fableTotal.costUSD : 0,
       estimate: fableEstimate,
       /** GUI calibration state for this window (null before the first point). */
       calibration: week

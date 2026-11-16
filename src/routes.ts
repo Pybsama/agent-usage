@@ -40,6 +40,7 @@ import { promptTokens } from "./prompt-tokens";
 import {
   buildLimits,
   FABLE_MODEL_LIKE,
+  fableWindowFor,
   limitsGauges,
   resolveWindow,
   SEVEN_DAY_SECONDS,
@@ -643,6 +644,8 @@ export interface ServerContext {
   readonly weeklyWindowStart: () => string | undefined;
   /** Where declared resets persist (`weeklyreset.ts`); absent in most tests. */
   readonly weeklyResetPath?: string;
+  /** Where declared FABLE-ONLY resets persist (`fableWindowFor`); absent in most tests. */
+  readonly fableResetPath?: string;
   readonly calibrationPath?: string;
   /** The calibration history, re-read per hit so an rsynced copy lands without a restart. */
   calibration: () => CalibrationHistory | null;
@@ -919,6 +922,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     fableWeeklyOffsetUSD,
     weeklyWindowStart,
     weeklyResetPath,
+    fableResetPath,
     calibrationPath,
     calibration,
     weeklyGauge,
@@ -3644,6 +3648,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    * declaration that has already moved the window start reports as declared
    * and not as a suggestion.
    */
+  const latestFableReset = (nowSec: number) =>
+    fableResetPath ? latestDeclaredReset(loadWeeklyResetHistory(fableResetPath), nowSec) : null;
   const weeklyResetBlock = (nowSec: number) => {
     const history = weeklyResetPath ? loadWeeklyResetHistory(weeklyResetPath) : null;
     const declared = latestDeclaredReset(history, nowSec);
@@ -3651,9 +3657,19 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay", override);
     const w = weeklyWindowFor(snap, nowSec, override);
     const inWindow = declared && Date.parse(declared.at) / 1000 > w.derivedStartSec ? declared : null;
+    // A Fable-only reset counts for this window only when it narrows it — the
+    // rule `fableWindowFor` applies, so the card and the gauge agree.
+    const fable = latestFableReset(nowSec);
+    const fableIn = fable && fableWindowFor(w.weeklyStartSec, fable.at).narrowed ? fable : null;
+    let suggested = snap?.sevenDay ? detectCounterReset(weeklyGauge, w.weeklyStartIso, declared) : null;
+    // A Fable reset declared at or after the drop explains it: Fable's share
+    // left the all-models counter. Offering "Mark reset" on top would invite
+    // restarting a window that did not restart.
+    if (suggested && fableIn && Date.parse(fableIn.at) >= Date.parse(suggested.at)) suggested = null;
     return {
       declared: inWindow ? { at: inWindow.at, declaredAt: inWindow.declaredAt } : null,
-      suggested: snap?.sevenDay ? detectCounterReset(weeklyGauge, w.weeklyStartIso, declared) : null,
+      suggested,
+      fableDeclared: fableIn ? { at: fableIn.at, declaredAt: fableIn.declaredAt } : null,
     };
   };
   const limitsPayload = (now: Date) => ({
@@ -3666,6 +3682,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       weeklyWindowStart(),
       calibration(),
       finePct,
+      latestFableReset(Math.floor(now.getTime() / 1000))?.at,
     ),
     ...readCodexUsage(codexSessionsDir, now),
     // Beside `codex` and outside `buildLimits` for the same reason that one is:
@@ -3711,12 +3728,25 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // estimate, the Fable gauge, the calibration window, the gauge record,
       // the snapshot selector). The runtime form of the config's
       // `weeklyWindowStartISO` — see `weeklyreset.ts`.
-      if (!weeklyResetPath) {
-        return json({ error: "weekly-reset persistence is not configured" }, 400);
-      }
+      //
+      // `{ "scope": "fable" }` declares a FABLE-ONLY reset instead: it narrows
+      // the Fable gauge's window (`fableWindowFor`) and leaves every all-models
+      // figure alone. Persisted to its own file so no reader of the weekly
+      // record can mistake one for the other.
       const read = await readBoundedJson(req, CALIBRATE_MAX_BYTES);
       if (!read.ok) return read.res;
       const body = (read.value ?? {}) as Record<string, unknown>;
+      if (body.scope !== undefined && body.scope !== "weekly" && body.scope !== "fable") {
+        return json({ error: 'scope must be "weekly" or "fable"' }, 400);
+      }
+      const fableScope = body.scope === "fable";
+      const resetPath = fableScope ? fableResetPath : weeklyResetPath;
+      if (!resetPath) {
+        return json(
+          { error: `${fableScope ? "fable" : "weekly"}-reset persistence is not configured` },
+          400,
+        );
+      }
       const now = new Date();
       const nowSec = Math.floor(now.getTime() / 1000);
       const block = weeklyResetBlock(nowSec);
@@ -3761,13 +3791,22 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           409,
         );
       }
-      const history = loadWeeklyResetHistory(weeklyResetPath);
+      // A Fable reset at or before the effective weekly start (a later
+      // all-models reset already covers it) would narrow nothing: refused
+      // rather than recorded as a silent no-op that answers 200.
+      if (fableScope && !fableWindowFor(w.weeklyStartSec, new Date(atSec * 1000).toISOString()).narrowed) {
+        return json(
+          { error: "a Fable reset must fall after the current weekly window start" },
+          409,
+        );
+      }
+      const history = loadWeeklyResetHistory(resetPath);
       history.resets.push({
         at: new Date(atSec * 1000).toISOString(),
         declaredAt: now.toISOString(),
         resetsAt: w.weeklyResetSec ? new Date(w.weeklyResetSec * 1000).toISOString() : null,
       });
-      saveWeeklyResetHistory(weeklyResetPath, history);
+      saveWeeklyResetHistory(resetPath, history);
       return json(limitsPayload(now));
     },
   });
@@ -3796,7 +3835,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const override = weeklyWindowStart();
       const snap = bestSnapshotFor(readSnapshotsFrom(rateLimitsDirs), nowSec, "sevenDay", override);
       const w = weeklyWindowFor(snap, nowSec, override);
-      const spentUSD = store.usageSince(w.weeklyStartIso, FABLE_MODEL_LIKE).costUSD;
+      // …narrowed by a Fable-only reset exactly as the gauge is, so the point
+      // is measured from, and keyed by, the start the gauge reads.
+      const fw = fableWindowFor(w.weeklyStartSec, latestFableReset(nowSec)?.at);
+      const spentUSD = store.usageSince(fw.startIso, FABLE_MODEL_LIKE).costUSD;
       if (!(spentUSD > 0)) {
         return json(
           { error: "no measured Fable spend in this window to calibrate against" },
@@ -3814,7 +3856,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // did nothing.
       if (
         pct < MIN_SINGLE_POINT_FIT_PCT &&
-        !findWeek(history, w.weeklyStartIso)?.points.length
+        !findWeek(history, fw.startIso)?.points.length
       ) {
         return json(
           {
@@ -3829,7 +3871,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       }
       recordCalibrationPoint(
         history,
-        w.weeklyStartIso,
+        fw.startIso,
         w.weeklyResetSec ? new Date(w.weeklyResetSec * 1000).toISOString() : null,
         { at: now.toISOString(), spentUSD, pct },
         fableWeeklyOffsetUSD ?? 0,
