@@ -2446,8 +2446,10 @@ interface MergeRow {
   subjects: string[];
   via: "merge-cmd" | "squash-composed";
   /**
-   * Whether the repo was read out of the COMMAND (a `-R` flag or a `cd`) rather
-   * than fallen back to the entry's own project. The discriminator the
+   * Whether the repo was read out of the COMMAND (a `-R` flag or a `cd`) or
+   * named by gh for the PR (markers v38's correction) rather than fallen back
+   * to the entry's own project: the event's repo differs from its project and
+   * names a repository (`blockRepo`'s `anchored`). The discriminator the
    * cross-block reconciliation below runs on — see `reconcileRepos`.
    */
   repoExplicit: boolean;
@@ -2483,8 +2485,8 @@ const foldLandMs = (rows: { landMs: number; mergeOk: boolean }[]): number => {
  * muninn row with a verdict and a mimir row with none.
  *
  * The rule is EXPLICIT-WINS: an event whose `repo` differs from the entry's own
- * `project` had a `-R` flag or a `cd` to read, and one that equals it may simply
- * have fallen back. The merge command is asked first, because its rule (the last
+ * `project` had a `-R` flag, a `cd` or (markers v38) the repo gh named for the
+ * PR to read, and one that equals it may simply have fallen back. The merge command is asked first, because its rule (the last
  * `cd` BEFORE the verb) is the one that describes where the merge ran.
  *
  * ...ANCHORED-first, though: WHERE the command ran is not WHICH repo it merged.

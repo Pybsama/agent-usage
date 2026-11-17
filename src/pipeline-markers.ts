@@ -786,8 +786,24 @@ import { dirname, join } from "node:path";
  * `PIPELINE_MARKERS_SOURCE` moves bce607a → d764b7f in the same bump, the skills
  * round-17 rule text: `class check` occurs 19 times, up 2 for the sweep's "so the
  * class check still sees it".
+ *
+ * v38 (round-19 D3). (a) A merge or compose row keyed by a directory that does
+ * not name the repo gh named for that PR in the session takes that repo
+ * (`sessionPrRepo`): the PR URL in the result of a Bash call that ran `gh pr
+ * create`, or a `pr-link` line (`RepoHint`'s `created` and `linked`). Round 19
+ * found 6 of 45 rows under the wrong repo: aksje-trader #99–#102 under
+ * `at-wt-a` to `at-wt-d`, claude-skills #25 under muninn and meadow-web #3339
+ * under meadow-api. Five sessions' own create result named the repo; #25 was
+ * created by a subagent and the main transcript holds its `pr-link` line. (b) `SQUASH_SUBJECT_RE` takes a subject up to GitHub's 256-character
+ * title limit (was 90), as the merge-gate hook does from the same sitting:
+ * muninn #865's 92-character subject minted no compose event. Both need
+ * `--force --rebuild` on stored rows. Not built: a PR the session has neither
+ * line for (opencode writes no `pr-link`; a Claude session that never printed
+ * the PR has none) is still keyed by its `cd`, and so is a merge that stood in
+ * a checkout when the session has only a `pr-link` line for its PR
+ * (`mergeRepo`'s table).
  */
-export const PIPELINE_MARKERS_VERSION = 37;
+export const PIPELINE_MARKERS_VERSION = 38;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -988,9 +1004,15 @@ export const PIPELINE_MARKERS_VERSION = 37;
  * clause, so that anchor is re-pinned on the same terms; `bea1b1b` added the
  * round-16 rule text and `bce607a` the hook's printed compose. No grammar
  * change from the mandate, and no pinned count moves.
+ *
+ * d764b7f → 2aee800 (v38, round-19 D3): `2aee800` raised the merge-gate hook's
+ * squash-subject bound from 90 to 256 characters, which `SQUASH_SUBJECT_RE`
+ * follows. Seven commits in between changed the mandate files (the round-18
+ * rulings `5e9890d` and the round-19 shape line `5614b90` among them); every
+ * anchor is still present and no pinned count moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ d764b7f";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 2aee800";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -2968,10 +2990,16 @@ export function isCampaignSkill(name: unknown): boolean {
  * The end-anchor is load-bearing, not decoration. Mere `(#N)` CONTAINMENT also
  * matches the clipboard HANDOFF PROMPTS this same pipeline mandates copying
  * (`/checkpoint-handoff`), which quote PR numbers by the paragraph — see
- * `PIPELINE_CORPUS_MEASURED`. A subject is one line, at most ~90 characters,
- * and the number is the last thing on it.
+ * `PIPELINE_CORPUS_MEASURED`. A subject is one line, and the number is the
+ * last thing on it.
+ *
+ * THE LENGTH BOUND IS GITHUB'S TITLE LIMIT (v38, round-19 D3): a PR title of at
+ * most 256 characters, a space, then `(#N)`. It was 90 until muninn #865's
+ * subject, 92 characters before `(#865)`, composed with no compose event and
+ * passed the merge-gate hook ungated. The hook's `SQUASH_SUBJECT_RE` is this
+ * pattern, changed in the same sitting.
  */
-export const SQUASH_SUBJECT_RE = /^\S.{0,90}\(#(\d+)\)$/;
+export const SQUASH_SUBJECT_RE = /^\S.{0,256}\(#(\d+)\)$/;
 
 /**
  * A heredoc OPENING (`<<EOF`, `<<-'MSG'`, `<<~"BODY"`), and the delimiter it
@@ -3578,8 +3606,8 @@ const GH_PR_CREATE_RE = /(?:^|[\n;&|(`])[ \t]*gh\s+pr\s+create\b/;
  * of the merge's OWN STAGE (`mergeSubjectArg` — never text inside a `--body`,
  * never an earlier `gh pr create --title`, never anything after the next `&&`,
  * `;`, `|` or uncontinued newline, a later merge included), and
- * the value must be a squash SUBJECT: `SQUASH_SUBJECT_RE`, one short line ending
- * in `(#N)`, the same shape the composed-message rule requires. Where both
+ * the value must be a squash SUBJECT: `SQUASH_SUBJECT_RE`, one line of at most a
+ * PR title's length ending in `(#N)`, the same shape the composed-message rule requires. Where both
  * sources exist they agree: 171 of the corpus's numbered merges also carry a
  * subject-borne `(#N)`, and it matches the verb's number 171 times out of 171.
  * The residual the scope does not close is a create&&merge whose subject ends in
@@ -4448,11 +4476,24 @@ export interface PipelineScanState {
   repoHints: RepoHint[];
   /**
    * The part of the file BEFORE this read, for an append-resume read (v19):
-   * called at most once, by the first composition that needs a hint, so the
-   * Skill call or `gh pr view` an earlier increment carried is still seen.
-   * `seedRepoHints` reads it. Absent on a whole-file read.
+   * called at most once, by the first composition or merge that needs a hint,
+   * so the Skill call, `gh pr view`, `gh pr create` or `pr-link` line an
+   * earlier increment carried is still seen. `readHeadHints` reads it. Absent on a whole-file read.
    */
   priorText?: () => string;
+  /**
+   * tool_use ids of the Bash calls that ran `gh pr create` and whose result
+   * has not been read yet (v38): the result names the PR, and with it the
+   * repo. See `RepoHint`'s `created`.
+   */
+  createCalls: Set<string>;
+  /**
+   * On an append-resume read whose head is still unread: `created` hints of
+   * results whose call this read has not seen, by tool_use id (v38). A
+   * `gh pr create` whose command and result fall on either side of the
+   * increment pairs when the head is read (`readHeadHints`).
+   */
+  orphanCreated: Map<string, RepoHint>;
 }
 
 /**
@@ -4466,10 +4507,24 @@ export interface PipelineScanState {
  *   whose own segment names it (`gh pr edit 372 -R example-org/meadow-e2e-tests`).
  * - `compose`: an earlier composition of the same PR that one of the other
  *   sources keyed (fix round 1) — see `composedRepo`.
+ * - `created`: the PR URL in the result of a Bash call that ran `gh pr create`
+ *   (v38, round-19 D3). gh prints the repo it opened the PR in, so this is the
+ *   checkout's remote as the transcript holds it, on a host with no such
+ *   checkout (for a fork, the repo the PR is in, not `origin`).
+ * - `linked`: a `pr-link` line (v38), which Claude Code writes into the main
+ *   transcript for a PR the session's tools, a subagent's included, printed.
+ *   The only trace there of a PR a subagent created: of 298 linked PRs in the
+ *   laptop's transcripts of the 30 days to 2026-11-16, 129 were created by a
+ *   subagent and 108 by the session itself. The other 61 it had only viewed,
+ *   edited, merged or seen named.
+ *
+ * `created` and `linked` name a merge's repo too, which no other hint does, and
+ * have no time window. They only CORRECT a key (`sessionPrRepo`), and `linked`
+ * never a merge's key that is a checkout the command stood in (`mergeRepo`).
  */
 export interface RepoHint {
   sessionId: string | null;
-  source: "skill" | "view" | "compose";
+  source: "skill" | "view" | "compose" | "created" | "linked";
   prs: Set<number>;
   repo: string;
   ms: number;
@@ -4579,6 +4634,8 @@ export function newPipelineScanState(
     outputReads,
     repoHints: [],
     ...(prior ? { priorText: prior } : {}),
+    createCalls: new Set(),
+    orphanCreated: new Map(),
   };
   if (prior && backgroundMerges.size) {
     state.seedOutputReads = () => seedOutputReads(prior(), [...backgroundMerges.keys()], outputReads);
@@ -5187,11 +5244,212 @@ function mergeRepo(
   pr: number | null,
   ctx: ParseContext,
   fallback: string,
+  state: PipelineScanState,
+  sessionId: string | null,
+  timestamp: string,
 ): string {
   // The flag or URL of the merge's OWN segment (v19) — see `segmentSlug`.
   const own = segmentSlug(reading, at, pr);
   if (own) return own;
-  return cdRepo(reading.code, at, ctx, fallback, reading.workdir) ?? fallback;
+  // ...else the directory, corrected by the repo gh named for this PR in this
+  // session (v38). `cd …/at-wt-c && gh pr merge 99` keyed aksje-trader #99 to
+  // `at-wt-c`, and `cd …/claude-skills-wt-o10 && gh pr merge 25` keyed
+  // claude-skills #25 to the session's own muninn.
+  const target = cdTarget(reading.code, at, fallback, reading.workdir);
+  const dir = (target ? targetRepo(target, ctx, fallback) : null) ?? fallback;
+  if (pr === null) return dir;
+  // gh resolves a merge's repo from the directory it runs in, so a checkout
+  // the command stood in is evidence a `linked` hint does not outweigh: the
+  // line also names PRs the session only looked at. The rule is its state
+  // space (class check after fix round 2), one test row per cell:
+  //
+  //   the shell's directory            the key is a checkout   it is not
+  //   no directory change              stands                  corrected
+  //   read: the key's directory, in    stands                  corrected
+  //     it, or a worktree folded on it
+  //   read: anywhere else              corrected               corrected
+  //   not read (`shellDirUnread`)      corrected               corrected
+  const within = (path: string): boolean => {
+    const p = stripWorktree(path);
+    return p === dir || p.startsWith(`${dir}/`) || worktreeBase(p) === dir;
+  };
+  const read = target !== null && !shellDirUnread(reading.code, at, reading.workdir !== undefined);
+  const stoodIn = read && (target === undefined || within(target.path)) && isCheckout(dir, ctx);
+  return sessionPrRepo(dir, pr, ctx, state, sessionId, Date.parse(timestamp), !stoodIn) ?? dir;
+}
+
+/** The checkout a sibling (`<X>-wt-<n>`) or `<X>-worktrees/<n>` worktree path folds onto, by shape alone. */
+function worktreeBase(path: string): string | undefined {
+  return SIBLING_WORKTREE_RE.exec(path)?.[1] ?? WORKTREES_DIR_RE.exec(path)?.[1];
+}
+
+/**
+ * Whether the directory key `dir` is a checkout whose key the ledger can
+ * resolve: a repository this host knows (`pathRepo`'s test), and, when it has
+ * a worktree's shape, one `repoPaths` name or whose checkout is such a
+ * repository too. `at-wt-c` was a project root while it existed, and the
+ * ledger folds it to `at`, which is no checkout (round 19).
+ */
+function isCheckout(dir: string, ctx: ParseContext): boolean {
+  const repo = (p: string) => ctx.isKnownRepo?.(p) || (ctx.isProjectRoot(p) && !isHomeContainer(p));
+  const base = worktreeBase(dir);
+  return !!repo(dir) && (base === undefined || !!ctx.isKnownRepo?.(dir) || !!repo(base));
+}
+
+/**
+ * A `cd`, `pushd` or `popd` at a command position, any argument: the same
+ * leading context as `LEADING_CD_RE`, so the two match at one index.
+ */
+const DIR_CHANGE_RE = /(?:^|[\n;&|(])[ \t]*(?:cd|pushd|popd)(?=[\s;&|)]|$)/g;
+
+/**
+ * Whether the LAST directory change before `at` is one `cdTarget` does not
+ * read: a relative `cd` with no `workdir`, `cd $VAR`, `cd -`, a bare `cd`, a
+ * `cd` followed by a redirect, `pushd`, `popd`. The shell then stood somewhere
+ * the reader cannot name. A directory change behind `{`, `then`, `do`, `!`,
+ * an assignment, `builtin`, `command` or `eval` is seen by neither regex and
+ * reads as none.
+ */
+function shellDirUnread(command: string, at: number, relativeRead: boolean): boolean {
+  const before = command.slice(0, at);
+  let last = -1;
+  DIR_CHANGE_RE.lastIndex = 0;
+  for (let m = DIR_CHANGE_RE.exec(before); m; m = DIR_CHANGE_RE.exec(before)) last = m.index;
+  if (last < 0) return false;
+  // Every `cd` those two read is a directory change at the same index, so a
+  // match from `last` on is a match at `last`.
+  const readAt = (re: RegExp): boolean => {
+    re.lastIndex = last;
+    return re.exec(before) !== null;
+  };
+  return !(readAt(LEADING_CD_RE) || (relativeRead && readAt(RELATIVE_CD_RE)));
+}
+
+/**
+ * The PR one `gh pr create` result names (v38), or null: every PR URL in the
+ * text must name the same PR. gh prints the created PR's URL on a line of its
+ * own; a result naming two PRs is a list or a compound command, and names none.
+ */
+function createdPrIn(text: string): { slug: string; pr: number } | null {
+  let found: { slug: string; pr: number } | null = null;
+  for (const m of text.matchAll(GH_PR_URL_RE)) {
+    const pr = Number(m[2]);
+    if (!found) found = { slug: m[1]!, pr };
+    else if (found.pr !== pr || found.slug.toLowerCase() !== m[1]!.toLowerCase()) return null;
+  }
+  return found;
+}
+
+/** `gh pr create`, before any lexing — the prefilter for `noteCreateCall`. */
+const GH_PR_CREATE_ANY_RE = /gh\s+pr\s+create\b/;
+
+/** Remember a Bash call that runs `gh pr create` at a command position (v38). */
+function noteCreateCall(block: any, state: PipelineScanState): void {
+  if (block?.type !== "tool_use" || block.name !== "Bash" || typeof block.id !== "string" || !block.id) return;
+  const raw = block.input?.command;
+  if (typeof raw !== "string" || !GH_PR_CREATE_ANY_RE.test(raw)) return;
+  const reading = lexBashBlock(block, maskLeadingComments(raw.slice(0, MAX_MARKER_TEXT_LEN)).text);
+  if (ghPrInvocations(reading).some((g) => g.verb === "create")) state.createCalls.add(block.id);
+}
+
+/**
+ * The `created` hints one entry's tool_result blocks give (v38): the result of
+ * a remembered `gh pr create` call that names one PR. A result whose call this
+ * read has not seen is kept while the head is unread (`orphanCreated`).
+ */
+function noteCreatedHints(obj: any, state: PipelineScanState): void {
+  if (!state.createCalls.size && !state.priorText) return;
+  const content = obj?.message?.content;
+  if (!Array.isArray(content)) return;
+  const ms = Date.parse(typeof obj?.timestamp === "string" ? obj.timestamp : "");
+  if (!Number.isFinite(ms)) return;
+  const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
+  for (const block of content) {
+    if (block?.type !== "tool_result" || typeof block.tool_use_id !== "string") continue;
+    const known = state.createCalls.has(block.tool_use_id);
+    if (!known && !state.priorText) continue;
+    const text = messageContentText(block.content, false) ?? "";
+    const created = text.includes("/pull/") ? createdPrIn(text) : null;
+    if (known) state.createCalls.delete(block.tool_use_id);
+    if (!created) continue;
+    const hint: RepoHint = { sessionId, source: "created", prs: new Set([created.pr]), repo: created.slug, ms };
+    if (known) state.repoHints.push(hint);
+    else state.orphanCreated.set(block.tool_use_id, hint);
+  }
+}
+
+/**
+ * Read the hints out of the file's head, once, on an append-resume read — and
+ * pair each kept result with the `gh pr create` call the head held (v38).
+ */
+function readHeadHints(ctx: ParseContext, state: PipelineScanState): void {
+  if (!state.priorText) return;
+  const text = state.priorText();
+  delete state.priorText;
+  seedRepoHints(text, ctx, state);
+  for (const [id, hint] of state.orphanCreated) if (state.createCalls.delete(id)) state.repoHints.push(hint);
+  state.orphanCreated.clear();
+}
+
+/** A `pr-link` line's `prRepository`: `owner/repo` and nothing else. */
+const PR_LINK_REPO_RE = /^[\w.-]+\/[\w.-]+$/;
+
+/**
+ * The `linked` hint of one `pr-link` line (v38) — see `RepoHint`. The line has
+ * no uuid and no message: `{type, sessionId, prNumber, prUrl, prRepository,
+ * timestamp}`.
+ */
+function notePrLink(obj: any, state: PipelineScanState): void {
+  const pr = obj?.prNumber;
+  const repo = obj?.prRepository;
+  const ms = Date.parse(typeof obj?.timestamp === "string" ? obj.timestamp : "");
+  if (typeof pr !== "number" || typeof repo !== "string" || !PR_LINK_REPO_RE.test(repo) || !Number.isFinite(ms)) return;
+  const sessionId = typeof obj.sessionId === "string" ? obj.sessionId : null;
+  state.repoHints.push({ sessionId, source: "linked", prs: new Set([pr]), repo, ms });
+}
+
+/**
+ * Whether the directory key `dir` already names the repo `slug`: `repoKeyOf`
+ * gives both one key, or the directory's own name is the repo's name. A
+ * `<repo>-wt-x` sibling does not: its name is not the repo's.
+ */
+function pathNamesRepo(dir: string, slug: string, ctx: ParseContext): boolean {
+  if (ctx.repoKeyOf !== undefined && ctx.repoKeyOf(dir) === ctx.repoKeyOf(slug)) return true;
+  const leaf = (p: string) => p.slice(p.lastIndexOf("/") + 1).toLowerCase();
+  return leaf(stripWorktree(dir)) === leaf(slug);
+}
+
+/**
+ * The repo gh named for PR `pr` in this session (v38), where it CORRECTS the
+ * key `key`, else undefined: the latest `created` hint, or `linked` hint where
+ * `linked` allows one, at or before `ms`, no window (see `RepoHint`), when
+ * `key` is a directory that does not name that repo (`pathNamesRepo`).
+ *
+ * A correction and not a rank (fix round 1). A key that is already a repo slug
+ * came from a command or a hint that named the repo, and stands. A directory
+ * that names the repo stands too, so a session that creates and merges a PR in
+ * its own checkout stores the key it stored before v38: on a host whose
+ * `repoPaths` do not know the slug, a slug key would not fold with the same
+ * PR's directory-keyed rows from another session.
+ */
+function sessionPrRepo(
+  key: string,
+  pr: number,
+  ctx: ParseContext,
+  state: PipelineScanState,
+  sessionId: string | null,
+  ms: number,
+  linked: boolean,
+): string | undefined {
+  if (PR_LINK_REPO_RE.test(key)) return undefined;
+  readHeadHints(ctx, state);
+  let best: RepoHint | undefined;
+  for (const h of state.repoHints) {
+    if (h.source !== "created" && !(linked && h.source === "linked")) continue;
+    if (h.sessionId !== sessionId || !h.prs.has(pr) || h.ms > ms) continue;
+    if (!best || h.ms >= best.ms) best = h;
+  }
+  return best && !pathNamesRepo(key, best.repo, ctx) ? best.repo : undefined;
 }
 
 /**
@@ -5264,6 +5522,26 @@ function cdRepo(
   fallback: string,
   workdir?: string,
 ): string | null {
+  const target = cdTarget(command, at, fallback, workdir);
+  return target ? targetRepo(target, ctx, fallback) : null;
+}
+
+/** A `cdTarget` directory as a repo key, or null — `cdRepo`'s second half. */
+function targetRepo(target: { path: string; viaWorkdir: boolean }, ctx: ParseContext, fallback: string): string | null {
+  return target.viaWorkdir ? workdirRepo(target.path, ctx, fallback) : pathRepo(target.path, ctx, fallback);
+}
+
+/**
+ * The directory the LAST `cd` before `at` left the shell in, as written (a
+ * call's `workdir` counts as one): `undefined` when none precedes it, `null`
+ * when one does and its directory cannot be read (an unexpandable `~`).
+ */
+function cdTarget(
+  command: string,
+  at: number,
+  fallback: string,
+  workdir?: string,
+): { path: string; viaWorkdir: boolean } | null | undefined {
   const before = command.slice(0, at);
   const home = HOME_PREFIX_RE.exec(fallback)?.[0];
   let path: string | undefined = workdir;
@@ -5308,8 +5586,8 @@ function cdRepo(
       ? (expandable && home ? home + tilde.slice(1) : undefined)
       : (m[1] ?? m[2] ?? m[3]);
   }
-  if (!path) return null;
-  return viaWorkdir ? workdirRepo(path, ctx, fallback) : pathRepo(path, ctx, fallback);
+  if (!path) return cds.length ? null : undefined;
+  return { path, viaWorkdir };
 }
 
 /**
@@ -5485,6 +5763,9 @@ function noteRepoHints(
   const blocks = block === undefined ? (Array.isArray(obj?.message?.content) ? obj.message.content : []) : [block];
   for (const b of blocks) {
     for (const h of repoHintsOfBlock(b, ctx, fallback)) state.repoHints.push({ sessionId, ms, ...h });
+    // Only off the model's own turns, as the live read reaches this: the head
+    // read (`repoHintsFromEntry`) gets here for a sidechain entry too.
+    if (isAssistantProseEntry(obj)) noteCreateCall(b, state);
   }
 }
 
@@ -5497,7 +5778,10 @@ export function seedRepoHints(text: string, ctx: ParseContext, state: PipelineSc
   for (const line of text.split("\n")) {
     if (isApiRequestLine(line)) continue;
     const composes = line.includes("pbcopy") || line.includes("clip.sh");
-    if (!composes && !line.includes(SQUASH_SKILL) && !GH_PR_ANY_RE.test(line)) continue;
+    // ...or a tool_result naming a PR (a `gh pr create` result), or a
+    // `pr-link` line (v38).
+    const result = line.includes("/pull/") && (line.includes("tool_result") || line.includes('"pr-link"'));
+    if (!composes && !result && !line.includes(SQUASH_SKILL) && !GH_PR_ANY_RE.test(line)) continue;
     let obj: any;
     try {
       obj = JSON.parse(line);
@@ -5516,6 +5800,8 @@ export function seedRepoHints(text: string, ctx: ParseContext, state: PipelineSc
  * lines are read in full, hints included.
  */
 export function repoHintsFromEntry(obj: any, ctx: ParseContext, state: PipelineScanState): void {
+  if (obj?.type === "pr-link") notePrLink(obj, state);
+  if (obj?.type === "user") noteCreatedHints(obj, state);
   if (obj?.type !== "assistant") return;
   const project = () => projectOf(obj, ctx);
   const sessionId = typeof obj?.sessionId === "string" ? obj.sessionId : null;
@@ -5646,11 +5932,16 @@ const printfEscapes = (s: string): string =>
  * 5. an earlier composition of this PR in the session that steps 1–4 keyed
  *    (fix round 1, no window — see below);
  * 6. the entry's own project — which until v19 was the answer whenever the
- *    command had no `-R` and no `cd`.
+ *    command had no `-R` and no `cd`;
+ * 7. a DIRECTORY key from steps 2–6 that does not name the repo gh named for
+ *    this PR in this session is corrected to that repo (v38, `sessionPrRepo`,
+ *    no window): opencode ses_e1c18fe3 composed meadow-web #3339 from a
+ *    session standing in meadow-api, and its own `gh pr create` result had
+ *    printed the PR's URL.
  *
- * Every hint must be for THIS PR number, from THIS session, and at most
- * `HINT_WINDOW_MS` before the composition (the `view` hint had no window until
- * fix round 1); the latest wins.
+ * Every hint must be for THIS PR number, from THIS session, and (but for step
+ * 7's) at most `HINT_WINDOW_MS` before the composition (the `view` hint
+ * had no window until fix round 1); the latest wins.
  *
  * THE FILE'S HEAD IS READ BEFORE ANY HINT IS WEIGHED (fix round 1). It used to
  * be read only when this read held no hint at all, so the answer depended on
@@ -5674,11 +5965,27 @@ function composedRepo(
   };
   for (const m of reading.code.matchAll(GH_PR_URL_RE)) if (Number(m[2]) === pr) return keyed(m[1]!);
   for (const g of ghPrInvocations(reading)) if (g.pr === pr && g.slug) return keyed(g.slug);
-  if (state.priorText) {
-    const text = state.priorText();
-    delete state.priorText;
-    seedRepoHints(text, ctx, state);
-  }
+  // Every hint below needs the file's head.
+  readHeadHints(ctx, state);
+  // Steps 2–6, then step 7 (v38): a directory key they gave is corrected by
+  // the repo gh named for this PR in this session.
+  const hinted = composedRepoByHints(reading, pr, ctx, state, sessionId, ms, fallback, keyed);
+  // A composition is no gh command: the directory it ran in is no evidence
+  // of the PR's repo, so a `linked` hint corrects it too.
+  return sessionPrRepo(hinted, pr, ctx, state, sessionId, ms, true) ?? hinted;
+}
+
+/** Steps 2–6 of `composedRepo`. */
+function composedRepoByHints(
+  reading: Pick<ShellReading, "view" | "code" | "workdir">,
+  pr: number,
+  ctx: ParseContext,
+  state: PipelineScanState,
+  sessionId: string | null,
+  ms: number,
+  fallback: () => string,
+  keyed: (repo: string) => string,
+): string {
   const pick = (source: "skill" | "view") => {
     let best: RepoHint | undefined;
     for (const h of state.repoHints) {
@@ -6093,6 +6400,11 @@ export function pipelineEventsFromEntry(
   state: PipelineScanState,
 ): PipelineEvent[] {
   const obj = entry as any;
+  // A `pr-link` line names a PR's repo (v38) and mints nothing: it has no uuid.
+  if (obj?.type === "pr-link") {
+    notePrLink(obj, state);
+    return [];
+  }
   const uuid = typeof obj?.uuid === "string" ? obj.uuid : "";
   // The row's identity is (uuid, kind, tool_use_id, seq); an entry that cannot
   // be identified cannot be de-duplicated on a re-read, so it yields nothing.
@@ -6145,6 +6457,8 @@ export function pipelineEventsFromEntry(
   // or failed merge must leave its command unconfirmed, which is exactly what
   // the absence of this row means.
   const content = obj?.message?.content;
+  // A `gh pr create` result names the PR's repo (v38) — see `RepoHint`.
+  noteCreatedHints(obj, state);
   if (Array.isArray(content) && (state.pendingMerges.size || state.backgroundMerges.size)) {
     let seq = -1;
     for (const block of content) {
@@ -6451,7 +6765,7 @@ export function pipelineEventsFromEntry(
       const repo =
         merge.slug ??
         (merge.kind === "pr-merge"
-          ? mergeRepo(reading, verbAt, prNumber, ctx, project())
+          ? mergeRepo(reading, verbAt, prNumber, ctx, project(), state, sessionId, timestamp)
           : (cdRepo(reading.code, verbAt, ctx, project(), reading.workdir) ?? project()));
       // Remembered for the result half — see `PipelineScanState`.
       const landed = merge.kind === "pr-merge" ? landedExpectation(outside, verbAt, reading.view) : null;

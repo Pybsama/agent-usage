@@ -880,7 +880,8 @@ export class UsageScanner {
     // ...AND THE REPO HINTS (v19): a composition in this increment may name its
     // repo only through a Skill call or a `gh pr view` an EARLIER increment
     // carried, so the head of the file is handed over lazily — read at most
-    // once, and only by a composition that found no hint in this read.
+    // once, by the first composition or merge that weighs a hint (a merge
+    // since v38: the repo gh named for its PR).
     const pipeline = newPipelineScanState(
       start > 0 && !subagentFile
         ? (this.pipelineEventStore.pendingMergeCommands?.(basename(file, ".jsonl")) ?? [])

@@ -1252,6 +1252,51 @@ Two columns to read carefully:
   merge "<url>"`, `gh pr view '<url>'`). A PR URL argument outranks `-R`, as
   it does for `gh` (#247): `gh pr merge -R other/repo <url>` keys the URL's
   repo. A backslash-continued line stays in the segment.
+  **A directory key is corrected by the repo gh named for that PR in the
+  session** (markers v38, round-19 D3). Two things name it: the PR URL in the
+  result of a Bash call that ran `gh pr create` at a command position, when
+  that result names one PR; and a `pr-link` line, which Claude Code writes
+  into the main transcript for a PR the session's tools printed, a subagent's
+  included (a PR a subagent created leaves no other trace there). The latest
+  one at or before the row wins, with no time window. It applies after every
+  rule below, to a merge that names its number and to a composition alike,
+  and only where the key those rules gave is a directory that does not name
+  that repo. A directory names a repo when `repoPaths` give the two one key,
+  or when the directory's own name is the repo's name, whatever `repoPaths`
+  say. A key that is a repo slug stands, and so does a directory that names
+  the repo, so a session that creates and merges a PR in its own checkout
+  stores the key it stored before v38. A `pr-link` line corrects a merge's
+  key unless the command stood in a checkout, because gh resolves a merge's
+  repo from the directory it runs in. The command stood in the key's
+  directory when no directory change precedes the merge in the command, or
+  when the last one is a `cd` the rules below read that went to that
+  directory, into it, or into a worktree those rules fold onto it. A
+  directory change they do not read leaves the shell's directory unknown, and
+  the line corrects: `cd ~user`, a relative `cd` outside a call that has a
+  `workdir`, `cd $VAR`, `cd -`, a bare `cd`, a `cd` followed by a redirect,
+  `pushd` and `popd`. A directory change behind `{`, `then`, `do`, `!`, an
+  assignment, `builtin`, `command` or `eval` is not seen and reads as none.
+  The key is a checkout when it is a repository the reading host knows and,
+  if it has a worktree's shape (`<X>-wt-<n>`, `<X>-worktrees/<n>`),
+  `repoPaths` name it or `<X>` is such a repository too: `at-wt-c` is a
+  project root while it exists, and the ledger folds it to `at`, which is no
+  checkout. A create result corrects the key in every one of these cases, and
+  both correct a composition's key from any directory.
+  `cd …/at-wt-c && gh pr merge 99` (a worktree named after no checkout)
+  and `cd …/claude-skills-wt-o10 && gh pr merge 25` (a worktree whose
+  checkout lives elsewhere, its PR created by a subagent) key to
+  `RuneLind/aksje-trader` and `RuneLind/claude-skills`. The match is by PR
+  number. A session that created `S#N` and then merges or composes another
+  repo's `#N` from a directory not named like `S` is keyed to `S`. A
+  `pr-link` line also names PRs the session only viewed, edited or merged:
+  after one for `S#N`, a composition of another repo's `#N` is keyed to `S`
+  the same way, and a merge of it wherever the line corrects a merge's key.
+  opencode writes no such line, so there only a create result counts. A PR
+  the session has neither line for is keyed by the rules below, as before
+  v38, and so is a merge that stood in a checkout when the session has only a
+  `pr-link` line for its PR: a checkout under another folder name keeps that
+  folder's key, which `repoPaths` resolve. A create whose command and result fall on either side of a
+  scan increment pairs when the file's head is read.
   `cd <parent>/<X>-worktrees/<name>` keys to `<parent>/<X>` when `<X>` is a
   project root on the reading host (the extractor) or a repo the ledger
   already knows (`canonRepoKey`), never by shape alone. A `cd` into a strict
@@ -1269,9 +1314,10 @@ Two columns to read carefully:
   the composing command's `cd`; a `gh pr view <N>` that named its repo by
   `-R`, URL or a preceding `cd`; an earlier composition of the same PR in the
   session that one of those keyed (the compose chain); and only then the
-  entry's project. Every hint must be for the same PR number and from the same
-  session; every hint but the chain must also be within 1,200 s before the
-  composition. The chain has no window: it holds only keys that differ from
+  entry's project; a directory key any of them gave is then corrected as
+  above (v38). Every hint must be for the same PR number and from the same
+  session; every hint but the chain and the v38 correction must also be within
+  1,200 s before the composition. The chain has no window: it holds only keys that differ from
   the composing entry's own project, so a `cd` that resolved to the project
   (`cd /src` from `/src/a`) adds nothing to it, and the latest earlier link
   wins. An append-resume read reads the head of the file
@@ -1280,7 +1326,10 @@ Two columns to read carefully:
   `clip.sh` (in any case; `pbcopy` in lower case only, since `PbCopy` pastes)
   at command position with a heredoc whose first line — after a
   leading `# gate:` line, and with `<<-` tabs stripped — is a squash subject:
-  the merge-gate hook's own rule. Since markers v36 (round-16 R16-2) a literal
+  the merge-gate hook's own rule. A squash subject is one line that ends in
+  `(#N)` after a title of at most 256 characters, GitHub's title limit
+  (markers v38, round-19 D3; the bound was 90, and muninn #865's 92-character
+  subject minted no compose event). Since markers v36 (round-16 R16-2) a literal
   `printf` or `echo` piped into the copy is read the same way, on what it
   prints: the command right before the `|`, or the first command of a
   `{ …; }` or `( … )` group there (`{ printf '<subject (#N)>\n\n'; cat body;

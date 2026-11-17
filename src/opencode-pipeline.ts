@@ -232,6 +232,18 @@ function priorHintText(
         },
       }),
     );
+    // ...and a result that names a PR, for the `created` hint (markers v38).
+    const output = data?.state?.output;
+    if (typeof output !== "string" || !output.includes("/pull/")) continue;
+    lines.push(
+      JSON.stringify({
+        sessionId: sid,
+        type: "user",
+        uuid: `${r.id}/result`,
+        timestamp: iso(timestampMs(data?.state?.time?.end) ?? start),
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: r.id, content: output }] },
+      }),
+    );
   }
   return lines.join("\n");
 }
@@ -403,33 +415,35 @@ export function readOpencodePipeline(
             content: [{ type: "tool_use", id: r.id, name: "Bash", input: bashInput(command, state?.input) }],
           },
         };
+        // The result half, only once the call finished — a running part has
+        // no result yet, and the next pass re-reads it when it does.
+        const finished = state.status === "completed" || state.status === "error";
+        const result = {
+          ...base,
+          type: "user",
+          uuid: `${r.id}/result`,
+          timestamp: iso(end),
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: r.id,
+                content: typeof state.output === "string" ? state.output : "",
+                is_error: bashFailed(state),
+              },
+            ],
+          },
+        };
         if (copied) {
+          // The result too (markers v38): a copied `gh pr create` names its PR there.
           repoHintsFromEntry(call, ctx, scan);
+          if (finished) repoHintsFromEntry(result, ctx, scan);
           continue;
         }
         mark(pipelineEventsFromEntry(call, ctx, scan));
-        // The result half, only once the call finished — a running part has
-        // no result yet, and the next pass re-reads it when it does.
-        if (state.status !== "completed" && state.status !== "error") continue;
-        const output = typeof state.output === "string" ? state.output : "";
-        mark(
-          pipelineEventsFromEntry(
-            {
-              ...base,
-              type: "user",
-              uuid: `${r.id}/result`,
-              timestamp: iso(end),
-              message: {
-                role: "user",
-                content: [
-                  { type: "tool_result", tool_use_id: r.id, content: output, is_error: bashFailed(state) },
-                ],
-              },
-            },
-            ctx,
-            scan,
-          ),
-        );
+        if (!finished) continue;
+        mark(pipelineEventsFromEntry(result, ctx, scan));
         continue;
       }
 

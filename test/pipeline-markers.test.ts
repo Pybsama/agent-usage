@@ -849,7 +849,7 @@ describe("pipeline marker events", () => {
 });
 
 describe("the phrase shapes themselves", () => {
-  test("a squash subject ENDS with its PR number and is short", () => {
+  test("a squash subject ENDS with its PR number and is no longer than a GitHub title", () => {
     expect(
       SQUASH_SUBJECT_RE.test("Hold the week's curve until the gauge can carry it (#109)"),
     ).toBe(true);
@@ -857,8 +857,10 @@ describe("the phrase shapes themselves", () => {
     expect(
       SQUASH_SUBJECT_RE.test("PRs (#109) and (#110) are landed and deployed; PR A is next."),
     ).toBe(false);
-    // Over-long "subjects" are prose that happens to end in a number.
-    expect(SQUASH_SUBJECT_RE.test("x".repeat(120) + " (#1)")).toBe(false);
+    // Over-long "subjects" are prose that happens to end in a number: past
+    // GitHub's 256-character title limit since v38 (the bound was 90).
+    expect(SQUASH_SUBJECT_RE.test("x".repeat(257) + " (#1)")).toBe(false);
+    expect(SQUASH_SUBJECT_RE.test("x".repeat(120) + " (#1)")).toBe(true);
     // A leading space means it is a body line, not the subject.
     expect(SQUASH_SUBJECT_RE.test("  indented recap of the change (#42)")).toBe(false);
   });
@@ -932,7 +934,8 @@ describe("the phrase shapes themselves", () => {
     // null rather than a guess.
     expect(created('gh pr merge --squash --subject "$SUBJ"')).toBeNull();
     expect(created('gh pr merge --squash --subject "No number at all"')).toBeNull();
-    expect(created(`gh pr merge --squash --subject "${"x".repeat(120)} (#3)"`)).toBeNull();
+    // Past GitHub's 256-character title limit it is no subject (v38: the bound was 90).
+    expect(created(`gh pr merge --squash --subject "${"x".repeat(257)} (#3)"`)).toBeNull();
     expect(created("gh pr merge --squash --delete-branch")).toBeNull();
     // An ESCAPED inner quote ends the value early (the scan reads the same
     // quoting model the ledger's confirm side reads, which knows no escapes), so
