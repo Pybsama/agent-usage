@@ -1324,17 +1324,22 @@ work to display the same answer.
 That is why the corpus-wide half of the join is warmed on the ingest tick beside
 `warmWindowHourly`, and outside the roots guard for the same reason that one is —
 a pure remote receiver ingests nothing itself and is the host most dependent on
-the sync job's writes. In the steady state it costs **p50 221 ms** (measured
-2026-09-05 over the deployed server's last 1,440 tick lines — 210 plan files, one
-line per 60 s tick: p50 221, p90 1,053, p95 1,097, max 4,414 ms), and that is the
-number this repo quotes for it — `src/planlive.ts` and `docs/architecture.md` say
-the same. It read **~90 ms** when it was last profiled by hand (2026-08-14, 177
-plan files and 281,514 `message_text` rows; the FTS-narrowed `paths` scan 11 ms
-of it and the anchored match 66-71 ms) — the shape of the cost is unchanged, the
-corpus is 2.5× the number. The **first** refresh in a process is not that number
-either: it parses every plan file (the mtime cache starts empty) and pays
-whatever the page cache is missing — **median 165 ms and worst 10,851 ms** over
-the 75 boots in that log (5 of them over the 1,100 ms budget, next-worst
+the sync job's writes. The path refs are **incremental** (2026-11-24): a refresh
+folds in only the `message_text` rows above the previous one's id watermark, so
+the steady state costs **~45 ms median** (measured on a copy of the production
+db, 302 plans, 443k text rows). A **full rescan** costs **~780-880 ms median**
+there, and runs on the first refresh, when the plan slug set changes, and when
+the watermark no longer matches the table — the row count up to it dropped or
+the row at it changed, which is how a hand delete or a reused id shows up
+(`planPathRowsSince`, ~6.5 ms per refresh: two watermark reads of ~3 ms, in
+one read transaction that does not block the writer). `src/planlive.ts` and
+`docs/architecture.md` quote the same figures. Before the change every refresh
+was a full one: **p50 221 ms** over the deployed server's last 1,440 tick lines
+on 2026-09-05 (210 plan files), which is what the 1,100 ms budget was derived
+from. The **first** refresh in a process is a full rescan and more: it parses
+every plan file (the mtime cache starts empty) and pays whatever the page cache
+is missing — **median 165 ms and worst 10,851 ms** over the 75 boots in the
+2026-09-05 log (5 of them over the 1,100 ms budget, next-worst
 3,364 ms), a tail rather than the "0.1-1 s" range this page used to give. A boot
 line is identified as the last `[plans]` line **before** a `Claude Usage
 dashboard on …` banner — the boot tick runs synchronously inside `startServer`

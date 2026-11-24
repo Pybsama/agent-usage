@@ -1160,6 +1160,20 @@ export interface SessionDetail {
  * `source_file`), which is a 200 with `reason: "no-transcript"`.
  */
 /** One session that opened with a handoff prompt (typed or peer) — see `handoffRuns`. */
+/** Where `planPathRowsSince` stopped, and what the table looked like there. */
+export interface PlanPathWatermark {
+  /** The highest `message_text` id read. */
+  id: number;
+  /** `COUNT(*)` of rows with `id <= this.id` — drops when a row below is deleted. */
+  rowsUpTo: number;
+  /** `uuid kind` of the row at `id`, `null` when there is none — changes when the id is reused. */
+  rowAt: string | null;
+}
+
+function sameWatermark(a: PlanPathWatermark, b: PlanPathWatermark): boolean {
+  return a.id === b.id && a.rowsUpTo === b.rowsUpTo && a.rowAt === b.rowAt;
+}
+
 export interface HandoffRun {
   sessionId: string;
   at: string;
@@ -7020,8 +7034,9 @@ export class SqliteStore
    * `/fable-orchestrate`, where the main loop reads the plan, and it is
    * load-bearing rather than incidental.
    */
-  planPathRows(opts: { narrow?: boolean } = {}): PlanPathRow[] {
+  planPathRows(opts: { narrow?: boolean; upToId?: number } = {}): PlanPathRow[] {
     const narrow = opts.narrow !== false && this.ftsIndexesEveryTextRow();
+    const upTo = opts.upToId ?? Number.MAX_SAFE_INTEGER;
     return this.db
       .query(
         narrow
@@ -7029,12 +7044,92 @@ export class SqliteStore
                FROM message_text_fts f
                JOIN message_text mt ON mt.id = f.rowid
               WHERE message_text_fts MATCH 'plans'
-                AND mt.kind = 'paths' AND mt.session_id IS NOT NULL`
+                AND mt.kind = 'paths' AND mt.session_id IS NOT NULL AND mt.id <= ?`
           : `SELECT session_id AS sessionId, text, timestamp
                FROM message_text
-              WHERE kind = 'paths' AND session_id IS NOT NULL`,
+              WHERE kind = 'paths' AND session_id IS NOT NULL AND id <= ?`,
       )
-      .all() as PlanPathRow[];
+      .all(upTo) as PlanPathRow[];
+  }
+
+  /**
+   * The plan join's input for an INCREMENTAL index (`LivePlanIndex`): the rows
+   * above `after.id` up to the current MAX(id), and a watermark for that MAX to
+   * pass back next time. `null`, or a watermark that no longer describes the
+   * table, reads everything up to MAX(id) through the FTS-narrowed `planPathRows`
+   * and says so in `full`.
+   *
+   * NO CODE DELETES FROM `message_text` (rows are only inserted, `ON CONFLICT DO
+   * NOTHING`; the one UPDATE is migration 11's host relabel) — BUT HANDS DO:
+   * production has 146 missing ids in 5 gaps from data fixes (2026-10-19,
+   * 2026-10-27/28). A delete below the watermark would leave its refs counted,
+   * and because `id` has no AUTOINCREMENT, deleting the newest rows lets ingest
+   * reuse ids at or under the watermark, which a range read above it never sees.
+   * So the watermark carries two checks, re-read on every incremental call and
+   * a full read when either moved: how many rows have `id <= watermark` (a band
+   * deleted anywhere below it lowers that — inserts cannot raise it, since new
+   * ids land above MAX(id)), and which row (`uuid`, `kind`) holds the watermark
+   * id (a reused id names a different row). It misses one shape: the newest rows
+   * deleted INCLUDING the watermark row, then a refill that puts the same
+   * (`uuid`, `kind`) back on that id with other messages below it — data fixes
+   * run with serve stopped, and a restart rescans.
+   *
+   * The check, MAX(id), the new watermark and the read share ONE read
+   * transaction, so a delete landing mid-call is outside this call's snapshot and
+   * the next call's check sees the count drop. `BEGIN DEFERRED` under WAL takes
+   * no write lock: another connection inserting with `busy_timeout = 0` during
+   * back-to-back full reads saw 0 SQLITE_BUSY (`BEGIN IMMEDIATE`: 99). Cost on
+   * the production copy (2026-11-24, 443k rows): ~3.0-3.3 ms median per
+   * watermark (total minus the rows above, off the covering session index — a
+   * rowid-range `COUNT(*)` walks the table and took 53 ms), read twice per
+   * incremental call, so a call with no new rows is ~6.5-6.9 ms.
+   *
+   * The upper bound ties the rows to the watermark returned with them; inside
+   * the snapshot no row past MAX(id) exists anyway. The range read is
+   * unnarrowed — a rowid range is cheap, and the anchored match gives the same
+   * answer narrowed or not (see `planPathRows`).
+   */
+  planPathRowsSince(
+    after: PlanPathWatermark | null,
+  ): { rows: PlanPathRow[]; watermark: PlanPathWatermark; full: boolean } {
+    // One read snapshot: DEFERRED takes no lock until the first SELECT, and a
+    // WAL reader never blocks another connection's writer.
+    const own = !this.db.inTransaction;
+    if (own) this.db.exec("BEGIN DEFERRED");
+    try {
+      const full = after === null || !sameWatermark(after, this.textWatermark(after.id));
+      const maxId = (this.db.query("SELECT COALESCE(MAX(id), 0) AS m FROM message_text").get() as {
+        m: number;
+      }).m;
+      const watermark = this.textWatermark(maxId);
+      const rows = full
+        ? this.planPathRows({ upToId: maxId })
+        : (this.db
+            .query(
+              `SELECT session_id AS sessionId, text, timestamp
+                 FROM message_text
+                WHERE id > ? AND id <= ? AND kind = 'paths' AND session_id IS NOT NULL`,
+            )
+            .all(after!.id, maxId) as PlanPathRow[]);
+      return { rows, watermark, full };
+    } finally {
+      if (own) this.db.exec("COMMIT");
+    }
+  }
+
+  /** `planPathRowsSince`'s watermark at `id`: the row count up to it and the
+   * row holding it. The count is one statement, so its two halves share a snapshot. */
+  private textWatermark(id: number): PlanPathWatermark {
+    const { n } = this.db
+      .query(
+        `SELECT (SELECT COUNT(*) FROM message_text)
+              - (SELECT COUNT(*) FROM message_text WHERE id > ?) AS n`,
+      )
+      .get(id) as { n: number };
+    const at = this.db.query("SELECT uuid, kind FROM message_text WHERE id = ?").get(id) as
+      | { uuid: string; kind: string }
+      | null;
+    return { id, rowsUpTo: n, rowAt: at ? `${at.uuid} ${at.kind}` : null };
   }
 
   /**

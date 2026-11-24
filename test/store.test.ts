@@ -4421,6 +4421,24 @@ describe("the plan join's six queries", () => {
     store.close();
   });
 
+  test("planPathRows: upToId leaves out the rows above it, narrowed or not", () => {
+    const store = seeded("pj1c.db");
+    const cap = (store.db.query("SELECT MAX(id) AS m FROM message_text").get() as { m: number }).m;
+    store.upsertText({
+      sessionId: "s4",
+      uuid: "u5",
+      kind: "paths",
+      project: "/p",
+      timestamp: "2026-08-14T12:00:00.000Z",
+      text: PATHS,
+    });
+    expect(store.planPathRows().map((r) => r.sessionId).sort()).toEqual(["s1", "s4"]);
+    expect(store.planPathRows({ upToId: cap }).map((r) => r.sessionId)).toEqual(["s1"]);
+    expect(store.planPathRows({ narrow: false, upToId: cap }).map((r) => r.sessionId).sort())
+      .toEqual(["s1", "s2"]);
+    store.close();
+  });
+
   test("planPathRows: a FTS index that never got its backfill falls back to the full scan", () => {
     // `message_text_fts` is only a superset of the join's rows when every
     // `message_text` row is indexed. On a database whose search backfill never ran

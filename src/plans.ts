@@ -750,15 +750,29 @@ export function planRefsBySession(
   rows: Iterable<PlanPathRow>,
   slugs: Iterable<string>,
 ): Map<string, PlanRef[]> {
-  const anchors = planAnchors(slugs);
-  const bySession = new Map<string, Map<string, PlanRef>>();
+  const acc: PlanRefAccumulator = new Map();
+  accumulatePlanRefs(acc, rows, planAnchors(slugs));
+  return finalizePlanRefs(acc);
+}
+
+/** session -> slug -> running ref count: `planRefsBySession`'s state, kept by
+ * `LivePlanIndex` across refreshes so a pass can fold in only the new rows. */
+export type PlanRefAccumulator = Map<string, Map<string, PlanRef>>;
+
+/** Fold `rows` into `acc`. Additive, so rows split across passes give the same
+ * counts as one pass over all of them. */
+export function accumulatePlanRefs(
+  acc: PlanRefAccumulator,
+  rows: Iterable<PlanPathRow>,
+  anchors: readonly { slug: string; anchor: string }[],
+): void {
   for (const row of rows) {
     if (!row.sessionId) continue;
     const hay = pathTextHaystack(row.text);
     for (const { slug, anchor } of anchors) {
       if (!hay.includes(anchor)) continue;
-      let plans = bySession.get(row.sessionId);
-      if (!plans) bySession.set(row.sessionId, (plans = new Map()));
+      let plans = acc.get(row.sessionId);
+      if (!plans) acc.set(row.sessionId, (plans = new Map()));
       const prev = plans.get(slug);
       if (!prev) {
         plans.set(slug, { slug, refs: 1, firstAt: row.timestamp, lastAt: row.timestamp });
@@ -769,11 +783,18 @@ export function planRefsBySession(
       }
     }
   }
+}
+
+/** The sorted per-session lists. COPIES each ref, because the accumulator keeps
+ * mutating after the result is published. */
+export function finalizePlanRefs(acc: PlanRefAccumulator): Map<string, PlanRef[]> {
   const out = new Map<string, PlanRef[]>();
-  for (const [sessionId, plans] of bySession) {
+  for (const [sessionId, plans] of acc) {
     out.set(
       sessionId,
-      [...plans.values()].sort((a, b) => b.refs - a.refs || a.slug.localeCompare(b.slug)),
+      [...plans.values()]
+        .map((r) => ({ ...r }))
+        .sort((a, b) => b.refs - a.refs || a.slug.localeCompare(b.slug)),
     );
   }
   return out;

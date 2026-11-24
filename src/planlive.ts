@@ -32,8 +32,10 @@ import type { PlanCorpus } from "./planrollup";
 import {
   attributeSessions,
   buildLegs,
+  accumulatePlanRefs,
+  finalizePlanRefs,
   muninnPlanUrl,
-  planRefsBySession,
+  planAnchors,
   planSlugFromTitle,
   roundForSession,
   stepForSession,
@@ -43,8 +45,9 @@ import {
   type PlanLeg,
   type PlanRecord,
   type PlanRef,
+  type PlanRefAccumulator,
 } from "./plans";
-import type { SqliteStore } from "./store";
+import type { PlanPathWatermark, SqliteStore } from "./store";
 
 /**
  * The store surface the index reads. Named so a test can hand it a fake — and
@@ -58,7 +61,7 @@ import type { SqliteStore } from "./store";
  */
 export type PlanLiveStore = Pick<
   SqliteStore,
-  | "planPathRows"
+  | "planPathRowsSince"
   | "sessionPromptTitles"
   | "sessionsFirstPrompt"
   | "planSessionAggregates"
@@ -131,6 +134,12 @@ export type PlanLiveStore = Pick<
  * of the 75 — 104, 105 and 106 ms — are restarts a minute or two apart on
  * 2026-08-14 and 2026-08-15, with the page cache still warm from the process
  * just killed. The exemption is applied by the caller, not by this constant.
+ *
+ * **Since the refs went incremental (2026-11-24) only a FULL RESCAN comes near
+ * it**: ~780-880 ms median on a copy of the production db against ~45 ms for
+ * the incremental steady state. The 221 ms the derivation above starts from was
+ * a full refresh; a budget line now mostly means a rescan (first refresh, slug
+ * set change, failed watermark check) or a busy machine. Not re-derived.
  */
 export const PLAN_INDEX_BUDGET_MS = 1_100;
 
@@ -165,6 +174,18 @@ export class LivePlanIndex {
   private refs = new Map<string, PlanRef[]>();
   /** session -> its plan, over the whole corpus (`attributeSessions`' rules). */
   private attribution = new Map<string, PlanAttribution>();
+  /**
+   * THE INCREMENTAL HALF of `refs`: the running counts, the highest
+   * `message_text` id folded into them, and the slug set they were matched
+   * against. A refresh reads only rows above `watermark`, and rescans from zero
+   * on the first refresh, on a changed slug set (a plan added, renamed, archived
+   * or deleted — macpro's plans often arrive by a later mimir pull, after their
+   * rows were scanned), and when the table no longer matches the watermark (a
+   * hand delete, a reused id, another database — `planPathRowsSince` checks).
+   */
+  private refAcc: PlanRefAccumulator = new Map();
+  private watermark: PlanPathWatermark | null = null;
+  private indexedSlugs = "";
   private sessionsBySlug = new Map<string, string[]>();
   /**
    * The rule-2 gate, LATCHED PER SESSION and only in the direction that matters:
@@ -288,16 +309,17 @@ export class LivePlanIndex {
    * Rebuild the corpus attribution. Called from the ingest tick, never from a
    * request.
    *
-   * THE STEADY-STATE REFRESH IS p50 221 ms on the production corpus (the last
-   * 1,440 `[plans]` lines, one per 60 s tick, 2026-09-04→05: p50 221, p90 1,053,
-   * p95 1,097, max 4,414 ms, over 210 plan files) — the number
-   * `docs/architecture.md` and `docs/live-sessions.md` quote, and the number the
-   * budget in this file is derived from (see `PLAN_INDEX_BUDGET_MS`, which owns
-   * the fuller distribution). It read ~90 ms when it was last profiled by hand
-   * (88-96 ms over six passes, 177 plan files, 281,514 `message_text` rows,
-   * 2026-08-14, of which `planPathRows` was 11 ms warm and the anchored match
-   * 66-71 ms); the SHAPE of the cost has not changed, the corpus has. It is
-   * still two orders off the 10 s poll, which is why it does not ride it.
+   * TWO COSTS SINCE THE REFS WENT INCREMENTAL (2026-11-24, a copy of the
+   * production db, 302 plans, 443k `message_text` rows): an incremental refresh,
+   * the steady state, is ~45-50 ms median (47-51 ms measured with the watermark
+   * check, whose two watermark reads cost ~6.5 ms of it); a full rescan is
+   * ~780-880 ms median, and runs on the first refresh, on a changed slug set
+   * and when the watermark check fails. The
+   * anchored match over every narrowed `paths` row is most of a rescan, and the
+   * incremental pass is what skips it. The p50 221 ms the docs quoted before
+   * (2026-09-05, the last 1,440 `[plans]` lines, 210 plan files) was a full
+   * refresh on a smaller corpus; `PLAN_INDEX_BUDGET_MS` still owns that
+   * distribution. Both are off the 10 s poll, which is why it does not ride it.
    *
    * THE FIRST REFRESH IN A PROCESS IS NOT THAT NUMBER, and it is the one that
    * runs on the BOOT tick, before the server has served anything: it parses
@@ -332,7 +354,14 @@ export class LivePlanIndex {
         return;
       }
       const slugs = plans.map((p) => p.slug);
-      const refs = planRefsBySession(store.planPathRows(), slugs);
+      const slugKey = [...slugs].sort().join("\n");
+      const read = store.planPathRowsSince(slugKey === this.indexedSlugs ? this.watermark : null);
+      const acc = read.full ? new Map() : this.refAcc;
+      accumulatePlanRefs(acc, read.rows, planAnchors(slugs));
+      this.refAcc = acc;
+      this.watermark = read.watermark;
+      this.indexedSlugs = slugKey;
+      const refs = finalizePlanRefs(acc);
       // TITLES ONLY FOR SESSIONS THAT REFERENCED A PLAN AT ALL, which is a
       // deliberate narrowing of `attributeSessions`' title signal and the one
       // place this index is smaller than the historical join: reading all 18,431

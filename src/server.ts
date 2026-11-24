@@ -1606,8 +1606,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStart());
     // ...and the plan join the live strip reads, on the same argument, in the
     // same place and OUTSIDE the roots guard for the same reason: the corpus
-    // attribution costs p50 221 ms (measured 2026-09-05 — one number, quoted the
-    // same in `planlive.ts` and both docs pages) and its inputs move only when
+    // attribution costs ~45 ms incremental and ~780-880 ms on a full rescan
+    // (2026-11-24 — the figures and the rescan triggers live in `planlive.ts`'s
+    // `refresh`, and both docs pages quote them) and its inputs move only when
     // ingest (local or the sync job's) writes rows, so it belongs on this clock
     // and not on the 10-second poll. Inert without a `planDir` — see
     // `planIndex`.
