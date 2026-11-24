@@ -35,6 +35,15 @@ export const PRICING: Record<string, ModelPrice> = {
   // Fable 5 — $10 / $50 per 1M (above Opus tier)
   "claude-fable-5": { input: 10, output: 50 },
   "claude-mythos-5": { input: 10, output: 50 },
+  // Fable 5.2 — a QUOTA-EQUIVALENT price, not list: the quota meters it at
+  // about Fable 5 rates (the 11-16 week, all Fable 5.2, implies a $1,323 weekly
+  // budget at these rates, inside the $1,048–1,583 of Fable 5 / 5.1 weeks), so
+  // dollar views overstate list by about 2.2× (2.19× on the review's 6,853
+  // rows; it drifts with the cache mix). D2 option a in mimir
+  // `plans/claude-usage-review-5-fixes.mdx`. Mythos 5.2 matches Mythos 5 for
+  // consistency; no Mythos 5.2 row has been seen, so its metering is unmeasured.
+  "claude-fable-5-2": { input: 10, output: 50 },
+  "claude-mythos-5-2": { input: 10, output: 50 },
   // Sonnet 5.5 — $2 / $10, cache read $0.10 (0.05x); Sonnet 5 keeps 0.1x.
   "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1 },
   "claude-sonnet-5": { input: 2, output: 10 },

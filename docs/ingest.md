@@ -30,7 +30,13 @@
   **unknown-model bucket** (unpriced tokens are surfaced, never silently $0),
   `<synthetic>` entries skipped, 5m cache writes at 1.25× and 1h at 2× base
   input, cache reads at 0.1× unless the entry sets its own `cacheRead` rate
-  (opus 5.5: $0.20, 0.05×).
+  (opus 5.5: $0.20, 0.05×). Fable 5.2 (`claude-fable-5-2`) is priced at a
+  **quota-equivalent** Fable 5 rate ($10 / $50), not its list price: the quota
+  meters it at about Fable 5 rates, so the Fable gauge's `fableWeeklyBudgetUSD`
+  stays in one unit, and dollar views overstate Fable 5.2 against list by about
+  2.2× (2.19× on the review's 6,853 rows; the ratio drifts with the cache mix).
+  `claude-mythos-5-2` is priced the same for consistency with `claude-mythos-5`;
+  no Mythos 5.2 row has been seen, so its metering is unmeasured.
 - **Incremental** rescans: per-file offset + size + mtime. If a file shrank
   below its stored offset or its mtime regressed (rsync writes via temp+rename),
   it is re-read from 0 — dedup makes that idempotent.

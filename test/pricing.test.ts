@@ -45,6 +45,18 @@ describe("priceForModel", () => {
     }
   });
 
+  test("Fable 5.2 / Mythos 5.2 have their own keys at Fable 5's quota-equivalent rates", () => {
+    for (const id of ["claude-fable-5-2", "claude-mythos-5-2"]) {
+      expect(PRICING[id]).toBeDefined();
+      expect(priceForModel(id)).toBe(PRICING[id]!);
+      expect(priceForModel(`${id}[1m]`)).toBe(PRICING[id]!);
+      expect(priceForModel(id)).toEqual({ input: 10, output: 50 });
+    }
+    // Dated base ids still resolve to the base key, not to the 5.2 key.
+    expect(priceForModel("claude-fable-5-20261101")).toBe(PRICING["claude-fable-5"]!);
+    expect(priceForModel("claude-mythos-5-20261101")).toBe(PRICING["claude-mythos-5"]!);
+  });
+
   test("unknown model returns null", () => {
     expect(priceForModel("claude-zeta-9")).toBeNull();
   });
