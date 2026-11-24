@@ -39,8 +39,8 @@ covered a full day.
 rendered by `src/metrics.ts` from already-aggregated inputs — no OTel, no
 collector, one producer. Usage first (`claudeusage_tokens_total` by
 `(project, model, host, type)` and `claudeusage_cost_usd_total` by
-`(project, model, host)`, both counters), then the optional rate-limit gauges
-(`claudeusage_ratelimit_used_ratio`, `…_resets_seconds`, `…_stale`), then the
+`(project, model, host, price_rev)`, both counters), then the optional rate-limit
+gauges (`claudeusage_ratelimit_used_ratio`, `…_resets_seconds`, `…_stale`), then the
 **pipeline-health block** — the series that answer "is this thing still running,
 and is what it serves current?":
 
@@ -57,6 +57,19 @@ and is what it serves current?":
 | `claudeusage_remote_transport_timestamp_seconds` | gauge | `host` | Newest file in a remote host's synced tree, minus the merge-confirm export, which the laptop rewrites every 10 minutes whether or not it has a session — transport freshness alone. Fresh here + stale above means ingest is stuck |
 | `claudeusage_build_info` | gauge | `sha`, `dirty` | Always 1. The commit the serve process loaded at boot; `dirty` is `true`/`false`, or `unknown` when `git status` failed. No sample when the sha is unknown. A `sha` that differs from the checkout's HEAD means pulled but never restarted |
 | `claudeusage_process_start_time_seconds` | gauge | — | Unixtime the serve process began booting, taken before database migrations |
+
+The cost counter is re-derived from SQLite on every scrape, so a price change
+re-prices its whole history. A cut lowers it, and Prometheus reads a fall as a
+counter reset and counts the whole new value as fresh spend; a rise counts the
+whole re-pricing delta as one scrape's spend. `price_rev` (`PRICE_REV` in
+`src/metrics.ts`) is bumped on any price change that touches existing rows, so
+the old series goes stale and a new one starts instead. `price_rev="2"` is the
+Sonnet 5.5 cache-read cut (2026-11); series before it carry no `price_rev`
+label. Take `increase()`/`rate()` per series first, then aggregate across the
+label: `sum without (price_rev) (increase(claudeusage_cost_usd_total[1d]))`.
+Summing the raw counters first and then taking `increase()` of the sum (a
+subquery or recording rule) sees the boundary again: a cut as a reset, a rise
+as a one-scrape jump.
 
 **Omitted, not zeroed** — but only where "no reading yet" is a state the series
 can be in. `ingest_last_success_timestamp_seconds`, `ingest_duration_seconds`,

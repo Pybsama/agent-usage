@@ -9,7 +9,7 @@
 // store's own aggregates, so Grafana and `:8787` can't disagree on totals.
 //
 // Token counters split by `type`; cost is folded per model into one series per
-// `(project, model, host)`. Rate-limit gauges (optional) are point-in-time %s —
+// `(project, model, host, price_rev)`. Rate-limit gauges (optional) are point-in-time %s —
 // GAUGES, never counters — so `increase()`/`rate()` must never touch them.
 //
 // Pure and dependency-free: takes already-aggregated data and returns text, so
@@ -196,6 +196,13 @@ function labelSet(pairs: Array<[string, string]>): string {
   return `{${pairs.map(([k, v]) => `${k}="${escapeLabelValue(v)}"`).join(",")}}`;
 }
 
+// The cost counter is re-derived from SQLite at every render, so any price
+// change to existing rows moves its whole history: a cut makes it fall, which
+// Prometheus reads as a counter reset and counts as new spend; a rise counts the
+// whole re-pricing delta as one scrape's spend. Bump this on any price change
+// that touches existing rows, either way; the old series then goes stale.
+export const PRICE_REV = "2";
+
 /**
  * Render the store's `(project, model, host)` rollup — plus optional rate-limit
  * gauges — as Prometheus text-format v0.0.4. No retained state; the emitted
@@ -233,6 +240,7 @@ export function renderMetrics(
       ["project", r.project],
       ["model", r.model],
       ["host", r.host],
+      ["price_rev", PRICE_REV],
     ]);
     out.push(`claudeusage_cost_usd_total${labels} ${r.costUSD}`);
   }

@@ -21,7 +21,7 @@ export interface ModelPrice {
 
 // Keyed by the model id prefix as it appears in real transcripts. Date-suffixed
 // ids (e.g. `claude-haiku-4-5-20251001`) and context-variant ids (e.g.
-// `claude-opus-5[1m]`) resolve via prefix matching below.
+// `claude-opus-5[1m]`) resolve via boundary-aware prefix matching below.
 export const PRICING: Record<string, ModelPrice> = {
   // Opus 5.5 — $4 / $20, cache read $0.20 (0.05x). opencode's model catalog;
   // matches every priced opus-5.5 message in its own `cost` field.
@@ -35,8 +35,8 @@ export const PRICING: Record<string, ModelPrice> = {
   // Fable 5 — $10 / $50 per 1M (above Opus tier)
   "claude-fable-5": { input: 10, output: 50 },
   "claude-mythos-5": { input: 10, output: 50 },
-  // Sonnet 5 / 5.5 — $2 / $10 per 1M
-  "claude-sonnet-5-5": { input: 2, output: 10 },
+  // Sonnet 5.5 — $2 / $10, cache read $0.10 (0.05x); Sonnet 5 keeps 0.1x.
+  "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1 },
   "claude-sonnet-5": { input: 2, output: 10 },
   // Older Sonnet tier — $3 / $15 per 1M
   "claude-sonnet-4-6": { input: 3, output: 15 },
@@ -44,7 +44,8 @@ export const PRICING: Record<string, ModelPrice> = {
   "claude-sonnet-4": { input: 3, output: 15 },
   // Haiku 5.5 — $0.10 / $0.50 for prompts ≤100k tokens; over 100k it is
   // $0.50 / $2.50. Rows are priced in aggregate, so only the ≤100k tier is
-  // modeled: largest Haiku 5.5 prompt on 2026-10-07 was 44,254 tokens.
+  // modeled. Measured 2026-11-24: the largest Haiku 5.5 prompt is 222,008
+  // tokens and 504 of 6,495 rows are over 100k, so those rows are under-priced.
   "claude-haiku-5-5": { input: 0.1, output: 0.5 },
   // Haiku tier — $1 / $5 per 1M
   "claude-haiku-4-5": { input: 1, output: 5 },
@@ -92,9 +93,11 @@ export const CACHE_WRITE_1H_MULTIPLIER = 2.0;
 export const UNKNOWN_MODEL = "<unknown>";
 
 /**
- * Resolve a raw model id to a price. Tries an exact match first, then longest
- * prefix / alias match (so `claude-haiku-4-5-20251001` resolves to the
- * `claude-haiku-4-5` entry). Returns null for an unknown model so callers can
+ * Resolve a raw model id to a price. Tries an exact match first, then the
+ * longest key that is a prefix ending at a boundary — end of string, `-` or
+ * `[` — so `claude-haiku-4-5-20251001` resolves to `claude-haiku-4-5`, but a
+ * dated `claude-fable-5-20261101` cannot be captured by a `claude-fable-5-2`
+ * key. Returns null for an unknown model so callers can
  * route its tokens into the visible "unknown model" bucket rather than $0.
  */
 export function priceForModel(model: string): ModelPrice | null {
@@ -103,7 +106,8 @@ export function priceForModel(model: string): ModelPrice | null {
 
   let best: { key: string; price: ModelPrice } | null = null;
   for (const [key, price] of Object.entries(PRICING)) {
-    if (model.startsWith(key)) {
+    const next = model.charAt(key.length);
+    if (model.startsWith(key) && (next === "" || next === "-" || next === "[")) {
       if (!best || key.length > best.key.length) best = { key, price };
     }
   }

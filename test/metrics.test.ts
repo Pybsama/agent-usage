@@ -48,6 +48,8 @@ describe("renderMetrics token/cost counters", () => {
     const cost = samples(text, "claudeusage_cost_usd_total");
     expect(cost).toHaveLength(1);
     expect(cost[0]![1]).toBe(1.23);
+    // A price cut must open a new series, not read as a counter reset.
+    expect(cost[0]![0]).toContain('price_rev="2"');
   });
 
   test("declares HELP/TYPE once and ends with a trailing newline", () => {

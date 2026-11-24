@@ -7724,8 +7724,10 @@ export class SqliteStore
    *
    * Cost is folded from the live pricing table on each call, so — like the row
    * reattribution in the upsert (see the class header) — a cost series
-   * is "monotonic in practice", not strictly: a downward pricing correction can
-   * step it down, which Prometheus reads as a counter reset. Rare and tolerated.
+   * is "monotonic in practice", not strictly: a pricing correction re-prices
+   * history. The exporter's `price_rev` label (`PRICE_REV`, src/metrics.ts)
+   * starts a new series when PRICE_REV is bumped by hand for that change;
+   * nothing bumps it automatically.
    */
   metricsRows(): MetricsRow[] {
     // CLAUDE-ONLY, FIXED — no provider parameter, and that asymmetry with
