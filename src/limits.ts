@@ -13,6 +13,7 @@ import {
   bestSnapshotFor,
   bestSnapshots,
   frozenByAnchorWindow,
+  readingAfter,
   readSnapshotsFrom,
   type RateWindow,
   type RateLimitSnapshot,
@@ -1104,6 +1105,15 @@ export function buildLimits(
   ) => number | null,
   /** The newest declared Fable-only reset's instant, if any (`fableWindowFor`). */
   fableResetISO?: string,
+  /**
+   * True when the gauge record saw the all-models counter drop at or before
+   * `fableResetISO` (the caller's `detectCounterReset` run, whose `spendBasis`
+   * is at or before the declared instant). Only then did Fable's pre-reset
+   * spend leave the all-models percentage, so only then is the all-models
+   * estimate back-extrapolated from total − that spend. Injected for the same
+   * import-cycle reason as `weeklyFinePct`: the record lives in `weeklygauge.ts`.
+   */
+  fableResetConfirmed = false,
 ) {
   // Fold every host's snapshots into one pool PER WINDOW: the limit is
   // account-wide, so whichever machine `bestSnapshotFor` selects is
@@ -1133,6 +1143,30 @@ export function buildLimits(
   // The share line compares like with like: over a narrowed Fable window the
   // denominator narrows with it.
   const fableTotal = fableWin.narrowed ? store.usageSince(fableWin.startIso) : total;
+  // What the all-models counter still counts. A confirmed Fable-only reset
+  // took Fable's `[weeklyStart, fableReset)` spend out of it (11-16: 99% →
+  // 61%), so the estimate divides the remainder by the reported percentage.
+  // Only the estimate reads this; the projection's rate keeps `total`.
+  //
+  // Only for a reading taken after that instant: one the selector shows from
+  // before the drop (an idle host's fossil winning on advancement) still
+  // counts the discarded spend, and dividing the remainder by it counts it out
+  // twice. The declared instant, not the drop's `spendBasis`: the basis is the
+  // last capture BEFORE the drop, so a turn just after it may predate it.
+  const discarded =
+    fableWin.narrowed && fableResetConfirmed && weekSrc && readingAfter(weekSrc, fableWin.startSec)
+      ? store.usageBetween(weeklyStartIso, fableWin.startIso, FABLE_MODEL_LIKE)
+      : null;
+  // A remainder that is not positive has no budget to back-extrapolate: null
+  // usage gives the window no estimate, as at 0 %, rather than a "~$0" card.
+  const counted = discarded
+    ? total.costUSD - discarded.costUSD > 0 && total.totalTokens - discarded.totalTokens > 0
+      ? {
+          costUSD: total.costUSD - discarded.costUSD,
+          totalTokens: total.totalTokens - discarded.totalTokens,
+        }
+      : null
+    : total;
 
   // The 5-hour window's own consumption (a different, shorter span than
   // weekly). Through `fiveHourWindowFor` so this figure and the `?window=
@@ -1241,6 +1275,17 @@ export function buildLimits(
   const weeklyHourly = (): HourlyCost =>
     (weeklyHourlyMemo ??= windowHourly(store, weeklyStartSec * 1000, now.getTime()).hourly);
 
+  /**
+   * What the weekly window's counter no longer counts, for the chart overlay:
+   * its cumulative leaves this out from `atSec` on, so it still ends on the
+   * gauge. Null whenever the estimate is on total spend.
+   */
+  const fableDiscard =
+    discarded && counted
+      ? { atSec: fableStartSec, costUSD: discarded.costUSD, totalTokens: discarded.totalTokens }
+      : null;
+  const withDiscard = <T extends object>(w: T | null) => (w ? { ...w, fableDiscard } : null);
+
   // `win()`'s publish rule, hoisted so `snapshotMeta` can be told which windows
   // actually shipped rather than re-deriving the test and drifting from it.
   const ships = (w: RateWindow | null | undefined): boolean => !!w && w.resetsAt > nowSec;
@@ -1274,9 +1319,9 @@ export function buildLimits(
          * burn, and five of them is not a shape — so that card keeps pacing
          * off its own 1-hour rate.
          */
-        sevenDay: win(
+        sevenDay: withDiscard(win(
           weekSrc?.sevenDay ?? null,
-          total,
+          counted,
           SEVEN_DAY_SECONDS,
           RECENT_BURN_WEEKLY_SECONDS,
           weeklyStartSec,
@@ -1308,14 +1353,16 @@ export function buildLimits(
               windowStartMs: weeklyStartSec * 1000,
               resetMs: w.resetsAt * 1000,
               usdPerPct: costBudgetUSD / 100,
-              // Both from the SAME `total` read that `estimate` was
-              // back-extrapolated from, so `spentUSD / usdPerPct` and
-              // `usedPercentage` agree here by construction. They are passed
-              // separately because `project` needs them for different things —
-              // the percentage is the offset the whole curve is pinned onto, the
-              // dollars are the numerator of `ratePerRunningHour` — and
-              // re-deriving either from the other would make that identity
-              // something a future edit could quietly break.
+              // Passed separately because `project` needs them for different
+              // things: the percentage is the offset the whole curve is pinned
+              // onto, the dollars are the numerator of `ratePerRunningHour`.
+              // `spentUSD` is ALL spend since the window start, because the
+              // running hours it is divided by are counted from there too.
+              // `usdPerPct` comes from `counted`, so after a confirmed
+              // Fable-only reset `spentUSD / usdPerPct` exceeds
+              // `usedPercentage` by the discarded share — on purpose: passing
+              // `counted` as `spentUSD` under-predicts the landing (11-16).
+              // Without such a reset `counted` is `total` and the two agree.
               usedPercentage: w.usedPercentage,
               spentUSD: total.costUSD,
             };
@@ -1366,7 +1413,7 @@ export function buildLimits(
                     : store.usageSince(basisISO).costUSD,
               )
             : null,
-        ),
+        )),
       }
     : null;
 

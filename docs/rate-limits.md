@@ -1368,8 +1368,8 @@ Fable spend, the share line (whose denominator narrows with it), the pace span
 and recent burn, the projection's start, the calibration window (a new reading
 is measured from, and keyed by, the Fable start), and the Fable card's curve
 (`whenChart`'s `fromMs` zeroes the buckets that end before it and starts the
-even-burn line there). Nothing else moves: not the all-models window, the
-selector, or the gauge record. The button appears only on a payload that
+even-burn line there). The all-models window, the selector and the gauge
+record do not move. The button appears only on a payload that
 carries `weeklyReset.fableDeclared`: a cached `app.js` talking to an older
 server, which ignores `scope`, would otherwise declare an all-models reset.
 
@@ -1385,7 +1385,34 @@ a stand-in for one: the offset is subtracted from post-reset spend, so the gauge
 reads 0 % until that spend passes it and low after.
 
 A Fable reset at or after the suggested drop also retires that suggestion,
-because it explains the drop. Like the weekly clamp it only narrows, so it
+because it explains the drop. That same test (the record's drop-opened run has
+its `spendBasis` at or before the declared instant) is the one thing that
+changes an all-models figure: the route passes it to `buildLimits` as
+`fableResetConfirmed`, and the weekly card's estimate (`costBudgetUSD`, the
+projection's `usdPerPct`, `tokenBudget`, `tokenRemaining`) is then
+back-extrapolated from total spend minus Fable's `[weekly start, Fable reset)`
+spend and tokens, which the counter no longer counts. Every figure computed
+from that estimate's dollars or tokens moves with it: the remaining budget, the
+`pace` block's dollar and token allowances and every percentage it derives from
+measured spend (with the `status` that reads them), the projection, the desktop
+panel's figures that read those, and the chart overlay below. Figures computed
+from percentages and time alone, such as `allowancePctPerHour`, do not. The projection's rate
+keeps total spend: it divides by running hours counted from the weekly start,
+and the reduced figure there under-predicts the landing. Replayed on the
+production DB for 11-16 18:00Z (63 %), the estimate moved $4,203 → $2,518
+(`usdPerPct` 42.0 → 25.2, close to the following week's 25.8) and the landing
+69.8 % → 74.4 %. A Fable reset with no recorded drop it explains leaves every
+all-models figure on total spend, and so does one whose shown reading cannot be
+proved newer than the declared Fable instant (`readingAfter`: its `turned_at`,
+or its own five-hour window opening after it — not the `five_hour_last` the
+capture script carries beside a higher re-render, which assumes a counter that
+never drops within a window). An idle host's fossil that wins on
+advancement still counts the Fable spend, and discounting it again counted that
+spend out twice (replayed at 11-16 18:00Z with a 99 % fossil: $1,602 instead of
+$2,675). A remainder that is not positive gives no estimate rather than a "~$0"
+budget. The payload ships what it discounted as `sevenDay.fableDiscard`, and the
+chart overlay drops its curve by that amount at the Fable instant so its end
+still reads the gauge (see `weekSegments`). Like the weekly clamp it only narrows, so it
 lapses once a rollover carries the weekly start past it, and nothing needs
 reverting next week. A Fable instant at or before the effective weekly start
 (say a later all-models reset already covers it) is refused with `409` rather

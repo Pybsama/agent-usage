@@ -1052,7 +1052,11 @@ where that clamp binds and the line reads high rather than dipping below the
 axis. Both figures are measured over the week's **effective** start, which
 `/api/limits` ships as `sevenDay.windowStartSec` precisely so the line cannot
 re-derive a wider one (an out-of-band reset clamps the start forward without
-moving `resetsAt`). The full argument for the anchor — why it lands, why the
+moving `resetsAt`). After a confirmed Fable-only reset the line drops by the
+Fable spend `sevenDay.fableDiscard` says the counter discarded, in the column
+holding the Fable instant, so its end lands on the gauge. Before that column it
+is spend ÷ the reduced budget, not the counter's reading at the time: it can
+stand above or below it, and the hover readout prints values over 100. The full argument for the anchor — why it lands, why the
 level is **never re-derived from spend** while the gauge is available, and what
 the clamp costs — is written once, in `weekSegments`' docblock (`src/series.ts`);
 everything else points there.

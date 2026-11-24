@@ -3650,7 +3650,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    */
   const latestFableReset = (nowSec: number) =>
     fableResetPath ? latestDeclaredReset(loadWeeklyResetHistory(fableResetPath), nowSec) : null;
-  const weeklyResetBlock = (nowSec: number) => {
+  const resetState = (nowSec: number) => {
     const history = weeklyResetPath ? loadWeeklyResetHistory(weeklyResetPath) : null;
     const declared = latestDeclaredReset(history, nowSec);
     const override = weeklyWindowStart();
@@ -3661,44 +3661,54 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     // rule `fableWindowFor` applies, so the card and the gauge agree.
     const fable = latestFableReset(nowSec);
     const fableIn = fable && fableWindowFor(w.weeklyStartSec, fable.at).narrowed ? fable : null;
-    let suggested = snap?.sevenDay ? detectCounterReset(weeklyGauge, w.weeklyStartIso, declared) : null;
+    const drop = snap?.sevenDay ? detectCounterReset(weeklyGauge, w.weeklyStartIso, declared) : null;
     // A Fable reset declared at or after the drop explains it: Fable's share
     // left the all-models counter. Offering "Mark reset" on top would invite
-    // restarting a window that did not restart.
-    if (suggested && fableIn && Date.parse(fableIn.at) >= Date.parse(suggested.at)) suggested = null;
+    // restarting a window that did not restart. The same test is what tells
+    // `buildLimits` the all-models percentage lost Fable's pre-reset spend.
+    const fableExplainsDrop = !!(drop && fableIn && Date.parse(fableIn.at) >= Date.parse(drop.at));
+    return { inWindow, fableIn, suggested: fableExplainsDrop ? null : drop, fableExplainsDrop };
+  };
+  const weeklyResetBlock = (nowSec: number, state = resetState(nowSec)) => {
+    const { inWindow, fableIn, suggested } = state;
     return {
       declared: inWindow ? { at: inWindow.at, declaredAt: inWindow.declaredAt } : null,
       suggested,
       fableDeclared: fableIn ? { at: fableIn.at, declaredAt: fableIn.declaredAt } : null,
     };
   };
-  const limitsPayload = (now: Date) => ({
-    ...buildLimits(
-      store,
-      rateLimitsDirs,
-      now,
-      fableWeeklyBudgetUSD,
-      fableWeeklyOffsetUSD,
-      weeklyWindowStart(),
-      calibration(),
-      finePct,
-      latestFableReset(Math.floor(now.getTime() / 1000))?.at,
-    ),
-    ...readCodexUsage(codexSessionsDir, now),
-    // Beside `codex` and outside `buildLimits` for the same reason that one is:
-    // `buildLimits` is the status-line snapshot's own arithmetic — Claude's
-    // quota, every figure back-extrapolated from a reported percentage — and
-    // this block shares none of that machinery. It is folded straight from the
-    // database against a configured allowance, and null on every host that has
-    // not configured one.
-    opencodeBudget: buildOpencodeBudget(
-      store,
-      now,
-      opencodeMonthlyBudgetUSD,
-      opencodeReportedUSD,
-    ),
-    weeklyReset: weeklyResetBlock(Math.floor(now.getTime() / 1000)),
-  });
+  const limitsPayload = (now: Date) => {
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const state = resetState(nowSec);
+    return {
+      ...buildLimits(
+        store,
+        rateLimitsDirs,
+        now,
+        fableWeeklyBudgetUSD,
+        fableWeeklyOffsetUSD,
+        weeklyWindowStart(),
+        calibration(),
+        finePct,
+        latestFableReset(nowSec)?.at,
+        state.fableExplainsDrop,
+      ),
+      ...readCodexUsage(codexSessionsDir, now),
+      // Beside `codex` and outside `buildLimits` for the same reason that one is:
+      // `buildLimits` is the status-line snapshot's own arithmetic — Claude's
+      // quota, every figure back-extrapolated from a reported percentage — and
+      // this block shares none of that machinery. It is folded straight from the
+      // database against a configured allowance, and null on every host that has
+      // not configured one.
+      opencodeBudget: buildOpencodeBudget(
+        store,
+        now,
+        opencodeMonthlyBudgetUSD,
+        opencodeReportedUSD,
+      ),
+      weeklyReset: weeklyResetBlock(nowSec, state),
+    };
+  };
   table.set("/api/limits", {
     GET: async (req, q) => json(limitsPayload(new Date())),
   });

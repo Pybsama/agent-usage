@@ -20,6 +20,8 @@ import { resolveWindow } from "../src/limits";
 import { computePace } from "../src/pace";
 import { PROFILE_DAYS, project, type HourlyCost } from "../src/projection";
 import type { UsageRow } from "../src/parse";
+import type { Limits } from "../src/liveview";
+import { weeklyOverlayFor, weekSegments } from "../src/series";
 
 // A minimal usage row: only the fields the pricing fold and window filter read
 // matter here (model, timestamp, output tokens).
@@ -1187,6 +1189,273 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(without.projection).toBeNull();
     const strip = (p: typeof with_) => ({ ...p, projection: null });
     expect(strip(with_)).toEqual(strip(without));
+  });
+});
+
+// --- a confirmed Fable-only reset and the all-models estimate ----------------
+//
+// 2026-11-16: Anthropic restarted the Fable meter alone and the all-models
+// counter fell by Fable's share. From then on the reported percentage counts
+// total − Fable's pre-reset spend, so the estimate divides THAT by it; the
+// projection's rate still divides ALL spend by the running hours since the
+// window start, or the landing comes in under the real one.
+describe("a confirmed Fable-only reset narrows the all-models estimate", () => {
+  let d: string;
+  let s: SqliteStore;
+  // Fixture shaped like 11-16: Fable spend early in the window, a Fable-only
+  // reset mid-window, more Fable after it, and a gauge close to the limit.
+  const PCT = 90;
+  const FABLE_RESET = "2026-07-12T00:00:00.000Z";
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "cu-fable-reset-est-"));
+    s = projStore(d, "fable-reset.db");
+    for (const h of ["14", "15", "16", "17"]) {
+      s.upsert(row(`${FABLE_MODEL_PREFIX}-5`, `f-pre-${h}`, 300_000, `2026-07-11T${h}:00:00.000Z`));
+    }
+    s.upsert(row(`${FABLE_MODEL_PREFIX}-5`, "f-post", 300_000, "2026-07-13T15:00:00.000Z"));
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  const limitsAt = (confirmed: boolean) =>
+    buildLimits(
+      s,
+      [projSnapshotDir(d, PCT)],
+      PROJ_NOW,
+      0.1,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      FABLE_RESET,
+      confirmed,
+    );
+
+  test("the estimate drops the discarded Fable spend; the landing keeps the full rate", () => {
+    const week = limitsAt(true).snapshot!.sevenDay!;
+    const startIso = new Date(week.windowStartSec * 1000).toISOString();
+    const total = s.usageSince(startIso);
+    const discarded = s.usageBetween(startIso, FABLE_RESET, `${FABLE_MODEL_PREFIX}%`);
+    // The fixture must actually discard something, or nothing below is tested.
+    expect(discarded.costUSD).toBeGreaterThan(10);
+    expect(discarded.totalTokens).toBe(1_200_000);
+
+    const f = PCT / 100;
+    const counted = total.costUSD - discarded.costUSD;
+    const countedTokens = total.totalTokens - discarded.totalTokens;
+    expect(week.estimate!.costBudgetUSD).toBeCloseTo(counted / f, 9);
+    expect(week.estimate!.costRemainingUSD).toBeCloseTo(counted / f - counted, 9);
+    expect(week.estimate!.tokenBudget).toBe(Math.round(countedTokens / f));
+    expect(week.estimate!.tokenRemaining).toBe(Math.round(countedTokens / f - countedTokens));
+
+    const ctx = {
+      hourly: windowHourly(s, week.windowStartSec * 1000, PROJ_NOW_MS).hourly,
+      nowMs: PROJ_NOW_MS,
+      windowStartMs: week.windowStartSec * 1000,
+      resetMs: week.resetsAt * 1000,
+      usdPerPct: counted / f / 100,
+      usedPercentage: PCT,
+    };
+    const want = project({ ...ctx, spentUSD: total.costUSD })!;
+    const short = project({ ...ctx, spentUSD: counted })!;
+    // Spent to the limit, and the two rates land at different instants — the
+    // fixture tells the shipped under-prediction apart from the fix.
+    expect(want.emptyAt).not.toBeNull();
+    expect(short.landing).toBeLessThan(want.landing - 10);
+    expect(short.emptyAt === null || short.emptyAt > want.emptyAt! + 30 * 60_000).toBe(true);
+
+    const proj = week.pace!.projection!;
+    expect(proj.landing).toBeCloseTo(want.landing, 9);
+    expect(proj.emptyAt).toBe(want.emptyAt);
+    expect(proj.ratePerRunningHour).toBeCloseTo(want.ratePerRunningHour, 9);
+  });
+
+  test("an unconfirmed Fable reset leaves every all-models figure on total spend", () => {
+    const off = limitsAt(false);
+    const week = off.snapshot!.sevenDay!;
+    const total = s.usageSince(new Date(week.windowStartSec * 1000).toISOString());
+    expect(week.estimate!.costBudgetUSD).toBeCloseTo(total.costUSD / (PCT / 100), 9);
+    expect(week.estimate!.tokenBudget).toBe(Math.round(total.totalTokens / (PCT / 100)));
+    // The Fable gauge narrows either way: confirmation is about the all-models
+    // counter, not about whether the Fable meter restarted.
+    expect(off.fable.fableReset).toBe(true);
+    // And with no Fable reset at all, the flag changes nothing.
+    const none = buildLimits(s, [projSnapshotDir(d, PCT)], PROJ_NOW, 0.1);
+    expect(none.snapshot!.sevenDay!.estimate).toEqual(week.estimate);
+  });
+});
+
+// --- a confirmed Fable reset: the overlay, a pre-drop reading, the floor -----
+//
+// PR #307 fix round 1. The estimate after a confirmed Fable-only reset divides
+// total − discarded by the gauge, so three things must agree with it: the
+// chart's weekly-% overlay (whose anchor is "spend ÷ budget IS the gauge"), the
+// snapshot the card shows (a reading taken before the drop still counts the
+// discarded spend), and a remainder that is not positive (no budget at all).
+describe("a confirmed Fable reset: overlay, pre-drop readings and the floor", () => {
+  let d: string;
+  const FABLE = `${FABLE_MODEL_PREFIX}-5`;
+  const isoMs = (ms: number) => new Date(ms).toISOString();
+  // A weekly window with all its Fable spend in the last day, a Fable reset
+  // half an hour into an hour column, and Opus after it — so the 24 h view
+  // spans the reset and the discarded spend is mostly inside it.
+  const IN_VIEW_RESET = "2026-07-15T00:30:00.000Z";
+  const PCT = 10;
+  let s: SqliteStore;
+
+  /** One payload per file: `extra` carries `turned_at` or a `five_hour`. */
+  function snapDir(files: Record<string, Record<string, unknown>>): string {
+    const out = mkdtempSync(join(d, "snap-"));
+    for (const [name, body] of Object.entries(files)) {
+      writeFileSync(
+        join(out, `${name}.json`),
+        JSON.stringify({ ts: PROJ_NOW_SEC - 60, host: name, ...body }),
+      );
+    }
+    return out;
+  }
+  const weekly = (pct: number) => ({ used_percentage: pct, resets_at: RESET_MS / 1000 });
+  // The five-hour window opened two hours ago: after every reset used here.
+  const liveFive = { used_percentage: 12, resets_at: PROJ_NOW_SEC + 3 * 3600 };
+
+  beforeAll(() => {
+    d = mkdtempSync(join(tmpdir(), "cu-fable-reset-fix1-"));
+    s = new SqliteStore(join(d, "f.db"), { host: "test" });
+    s.upsert(row(FABLE, "f-early", 400_000, "2026-07-11T10:00:00.000Z"));
+    s.upsert(row(FABLE, "f-view", 2_000_000, "2026-07-14T20:00:00.000Z"));
+    s.upsert(row(FABLE, "f-col", 100_000, "2026-07-15T00:10:00.000Z"));
+    s.upsert(row("claude-opus-4-8", "o-post", 200_000, "2026-07-15T06:00:00.000Z"));
+  });
+  afterAll(() => {
+    s.close();
+    rmSync(d, { recursive: true, force: true });
+  });
+
+  const limitsFor = (dir: string, confirmed: boolean, store = s, reset = IN_VIEW_RESET) =>
+    buildLimits(store, [dir], PROJ_NOW, 0.1, undefined, undefined, undefined, undefined, reset, confirmed);
+  const live = () => snapDir({ mini: { five_hour: liveFive, seven_day: weekly(PCT) } });
+  const windowTotals = (store = s) => {
+    const startIso = isoMs(WINDOW_START_MS);
+    const total = store.usageSince(startIso);
+    const discarded = store.usageBetween(startIso, IN_VIEW_RESET, `${FABLE_MODEL_PREFIX}%`);
+    return { total, discarded };
+  };
+
+  /**
+   * The real overlay path: `weeklyOverlayFor` on the payload, then
+   * `weekSegments` over hourly columns of the store's own spend — the columns
+   * the overview chart sums — for a view of `hours` ending now.
+   */
+  function anchoredEnd(lim: ReturnType<typeof buildLimits>, metric: "cost" | "tokens", hours: number) {
+    const lastStart = Math.floor(PROJ_NOW_MS / HOUR) * HOUR;
+    const starts: number[] = [];
+    for (let t = lastStart - (hours - 1) * HOUR; t <= lastStart; t += HOUR) starts.push(t);
+    const totals = starts.map((t) => {
+      const u = s.usageBetween(isoMs(t), isoMs(t + HOUR));
+      return metric === "cost" ? u.costUSD : u.totalTokens;
+    });
+    const o = weeklyOverlayFor(lim as unknown as Limits, metric, hours * 60)!;
+    expect(o).not.toBeNull();
+    const segs = weekSegments(starts, totals, { ...o, bucketMinutes: 60 });
+    const seg = segs.find((g) => g.anchored)!;
+    return { seg, end: seg.cum[seg.cum.length - 1]!, starts };
+  }
+
+  test("the overlay's anchored segment ends on the gauge, cost and tokens, 7 d and 24 h", () => {
+    const lim = limitsFor(live(), true);
+    const { total, discarded } = windowTotals();
+    // The estimate really did narrow, or the overlay below proves nothing.
+    expect(lim.snapshot!.sevenDay!.estimate!.costBudgetUSD).toBeCloseTo(
+      (total.costUSD - discarded.costUSD) / (PCT / 100),
+      9,
+    );
+    for (const metric of ["cost", "tokens"] as const) {
+      for (const hours of [168, 24]) {
+        const { end } = anchoredEnd(lim, metric, hours);
+        expect({ metric, hours, end: Number(end.toFixed(4)) }).toEqual({ metric, hours, end: PCT });
+      }
+    }
+  });
+
+  test("the 24 h line stands at the pre-drop counter before the reset and drops in its column", () => {
+    const lim = limitsFor(live(), true);
+    const { seg, starts } = anchoredEnd(lim, "cost", 24);
+    const { total, discarded } = windowTotals();
+    const budget = (total.costUSD - discarded.costUSD) / (PCT / 100);
+    const col = starts.indexOf(Date.parse("2026-07-15T00:00:00.000Z")) - seg.from;
+    // Just before the reset the counter still held every dollar spent so far.
+    const spentBefore = s.usageBetween(isoMs(WINDOW_START_MS), "2026-07-15T00:00:00.000Z").costUSD;
+    expect(seg.cum[col - 1]!).toBeCloseTo((spentBefore / budget) * 100, 6);
+    expect(seg.cum[col]!).toBeLessThan(seg.cum[col - 1]!);
+  });
+
+  test("an unconfirmed Fable reset ships no discard and the overlay is unchanged", () => {
+    const lim = limitsFor(live(), false);
+    expect(lim.snapshot!.sevenDay!.fableDiscard ?? null).toBeNull();
+    expect(weeklyOverlayFor(lim as unknown as Limits, "cost", 168 * 60)!.discard).toBeNull();
+  });
+
+  test("a reading the selector shows from before the drop is not discounted twice", () => {
+    // The idle host's fossil: no five_hour, no turned_at, a fresh ts, and the
+    // pre-drop percentage — it wins on advancement.
+    const dir = snapDir({
+      mini: { five_hour: liveFive, seven_day: weekly(PCT) },
+      macpro: { ts: PROJ_NOW_SEC - 30, seven_day: weekly(95) },
+    });
+    const week = limitsFor(dir, true).snapshot!.sevenDay!;
+    expect(week.usedPercentage).toBe(95);
+    const { total } = windowTotals();
+    expect(week.estimate!.costBudgetUSD).toBeCloseTo(total.costUSD / 0.95, 9);
+    expect(week.estimate!.tokenBudget).toBe(Math.round(total.totalTokens / 0.95));
+    expect(week.fableDiscard ?? null).toBeNull();
+  });
+
+  test("a carried five_hour_last does not date a pre-drop reading as post-reset", () => {
+    // The capture script carries the last window beside a higher re-render on
+    // the premise of a monotone counter, which a Fable-only reset breaks: this
+    // 99% blob was rendered before the drop but carries a post-reset window.
+    const dir = snapDir({
+      mini: { five_hour: liveFive, seven_day: weekly(PCT) },
+      macpro: { ts: PROJ_NOW_SEC - 30, seven_day: weekly(99), five_hour_last: liveFive, turned_at: null },
+    });
+    const week = limitsFor(dir, true).snapshot!.sevenDay!;
+    expect(week.usedPercentage).toBe(99);
+    const { total } = windowTotals();
+    expect(week.estimate!.costBudgetUSD).toBeCloseTo(total.costUSD / 0.99, 9);
+    expect(week.fableDiscard ?? null).toBeNull();
+  });
+
+  test("with no five_hour (Ultra), turned_at dates the reading against the reset", () => {
+    const resetSec = Date.parse(IN_VIEW_RESET) / 1000;
+    const { total, discarded } = windowTotals();
+    const at = (turned: number) =>
+      limitsFor(snapDir({ mini: { turned_at: turned, seven_day: weekly(PCT) } }), true).snapshot!
+        .sevenDay!.estimate!.costBudgetUSD;
+    expect(at(resetSec + 60)).toBeCloseTo((total.costUSD - discarded.costUSD) / (PCT / 100), 9);
+    expect(at(resetSec - 60)).toBeCloseTo(total.costUSD / (PCT / 100), 9);
+  });
+
+  test("a remainder that is not positive gives no estimate rather than a $0 budget", () => {
+    // Every in-window dollar was Fable before the reset: the counter counts
+    // nothing we can see, and 5% of nothing is no budget.
+    const own = new SqliteStore(join(d, "only-fable.db"), { host: "test" });
+    try {
+      own.upsert(row(FABLE, "f-only", 400_000, "2026-07-11T10:00:00.000Z"));
+      const week = limitsFor(
+        snapDir({ mini: { five_hour: liveFive, seven_day: weekly(5) } }),
+        true,
+        own,
+      ).snapshot!.sevenDay!;
+      expect(week.usedPercentage).toBe(5);
+      expect(week.estimate).toBeNull();
+      expect(week.pace?.projection ?? null).toBeNull();
+      expect(weeklyOverlayFor({ snapshot: { sevenDay: week } } as unknown as Limits, "cost", 1440)).toBeNull();
+    } finally {
+      own.close();
+    }
   });
 });
 
@@ -2806,6 +3075,63 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
       const week = loadCalibrationHistory(calibrationPath).weeks.at(-1)!;
       expect(week.windowStart).toBe(iso(basisSec));
       expect(week.points[0]!.spentUSD).toBeCloseTo(0.05, 9);
+    } finally {
+      r.stop();
+      own.close();
+      rmSync(d, { recursive: true, force: true });
+      rmSync(d0, { recursive: true, force: true });
+    }
+  });
+
+  test("the all-models estimate drops pre-reset Fable spend only once the drop is explained", async () => {
+    // Confirmation is the route's: a Fable reset declared at or after the
+    // recorded drop's basis explains it. One declared BEFORE the basis does
+    // not, so the all-models counter is not known to have lost anything.
+    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-confirm-"));
+    const own = new SqliteStore(join(d0, "f.db"), { host: "test" });
+    own.upsert(row("claude-fable-5", "early", 1000, iso(basisSec - 5400)));
+    own.upsert(row("claude-fable-5", "pre", 1000, iso(basisSec - 1800)));
+    own.upsert(row("claude-fable-5", "post", 1000, iso(nowSec - 60)));
+    own.upsert(row("claude-opus-4-8", "opus", 1000, iso(nowSec - 60)));
+    const fableResetPath = join(d0, "fable-reset.json");
+    const { d, r, b } = await serverWithRecord({ fableResetPath, store: own });
+    const declare = (sec: number) =>
+      fetch(b + "/api/limits/reset", { method: "POST", body: JSON.stringify({ at: iso(sec), scope: "fable" }) });
+    const total = own.usageSince(iso(windowStartSec));
+    const f = 48 / 100; // the idle host's pre-drop reading wins until a weekly reset is declared
+    try {
+      let body = await (await fetch(b + "/api/limits")).json();
+      expect(body.snapshot.sevenDay.usedPercentage).toBe(48);
+      expect(body.snapshot.sevenDay.estimate.costBudgetUSD).toBeCloseTo(total.costUSD / f, 9);
+
+      // Before the drop's basis: the Fable gauge narrows, the estimate does not.
+      expect((await declare(basisSec - 3600)).status).toBe(200);
+      body = await (await fetch(b + "/api/limits")).json();
+      expect(body.fable.fableReset).toBe(true);
+      expect(body.weeklyReset.suggested.at).toBe(iso(basisSec));
+      expect(body.snapshot.sevenDay.estimate.costBudgetUSD).toBeCloseTo(total.costUSD / f, 9);
+
+      // At the basis (the card's one-click default): the drop is explained.
+      expect((await declare(basisSec)).status).toBe(200);
+      body = await (await fetch(b + "/api/limits")).json();
+      expect(body.weeklyReset.suggested).toBeNull();
+      // ...but the card still shows the idle host's 48%, a reading from before
+      // the drop that still counts Fable's pre-reset spend: discounting it
+      // again would count that spend out twice.
+      expect(body.snapshot.sevenDay.usedPercentage).toBe(48);
+      expect(body.snapshot.sevenDay.estimate.costBudgetUSD).toBeCloseTo(total.costUSD / f, 9);
+
+      // Once the idle host's file is gone the live host's post-drop 10% shows
+      // (its five-hour window opened after the reset), and the estimate drops
+      // the discarded spend.
+      rmSync(join(d, "ratelimits", "idle.json"));
+      body = await (await fetch(b + "/api/limits")).json();
+      expect(body.snapshot.sevenDay.usedPercentage).toBe(10);
+      const discarded = own.usageBetween(iso(windowStartSec), iso(basisSec), "claude-fable%");
+      expect(discarded.totalTokens).toBe(2000);
+      const est = body.snapshot.sevenDay.estimate;
+      expect(est.costBudgetUSD).toBeCloseTo((total.costUSD - discarded.costUSD) / 0.1, 9);
+      expect(est.tokenBudget).toBe(Math.round((total.totalTokens - discarded.totalTokens) / 0.1));
     } finally {
       r.stop();
       own.close();

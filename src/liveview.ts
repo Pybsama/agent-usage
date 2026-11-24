@@ -192,6 +192,12 @@ export interface LimitWindow {
   windowStartSec: number;
   estimate: LimitEstimate | null;
   pace: Pace | null;
+  /**
+   * Weekly window only: Fable spend a confirmed Fable-only reset took out of
+   * the all-models counter (`[windowStartSec, atSec)`), which `estimate`
+   * already leaves out. Null or absent when nothing was discounted.
+   */
+  fableDiscard?: { atSec: number; costUSD: number; totalTokens: number } | null;
 }
 /**
  * THE OPENCODE MONTHLY BUDGET BLOCK — the one quota figure the dashboard can

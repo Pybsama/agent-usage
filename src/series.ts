@@ -377,6 +377,15 @@ export interface WeekSegment {
  * with anything absolute (see `drawWeeklyPctOverlay`).
  *
  * `colTotals` is in the metric's own units and must match `budget`'s.
+ *
+ * AFTER A CONFIRMED FABLE-ONLY RESET (`o.discard`) the gauge counts in-window
+ * spend minus the Fable spend the reset discarded, and so does the budget. The
+ * anchored curve subtracts that amount in the column holding the reset
+ * instant, so its END lands on the gauge again. A view that opens after the
+ * reset has nothing discarded in it and takes no drop. Before the drop the
+ * level is spend ÷ the reduced budget, which need not match what the counter
+ * read then (replayed at 11-16 18:00Z: the cost line stood above it, the token
+ * line below), and the hover readout prints values over 100 unclamped.
  */
 export function weekSegments(
   startsMs: number[],
@@ -387,8 +396,10 @@ export function weekSegments(
     resetMs: number;
     weekStartMs: number;
     bucketMinutes: number;
+    discard?: { atMs: number; amount: number } | null;
   },
 ): WeekSegment[] {
+  const bucketMs = o.bucketMinutes * 60_000;
   const segs: WeekSegment[] = [];
   for (let i = 0; i < startsMs.length; i++) {
     // QUANTISED BY ONE BUCKET, deliberately: a column is placed by its START,
@@ -418,7 +429,18 @@ export function weekSegments(
     }
     g.to = i;
     const prev = g.cum.length ? g.cum[g.cum.length - 1]! : 0;
-    g.cum.push(prev + (colTotals[i]! / o.budget) * 100);
+    let add = colTotals[i]!;
+    const d = o.discard;
+    if (
+      d &&
+      g.anchored &&
+      startsMs[g.from]! < d.atMs &&
+      startsMs[i]! <= d.atMs &&
+      d.atMs < startsMs[i]! + bucketMs
+    ) {
+      add -= d.amount;
+    }
+    g.cum.push(prev + (add / o.budget) * 100);
   }
   for (const g of segs) {
     if (g.anchored) {
@@ -443,6 +465,11 @@ export interface WeeklyOverlay {
   resetMs: number;
   /** Epoch-ms of the week's EFFECTIVE start (`sevenDay.windowStartSec`). */
   weekStartMs: number;
+  /**
+   * The spend a confirmed Fable-only reset took out of the gauge, in the
+   * metric's units, and its instant (`sevenDay.fableDiscard`); null otherwise.
+   */
+  discard: { atMs: number; amount: number } | null;
 }
 
 /**
@@ -469,6 +496,13 @@ export function weeklyOverlayFor(
     gaugePct: Math.round(sevenDay.usedPercentage),
     resetMs: sevenDay.resetsAt * 1000,
     weekStartMs: sevenDay.windowStartSec * 1000,
+    discard: sevenDay.fableDiscard
+      ? {
+          atMs: sevenDay.fableDiscard.atSec * 1000,
+          amount:
+            metric === "cost" ? sevenDay.fableDiscard.costUSD : sevenDay.fableDiscard.totalTokens,
+        }
+      : null,
   };
 }
 

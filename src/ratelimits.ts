@@ -268,6 +268,22 @@ function producedAfter(s: RateLimitSnapshot, resetSec: number): boolean {
 }
 
 /**
+ * True when the payload's weekly reading provably reflects the counter AFTER
+ * `sec`: its newest API turn (`turned_at`) is later, or its OWN five-hour
+ * window opened later. The capture `ts` proves nothing — an idle session
+ * re-renders a cached reading with a fresh one. Unlike `producedAfter`, the
+ * carried `fiveHourLast` does not count: the script carries it beside a higher
+ * re-render on the premise of a monotone counter, which a Fable-only reset
+ * breaks, so a pre-drop reading can carry a post-reset window. `buildLimits`
+ * reads this to tell a post-Fable-reset reading from a pre-drop one.
+ */
+export function readingAfter(s: RateLimitSnapshot, sec: number): boolean {
+  if (s.turnedAt != null && s.turnedAt > sec) return true;
+  const w = s.fiveHour;
+  return !!w && w.resetsAt - FIVE_HOUR_SPAN_SECONDS - FROZEN_BLOB_GRACE_SECONDS >= sec;
+}
+
+/**
  * THE PRE-PER-WINDOW FROZEN RULE, HELD DELIBERATELY UNCHANGED for the two
  * callers that still want a whole-payload judgement rather than a per-window
  * one: the weekly-gauge record's gate, and the badge's `stale` flag.
