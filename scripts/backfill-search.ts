@@ -88,7 +88,7 @@ import { absPath, flagValue } from "./argv";
 
 /** Repo root (this file lives in scripts/), so defaults work from any cwd. */
 const REPO = dirname(import.meta.dir);
-const DEFAULT_DB = join(REPO, "data", "usage.db");
+export const DEFAULT_DB = join(REPO, "data", "usage.db");
 
 /**
  * Rows buffered before a commit.

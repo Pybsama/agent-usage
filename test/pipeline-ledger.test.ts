@@ -1174,7 +1174,7 @@ describe("the exact assignment, the alarm, and the window guards", () => {
     const md = renderPipelineMarkdown(l, { generatedAt: "x", sinceIso: "y" });
     expect(md).toContain("**Marker versions:**");
     expect(md).toContain("pipeline_event at v2");
-    expect(md).toContain('--force --rebuild');
+    expect(md).toContain('make rebuild-pipeline');
     expect(md).not.toContain("review_run at v4");
     // ...and a ledger whose rows are all current says nothing at all.
     const current = ledger({
@@ -3769,7 +3769,7 @@ describe("the repo-key residuals (R9-5)", () => {
   test("a key above the SESSION'S OWN project is flagged on a stored row", () => {
     // Markers v12 resolves this at extraction, so what reaches the ledger is a
     // row a PREVIOUS extractor wrote — every stored row keeps its old key until
-    // `make backfill-pipeline ARGS="--force --rebuild"`. The flag is what makes
+    // `make rebuild-pipeline`. The flag is what makes
     // those visible in the meantime, with no `repoPaths` entry needed.
     const l = ledger({
       merges: [merged(0, 54, { repo: "/src", project: "/src/widget" })],

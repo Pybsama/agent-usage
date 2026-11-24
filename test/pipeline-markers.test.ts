@@ -2122,7 +2122,7 @@ describe("the mandated statements still mint (markers v12)", () => {
   /**
    * A shape widening whose version stamp does not move leaves every stored row
    * claiming an extraction by a parser that no longer exists — and `make
-   * backfill-pipeline ARGS="--force --rebuild"`, the only thing that turns a
+   * rebuild-pipeline`, the only thing that turns a
    * recall fix into ledger rows, has nothing to key the re-read on.
    */
   test("the version stamp moved with the shapes", () => {

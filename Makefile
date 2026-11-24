@@ -716,10 +716,10 @@ backfill-search: ## Populate message_text + the FTS index from the transcript tr
 # script's header — this comment used to restate them and was the fourth copy.
 #
 # WHICH ARGS: plain `--force` for a NEW marker kind (the walk finds rows that
-# were never there), and `ARGS="--force --rebuild"` after a marker RULE changed,
-# because insert-if-absent re-walks without re-extracting and a row keeps the
-# column the old rule gave it forever. `--rebuild` deletes this walk's hosts'
-# rows first, is config-mode only, and wants `make backup` before it.
+# were never there), and `make rebuild-pipeline` (below) after a marker RULE
+# changed, because insert-if-absent re-walks without re-extracting and a row
+# keeps the column the old rule gave it forever. `--rebuild` refuses here while
+# serve may write the DB, which on a dashboard host it always may.
 #
 # `ARGS` is the whole reason this target differs from `backfill-search`'s: on any
 # deployed machine the tables are non-empty and the script (correctly) refuses
@@ -727,9 +727,37 @@ backfill-search: ## Populate message_text + the FTS index from the transcript tr
 # be run where it is needed. Not added to `backfill-search`, whose `--force`
 # defeats an ordering constraint that is real.
 .PHONY: backfill-pipeline
-backfill-pipeline: ## Populate pipeline_event + review_run from the transcript trees (`make backup` first; ARGS=--force for a new marker kind, ARGS="--force --rebuild" after a marker rule change)
+backfill-pipeline: ## Populate pipeline_event + review_run from the transcript trees (`make backup` first; ARGS=--force for a new marker kind; `make rebuild-pipeline` after a marker rule change)
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json $(ARGS)
+
+# `--rebuild` refuses while any serve may be writing the DB (review 5 D5: a
+# registered pidfile, the port, or the loaded job), so this is the sequence a
+# marker-rule change runs. A `make preview` or a serve ensure-serve.sh started
+# is not stopped here, and the guard refuses on it.
+#
+# `finish` runs start + smoke once on every way out of the line, Ctrl-C, SIGHUP
+# and SIGTERM included; a SECOND Ctrl-C interrupts that start. Under macOS's
+# /bin/bash 3.2 the EXIT trap alone does this (measured: the recipe tests stay
+# green with all three signal traps removed); they stay for a bash not measured.
+# make exits 2 on any failure (128+N when the signal reaches make too); its
+# `[rebuild-pipeline] Error <n>` carries the recipe's status: the rebuild's, 2
+# when backup failed, 1 when start or smoke failed after a good rebuild, or the
+# signal's 130/143/129. `--db $(DB)` makes the rebuilt file the one
+# `backup` snapshotted, which is why a `--db` in ARGS is refused: set DB=.
+# test/rebuild-pipeline-recipe.test.ts runs this rule under make.
+.PHONY: rebuild-pipeline
+rebuild-pipeline: assert-service-mgr ## Stop serve, `make backup`, backfill-pipeline --force --rebuild, start + smoke serve
+	$(require-bun)
+	@case " $(ARGS) " in *" --db "*|*" --db="*) \
+		echo "rebuild-pipeline: --db in ARGS is refused; set DB=<path>, which make backup snapshots too" >&2; exit 2;; esac
+	@finish() { rc=$$?; trap - EXIT INT TERM HUP; \
+		$(MAKE) --no-print-directory start && $(MAKE) --no-print-directory smoke || { [ $$rc -ne 0 ] || rc=1; }; \
+		exit $$rc; }; \
+	trap finish EXIT; trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP; \
+	$(MAKE) --no-print-directory stop; \
+	$(MAKE) --no-print-directory backup DB=$(DB) && \
+	$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json --db $(DB) --force --rebuild $(ARGS)
 
 # The one-shot session-provenance backfill: same kind of thing a third time, and
 # the same `--config` reason — the host label per root, plus the opencode

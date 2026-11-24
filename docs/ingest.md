@@ -2093,7 +2093,7 @@ Round-13 R13-4 and the class fix for #245 (rulings C1 and C3, 2026-10-06):
   whose `is_fork` is NULL, before the cursor gate, so a meta file born after
   the transcript's last verdict still fills the row.
 
-Needs `make backup && make backfill-pipeline ARGS="--force --rebuild"`.
+Needs `make rebuild-pipeline`.
 
 #### Review credit (markers v29)
 
@@ -2140,7 +2140,7 @@ Round-14 R14-3, issues #253 and #254 (rulings E3, E4 and E6, 2026-10-13):
   `review_run` only. It keeps `merge_confirm` and `pr_head_ref` whole: both
   come from git and GitHub, not from transcripts.
 
-Needs `make backup && make backfill-pipeline ARGS="--force --rebuild"`.
+Needs `make rebuild-pipeline`.
 
 #### Backfilling them
 
@@ -2182,9 +2182,59 @@ own project) and those rows kept their old `repo`, because their key already
 exists. On the production corpus that was 3,033 of 4,859 offers stepped over.
 
 ```bash
-make backup
-make backfill-pipeline ARGS="--force --rebuild"   # after a marker RULE changed
+make rebuild-pipeline   # after a marker RULE changed: stop serve, backup, rebuild, start serve
 ```
+
+**`--rebuild` refuses while a serve may be writing the database** (review 5
+D5), before anything is opened or deleted, and names which condition fired:
+
+- **pidfile** — a live serve registered on that database. Every `serve`
+  (the installed job, `make run`, `make preview`, one `scripts/ensure-serve.sh`
+  started) writes `<db>.serve-<pid>.pid` beside its DB before it opens it and
+  removes it at exit (`src/serve-registry.ts`), creating the DB's directory
+  first; a serve that still cannot write it refuses to start. A pidfile whose
+  pid is dead or started after the file was written (a reused pid) is stale
+  and ignored; the command line (`main.ts serve`) is checked only when either
+  start time is unknown. This is not ensure-serve.sh's own `ensure-serve.pid`,
+  which is that script's spawn lock.
+- **port** — the target is the DB a serve under the same config opens, and
+  `127.0.0.1:<port>` accepts a connection or the probe does not refuse within
+  2 s. `<port>` is serve's own `--port` flag with serve's default, 8787.
+- **job loaded** — the service job runs or may start on its own, and its own
+  `--db`/`--config` arguments open the target (or cannot be read and the
+  target is the config's DB). launchd: `launchctl print` finds
+  `com.rune.claude-usage-serve` (bootstrapped, so KeepAlive restarts it).
+  systemd: `systemctl --user show claude-usage-serve` reads an `ActiveState`
+  other than `inactive`/`failed`, or a `SubState` of `auto-restart` — a unit
+  waiting out `RestartSec` is not `active` but restarts by itself. `failed` outside `auto-restart` will not start again on
+  its own (stopped with a failing exit status, or past its start limit, which
+  `Restart=always` does not restart beyond). `make stop` clears both arms.
+
+A rebuild aimed at a `VACUUM INTO` copy that no serve registered on passes.
+
+**The guard is backed by a lock for the length of the rebuild.** `--rebuild`
+writes `<db>.rebuild.lock` (exclusive create; a live one refuses a second
+rebuild; a stale one is replaced only by the holder of
+`<db>.rebuild.lock.replace`, so two rebuilds cannot both replace it — a
+leftover `.replace` refuses until removed) BEFORE the guard reads the registry,
+and holds it until the process exits, which removes it only while it still
+names that process. A `serve` writes its pidfile, then reads the lock, and
+refuses with `serve refused: a rebuild (pid N) holds …` and exit 1 before it
+opens the DB. Each side writes before it reads, so a serve started between the
+guard and the delete is caught by one side or the other. A signal-killed
+rebuild leaves the file behind; its dead (or reused) pid makes it stale.
+
+`make rebuild-pipeline` stops the job, runs `make backup` on `$(DB)`, rebuilds
+that same file (`--db $(DB)`; a `--db` in `ARGS` is refused, set `DB=`), then
+starts the job and runs `make smoke` on every way out — a refused or failed
+rebuild, Ctrl-C, SIGHUP, SIGTERM. make itself exits 2 on any failure (128+N
+when the signal reaches make too); its `[rebuild-pipeline] Error <n>` line
+carries the recipe's status — the rebuild's, 2 when `make backup` failed (the
+rebuild is then skipped), 1 when start or smoke fails after a good rebuild, or
+130/143/129 for the signal. After the walk it prints a
+report-only **repo-key drift** line (review 5 B2): how many of the rows it
+deleted came back under a different `repo`, were not re-derived, or are new,
+with up to ten samples. It never re-keys or pins `row.repo`.
 
 **`--rebuild` deletes this walk's hosts' rows from both tables first**, so the
 walk re-derives them at the current `PIPELINE_MARKERS_VERSION`. It is the

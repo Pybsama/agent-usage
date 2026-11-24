@@ -2,7 +2,7 @@
 // `review_run` — from the transcript trees on disk.
 //
 //   make backfill-pipeline ARGS=--force     # the deployed invocation, see below
-//   make backfill-pipeline ARGS="--force --rebuild"   # ...after a marker rule changed
+//   make rebuild-pipeline     # ...after a marker rule changed (stops serve; D5)
 //   bun run scripts/backfill-pipeline.ts --config claude-usage.json --force
 //
 // CONFIG-FIRST, and the example above is the whole invocation on purpose. There
@@ -85,6 +85,17 @@
 // not this script's job and never writes here.
 
 import { existsSync } from "node:fs";
+import { connect } from "node:net";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { loadConfig } from "../src/config";
+import {
+  acquireRebuildLock,
+  canonicalDbPath,
+  releaseRebuildLock,
+  serveRegistrations,
+  type ServeRegistration,
+  type StaleRegistration,
+} from "../src/serve-registry";
 import { isSubagentTranscript } from "../src/parse";
 import { opencodeKnownRepoTest, readOpencodePipeline, type OpencodePipeline } from "../src/opencode-pipeline";
 import type { IsProjectRoot } from "../src/project";
@@ -101,11 +112,12 @@ import {
   type ReviewRun,
 } from "../src/pipeline-markers";
 import { type RootConfig } from "../src/scan";
-import { openStore, opencodeRepoKeys, opencodeSource } from "../src/main";
+import { openStore, opencodeRepoKeys, opencodeSource, resolveDb } from "../src/main";
 import { SqliteStore } from "../src/store";
 import {
   checkCursors,
   collectFiles,
+  DEFAULT_DB,
   prepareBackfill,
   readEntries,
   type PendingFile,
@@ -505,6 +517,237 @@ export function assertRebuildScope(args: { roots: string[]; force: boolean }): v
   }
 }
 
+/** serve's default `--port` (`DEFAULT_PORT`, src/main.ts); the guard takes the same flag. */
+export const SERVE_DEFAULT_PORT = 8787;
+const SERVE_LAUNCHD_LABEL = "com.rune.claude-usage-serve";
+const SERVE_SYSTEMD_UNIT = "claude-usage-serve";
+
+export type PortProbe = "bound" | "closed" | "timeout" | `error:${string}`;
+
+/** What the installed service job is doing, and which DB its own arguments open. */
+export interface ServeJobProbe {
+  loaded: boolean;
+  name: string;
+  /** The job's database, from its `--db`/`--config` arguments; null when unknown. */
+  db: string | null;
+}
+
+export interface ServeGuardProbes {
+  registrations: (db: string) => { live: ServeRegistration[]; stale: StaleRegistration[] };
+  port: (port: number) => Promise<PortProbe>;
+  job: () => ServeJobProbe;
+}
+
+/**
+ * Connect to 127.0.0.1:`port`. A refused connection is the only answer that
+ * clears it: a booting serve is bound before its boot tick, and anything
+ * that neither connects nor refuses within the budget counts as a serve.
+ */
+export function probeServePort(port: number, timeoutMs = 2_000): Promise<PortProbe> {
+  return new Promise((done) => {
+    const sock = connect({ host: "127.0.0.1", port });
+    const finish = (v: PortProbe) => {
+      clearTimeout(timer);
+      sock.destroy();
+      done(v);
+    };
+    const timer = setTimeout(() => finish("timeout"), timeoutMs);
+    sock.once("connect", () => finish("bound"));
+    sock.once("error", (e: NodeJS.ErrnoException) =>
+      finish(e.code === "ECONNREFUSED" ? "closed" : `error:${e.code ?? e.message}`),
+    );
+  });
+}
+
+/**
+ * The DB a serve started with `args` opens: its `--db`, else its config's
+ * `db`, else `data/usage.db` under the checkout `main.ts` sits in (both units
+ * run with that checkout as their working directory). Null when unreadable.
+ */
+export function serveDbFromArgs(args: string[]): string | null {
+  const main = args.find((a) => /(?:^|\/)src\/main\.ts$/.test(a));
+  const repo = main ? dirname(dirname(resolve(main))) : null;
+  const flag = (name: string) => {
+    const i = args.indexOf(name);
+    return i >= 0 && args[i + 1] && !args[i + 1]!.startsWith("--") ? args[i + 1]! : null;
+  };
+  const db = flag("--db");
+  if (db) return repo ? resolve(repo, db) : isAbsolute(db) ? db : null;
+  if (!repo) return null;
+  if (!args.includes("--no-config")) {
+    try {
+      const cfg = loadConfig(resolve(repo, flag("--config") ?? "claude-usage.json"));
+      if (cfg?.db) return cfg.db;
+    } catch {
+      return null;
+    }
+  }
+  return join(repo, "data", "usage.db");
+}
+
+/** Runs one read-only command; `ok` is a zero exit. Injectable for tests. */
+export type CommandRunner = (cmd: string[]) => { ok: boolean; out: string };
+
+const spawnRunner: CommandRunner = (cmd) => {
+  try {
+    const p = Bun.spawnSync(cmd);
+    return { ok: p.success, out: p.stdout.toString() };
+  } catch {
+    return { ok: false, out: "" };
+  }
+};
+
+/**
+ * The systemd states in which the unit neither runs nor will run on its own.
+ * `failed` qualifies only outside `auto-restart`: even under `Restart=always` a
+ * unit left `failed` (stopped with a failing status, or past its start limit)
+ * stays down until someone starts it, while one waiting out `RestartSec` sits
+ * in `activating`/`auto-restart` (`failed`/`auto-restart` on some systemd
+ * versions) and restarts by itself.
+ */
+const SYSTEMD_STOPPED = new Set(["inactive", "failed"]);
+
+/**
+ * Whether the installed job runs or may start on its own, read-only. launchd:
+ * `launchctl print` succeeds (bootstrapped; KeepAlive restarts it). systemd:
+ * any `ActiveState` but `inactive`/`failed`, or a `SubState` of
+ * `auto-restart*`, whatever `LoadState` says (a unit masked while it runs is
+ * still running; an absent one reads `inactive`). No answer, or no
+ * `ActiveState` in it, is no job. `make stop` clears both.
+ */
+export function probeServeJob(
+  run: CommandRunner = spawnRunner,
+  platform: NodeJS.Platform = process.platform,
+): ServeJobProbe {
+  if (platform === "darwin") {
+    const name = `gui/${process.getuid?.() ?? 0}/${SERVE_LAUNCHD_LABEL}`;
+    const p = run(["launchctl", "print", name]);
+    if (!p.ok) return { loaded: false, name, db: null };
+    const block = /\barguments = \{\n([\s\S]*?)\n\s*\}/.exec(p.out)?.[1];
+    return { loaded: true, name, db: block ? serveDbFromArgs(block.split("\n").map((l) => l.trim())) : null };
+  }
+  const name = `${SERVE_SYSTEMD_UNIT} (systemd --user)`;
+  const p = run([
+    "systemctl", "--user", "show",
+    "-p", "ActiveState", "-p", "SubState", "-p", "ExecStart",
+    SERVE_SYSTEMD_UNIT,
+  ]);
+  const prop = (k: string) => new RegExp(`^${k}=(.*)$`, "m").exec(p.out)?.[1]?.trim() ?? "";
+  const active = prop("ActiveState");
+  const stopped = SYSTEMD_STOPPED.has(active) && !prop("SubState").startsWith("auto-restart");
+  if (!p.ok || active === "" || stopped) return { loaded: false, name, db: null };
+  const argv = /argv\[\]=([^;]*)/.exec(prop("ExecStart"))?.[1];
+  // Quoted arguments are split naively; only --db/--config and main.ts are read.
+  return { loaded: true, name, db: argv ? serveDbFromArgs(argv.trim().split(/\s+/)) : null };
+}
+
+export const SERVE_GUARD_PROBES: ServeGuardProbes = {
+  registrations: (db) => serveRegistrations(db),
+  port: (port) => probeServePort(port),
+  job: () => probeServeJob(),
+};
+
+/**
+ * D5: `--rebuild` refuses while a serve may be writing its target. The delete
+ * empties the live ledger for the length of the walk (131.7-219.6 s on copies
+ * of the production DB, P7 acceptance runs), and a serve
+ * writing `pipeline_event` meanwhile has its rows behind its own cursor.
+ *
+ * Refuses when a live serve has REGISTERED on `target` (any target), or when
+ * `target` is the DB a serve under this config opens (`servedDb`) and the
+ * port answers or times out, or when the installed job is loaded and opens
+ * `target` (or its arguments cannot be read and `target` is `servedDb`). A
+ * `VACUUM INTO` copy no serve registered on passes. Returns lines about stale
+ * pidfiles it ignored.
+ */
+export async function assertRebuildNotServed(
+  target: string,
+  servedDb: string,
+  port: number,
+  probes: ServeGuardProbes = SERVE_GUARD_PROBES,
+): Promise<string[]> {
+  const t = canonicalDbPath(target);
+  const served = t === canonicalDbPath(servedDb);
+  const why: string[] = [];
+  const reg = probes.registrations(t);
+  for (const r of reg.live) {
+    why.push(`pidfile: serve pid ${r.pid}${r.port === null ? "" : ` (port ${r.port})`} is registered on it (${r.file})`);
+  }
+  if (served) {
+    const p = await probes.port(port);
+    if (p === "bound") why.push(`port: 127.0.0.1:${port} accepts connections`);
+    else if (p !== "closed") why.push(`port: the probe of 127.0.0.1:${port} did not refuse (${p})`);
+  }
+  const job = probes.job();
+  if (job.loaded && (job.db === null ? served : canonicalDbPath(job.db) === t)) {
+    why.push(`job loaded: ${job.name}${job.db === null ? "" : ` serves ${job.db}`}`);
+  }
+  if (why.length) {
+    throw new Error(
+      `--rebuild refused: a serve may be writing ${t}, and the rebuild would delete ` +
+        `rows it keeps writing. Nothing was deleted.\n  ${why.join("\n  ")}\n` +
+        `Use \`make rebuild-pipeline\` (stops serve, backs up, rebuilds, starts serve), ` +
+        `or aim --db at a VACUUM INTO copy.`,
+    );
+  }
+  return reg.stale.map((s) => `  ignored a stale serve pidfile ${s.file}: ${s.reason}`);
+}
+
+/**
+ * Take the rebuild lock, THEN run the guard (fix round 1). A serve that
+ * registered after the guard read the registry used to write through the whole
+ * delete-and-walk; now either it registered before the lock was written, and
+ * the guard sees its pidfile, or after, and `registerServe` sees the lock.
+ * Held until exit when allowed; released at once when refused.
+ */
+export async function lockAndGuardRebuild(
+  target: string,
+  servedDb: string,
+  port: number,
+  probes: ServeGuardProbes = SERVE_GUARD_PROBES,
+): Promise<string[]> {
+  acquireRebuildLock(target);
+  try {
+    return await assertRebuildNotServed(target, servedDb, port, probes);
+  } catch (e) {
+    releaseRebuildLock();
+    throw e;
+  }
+}
+
+/** Row key → repo of the `pipeline_event` rows a rebuild covers. */
+export type RepoKeySnapshot = Map<string, string | null>;
+
+export function snapshotRepoKeys(store: SqliteStore, hosts: string[]): RepoKeySnapshot {
+  const holes = hosts.map(() => "?").join(", ");
+  const rows = store.db
+    .query(`SELECT uuid, kind, tool_use_id AS t, seq, repo FROM pipeline_event WHERE host IN (${holes})`)
+    .all(...(hosts as never[])) as { uuid: string; kind: string; t: string; seq: number; repo: string | null }[];
+  return new Map(rows.map((r) => [`${r.uuid}\u0000${r.kind}\u0000${r.t}\u0000${r.seq}`, r.repo]));
+}
+
+/**
+ * Review 5 B2, REPORT ONLY: which rows came back under a different repo key.
+ * Rebuild output depends on which checkouts exist: in P7's acceptance rebuild
+ * 4 `squash-composed` rows moved from `meadow-e2e-tests-claude` to
+ * `example-org/meadow-e2e-tests`. D6: nothing here re-keys or pins `row.repo`.
+ */
+export function repoKeyDriftLines(before: RepoKeySnapshot, after: RepoKeySnapshot, samples = 10): string[] {
+  const moved: string[] = [];
+  let lost = 0;
+  for (const [key, repo] of before) {
+    if (!after.has(key)) lost++;
+    else if (after.get(key) !== repo) moved.push(`${key.split("\u0000").slice(0, 2).join(" ")}: ${repo ?? "∅"} → ${after.get(key) ?? "∅"}`);
+  }
+  const gained = [...after.keys()].filter((k) => !before.has(k)).length;
+  return [
+    `Repo-key drift (report only): ${moved.length} of ${before.size} rows changed repo, ` +
+      `${lost} not re-derived, ${gained} new.`,
+    ...moved.slice(0, samples).map((m) => `  ${m}`),
+    ...(moved.length > samples ? [`  … and ${moved.length - samples} more`] : []),
+  ];
+}
+
 /** Rows already in the two target tables — the `--force` gate's input. */
 export function countTargets(store: SqliteStore): { events: number; runs: number } {
   const one = (sql: string) => (store.db.query(sql).get() as { n: number }).n;
@@ -525,16 +768,41 @@ export function countTargets(store: SqliteStore): { events: number; runs: number
  */
 const UNREADABLE_FATAL_SHARE = 0.1;
 
-function run(): void {
-  // `--rebuild` is this script's own flag and is filtered out before the SHARED
-  // parser sees it: `parseArgs` lives in the search backfill, rejects unknown
-  // arguments, and accepting one there that only this script honours is how a
-  // flag comes to be silently ignored by the other.
-  const argv = process.argv.slice(2);
-  const rebuild = argv.includes("--rebuild");
-  const { args, cfg, dbPath, roots, cursorsBefore } = prepareBackfill(
-    argv.filter((a) => a !== "--rebuild"),
-  );
+/**
+ * This script's own flags, taken out before the SHARED parser sees the rest:
+ * `parseArgs` lives in the search backfill, rejects unknown arguments, and
+ * accepting one there that only this script honours is how a flag comes to be
+ * silently ignored by the other. `--port` is serve's, with serve's default:
+ * the port the rebuild guard probes.
+ */
+export function ownFlags(argv: string[]): { rebuild: boolean; port: number; rest: string[] } {
+  const rest: string[] = [];
+  let rebuild = false;
+  let port = SERVE_DEFAULT_PORT;
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--rebuild") rebuild = true;
+    else if (argv[i] === "--port") {
+      const v = argv[++i];
+      port = Number(v);
+      if (!v || !Number.isInteger(port) || port < 1 || port > 65_535) {
+        throw new Error(`--port needs a TCP port (got ${v ?? "nothing"})`);
+      }
+    } else rest.push(argv[i]!);
+  }
+  return { rebuild, port, rest };
+}
+
+async function run(): Promise<void> {
+  const { rebuild, port, rest } = ownFlags(process.argv.slice(2));
+  const { args, cfg, dbPath, roots, cursorsBefore } = prepareBackfill(rest);
+
+  // Before the store opens: D5's guard, behind the rebuild lock that keeps a
+  // serve from starting until this process exits. The served DB is the one a
+  // serve under this same config opens — `resolveDb` with no `--db`.
+  if (rebuild) {
+    const notes = await lockAndGuardRebuild(dbPath, resolveDb(DEFAULT_DB, cfg, false), port);
+    for (const n of notes) console.log(n);
+  }
 
   // NULL ROOTS: the containment half of the path guard stays off for the two
   // one-shot backfill scripts. They re-read the same trees an ingest already
@@ -563,8 +831,10 @@ function run(): void {
           `because the serve job populates both tables (make backfill-pipeline ` +
           `ARGS=--force). Note --force re-walks, it does not RE-EXTRACT: rows ` +
           `already present are left as the extractor that wrote them left them, ` +
-          `markers_version included. After a marker rule changes, add --rebuild ` +
-          `(and take a backup first).`,
+          `markers_version included. After a marker rule changes, run ` +
+          `\`make rebuild-pipeline\` (it stops serve, backs up, rebuilds and ` +
+          `starts serve again): a hand-run rebuild is refused while serve may ` +
+          `write this database.`,
       );
     }
 
@@ -593,6 +863,7 @@ function run(): void {
       opencodeKnownRepoTest(ocKeys.opencodeKnownRepos, store.knownRepoKeys()),
     );
 
+    let drift: { hosts: string[]; before: RepoKeySnapshot } | null = null;
     if (rebuild) {
       assertRebuildScope(args);
       // The label each root's rows carry, which is the scope of the delete — see
@@ -600,6 +871,7 @@ function run(): void {
       // the store's default host, exactly as the walk will stamp its rows.
       // `rebuildHosts` adds the opencode label, or refuses before the delete.
       const hosts = rebuildHosts(roots.map((r) => r.host ?? store.host), opencodeRead);
+      drift = { hosts, before: snapshotRepoKeys(store, hosts) };
       const cleared = clearPipelineMarkers(store, hosts);
       console.log(
         `  --rebuild: deleted ${cleared.events} pipeline events and ${cleared.runs} ` +
@@ -646,6 +918,9 @@ function run(): void {
       console.log(`WARNING: opencode pipeline rows not backfilled: ${opencodeRead.skipped}`);
     }
     console.log(`Database now ${humanBytes(bytes)}`);
+    if (drift) {
+      for (const line of repoKeyDriftLines(drift.before, snapshotRepoKeys(store, drift.hosts))) console.log(line);
+    }
     if (result.filesUnreadable) {
       const share = result.filesUnreadable / (result.files || 1);
       const line =
@@ -667,9 +942,9 @@ function run(): void {
   }
 }
 
-function main(): void {
+async function main(): Promise<void> {
   try {
-    run();
+    await run();
   } catch (e) {
     // One directed line, no stack: every failure here is operational (a wrong
     // path, a missing --host, tables that already have rows) and a stack trace
@@ -679,4 +954,4 @@ function main(): void {
   }
 }
 
-if (import.meta.main) main();
+if (import.meta.main) await main();

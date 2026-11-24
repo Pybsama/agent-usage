@@ -3295,7 +3295,7 @@ export class SqliteStore
    * launching subagent a forked `/code-review`'s finders inherit their
    * placement from, and `review_run.is_fork` (fix round 1), a fork agent the
    * ledger folds away. Same shape as `migrateReviewRunSource`; existing rows keep NULL until
-   * `make backfill-pipeline ARGS="--force --rebuild"`.
+   * `make rebuild-pipeline`.
    */
   private migrateReviewRunParentAgent(): boolean {
     if (this.hasColumn("review_run", "parent_agent_id") && this.hasColumn("review_run", "is_fork")) return true;
@@ -3345,7 +3345,7 @@ export class SqliteStore
    * Thirteenth upgrade: add `review_run.source` (markers v16), so a handback's
    * row survives the "Report delivered" closer. Post-SCHEMA and forward-only for
    * the reasons `migrateReviewRunMarkersVersion` gives; existing rows keep NULL
-   * (ranked as text) until `make backfill-pipeline ARGS="--force --rebuild"`.
+   * (ranked as text) until `make rebuild-pipeline`.
    */
   private migrateReviewRunSource(): boolean {
     if (this.hasColumn("review_run", "source")) return true;

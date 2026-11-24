@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { closedPort } from "./closed-port";
 import { backfillOpencode, clearPipelineMarkers, readOpencodeBackfill, rebuildHosts } from "../scripts/backfill-pipeline";
 import { readOpencodePipeline } from "../src/opencode-pipeline";
 import { ingestOpencode } from "../src/opencode-scan";
@@ -619,6 +620,8 @@ describe("--rebuild and an opencode database it cannot read", () => {
         cfgPath,
         "--force",
         "--rebuild",
+        "--port",
+        String(closedPort()),
       ],
     });
     const after = new SqliteStore(dbPath, { host: "macpro" });

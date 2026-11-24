@@ -6,6 +6,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { closedPort } from "./closed-port";
 import { SqliteStore } from "../src/store";
 import { Database } from "bun:sqlite";
 import { buildPipelineLedger, canonRepoKey, repoAliasMap } from "../src/pipeline-ledger";
@@ -164,7 +165,7 @@ describe("item 1: the pipeline backfill keys history with the derived repo keys"
         }),
       );
       const proc = Bun.spawnSync({
-        cmd: [process.execPath, "run", join(import.meta.dir, "..", "scripts", "backfill-pipeline.ts"), "--config", cfg, "--force", "--rebuild"],
+        cmd: [process.execPath, "run", join(import.meta.dir, "..", "scripts", "backfill-pipeline.ts"), "--config", cfg, "--force", "--rebuild", "--port", String(closedPort())],
         cwd: dir,
         env: { PATH: process.env.PATH ?? "", HOME: dir },
         stdout: "pipe",

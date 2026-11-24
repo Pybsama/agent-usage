@@ -1,0 +1,2304 @@
+{
+ "_readme": [
+  "The 148 `gate-closing` rows of review 5's window: production pipeline_event,",
+  "timestamp from 2026-08-25 to 2026-11-23T21:53:33Z (90 days back from the review),",
+  "copied out of a VACUUM INTO copy on 2026-11-24 at markers v38.",
+  "`enumerated` / `sole` are what enumeratedClosingPrs / soleClosingItem read",
+  "after P7's grammar change. Exactly one row reads differently from before it:",
+  "2026-09-06T01:38:54.862Z (#195 lost the `b/8` token, #196 gained its mechanism)."
+ ],
+ "rows": [
+  {
+   "ts": "2026-08-25T15:32:09.173Z",
+   "quote": "**closing gate (campaign session): PR 1/4 — muninn #471 — reviewed by a six-angle `opus-finder` fan-out (line-by-line correctness, removed/changed behaviour, cross-file tracer, reuse/simplification, repo conventions, and a mandatory empirical finder that executed the branch against Postgres, a live 3011 server and the real Copilot transport stack); five real defects found and fixed, each with a regression test verified to fail without its fix. This repo has NO CI — no GitHub Actions workflows exist ",
+   "enumerated": null,
+   "sole": {
+    "pr": 471,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-25T16:45:58.844Z",
+   "quote": "**closing gate (campaign session): PR 2/4 — muninn #472 — reviewed by a six-angle `opus-finder` fan-out (line-by-line correctness, adversarial security, cross-file/behavior-change, conventions-and-docs, reuse/simplification, and a mandatory empirical angle that booted real servers, drove raw sockets and an L4 proxy, and ran the full suite); CI absent — review is the only gate; 15 defects fixed, each fix mutation-checked. split check: 1 PR this session / ~2h — continuing because this is a PR-per-sess",
+   "enumerated": null,
+   "sole": {
+    "pr": 472,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-25T21:01:40.706Z",
+   "quote": "**closing gate (campaign session): PR 3/4 — muninn #474 — reviewed by a six-angle `opus-finder` fan-out (correctness, adversarial security, cross-file behaviour, conventions/docs, and a mandatory empirical pass that booted real servers on 3013/3017/3018 and drove raw sockets); 12 findings applied, 3 of them defects in this PR's own security code, each mutation-checked; CI green on typecheck/test/e2e. split check: 1 PR this session / ~4h — continuing because this is a PR-per-session campaign chained by",
+   "enumerated": null,
+   "sole": {
+    "pr": 474,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-26T09:36:03.707Z",
+   "quote": "**closing gate (campaign session): PR 4/4 — muninn #475 — reviewed by a six-angle opus-finder fan-out (line-by-line correctness · removed/changed behaviour · cross-file tracer · test quality/mutation · conventions & doc-honesty · **empirical**, which booted two live servers against an isolated DB and *demonstrated* a cross-user write before it was closed); nine findings applied, then re-verified live on `muninn_test` in both directions (attacker refused with nothing moving, owner still writes). CI ",
+   "enumerated": null,
+   "sole": {
+    "pr": 475,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-26T09:39:24.200Z",
+   "quote": "**closing gate (campaign session): PR 4/4 — muninn #475 — reviewed by a six-angle opus-finder fan-out including a mandatory empirical pass; CI green on all three jobs (two gates, not one); split check: 1 PR / ~4h — session ends here.** Slate: A #471 · B #472 · C #474 · D #475, plus #473.",
+   "enumerated": [
+    {
+     "pr": 475,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 471,
+     "repoTokens": [
+      "A"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 472,
+     "repoTokens": [
+      "B"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 474,
+     "repoTokens": [
+      "C"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 475,
+     "repoTokens": [
+      "D"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 473,
+     "repoTokens": [
+      "plus"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-08-26T20:09:05.564Z",
+   "quote": "**closing gate (campaign session): PR 1/4 — muninn #476 — reviewed by 6-angle opus-finder fan-out (correctness, security-tracer, regressions, test-quality, docs/simplification, and a mandatory empirical finder — two finders booted live `MUNINN_AUTH=local` servers against real Postgres and ran the full escape-hatch/zone-bypass matrix), then a fix round of 6 code + 3 test-gap fixes with red→green evidence, closed by a scoped verify-finder on the fix diff (all CONFIRMED, no fix-introduced defect); CI g",
+   "enumerated": null,
+   "sole": {
+    "pr": 476,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-26T20:09:44.928Z",
+   "quote": "**closing gate (campaign session): PR 1/4 — muninn #476 — reviewed by 6-angle opus-finder fan-out including a mandatory empirical finder (two finders booted live `MUNINN_AUTH=local` servers against real Postgres and ran the full escape-hatch and zone-bypass matrix), then a 9-item fix round with red→green evidence closed by a scoped verify-finder on the fix diff (all CONFIRMED, no fix-introduced defect); split check: 1 PR this session / ~3h — not tripped (< 4 PRs, < 5h); CI enforced and green on the ",
+   "enumerated": null,
+   "sole": {
+    "pr": 476,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-27T11:51:49.811Z",
+   "quote": "**closing gate (campaign session): PR 1/2 — meadow-api #3469 — reviewed by code-reviewer agent incl. empirical pass (5 funn reprodusert mot ekte Oracle, alle rettet i `9abf78ef0f`, 29/29 IT grønt, CI grønn); split check: 1 PR — stopper for menneskelig review.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 3469,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-27T13:57:08.939Z",
+   "quote": "**closing gate (campaign session): PR 1/2 — meadow-api #3469 — reviewed by code-reviewer agent incl. empirical pass (5 runder: 5 + 1 + 6 + 10 + 13 funn, alle reprodusert mot ekte Oracle før fiks, alle rettet; 37/37 IT grønt, CI grønn); split check: 1 PR — stopper for menneskelig review.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 3469,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-27T16:19:23.662Z",
+   "quote": "**closing gate (campaign session): PR 4/4 — RuneLind/muninn #480 — reviewed by three `opus-finder` agents (TLS correctness / image + CI / security + test-quality), each with a mandatory empirical pass, then two fix rounds each closed by its own scoped verify-finder; the empirical pass is real throughout — a live TLS Postgres with a private CA and mandatory client certificates, real image builds, a booted pod against a scratch database, and mutation kill-checks on every new pin; split check: 1 PR this ",
+   "enumerated": null,
+   "sole": {
+    "pr": 480,
+    "repoTokens": [
+     "RuneLind/muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-27T16:21:00.942Z",
+   "quote": "**closing gate (campaign session): PR 4/4 — RuneLind/muninn #480 — reviewed by three `opus-finder` agents (TLS correctness / image + CI / security + test-quality) each with a mandatory empirical pass, plus two fix rounds each closed by its own scoped verify-finder, the second returning a clean verdict; empirical throughout — a live TLS Postgres with a private CA and mandatory client certs, real image builds, a booted pod against a scratch DB, mutation kill-checks on every new pin; CI green on all four",
+   "enumerated": null,
+   "sole": {
+    "pr": 480,
+    "repoTokens": [
+     "RuneLind/muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-28T11:10:32.868Z",
+   "quote": "**closing gate (campaign session): PR 2/5 — muninn #483 — reviewed by a 3-angle `opus-finder` fan-out (credential correctness / connector integration / test-and-measurement integrity, empirical pass mandatory on each: a `Bun.serve` fake driving the real `executePrompt`, live authenticated Vertex requests, a full mutation survey) plus 5 scoped verify passes, one per fix round; split check: 1 PR this session / ~4h — continuing to the handoff only, no further PR here.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 483,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-28T13:46:49.088Z",
+   "quote": "**closing gate (campaign session): PR 3/5 — muninn #484 — reviewed by `code-reviewer` on the feature commit (8 findings, empirical pass mandatory: live Vertex endpoint) plus five scoped `opus-finder` verify passes on fix rounds 1–5, every one with an empirical pass against the real endpoint; split check: 1 PR this session / ~3.5h — continuing because this is the session's only PR and the campaign's next unit (PR 4, the cloud MCP overlay) is a separate session by design.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 484,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-28T13:47:09.661Z",
+   "quote": "**closing gate (campaign session): PR 3/5 — muninn #484 — reviewed by `code-reviewer` on the feature commit (8 findings) plus five scoped `opus-finder` verify passes on fix rounds 1–5, each with a mandatory empirical pass against the live Vertex endpoint; split check: 1 PR this session / ~3.5h — continuing because this is the session's only PR and PR 4 is a separate session by design.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 484,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-28T20:18:51.812Z",
+   "quote": "**closing gate (campaign session): PR 4/5 — muninn #485 — reviewed by code-reviewer + 4 scoped opus-finder verify passes, empirical in each (real `researchKnowledge` against a dead port, real Chrome page drive, 30+ mutations); split check: 1 PR this session / ~5h — continuing because this is the campaign's last PR and the merge closes the slate.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 485,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-08-28T20:19:07.419Z",
+   "quote": "**closing gate (campaign session): PR 4/5 — muninn #485 — reviewed by code-reviewer + 4 scoped opus-finder verify passes, empirical in each (real `researchKnowledge` against a dead port, real Chrome page drive over 7 payload shapes, 30+ mutations); split check: 1 PR this session / ~5h — continuing because this is the campaign's last PR and this merge closes the slate.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 485,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-01T12:09:30.139Z",
+   "quote": "**closing gate (campaign session): PR 2/2 — meadow-api #3475 — reviewed by code-reviewer agent incl. empirical pass (4 runder: 14/12/10/7 funn, alle lukket eller eksplisitt utsatt); split check: 1 PR — stopper for menneskelig review.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 3475,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-03T17:29:07.102Z",
+   "quote": "**Closing gate (campaign, mimir plans/muninn-wiki-project-facet):**",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-09-05T09:42:39.754Z",
+   "quote": "**closing gate (campaign session, PRs 2–4 of 7):**",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-09-06T01:38:54.862Z",
+   "quote": "closing gate (campaign, session 2): PR 5/8 claude-usage #194 — four opus-finder angles incl. empirical against a production-DB copy, two scoped verify passes, docs-only round 3; PR 2b/8 #195 — four opus-finder angles incl. an empirical rig on the live mirror, two scoped verify passes, prose-only round 3; PR 6/8 #196 — `code-reviewer` consolidated pass incl. empirical, two scoped verify passes, docs/fixture-only round 3; PR 3/8 #197 — five opus-finder angles incl. empirical A/B and a page-cache sweep",
+   "enumerated": [
+    {
+     "pr": 194,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 195,
+     "repoTokens": [],
+     "mechanism": true
+    },
+    {
+     "pr": 196,
+     "repoTokens": [],
+     "mechanism": true
+    },
+    {
+     "pr": 197,
+     "repoTokens": [],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-06T20:56:31.385Z",
+   "quote": "**closing gate:** huginn #129 (PR 1/3) — reviewed by 3 opus-finder angles incl. empirical (live scratch server, 18 proven mutations), 2 verify passes + a tests-only round 3, CI paused — review is the only gate · muninn #531 (PR 2/3) — reviewed by 5 opus-finder angles incl. empirical (Bun.serve on both routes, real ffmpeg, full chain, e2e), 4 verify passes · muninn #532 (PR 3/3) — reviewed by 5 opus-finder angles incl. empirical (real yt-dlp probe/download/ffmpeg, six-case route drive, booted serve",
+   "enumerated": [
+    {
+     "pr": 129,
+     "repoTokens": [
+      "huginn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 531,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 532,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-07T09:48:34.052Z",
+   "quote": "**closing gate (campaign session): PR 2/2 — meadow-api #3475 — reviewed by a-reviewer (menneskelig, APPROVED) + seks code-reviewer-runder med empirisk pass (14/12/10/7/8/9 funn); split check: 1 PR, lang økt — stopper her, gjenstående er ett merge-klikk.**",
+   "enumerated": null,
+   "sole": {
+    "pr": 3475,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-07T16:40:04.887Z",
+   "quote": "closing gate (campaign): PR 1/1 — muninn #534 — reviewed by five opus-finder angles incl. empirical (spawned muninn + Playwright + curl) plus an orchestrator smoke; fix round 1 verify pass 4/4 red→green, round 2 comments-only skip; part 2 (no PR flow) reviewed by code-reviewer incl. empirical render, fix round verified by a scoped opus-finder, round 2 docs-only skip; split check: 1 PR this session / ~4h — stopping because part 3 is blocked on the mini.",
+   "enumerated": null,
+   "sole": {
+    "pr": 534,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-08T16:44:11.987Z",
+   "quote": "**Outcome:** PR 4/4 landed as muninn #537 (squash e4f80226, CI run 34251806775 green). The plan `mimir/plans/muninn-youtube-deep-visual-coverage.mdx` is `shipped` (mimir f0a9bc9, pushed). Closing gate (campaign session): PR 4/4 — muninn #537 — reviewed by five `opus-finder` finders incl. empirical plus three verify passes; split check: 1 PR this session / ~5h.",
+   "enumerated": null,
+   "sole": {
+    "pr": 537,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-09T18:19:35.008Z",
+   "quote": "**Closing gate (campaign, PRs landed so far):** huginn #131 raw read — three opus-finder angles incl. empirical, two verify passes, comments-only round 3, CI paused — review was the only gate; muninn #541 snapshot + deep link — four angles incl. empirical, two verify passes, comments-only round 3; muninn #542 builders + finish tails + prompts page — four angles incl. empirical (192-pair byte-identity re-derived), two verify passes, comments-only round 3; muninn #544 short-video merge + appendix — ",
+   "enumerated": [
+    {
+     "pr": 131,
+     "repoTokens": [
+      "huginn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 541,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 542,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 544,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-09T20:05:20.298Z",
+   "quote": "**Closing gate (campaign):** huginn #131 raw read — 3 opus-finder angles incl. empirical, 2 verify passes, comments-only round 3, CI paused — review was the only gate; muninn #541 snapshot + deep link — 4 angles incl. empirical, 2 verifies, comments-only round 3; muninn #542 builders + finish tails + prompts page — 4 angles incl. empirical, 2 verifies, comments-only round 3; muninn #544 short-video merge + appendix — 4 angles incl. empirical, 2 verifies, comments-only round 3; muninn #543 re-run ",
+   "enumerated": [
+    {
+     "pr": 131,
+     "repoTokens": [
+      "huginn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 541,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 542,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 544,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 543,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-13T15:11:37.042Z",
+   "quote": "closing gate: PR 1/2 — muninn #546 (`0b9cc8bb`) — reviewed by 4 opus-finder fan-out incl. empirical (2181 real rows, 3 wikis) + scoped verify on fix round 1 (7 findings, 0 defects, red→green 2/2), comments-only round 2, verify skipped; PR 2/2 — muninn #547 (`f858becc`) — reviewed by 4 opus-finder fan-out incl. empirical (real mimir + meadow-kode-wiki, main-vs-branch race compare), 0 defects, comments-only round, verify skipped; split check: 2 PRs / ~3.5h — campaign ended, no handoff needed.",
+   "enumerated": [
+    {
+     "pr": 546,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 547,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-15T14:10:24.497Z",
+   "quote": "**closing gate (campaign 1, session 1): 3 of 4 PRs landed**",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-09-15T17:26:10.820Z",
+   "quote": "# gate: closing gate (campaign session): PR 4/4 — muninn #550 — reviewed by a four-angle opus-finder fan-out incl. empirical browser pass, fix round 1 verified (5 findings, 1 defects, red→green 11/11), fix round 2 comments-only verify skipped; split check: 1 PR this session / ~2.5h — continuing because this is the slate's last PR and the campaign closes at this merge",
+   "enumerated": null,
+   "sole": {
+    "pr": 550,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-17T03:03:59.344Z",
+   "quote": "**closing gate:** PR 2/3 — claude-usage https://github.com/RuneLind/claude-usage/pull/208 (`b071b8e`) — reviewed by opus-finder fan-out (correctness, tracer, empirical, tests) + 2 verified fix rounds + 1 tests-only round; CI paused — review was the only gate; deployed on the mini. PR 1/3 — muninn https://github.com/RuneLind/muninn/pull/554 (`0abbf41a`) — reviewed by opus-finder fan-out (correctness, tracer, empirical browser, tests) + 2 verified fix rounds + 1 comments-only commit; CI green. PR 3/",
+   "enumerated": [
+    {
+     "pr": 208,
+     "repoTokens": [
+      "RuneLind/claude-usage",
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 554,
+     "repoTokens": [
+      "RuneLind/muninn",
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-18T15:06:18.223Z",
+   "quote": "closing gate (campaign session): PR 2/2 — muninn #558 — reviewed by opus-finder fan-out (4 angles: rule correctness, rail tracer, conventions/docs, empirical in Chromium against a temp wiki and mimir in both themes) plus two scoped verify passes; split check: 1 PR this session / ~2.6h — continuing because this is the campaign's last PR.",
+   "enumerated": null,
+   "sole": {
+    "pr": 558,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-18T15:06:24.029Z",
+   "quote": "# gate: closing gate (campaign session): PR 2/2 — muninn #558 — reviewed by opus-finder fan-out (4 angles incl. empirical in Chromium against a temp wiki and mimir, both themes) plus two scoped verify passes; split check: 1 PR this session / ~2.6h — continuing because this is the campaign's last PR",
+   "enumerated": null,
+   "sole": {
+    "pr": 558,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-25T19:21:04.240Z",
+   "quote": "closing gate (campaign 1, split at PR 2/3): huginn #138 — 3 opus-finder angles incl. empirical on the real corpus + verify pass fix round 1 (0 defects), CI paused — review is the only gate; muninn #582 — 5 opus-finder angles incl. empirical on real wikis and a real-browser UI pass + verify passes fix round 1 (2 defects, fixed) and fix round 2 (0 defects) + 50-page hand check (0 wrong), CI green",
+   "enumerated": [
+    {
+     "pr": 138,
+     "repoTokens": [
+      "huginn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 582,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-26T20:50:39.054Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — muninn #594 — reviewed by opus-finder fan-out x4 (correctness, cross-file tracer, empirical adversarial URLs with real yt-dlp, reuse/conventions) + scoped verify pass on fix round 1 (0 defects) + orchestrator loopback smoke; split check: 1 PR this session / ~1.5h",
+   "enumerated": null,
+   "sole": {
+    "pr": 594,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-27T11:19:09.177Z",
+   "quote": "Closing gate: arch-review 2026-09 follow-ups, this session — muninn #596, reviewed by a 5-angle opus-finder fan-out including an empirical corpus render diff, plus a fix-round-1 verify pass (0 defects) and a comments-only round 2. #597 was closed unmerged at a round-3 class check, and its rebuild #598 is open and reviewed with fix round 1 owed.",
+   "enumerated": [
+    {
+     "pr": 596,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 597,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 598,
+     "repoTokens": [
+      "rebuild"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-27T20:33:52.046Z",
+   "quote": "closing gate: PR 1/3 — muninn #602 — reviewed by code-reviewer agent incl. empirical (0 defects); PR 2/3 — muninn #603 — reviewed by a 4-finder opus fan-out incl. empirical real-Chrome and adversarial, 2 fix rounds with verify passes (D 0, D 1), WS residual deferred at the round-3 class check; PR 3/3 (35-route JSON batches) dropped as subsumed by #603, no PR.",
+   "enumerated": [
+    {
+     "pr": 602,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 603,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 603,
+     "repoTokens": [
+      "by"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-28T06:36:52.579Z",
+   "quote": "- closing gate (campaign session): PR 2/5 — meadow-e2e-tests #346 — reviewed by general subagent on adversarial brief + 2 scoped verify passes, empirical: fake `gh` harness, actionlint, attempt 3 live before merge (1, 2, 4, 5 green after).",
+   "enumerated": null,
+   "sole": {
+    "pr": 346,
+    "repoTokens": [
+     "meadow-e2e-tests"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-28T11:16:27.385Z",
+   "quote": "closing gate (campaign session): PR 3/5 — meadow-api #3524 — reviewed by general subagent with code-reviewer brief, incl. empirical (actionlint, expression evaluation over 9 payloads × 5 hit values, acceptance run logs 1–5) + verify pass fix round 1 (0 defects, 160-state enumeration) + timeout scratch run 36413632826; split check: 2 PRs / ~2.5h — continuing because your trigger is ≥4 PRs or ~5h, and «PR 3 etter merge» and PR 4 remain.",
+   "enumerated": null,
+   "sole": {
+    "pr": 3524,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-28T12:06:36.695Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/5 — meadow-api #3524 — reviewed by general subagent with code-reviewer brief, incl. empirical (actionlint, expression evaluation over 9 payloads x 5 hit values, acceptance run logs 1–5) + verify pass fix round 1 (0 defects, 160-state enumeration) + timeout scratch run 36413632826; split check: 2 PRs / ~2.5h — continuing because trigger is ≥4 PRs or ~5h and PR 3 etter merge + PR 4 remain",
+   "enumerated": null,
+   "sole": {
+    "pr": 3524,
+    "repoTokens": [
+     "meadow-api"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-28T17:37:50.152Z",
+   "quote": "- **Closing gate:** stated in only 4 of 12 campaign sessions. The other eight close on their last per-PR command gate, so compliance moved onto the command there too.",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-09-28T20:00:09.657Z",
+   "quote": "# gate: closing gate (campaign session): PR 4/5 — meadow-console #266 — reviewed by code-reviewer-brief general subagent (empirical against real GitHub data) + scoped verify fix round 1 and fix round 2 (empirical: full test suite, 10 mutations), fix round 3 comments only; split check: 1 PRs / ~1h — continuing because deploy and post-deploy checks remain",
+   "enumerated": null,
+   "sole": {
+    "pr": 266,
+    "repoTokens": [
+     "meadow-console"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-09-28T21:22:54.657Z",
+   "quote": "# gate: campaign gate PR 3/3: claude-usage #223 reviewed by the code-reviewer agent incl. empirical drift table and two-channel mint probe + a scoped opus-finder verify after fix round 1 (0 defects); CI paused — review is the only gate; split check: 3 PRs / ~3.9h — continuing because this is the last PR and the deploy follows; closing gate: PR 1/3 — claude-usage #220 — reviewed by 4 opus-finder angles incl. empirical + verify passes after fix rounds 1 and 2; PR 2/3 — claude-usage #221 — reviewed",
+   "enumerated": [
+    {
+     "pr": 223,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 220,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 221,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-29T09:27:19.652Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 4 opus-finders incl. empirical + scoped verify per 2 fix rounds (D 3, 1) + class check at round 3 with scoped verify (D 0), e2e wiki-chat-dialog flake re-run green; split check: 2 PRs this session / ~2.5h — continuing because this is the campaign's last PR; closing gate: PR 1/5 — huginn #139 — reviewed by 3 finders incl. empirical, 0 defects; PR 2/5 — muninn #610 — reviewed by 5 finders incl. empirical + scoped verify per 3 fix rounds, class check deferred",
+   "enumerated": [
+    {
+     "pr": 139,
+     "repoTokens": [
+      "huginn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 610,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-29T11:36:22.362Z",
+   "quote": "# gate: campaign gate PR 3/6: reviewed by 3 opus-finders (correctness, empirical against a production copy, prose/test-strength) + fix-round-1 verify pass (4 findings, 0 defects), CI paused — review is the only gate; split check: 2 PRs / ~2.5h — continuing because this is the campaign's last PR; closing gate: PR 5/6 — claude-usage #226 — reviewed by code-reviewer agent incl. empirical; PR 4/6 — claude-usage #225 — reviewed by 3 opus-finders incl. empirical + verify; PR 1/6 — claude-usage #228 ",
+   "enumerated": [
+    {
+     "pr": 226,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 225,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 228,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-09-29T11:39:12.114Z",
+   "quote": "**Closing gate:** it rode #231's merge command and names all 6 PRs with their reviews. Split check: 2 PRs this session, about 2.5 h.",
+   "enumerated": null,
+   "sole": {
+    "pr": 231,
+    "repoTokens": [
+     "rode"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-09-29T18:51:11.722Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by opus-finder fan-out (scanner+script, manifest+deploy, both empirical) + 4 fix rounds each closed by a scoped opus-finder verify pass (round-2 defects deferred under class check, follow-ups in PR body; round 4 enumerated the file-type state space); CI paused — review is the only gate (no CI runs scripts/ tests, CodeQL green); split check: 3 PRs / ~4.8h — continuing because this is the campaign's last PR, then /checkpoint-handoff; closing gate: PR 1/3 — muninn #",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-01T01:30:57.046Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by 3 opus-finder fan-out (correctness, empirical browser both schemes + 1003-page corpus, cross-file/conventions) + fix round 1 verify (opus-finder, D 1, I 1) + fix round 2 verify (opus-finder, D 0, I 0; 5 non-defect findings landed as-is → #624); split check: 4 PRs / ~5.9h — continuing because this is campaign 1's last merge, /checkpoint-handoff follows before the page conversion; closing gate: PR 1/4 — skills d9a7c9a + meadow-kode-wiki bee2bbe — review skipp",
+   "enumerated": null,
+   "sole": {
+    "pr": 624,
+    "repoTokens": [],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-01T13:40:11.043Z",
+   "quote": "Closing gate for this session: PR 1/4 is muninn #625, reviewed by a 5-angle opus-finder fan-out including empirical and containment, plus 3 scoped verify passes. PR 2/4 is muninn #626, reviewed by a 4-angle opus-finder fan-out including empirical, plus 3 scoped verify passes. Split check: 2 PRs / ~6h, so the trigger fired and this session hands off.",
+   "enumerated": [
+    {
+     "pr": 625,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 626,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-01T18:10:35.907Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by 3 opus-finders (correctness/cross-file, empirical FP re-derivation on 3 real wikis, changed-behavior/alerts) + 2 scoped verify passes (R1 D1 I1, R2 D0); split check: 2 PRs / ~3.7h — continuing because P7 is the campaign's last PR and only the plan close-out remains; closing gate: PR 1/4 — muninn #625 (P4 Query) — reviewed by 5 finders incl. empirical + 3 verify passes (prior session); PR 2/4 — muninn #626 (P5 CaseBoard/DeltaTable) — reviewed by 4 finders i",
+   "enumerated": [
+    {
+     "pr": 625,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 626,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-02T07:03:38.904Z",
+   "quote": "closing gate (campaign session): PR 5/10 — meadow-e2e-tests #359 — reviewed by code-reviewer (empirical: actionlint diff vs main, both changed scripts under `bash -eo pipefail` against the live stack and stubs, compose config-hash probe) + verify pass round 1 and 2 (0 defects each) + opus-finder on the `start_interval` commit (reverted) + 4 CI runs without retries (shards=3 ×2, shards=1 ×2, 119/0/5); split check: 1 PR / running long (overnight, about 12 h of wall clock) — handing off after the merg",
+   "enumerated": null,
+   "sole": {
+    "pr": 359,
+    "repoTokens": [
+     "meadow-e2e-tests"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-02T11:05:10.391Z",
+   "quote": "closing gate (campaign session): PR 7/10 — meadow-e2e-tests #360 — reviewed by code-reviewer + 2 verify passes (opus-finder), empirical: npm run test:unit 180/180, actionlint (no new findings), local blob merge, status step run in bash against fabricated artifacts, branch E2E 36995918111 green (3 shards, 124 tests, 18.2 min); split check: 1 PR / ~3h — continuing with PR 8 after merge because both are under the ≥4 PRs / ~5h trigger.",
+   "enumerated": null,
+   "sole": {
+    "pr": 360,
+    "repoTokens": [
+     "meadow-e2e-tests"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-02T13:13:02.551Z",
+   "quote": "closing gate (campaign session): follow-up to PR 7/10 — meadow-e2e-tests #361 — reviewed by code-reviewer + 2 verify passes (opus-finder), empirical: npm run test:unit 189/189, tsc (4 pre-existing errors), actionlint, 310 reporter sequences + Slack jq partition, real Playwright 1.56.1 runs with timeouts/teardown errors, 2-shard blob merge; split check: 1 PR landed + 1 in queue / ~5h — stopping after this merge and writing /checkpoint-handoff.",
+   "enumerated": null,
+   "sole": {
+    "pr": 361,
+    "repoTokens": [
+     "meadow-e2e-tests"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-02T18:57:19.103Z",
+   "quote": "closing gate (campaign session): PR 9/10 + follow-up — meadow-e2e-tests #364 — reviewed by code-reviewer + 1 verify pass (2 defects, both older doc errors, 0 injected; fix round 2 docs only, its verify pass skipped), empirical: plan step across all input combinations, actionlint vs main, 5 green full runs on the free runner; split check: 3 PRs this session (#362, #363, #364) — the campaign is closed, so no handoff is needed.",
+   "enumerated": [
+    {
+     "pr": 364,
+     "repoTokens": [
+      "meadow-e2e-tests"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 362,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 363,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 364,
+     "repoTokens": [],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-02T19:52:59.573Z",
+   "quote": "- **Campaign closing gate:** the ledger shows it in 7 of 9 sessions. The two without are b6f1b7e0 (3/5, a mid-campaign handoff) and 44bbc15f (6/6). Both are still to be checked.",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-02T20:00:52.485Z",
+   "quote": "- **Closing gate:** all 6 campaigns that ended in the window put it on their last merge command. The ledger's 7/9 counts sessions; the 2 it marks missing were mid-campaign handoffs that listed the landed PRs in the handoff prompt instead.",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-02T20:15:35.486Z",
+   "quote": "- **Closing gate:** all 6 campaigns that ended put it on their last merge command.",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-03T09:29:31.689Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by opus-finder x2 incl. empirical + 2 verified fix rounds; split check: 3 PRs / ~15h — continuing because this is the slate's last PR; closing gate: PR 1/4 — claude-usage #240 — reviewed by opus-finder x2 incl. empirical + 2 verify passes; PR 2/4 — claude-usage #239 — reviewed by opus-finder x2 incl. empirical + 2 verify passes; PR 3/4 — claude-usage #242 — reviewed by opus-finder x2 incl. empirical + 2 verify passes; PR 4/4 — claude-usage #238 — revi",
+   "enumerated": [
+    {
+     "pr": 240,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 239,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 242,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 238,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-04T12:57:24.540Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 4 opus-finder angles (server/auth tracer, block UI/client, empirical on live mimir/kode-wiki/jarvis, conventions/docs) + verify passes on fix rounds 1–2; split check: 2 PRs / ~3.4h — continuing because this is the campaign's last PR; closing gate: PR 1/2 — muninn #639 — reviewed by 5 opus-finder angles incl. empirical + 2 verified fix rounds, load-sequence race deferred by class check; PR 2/2 — muninn #640 — reviewed by 4 opus-finder angles incl. empiric",
+   "enumerated": [
+    {
+     "pr": 639,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 640,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-04T21:29:16.598Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 4 opus-finders on the first build (#642, rebuilt as #643 after the rebuild check), 4 opus-finders on #643 (server, client, empirical on real huginn/claude-usage, contracts) + 4 scoped verify passes (rounds 1-2 split server/client; round 3 = class check on huginn heads; 4 round-3 findings and 4 plainSnippet findings deferred to follow-up); split check: 2 PRs / ~7.3h — continuing because this merge closes phase 1; closing gate: PR 1/2 — muninn #641 — reviewed by",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-05T23:33:04.285Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by code-reviewer (incl. empirical) + fix round 1 verify (6 defects) + fix round 2 verify (3 defects) + class-check sweep closing verify (3 deferred: row-2 \"push those commits\" fails after the stamp moves origin, pull --rebase conflicts on a last-frontmatter-line edit, pull --rebase refuses with other dirty files), empirical: 312 plan-status tests + 46 stamp-plan tests run by orchestrator; split check: 3 PRs / ~3h — continuing because this is the campaign's last PR; c",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-06T08:15:36.537Z",
+   "quote": "# gate: closing gate (campaign session): PR 6/8 — billing-component #355 — reviewed by code-reviewer agent (4 findings, 0 defects) + empirical: actionlint, diff mot gizmo, enqueue dry run, CI green; split check: 1 PR / ~1h — continuing because ruleset setup and plan update remain",
+   "enumerated": null,
+   "sole": {
+    "pr": 355,
+    "repoTokens": [
+     "billing-component"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-06T19:27:15.612Z",
+   "quote": "Closing gate for the PRs landed so far: PR 1/5 — muninn #647 — reviewed by 4 opus-finder angles incl. empirical scratch-huginn round trip + 2 verify passes; PR 2/5 — muninn #649 — 4 opus-finder incl. empirical real drafter runs + 2 verify + class check (pure revert); PR 3/5 — muninn #648 — 4 opus-finder incl. empirical real-model runs + 2 verify + class check (pure revert); PR 4/5 — muninn #650 — 5 opus-finder incl. empirical scratch round trip and corpus property run + 2 verify + class chec",
+   "enumerated": [
+    {
+     "pr": 647,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 649,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 648,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 650,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-06T20:44:33.932Z",
+   "quote": "# gate: campaign gate PR 5/5: claude-usage #255 reviewed by 3 opus-finders incl. empirical + an adversarial hook finder, 2 fix rounds each closed by scoped verify passes, class check at round 3 deferred to #256; split check: 1 PR this session / ~4h — continuing because only the S2 fast-forward and the mini acceptance remain, no implement dispatch left; CI paused — review is the only gate; closing gate: PR 1/5 — claude-usage #248 — reviewed by 3 opus-finders incl. empirical + 2 verify passes; PR 2/5 ",
+   "enumerated": [
+    {
+     "pr": 255,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 256,
+     "repoTokens": [
+      "to"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 248,
+     "repoTokens": [
+      "claude-usage"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-06T21:52:06.608Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 3 opus-finder (correctness, production wiring, empirical over 11 real huginn docs + browser round trip) + verify passes on fix rounds 1–2, class check at round 3 deferring clip quality to follow-up; orchestrator smoke on the merged tree (tsc clean, 11 test files 315/0); split check: 2 PRs this session / ~2h — continuing because this is the campaign's last merge; closing gate: PR 1/5 — muninn #644 — reviewed by 5 opus-finder + 2 verify (empirical over 1,563 l",
+   "enumerated": null,
+   "sole": {
+    "pr": 644,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-07T19:56:33.075Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by general-agent review (15 funn) + verify ×2 (D 2/I 2, så D 0) + empirical: playwright --list på 131 tester og flaky-sett, estimat mot planShards, deno test, tsc/eslint, UI mot dev-server; split check: 2 PRs / ~5h — continuing because this is the last PR, already reviewed; closing gate: PR 1/3 — meadow-e2e-tests #372 — reviewed by general-agent review + verify ×2 + scratch-kjøring 37648852849; PR 2/3 — meadow-console #283 — reviewed by general-agent r",
+   "enumerated": [
+    {
+     "pr": 372,
+     "repoTokens": [
+      "meadow-e2e-tests"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 283,
+     "repoTokens": [
+      "meadow-console"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-07T19:57:31.555Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by general-agent review (15 funn) + verify ×2 (D 2/I 2, så D 0) + empirical: playwright --list på 131 tester og flaky-sett, estimat mot planShards, deno test, tsc/eslint, UI mot dev-server; split check: 2 PRs / ~5h — continuing because this is the last PR, already reviewed; closing gate: PR 1/3 — meadow-e2e-tests #372 — reviewed by general-agent review + verify ×2 + scratch-kjøring 37648852849; PR 2/3 — meadow-console #283 — reviewed by general-agent r",
+   "enumerated": [
+    {
+     "pr": 372,
+     "repoTokens": [
+      "meadow-e2e-tests"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 283,
+     "repoTokens": [
+      "meadow-console"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-08T01:57:52.058Z",
+   "quote": "closing gate (campaign, split at PR 3/5): PR 2/5 — yggdrasil #10 — reviewed by opus-finder fan-out (5, incl. empirical) + 2 verify passes; PR 3/5 — yggdrasil #11 — reviewed by opus-finder fan-out (6, incl. empirical) + 3 verify passes; CI paused — review is the only gate.",
+   "enumerated": [
+    {
+     "pr": 10,
+     "repoTokens": [
+      "yggdrasil"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 11,
+     "repoTokens": [
+      "yggdrasil"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-08T03:27:56.808Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by 4 opus-finders (routes/SQL, client button, skill + kode-wiki text, end-to-end loop) + 2 fix rounds each closed by a scoped verify pass, class check deferred the orphan-path follow-up; empirical: tsc clean, 2441 affected tests pass, CI green incl. e2e; split check: 4 PRs / ~7.2h — continuing because overnight mode (--overnight): user-authorized unattended run, handoff overridden; closing gate: PR 1/4 — muninn #655 — reviewed by 4 opus-finders incl. empirical + ",
+   "enumerated": null,
+   "sole": {
+    "pr": 655,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-08T09:30:55.235Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 3-finder fan-out (correctness, empirical incl. the 082 runbook replay on a scratch DB, cross-file+docs) + fix rounds 1–2 and a class-check fact sweep (63 claims), each closed by a scoped verify pass; no test CI in this repo — review is the only gate; split check: 2 PRs / ~2h — continuing because this is the campaign's last PR; closing gate: PR 1/2 — RuneLind/muninn #659 — reviewed by 5-finder fan-out incl. empirical + 2 verified fix rounds, class check def",
+   "enumerated": null,
+   "sole": {
+    "pr": 659,
+    "repoTokens": [
+     "RuneLind/muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-08T09:42:31.223Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 3-finder fan-out (correctness, empirical incl. the 082 runbook replay on a scratch DB, cross-file+docs) + fix rounds 1–2 and a class-check fact sweep (63 claims), each closed by a scoped verify pass; no test CI in this repo — review is the only gate; split check: 2 PRs / ~2h — continuing because this is the campaign's last PR; closing gate: PR 1/2 — RuneLind/muninn #659 — reviewed by 5-finder fan-out incl. empirical + 2 verified fix rounds, class check def",
+   "enumerated": null,
+   "sole": {
+    "pr": 659,
+    "repoTokens": [
+     "RuneLind/muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-08T12:20:19.816Z",
+   "quote": "# gate: campaign gate PR 4/4: review skipped: config-only (two env values and a comment in cloud/app.yaml), YAML parsed; the behaviour it switches on was reviewed in RuneLind/muninn #660; split check: 4 PRs / ~4.8h — split trigger hit, finishing PR 4/4 then /checkpoint-handoff; closing gate: PR 1/4 — RuneLind/muninn #659 — reviewed by 5-finder fan-out incl. empirical + 2 verified fix rounds, class check deferred; PR 2/4 — example-org/meadow-muninn #10 — reviewed by 3-finder fan-out incl. empirical + 2 ",
+   "enumerated": [
+    {
+     "pr": 660,
+     "repoTokens": [
+      "RuneLind/muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 659,
+     "repoTokens": [
+      "RuneLind/muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 10,
+     "repoTokens": [
+      "example-org/meadow-muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-08T12:22:20.552Z",
+   "quote": "# gate: campaign gate PR 4/4: review skipped: config-only (two env values and a comment in cloud/app.yaml), YAML parsed; the behaviour it switches on was reviewed in RuneLind/muninn #660; split check: 4 PRs / ~4.8h — split trigger hit, finishing PR 4/4 then /checkpoint-handoff; closing gate: PR 1/4 — RuneLind/muninn #659 — reviewed by 5-finder fan-out incl. empirical + 2 verified fix rounds, class check deferred; PR 2/4 — example-org/meadow-muninn #10 — reviewed by 3-finder fan-out incl. empirical + 2 ",
+   "enumerated": [
+    {
+     "pr": 660,
+     "repoTokens": [
+      "RuneLind/muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 659,
+     "repoTokens": [
+      "RuneLind/muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 10,
+     "repoTokens": [
+      "example-org/meadow-muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-09T00:59:02.448Z",
+   "quote": "# gate: campaign gate PR 4/4 (plan PR 6, muninn half): reviewed by 3 opus-finders (correctness + port fidelity, empirical, removed-behavior/security) + 2 fix rounds each closed by a scoped verify pass + round-3 class check (CSV drop states enumerated, verified; one-column-copy case deferred in meadow-muninn #16's body); empirical: tsc clean, bucket-mirror + page-file-refs 105/105 after merging main, wiki-bucket-mirror e2e 5/5, real --dry-run of the fagavklaring page 25 ready / 2 refused, CI green; split ch",
+   "enumerated": null,
+   "sole": {
+    "pr": 16,
+    "repoTokens": [
+     "meadow-muninn"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-09T13:57:20.383Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/4 — muninn #669 — reviewed by 5 opus-finders (correctness, identity/privacy, client UI, docs+skills, empirical: two-identity wiki-answers-cloud + off/local e2e, 5 mutations, 41 real pages) + 2 fix rounds each closed by a verify pass, class check deferred 2 latent id-boundary items to follow-up; CI green after one rerun of the e2e job (wiki-chat-dialog.spec.ts:417 flake, also red on main 5c722bcd); split check: 1 PR this session / ~3.5h — continuing to the h",
+   "enumerated": null,
+   "sole": {
+    "pr": 669,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-10T11:58:44.008Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 4 opus-finders incl. empirical (preview:role on the real fagavklaring page, both themes, 650–1400 px, render diff of 32 pages, lint counts, mutation survey) + 2 scoped verify passes (round 2 defect deferred by class check); split check: 2 PRs / ~6h — campaign ends at this merge; closing gate: PR 1/2 — muninn #671 — reviewed by 4 opus-finders incl. empirical + 2 scoped verify passes; PR 2/2 — muninn #672 — reviewed by 4 opus-finders incl. empirical + 2 sc",
+   "enumerated": [
+    {
+     "pr": 671,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 672,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-11T13:40:22.371Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 4 opus-finders (route security, client and tracer, plan-card additions, empirical with the real plan-card byte-equal) + 2 scoped verify passes per repo side, class check at round 3 deferred plan-card's synthetic-only parity cells; split check: 3 PRs / ~6.5h (2h of it a network outage) — split trigger hit, finishing PR 3/3 rather than splitting because it is the slate's last PR with both fix rounds verified, then /checkpoint-handoff as the session record; closing g",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-13T11:18:26.485Z",
+   "quote": "closing gate (campaign session): PR 1/3, muninn #694, reviewed by the code-reviewer agent with an empirical pass (bun test, tsc, e2e, CI green) plus a fix-round verify. PRs 2/3 and 3/3 are the page sweeps (kode-wiki `322b94a`, mimir `cd03f48`): reviewed by a 10-page sample, then review-and-fix over all 41 pages the sample didn't cover, then two verify passes. Split check: 1 PR, ~3h, so no handoff needed.",
+   "enumerated": null,
+   "sole": {
+    "pr": 694,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-13T19:23:52.481Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by opus-finder fan-out (hook split check, ledger seed + walker, empirical: window replays on old/new hooks, 16k-command port parity, mini-snapshot rebuild) + 7 scoped verify passes (fix round 1 batches 1-4, round 2 batches 1-3) + hook suite 757 ok, plugin 25/25, make test 7035/1/0; rebuild check S=1 reverted #256 item 2; round-3 class checks deferred pairing, split-grammar and budget-direction residuals to #268; CI paused — review is the only gate; split check: 5 PRs",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-13T19:55:34.990Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 3 opus-finders incl. empirical (real script + real bucket, read-only) + verify passes after fix rounds 1–2 (class check at round 3: in-flight drop gap deferred, documented); split check: 2 PRs / ~4h — continuing because this is the last PR; closing gate: PR 1/2 — example-org/meadow-muninn #20 — reviewed by 3 opus-finders incl. empirical + 3 verified fix rounds (class remedy at round 3); PR 2/2 — RuneLind/muninn #695 — reviewed by 3 opus-finders incl. empiric",
+   "enumerated": [
+    {
+     "pr": 20,
+     "repoTokens": [
+      "example-org/meadow-muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 695,
+     "repoTokens": [
+      "RuneLind/muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-14T05:34:04.961Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by opus-finder fan-out (sweep code, skill text, empirical) + scoped verify passes on fix round 1 (3 surfaces), round 2 batches 2/4/5, the owns: class fix and the documentation class check; empirical: 360 tests, plan-card rules range, kode-wiki sweep 72=72 and mimir 67=67; no CI on this repo — review is the only gate; split check: 2 PRs / ~10h wall clock (~3.5h active) — continuing because M's owner list was confirmed this session; closing gate: PR 1/2 — muninn #6",
+   "enumerated": null,
+   "sole": {
+    "pr": 6,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-14T18:22:33.666Z",
+   "quote": "# gate: closing gate (campaign session): PR 5/6 — nm-ai-grocerybot #6 — reviewed by code-reviewer + 2 verify passes (2 skipped: comments only) + round-3 class check, empirical: unittest 135/135, harness.eval seeds 101-130 normal/ghost/oracle; CI paused — review is the only gate; split check: 1 PR / ~3h — continuing because the D6 rethink plan update is this session's remaining step",
+   "enumerated": null,
+   "sole": {
+    "pr": 6,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-14T20:31:51.171Z",
+   "quote": "# gate: closing gate (campaign session): PR 7/8 — nm-ai-grocerybot #7 — reviewed by code-reviewer agent + 2 scoped verify passes (2 batches skipped, comments only; round-3 class check deferred) + empirical (unit suite 158 OK, harness.eval ghost 101-130 and normal 131-160, 0 timeouts) — CI paused — review is the only gate; split check: 1 PR / ~2h — continuing because the trigger (≥4 PRs or ~5h) has not fired",
+   "enumerated": null,
+   "sole": {
+    "pr": 7,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-15T13:37:11.573Z",
+   "quote": "# gate: closing gate (campaign session): PR 9/9 — nm-ai-grocerybot #8 — reviewed by code-reviewer + empirical (161 tests, harness.eval seeds 101-160 all stores, 6 mutations) + fix round 1 (batch 1 comments only, batch 2 verify pass 0 defects); no CI — review is the only gate; split check: 1 PR / ~4h — continuing because the slate closes with this merge",
+   "enumerated": null,
+   "sole": {
+    "pr": 8,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-15T18:01:21.397Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 4 opus-finders incl. empirical (both replays, determinism, D11 rail dump vs main, Linux-DejaVu e2e, 21 mutants) + fix round 1 in 5 batches (4 verified, 1 comments-only skip) and fix round 2 in 3 batches (2 verified, 1 comments-only skip), then class checks at round 3 on the thread pin (state table, verified, 20,000-seed multi-tab model check) and the card header (width table, verified), orchestrator smoke both replays at 58c8989c; deferred to follow-up and declared ",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-15T22:27:48.382Z",
+   "quote": "# gate: closing gate (campaign session): PR 12/12 — nm-ai-grocerybot #11 — reviewed by 4 opus-finder angles incl. empirical (189 tests, Nightmare 101-120 and fresh 301-360 vs main, Medium/Hard/Expert game for game), fix round 1 in 2 batches with verify passes, round 2 comments only; CI paused — review is the only gate; split check: 1 PR / ~3.5h — continuing because only the plan sync remains",
+   "enumerated": null,
+   "sole": {
+    "pr": 11,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-16T12:28:58.455Z",
+   "quote": "# gate: closing gate (campaign session): PR 13/13 — nm-ai-grocerybot #12 — reviewed by 4 opus-finder angles (correctness, empirical, claims audit, conventions) + empirical: 193 tests, Nightmare 441–500 +34.0 ± 3.3, Medium/Hard/Expert identical; fix round 1 in 2 batches, verify passes skipped (comments only); CI paused — review is the only gate; split check: 1 PR / ~3.5h — below the trigger, finishing the post-merge eval and plan update",
+   "enumerated": null,
+   "sole": {
+    "pr": 12,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-16T16:08:10.719Z",
+   "quote": "# gate: closing gate (campaign session): PR 14/14 — nm-ai-grocerybot #13 — reviewed by 4 opus-finder angles (incl. empirical: harness.eval Hard/Expert seeds 301–400, Easy/Medium/Nightmare identity, 4 mutations) + fix round 1 batch 1 verify pass (empirical: seeds 401–500, 12 mutations), main-loop empirical: unittest 197/197 at 0b1235b, harness.eval 101–160 all stores + 161–400 Medium/Hard/Expert; CI paused — review is the only gate; split check: 1 PR / ~3h — continuing because only the post-m",
+   "enumerated": null,
+   "sole": {
+    "pr": 13,
+    "repoTokens": [
+     "nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-17T13:11:02.081Z",
+   "quote": "# gate: closing gate (campaign session): PR 17/17 — RuneLind/nm-ai-grocerybot #15 — reviewed by 4 opus-finder angles incl. an empirical finder (Medium 401–500 paired, adversarial states) + fix round 1 batch 1 verify pass (2 findings, 0 defects) + empirical: python3 -m unittest discover -s tests -t . 232/232 at 1e5610b, paired evals Medium 101–500, all stores 101–160; CI paused — review is the only gate; split check: 1 PR / ~2.6h — continuing because PR 17 ends D17's slate and the post-merge ev",
+   "enumerated": null,
+   "sole": {
+    "pr": 15,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-17T22:45:01.680Z",
+   "quote": "# gate: closing gate (campaign session): PR 18/19 — RuneLind/nm-ai-grocerybot #16 — reviewed by 4 opus-finder angles (search correctness, planner integration, an empirical finder on Hard 901-1000 and adversarial states, tests and claims) + 3 scoped verify passes (fix round 1 batches 1-2, fix round 2 batch 1; 2 batches skipped: tests only, PR body only), empirical by the main loop: 244 tests on 0225881, paired Hard evals on 101-160 / 161-300 / 801-900 / 901-1000 with the wall-clock limits off, Medium 60/",
+   "enumerated": null,
+   "sole": {
+    "pr": 16,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-18T10:29:59.395Z",
+   "quote": "# gate: closing gate (campaign session): PR 20/20 — RuneLind/nm-ai-grocerybot #17 — reviewed by 4 opus-finder angles incl. an empirical finder (fresh seeds 601–700) + 3 verify passes (fix round 1 batches 1 and 4, fix round 2; batches 2–3 skipped: tests only, comments only) + empirical: 260 tests, paired evals on 101–160 / 161–300 / 501–600; CI paused — review is the only gate; split check: 1 PR / ~2.5h — ending at this merge: PR 20 ends D19's slate",
+   "enumerated": null,
+   "sole": {
+    "pr": 17,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-18T11:47:26.113Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by opus-finder fan-out (5 angles incl. empirical real-browser sweep on both wikis read-only) + fix round 1 in 6 batches plus a scoped rebuild of the D20 cap rule reviewed by 2 fresh finders + fix round 2 in 4 batches, each closed by a scoped verify pass + class checks at round 3 on reset-area focus and popover close focus, each closed by its own verify (low defects deferred, listed in the PR body); split check: 4 PRs / ~14h — continuing because overnight mode (--over",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-18T12:45:03.646Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 3 opus-finders (correctness+tracer, tests/simplify, empirical: live A/B with production heartbeats + crafted gain/no-gain sessions, /api/plans diff, CDP) on a rebuild of a stopped no-PR attempt, fix round 1 + scoped verify (0 defects), round 2 comments-only; landed as-is: different-slug legless branch unpinned (reachable only on a title change between ticks), /effort-first sessions fail closed (2), 3 pre-existing ledger-extension leg gaps; split check: 5 PRs / ~6h ",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-18T19:54:35.557Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/3 — muninn #709 — reviewed by 3 opus-finders incl. empirical, fix rounds 1–2 verified (round-2 verify 0 defects; landed as-is: printType coverage not enumerated, generator header required-mark wording, Fold open off-values hand-picked, block heading stricter than renderer, empty self-closed Pill, Lane nm-kind-unknown class, DeltaTable src conditional); PR 1/3 — muninn #706 — reviewed by 4 opus-finders incl. empirical, fix round 1 verified; PR 2/3 — m",
+   "enumerated": [
+    {
+     "pr": 709,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 706,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-19T18:31:02.599Z",
+   "quote": "# gate: campaign gate PR 4/5: reviewed by 5 opus-finders incl. empirical + 6 scoped verify passes (r1 D 1/I 1; r2 batches D 3/I 3, D 0, D 0; class-check rebuild D 5/I 3; doc sweep D 1/I 1), class check deferred known issues listed in PR body; empirical: eval:callers 100%/95% production, #3520 detect_changes 30 changed / 210 affected (170 calls) on a throwaway ef07cec index, full suite 815/815 on the merged tree, tsc 8 pre-existing; split check: 2 PRs / ~1.6h — continuing because this is the campaign's las",
+   "enumerated": null,
+   "sole": {
+    "pr": 3520,
+    "repoTokens": [],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-19T19:11:48.459Z",
+   "quote": "# gate: closing gate (campaign session): PR 22/23 — RuneLind/nm-ai-grocerybot #19 — reviewed by 3 opus-finder angles incl. an empirical finder (fresh seeds 1201–1300, adversarial states, latency, ghost runs) + fix round 1 in 2 batches (verify passes skipped: comments only, PR body only) + empirical by the main loop: 260 tests at 34a33f4, paired Hard evals 101–160 / 161–300 / 1101–1200, all stores timed 101–160; CI paused — review is the only gate; split check: 1 PR / ~2.2h — continuing bec",
+   "enumerated": null,
+   "sole": {
+    "pr": 19,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-19T19:44:15.011Z",
+   "quote": "# gate: closing gate (campaign session): PR 23/23 — RuneLind/nm-ai-grocerybot #20 — reviewed by 3 opus-finder angles incl. an empirical finder (fresh seeds 1201–1260 clock-free, timed against clock-free, latency, ghost runs, other stores) + fix round 1 in 2 batches (verify passes skipped: tests only; comments and PR body only) + empirical by the main loop: 262 tests at 2796611, timed Nightmare pairs 101–160 / 161–300 / 1101–1200, flat.py on 13 low games, other stores on the rebased head; slate D",
+   "enumerated": null,
+   "sole": {
+    "pr": 20,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-20T00:59:41.672Z",
+   "quote": "closing gate (campaign session 2, split trigger at 4 PRs):",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-20T04:02:13.569Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by 3 opus-finder fan-out (correctness, empirical on the mini snapshot + macpro export, live opencode harness) + 10 scoped opus-finder verify passes over 2 fix rounds (round 1 batches 1-5, round 2 batches 1/2/3/5, doc-sweep close), round-2 defects deferred by class check to #286; CI paused — review is the only gate; split check: 2 PRs this session / ~5.3h — continuing because only the deploy and acceptance remain, then /checkpoint-handoff; closing gate: PR 1/4 claud",
+   "enumerated": null,
+   "sole": {
+    "pr": 286,
+    "repoTokens": [
+     "to"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-20T05:52:19.505Z",
+   "quote": "closing gate (campaign session): PRs 5–9/15 — muninn #717 reviewed by 4 opus-finders incl. empirical + 7 scoped verifies; #718 by 3 opus-finders incl. empirical + 3 verifies; #720 by 3 opus-finders incl. empirical + 5 verifies, with a class check deferring finding 23; #723 by 3 opus-finders incl. empirical + 2 verifies, plus an e2e-only CI fix; #721 by 3 opus-finders incl. empirical + 2 verifies, with a class check deferring two test-infrastructure defects; split check: 5 PRs / ~4.8h — handing off.",
+   "enumerated": [
+    {
+     "pr": 717,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 718,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 720,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 723,
+     "repoTokens": [],
+     "mechanism": false
+    },
+    {
+     "pr": 721,
+     "repoTokens": [],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-20T12:30:04.347Z",
+   "quote": "closing gate (campaign session 4): muninn https://github.com/RuneLind/muninn/pull/726 and claude-skills https://github.com/RuneLind/claude-skills/pull/2 (J): reviewed by a 3-finder fan-out incl. empirical, plus a scoped verify per fix batch and a documentation class-check sweep on the skills half; split check: 2 PRs / ~6.5h — handing off on the ~5h trigger.",
+   "enumerated": [
+    {
+     "pr": 726,
+     "repoTokens": [
+      "RuneLind/muninn",
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 2,
+     "repoTokens": [
+      "RuneLind/claude-skills",
+      "claude-skills"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-20T16:07:27.733Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 5 opus-finders incl. empirical + 17 scoped verify passes over fix rounds 1-2 (round 1 9 batches, round 2 7 batches + class-check closing pass) + class checks (glossary sentence rule enumerated as an 18,480-cell table test, its 1 closing-pass defect deferred; glossary top-layer tip reverted, R2-24/R2-25 deferred; lane-offset doc claim deleted), landed-as-is and deferred items enumerated in the PR body; empirical: full test 18,729/0 + wiki-polish/wiki-chart e2e 53/53 ",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-20T18:16:06.980Z",
+   "quote": "# gate: campaign gate PR 15/15: reviewed by 3 opus-finders incl. empirical (session 4) + fix round 1 in 3 batches and fix round 2 in 3 batches, each closed by a scoped opus-finder verify; finding 55 deferred by class check (pure revert to main); full suite 18,786 pass, CI green incl. 4 e2e shards; split check: 1 PRs / ~2.2h — continuing because overnight mode (--overnight): user-authorized unattended run, handoff overridden, and this is the slate's last PR; closing gate: PR 1/15 — muninn #711 — review",
+   "enumerated": null,
+   "sole": {
+    "pr": 711,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-21T16:54:10.369Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — RuneLind/nm-ai-grocerybot #21 — reviewed by 3 opus-finder angles (correctness and integration, empirical on fresh seeds 1401–1460, tests and claims) + empirical: unittest 268/268 on 0210263, paired clock-free Nightmare evals on 101–160 / 161–300 / 1301–1400 and a timed all-store run on 101–160; CI paused — review is the only gate; split check: 1 PR / ~7h, one compaction — D23's slate ends here, /checkpoint-handoff after the post-merge eval ",
+   "enumerated": null,
+   "sole": {
+    "pr": 21,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-21T20:50:22.492Z",
+   "quote": "# gate: closing gate (campaign session): PR 2/4 — RuneLind/nm-ai-grocerybot #22 — reviewed by 4 opus-finder angles (CMA-ES math, integration, empirical, tests and claims) + 2 fix rounds (4 verify passes, 5 batches skipped as tests, comments or PR body only), empirical: python3 -m unittest discover 316/316 OK, z=0 plays main's games on Nightmare, Expert, Hard and Medium seeds, CI paused — review is the only gate; split check: 2 slate PRs this session (PR 26 measured, PR 27 merging) / ~3¼h — continui",
+   "enumerated": null,
+   "sole": {
+    "pr": 22,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-22T12:02:21.327Z",
+   "quote": "closing gate (PRs landed so far): PR 1/5 — muninn #733 — reviewed by finder fan-out with scoped verify passes (previous session); PR 2/5 — muninn #735 — reviewed by opus-finder fan-out incl. empirical, fix rounds 1–2 with scoped verify passes, class checks, edge-dim rebuild verified, laptop gate PASS; PR 3/5 — muninn #736 — reviewed by a 4-angle opus-finder fan-out incl. empirical, fix rounds 1–2 with scoped verify passes, one slice rebuilt, class checks, laptop gate PASS at 0d64e582",
+   "enumerated": [
+    {
+     "pr": 733,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 735,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 736,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-22T14:43:13.886Z",
+   "quote": "# gate: closing gate (campaign session): PR 2/2 — RuneLind/nm-ai-grocerybot #24 — reviewed by 3 opus-finder angles (integration and latency, empirical incl. fresh seeds 1001–1100, tests and claims) + 1 scoped verify pass (fix round 1 batch 1, 0 injected), empirical: 321 tests, timed all-store eval 0 timeouts, clock-free parity 60/60 on Medium across the fix and on Expert and Nightmare; CI paused — review is the only gate; split check: 1 PR merged this session (campaign PR 31 a measurement) / ~2.5h ",
+   "enumerated": null,
+   "sole": {
+    "pr": 24,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-22T20:41:32.379Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — RuneLind/nm-ai-grocerybot #25 — reviewed by 3 opus-finder angles (correctness with a 6-game legality fuzz; empirical re-measure on the fresh 1701–1760, +14.80; tests and claims with 47 mutants) + 1 scoped verify pass (fix round 1 batch 1: 3 findings, 0 defects), 5 batches skipped as tests, comments or PR body only (mutation-checked), 336 tests OK, CI paused — review is the only gate; split check: 1 PR / ~4.6h — continuing to the post-merge eval, th",
+   "enumerated": null,
+   "sole": {
+    "pr": 25,
+    "repoTokens": [
+     "RuneLind/nm-ai-grocerybot"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-22T22:30:03.115Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 5-finder opus fan-out incl. empirical, 2 fix rounds in 6 batches with a scoped verify pass each, then 2 class checks (Escape/focus enumerated and verified, quote check deferred), real-call smoke on 0ea4c6d1; split check: 1 PR / ~4.8h — continuing because only the campaign close remains, no further implement phase; closing gate: PR 1/5 — muninn #733 — opus finder fan-out incl. empirical, 2 fix rounds with verify passes; PR 2/5 — muninn #735 — opus-finder fa",
+   "enumerated": [
+    {
+     "pr": 733,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 735,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-24T20:01:10.633Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by opus-finder fan-out (correctness, UI state and focus, empirical real-data replays + screenshots, tests and conventions with a 51-mutant survey) + scoped verify passes (round 1 batches 1–3, round 2 batch 1; round 1 batch 4 and round 2 batch 2 skipped as tests/comments only), class check round 3 on jump focus deferred with items listed in the PR body; CI green 9/9 on 55c6b41c after one flaky chat-viewer shard re-run; split check: 4 PRs / ~5.2h — split trigger hit,",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-25T19:35:07.997Z",
+   "quote": "closing gate (handoff): PR 1/4 — muninn #742 — reviewed by a 5-finder opus-finder fan-out, including an empirical pass, plus 5 scoped verify passes and the fence class check; PR 2/4 — muninn #743 — reviewed by a 5-finder opus-finder fan-out, including an empirical pass, plus 6 scoped verify passes and a derived-title class check reverted to main.",
+   "enumerated": [
+    {
+     "pr": 742,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 743,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-27T12:41:03.811Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 3 opus-finders (correctness, cross-file tracer, empirical) + verify passes on fix round 1 batches 1–2 (batch 3 comments/tests only), orchestrator smoke tsc clean + palettes 35/35 + 4 e2e specs 108/108 + CI green; split check: 2 PRs / ~4.5h — continuing because this is the slate's last PR; closing gate: PR 1/3 — muninn #746 — reviewed by 2 code-reviewer reviews + 13 verify passes incl. empirical (session bb3d17d8); PR 2/3 — muninn #747 — reviewed by 3 opu",
+   "enumerated": [
+    {
+     "pr": 746,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 747,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-28T01:56:53.694Z",
+   "quote": "decision review: 0 PRs landed from the slate this session, 0 decisions to lift — nothing to correct. PR 2a's ~60 decision lines stay in its body until it merges. closing gate (this session): no slate PR landed; muninn #756 (outside the slate) merged on the triviality line.",
+   "enumerated": null,
+   "sole": {
+    "pr": 756,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-10-28T19:46:27.900Z",
+   "quote": "Closing gate so far: PR 1/5 #748, PR 2/5 #753, PR 3/5 #758 (from earlier sessions). Nothing new this session.",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-29T16:26:58.138Z",
+   "quote": "# gate: campaign gate PR 6/6: reviewed by a 3-finder opus-finder fan-out (empirical against a stub muninn and synthetic clones, cross-file tracer, removed behaviour), fix round 1 in 3 batches each closed by a scoped verify pass, fix round 2 as one enumerated rewrite after a class check ruled early by Rune, closed by a verify pass whose 4 defects are deferred and listed in the PR body; CI paused — review is the only gate; split check: 1 PR / ~2h — continuing because the campaign ends with this merge; clo",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-30T11:35:07.216Z",
+   "quote": "# gate: campaign gate PR 4/4: reviewed by 4-finder opus-finder fan-out on the first build (#765, closed: rebuild check S=2) and 4-finder fan-out on the rebuild (run-side state sweep, reader join, skill/docs, empirical incl. e2e and a mimir-clone acceptance), 4 scoped verify passes and 1 class check; split check: 2 PRs / ~5h — trigger hit, finishing PR 4/4 rather than splitting because it is the campaign's last PR and the next step is the owner's 3010 restart; closing gate: PR 1/4 — muninn #762 — revie",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-10-30T16:30:59.353Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — muninn #767 — reviewed by opus-finder fan-out (4 angles: correctness, cross-file, conventions, empirical e2e on own ports + real mimir map) + 2 fix rounds in 4 batches + round-3 class check, each closed by a scoped verify pass; CI red on shard 4 fixed (teardown race), green on ca6b6153; split check: 1 PR this session / ~3h — not triggered, closing after acceptance",
+   "enumerated": null,
+   "sole": {
+    "pr": 767,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-30T18:51:23.024Z",
+   "quote": "# gate: campaign gate PR 2/2: muninn #768 reviewed by opus-finder fan-out (4 angles: correctness, cross-file, conventions, empirical e2e on own ports + read-only real mimir map) + 2 fix rounds in 3 batches, each closed by a scoped verify pass (round 2: 0 defects); CI green on 3ec09564; split check: 2 PRs / ~5h — finishing because #768 is the last PR of the slate and only its 3010 check remains; closing gate: PR 1/2 — muninn #767 — reviewed by opus-finder fan-out (4 angles incl. empirical) + 2 fix roun",
+   "enumerated": [
+    {
+     "pr": 768,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 768,
+     "repoTokens": [
+      "because"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 767,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-10-31T15:22:36.014Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by opus-finder fan-out (correctness incl. escaping, work-page byte identity and bundle pin, empirical browser on a real-shape jarvis wiki running the named acceptance steps) + fix round 1 closed by a scoped verify pass (0 defects); split check: 4 PRs / ~5.5h — trigger hit, finishing PR 3/3 rather than splitting because it is the slate's last PR and only owner steps remain; closing gate: PR 1/3 — muninn #770 — reviewed by 5 opus-finders incl. empirical live-jarvis",
+   "enumerated": null,
+   "sole": {
+    "pr": 770,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-10-31T15:55:40.056Z",
+   "quote": "- **Closing gate:** stated on the #773 merge command.",
+   "enumerated": null,
+   "sole": {
+    "pr": 773,
+    "repoTokens": [
+     "the"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-11-01T02:01:10.756Z",
+   "quote": "closing gate (campaign so far): PR 1/4 — muninn #774 — reviewed by a 4-finder `opus-finder` fan-out incl. empirical over both wikis, 3 fix rounds each closed by a scoped verify pass, class check at round 3 with latent gaps deferred in the PR body; PR 2/4 — muninn #775 — reviewed by a 3-finder fan-out incl. an empirical fresh-sample hand check, 2 fix rounds each closed by a scoped verify pass.",
+   "enumerated": [
+    {
+     "pr": 774,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 775,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-01T08:43:33.742Z",
+   "quote": "# gate: campaign gate PR 4/4: mimir #11 reviewed by 4 opus-finders (empirical incl. light/dark on isolated preview servers, content fidelity, genre correctness, structure) + 7 scoped verify passes over fix rounds 1–3, empirical in each: wiki-check base vs head (genre-missing 123 → 0, chart-table 0 → 0), brief-shape on all 123 pages, lint.sh vs the 31b748c baseline with check 6 run, readChart over every range chart, renderWikiHtml on all 123 pages; class check at round 3 took the log/body fact sweep, 2",
+   "enumerated": null,
+   "sole": {
+    "pr": 11,
+    "repoTokens": [
+     "mimir"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-01T14:28:40.269Z",
+   "quote": "# gate: closing gate: muninn #777 — reviewed by opus-finder fan-out incl. empirical; mimir #12 — reviewed by opus-finder fan-out incl. reader-value preview; kode-wiki b762203 — reviewed by opus-finder fan-out incl. empirical, gate in prose; kode-wiki a722d85 — reviewed by opus-finder incl. empirical preview + verify, gate in prose; mimir #13 — reviewed by 3 opus-finders incl. reader-value empirical preview and truth trace + 2 verify passes, class check on retire-lifecycle; CI paused — review is ",
+   "enumerated": [
+    {
+     "pr": 777,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 12,
+     "repoTokens": [
+      "mimir"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 13,
+     "repoTokens": [
+      "mimir"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-01T14:31:41.937Z",
+   "quote": "- **Closing gate:** it's on the #13 merge command, with 4 PRs in about 3.1h. No handoff is needed, because this merge ends the campaign.",
+   "enumerated": null,
+   "sole": {
+    "pr": 13,
+    "repoTokens": [
+     "the"
+    ],
+    "mechanism": false
+   }
+  },
+  {
+   "ts": "2026-11-03T01:10:45.078Z",
+   "quote": "closing gate (handoff, PRs landed so far): PR 1/3 — muninn #786 — reviewed by 4 opus-finders incl. empirical hand count, 2 fix rounds, class check; PR 2/3 — muninn #787 — reviewed by 4 opus-finders incl. empirical real route and `gh`, 3 fix rounds, 2 class checks.",
+   "enumerated": [
+    {
+     "pr": 786,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 787,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-03T07:04:09.635Z",
+   "quote": "closing gate: PR 1/4 — muninn #788 — reviewed by 3 opus-finders incl. empirical + 4 verify passes; split check: 1 PR / ~9.5h.",
+   "enumerated": null,
+   "sole": {
+    "pr": 788,
+    "repoTokens": [
+     "muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-03T12:28:16.221Z",
+   "quote": "# gate: campaign gate PR 2/4: reviewed by code-reviewer with extraction list incl. empirical, 3 verify passes + closing fact sweep; split check: 4 PRs / ~5h — continuing because this is the campaign's last file PR, then /checkpoint-handoff; closing gate: PR 1/4 — muninn #788 — reviewed by 3 opus-finders incl. empirical + 4 verify passes; PR 2/4 — muninn #791 — reviewed by code-reviewer with extraction list incl. empirical + 3 verify passes + closing fact sweep; PR 3/4 — muninn #792 — reviewed ",
+   "enumerated": [
+    {
+     "pr": 788,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 791,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 792,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-03T13:44:20.324Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/3 — muninn #789 — reviewed by 4 opus-finders incl. empirical, 2 fix rounds (7 batches, each with its verify pass), no class check needed, findings landed as-is enumerated in the PR body; split check: 1 PR this session / ~7h — split trigger hit, finishing PR 3/3 rather than splitting because it is the campaign's last PR; closing gate: PR 1/3 — muninn #786 — reviewed by 4 opus-finders incl. empirical, 2 fix rounds, class check; PR 2/3 — muninn #787 —",
+   "enumerated": [
+    {
+     "pr": 789,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 786,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 787,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-04T00:47:34.176Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by code-reviewer with empirical runs in zsh and bash plus 1 scoped verify pass, round 2 verify skipped as dictated docs text; split check: 3 PRs / ~24h with breaks — continuing because the re-measure is the campaign's acceptance and uses this session's prepared harness; CI paused — review is the only gate; closing gate: PR 1/3 — claude-skills #7 — reviewed by opus-finder fan-out incl. empirical, 8 verify passes and a fact sweep; PR 2/3 — claude-skills #9 — ",
+   "enumerated": [
+    {
+     "pr": 7,
+     "repoTokens": [
+      "claude-skills"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 9,
+     "repoTokens": [
+      "claude-skills"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-05T16:39:06.987Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 3 opus-finders incl. empirical + scoped verifies, 2 known defects landed under the class check and enumerated in the PR body; split check: 2 PRs / ~3.4h — continuing because PR 3 is skipped and only the close remains; closing gate: PR 1/2 — muninn #806 — reviewed by 3 opus-finders incl. empirical; PR 2/2 — muninn #807 — reviewed by 3 opus-finders incl. empirical",
+   "enumerated": [
+    {
+     "pr": 806,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 807,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-05T19:54:16.196Z",
+   "quote": "Closing gate: PR 1/2 — muninn #804 — reviewed by a 3-finder fan-out including empirical, with 3 verify passes; PR 2/2 — muninn #805 — not merged, stopped by D13 and D18. Split check: 1 PR in about 12 h. The session ran long because P2 was the only remaining PR and its fix context lived here.",
+   "enumerated": [
+    {
+     "pr": 804,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 805,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-08T10:00:27.873Z",
+   "quote": "# gate: campaign gate PR 5/5: reviewed by 5 opus-finder fan-out incl. empirical (90-step side-by-side main vs PR, 0 diffs, mutant caught 61) + port checkpoint review + scoped verify per fix batch, class check round 3 on notes.md lists; split check: 2 PRs / ~3.7h — continuing because this is the campaign's last PR; closing gate: PR 1/5 — muninn #812 — reviewed by 5 opus-finder fan-out incl. empirical + merge-resolution finder; PR 2/5 — muninn #818 — reviewed by 5 opus-finder fan-out incl. empirical",
+   "enumerated": [
+    {
+     "pr": 812,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 818,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-09T02:14:44.367Z",
+   "quote": "# gate: campaign gate PR 4/4: muninn #834 reviewed by 3 opus-finders incl. empirical (both wikis swept, 10 real pages in Playwright); 2 fix rounds (4 + 4 batches), every batch closed by a verify pass or a stated comments-only skip, round-2 defects (order-word rule, unchip across elements, month-end dates) deferred by class checks and listed in the PR body; split check: 3 PRs this session / ~6h — continuing because this is the campaign's last merge; closing gate: PR 1/4 — muninn #832 — reviewed by 3 op",
+   "enumerated": [
+    {
+     "pr": 834,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 832,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-10T14:59:04.482Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 3 opus-finder angles incl. empirical, fix rounds 1 (3 batches) and 2 (2 batches) each closed by a scoped opus-finder verify pass, docs commit skipped as comments only by diff filter, one class check (hover wording) deferred as a follow-up enumerated in the PR body with the other landed-as-is findings, CI green on a9600d2e, wording tallied on 213 real plan pages; split check: 3 PRs / ~4h — continuing because this merge closes the campaign and only the plan page clo",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-11-12T18:50:43.497Z",
+   "quote": "**Closing gate so far:** PR 1 muninn #847 — 3 finders ×2 + 3 verify passes; PR 2 muninn #848 — 4 finders incl. empirical + a verify pass per fix batch, 2 class checks.",
+   "enumerated": [
+    {
+     "pr": 847,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 848,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-13T19:03:29.382Z",
+   "quote": "# gate: campaign gate PR 7/7: claude-skills #19 reviewed by 3 opus-finders incl. an empirical blind cold-apply (fact-check with execution, cold-apply of 96 steps, adversarial reader) + 6 verify passes (fix round 1 in 3 batches, fix round 2 in 2 batches, the class check's closing pass; 9 injected in 17 items, the last 2 deferred and listed in the PR body by the documentation stop rule), bun test mdx-explainer/scripts 165/165 on the head; claude-skills has no CI: CI paused — review is the only gate; split c",
+   "enumerated": null,
+   "sole": {
+    "pr": 19,
+    "repoTokens": [
+     "claude-skills"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-14T18:29:07.942Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 4 opus-finders (line-by-line correctness, cross-repo tracer with a 983-page prRefs/pageKeys parity probe vs the sweep, efficiency/conventions, empirical: named acceptance test pre-run on preview:role, 56-page kode-wiki sweep, chip-stripped HTML diff, latency) + fix round 1 (3 batches) and fix round 2, each closed by a scoped opus-finder verify; CI green; round-2 defect deferred by class check (emphasis replay not per inline segment; 0 of 931 kode-wiki and 2032 mimir",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-11-14T19:58:36.018Z",
+   "quote": "# gate: campaign gate PR 2/2: reviewed by 4 opus-finders incl. empirical (real huginn listing + one real yt-dlp search) + 2 fix rounds (14 batches, each with a verify pass or a test-only skip, class check on the seed bar's listing state); empirical: test:par 86/87 (the one red is run-proc multibyte, red on main too), tsc clean, e2e discover spec 39/39, CI green on 3155715d; split check: 2 PRs / running long — continuing because this is the campaign's last merge and only the plan stamp and plan update rema",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-11-15T19:13:35.867Z",
+   "quote": "closing gate (PRs landed so far): PR 1/3 — claude-skills #26 — reviewed by 4 opus-finders incl. empirical, 2 fix rounds, 10 verify passes, class check; PR 2/3 — muninn #870 — reviewed by 3 opus-finders incl. empirical, 2 fix rounds, 4 verify passes, class check",
+   "enumerated": [
+    {
+     "pr": 26,
+     "repoTokens": [
+      "claude-skills"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 870,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-16T19:42:02.075Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/3 — claude-skills #29 — reviewed by 4 opus-finders incl. empirical, 2 fix rounds (19 batches, 54 items) and one documentation sweep, each closed by a scoped verify pass (20 passes); split check: 1 PR / ~2h — continuing because the plan update and the escape number close this campaign in the same session; CI paused — review is the only gate",
+   "enumerated": null,
+   "sole": {
+    "pr": 29,
+    "repoTokens": [
+     "claude-skills"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-16T19:55:58.924Z",
+   "quote": "# gate: closing gate (campaign session): PR 3/3 — claude-skills #30 — reviewed by 3 opus-finders incl. empirical (every suite on base and head, the card procedure run on 2 mimir pages), fix rounds closed by scoped verify passes and a class check, held-out drill under the bar and merged on Rune's ruling on card O7 (option A); earlier in this campaign: muninn #868 and muninn #871, each reviewed by 3 opus-finders incl. empirical with fix rounds closed by scoped verify passes; split check: 1 PR this session",
+   "enumerated": [
+    {
+     "pr": 30,
+     "repoTokens": [
+      "claude-skills"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 868,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": false
+    },
+    {
+     "pr": 871,
+     "repoTokens": [
+      "muninn"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-18T11:54:01.663Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 4 opus-finder angles (spec/contract, PII/security, UI client state, empirical with Playwright) + 2 fix rounds closed by 3 verify passes, as-is findings enumerated in the PR body; split check: 2 PRs / ~4.5h — continuing because PR 3 is the campaign's last PR and only the UI merges remain; closing gate: PR 1/3 — meadow-skattehendelser #146 — reviewed by 5 opus-finder incl. empirical, 2 fix rounds, 5 verify passes; PR 2/3 — meadow-api #3633 — reviewed by 5 ",
+   "enumerated": [
+    {
+     "pr": 146,
+     "repoTokens": [
+      "meadow-skattehendelser"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 3633,
+     "repoTokens": [
+      "meadow-api"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-18T12:10:27.014Z",
+   "quote": "# gate: campaign gate PR 3/3: reviewed by 4 opus-finder angles (spec/contract, PII/security, UI client state, empirical with Playwright) + 2 fix rounds closed by 3 verify passes, as-is findings enumerated in the PR body; split check: 0 PRs landed / ~4.5h — continuing because only the UI merges remain; closing gate: PR 1/3 — meadow-skattehendelser #146 — reviewed by 5 opus-finder incl. empirical, 2 fix rounds, 5 verify passes; PR 2/3 — meadow-api #3633 — reviewed by 5 opus-finder incl. empirical,",
+   "enumerated": [
+    {
+     "pr": 146,
+     "repoTokens": [
+      "meadow-skattehendelser"
+     ],
+     "mechanism": true
+    },
+    {
+     "pr": 3633,
+     "repoTokens": [
+      "meadow-api"
+     ],
+     "mechanism": true
+    }
+   ],
+   "sole": null
+  },
+  {
+   "ts": "2026-11-18T15:26:32.089Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/2 — claude-skills #36 — reviewed by 6 opus-finder angles incl. empirical + per-batch verify passes + lifecycle class check; CI paused — review is the only gate; split check: 1 PR / ~2.7h — continuing to P3b because neither trigger (≥4 PRs, ~5h) has fired",
+   "enumerated": null,
+   "sole": {
+    "pr": 36,
+    "repoTokens": [
+     "claude-skills"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-19T20:04:52.770Z",
+   "quote": "# gate: closing gate (campaign session): PR 2/2 — claude-skills #37 — reviewed by 6 opus-finders incl. empirical + per-batch verify passes (fix rounds 1–3; class checks on wrapper.sh, stub routing and grade.ts); CI paused — review is the only gate; split check: 1 PR / ~3.5h — continuing because the campaign closes at this merge",
+   "enumerated": null,
+   "sole": {
+    "pr": 37,
+    "repoTokens": [
+     "claude-skills"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-20T18:51:44.082Z",
+   "quote": "# gate: campaign gate PR 6/6: reviewed by 4 opus-finders incl. empirical, a scoped verify pass per fix batch, class checks at round 3 on four surfaces (markup guard enumerated against a reader oracle, edge widening enumerated, lost-Apply re-preview and edit-mark reading deferred), orchestrator smoke (discuss e2e 26/26, scratch --check on a mimir clone); split check: 1 PR / ~4.8h — continuing because this is the campaign's last PR and /checkpoint-handoff closes the campaign next; closing gate: PR 1/6 — m",
+   "enumerated": null,
+   "sole": null
+  },
+  {
+   "ts": "2026-11-22T17:46:52.336Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — meadow-muninn #25 — reviewed by code-reviewer incl. empirical (bun test scripts/ build/ 408/408 with MUNINN_KILDE parity run, cmp fixture, 7 mutants, real CLI dry-run) + fix round 1 verify by opus-finder (0 defects, red→green 3/3), 4 non-defect notes landed as-is; split check: 1 PR this session / ~0.4h — continuing because B3 and B5 belong to the mini session",
+   "enumerated": null,
+   "sole": {
+    "pr": 25,
+    "repoTokens": [
+     "meadow-muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-22T17:53:27.912Z",
+   "quote": "# gate: closing gate (campaign session): PR 1/1 — meadow-muninn #25 — reviewed by code-reviewer incl. empirical (bun test scripts/ build/ 408/408 with MUNINN_KILDE parity run, cmp fixture, 7 mutants, real CLI dry-run) + fix round 1 verify by opus-finder (0 defects, red→green 3/3), 4 non-defect notes landed as-is; split check: 1 PR this session / ~0.4h — continuing because B3 and B5 belong to the mini session",
+   "enumerated": null,
+   "sole": {
+    "pr": 25,
+    "repoTokens": [
+     "meadow-muninn"
+    ],
+    "mechanism": true
+   }
+  },
+  {
+   "ts": "2026-11-22T18:23:57.894Z",
+   "quote": "# gate: campaign gate PR 11/11: reviewed by opus-finder fan-out incl. empirical finder (rebuild of #890), fix round 1 (3 batches) and fix round 2 (2 batches) each closed by a scoped opus-finder verify, two class checks (gardener verbs × lease × log; Done's committer naming) enumerated and verified with 6 defects deferred in the PR body, CI test-identity repair verified (1 older defect deferred); rebased on main with migration 093: 2,143 affected tests + typecheck, CI green; split check: 3 PRs this session",
+   "enumerated": null,
+   "sole": {
+    "pr": 890,
+    "repoTokens": [
+     "of"
+    ],
+    "mechanism": false
+   }
+  }
+ ]
+}

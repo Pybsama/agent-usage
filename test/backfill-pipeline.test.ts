@@ -21,6 +21,7 @@ import { expect, test, describe, beforeEach, afterEach } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { closedPort } from "./closed-port";
 import { SqliteStore } from "../src/store";
 import { makeScanner, type RootConfig } from "../src/scan";
 import {
@@ -310,6 +311,8 @@ describe("the backfill is idempotent and leaves cursors alone", () => {
         cfgPath,
         "--force",
         "--rebuild",
+        "--port",
+        String(closedPort()),
       ],
     });
     const out = proc.stdout.toString();

@@ -576,8 +576,7 @@ export function markersVersionCaveat(v: MarkersVersionSpread | null): string | n
   return (
     `Some rows below were extracted by an OLDER marker version (${stale.join(", ")}; ` +
     `this code is v${v.current}). Insert-if-absent means a re-walk does not ` +
-    `re-extract them — run \`make backup && make backfill-pipeline ` +
-    `ARGS="--force --rebuild"\` to bring them up to date.`
+    `re-extract them — run \`make rebuild-pipeline\` to bring them up to date.`
   );
 }
 
@@ -1138,7 +1137,7 @@ export interface PipelineMerge {
    * this is false; what reaches here is the rest — a key that is a strict parent
    * of a `repoPaths` checkout from a session working somewhere else,
    * and every stored row extracted before v12, which keeps its old key until
-   * `make backfill-pipeline ARGS="--force --rebuild"`.
+   * `make rebuild-pipeline`.
    *
    * A FLAG AND NOT A REWRITE: two checkouts under one parent are two candidate
    * answers, and picking either would fold a merge into a repo nobody can show
@@ -3016,9 +3015,18 @@ const MECH_DONE = String.raw`(?:ran\b|incl\.|including\b|with\b|and\b|plus\b|\+|
 /** ...or PRECEDED by: a count is what turns the noun into a thing that happened. */
 const MECH_COUNT =
   String.raw`(?:\d{1,3}|one|two|three|four|five|six|seven|eight|nine|ten|a|an|several)`;
+/**
+ * Between noun and unit (review 5 finding 12): an optional closing backtick and
+ * ONE adjective — `` `code-reviewer` consolidated pass incl. empirical `` (#196
+ * read ungated). An ALLOW-list (fix round 1): the slot sits inside the match,
+ * where `itemDenies` never looks, so a denylist leaked `code-reviewer pending
+ * pass` and every other word it did not list. These are the qualifiers the
+ * corpus writes there for a review that ran, plus `single`/`parallel`.
+ */
+const MECH_ADJ = String.raw`(?:(?:verify|consolidated|full|single|parallel|opus|opus-finder|agents?|angle)[ \t]+)?`;
 const CLOSING_MECHANISM_RE = new RegExp(
   String.raw`\breviewed[ \t]+by[ \t]+(?![^\n]{0,24}?\b(?:nobody|no[ \t]+one|none|nothing)\b)` +
-    String.raw`|\b${MECH_NOUN}[ \t]+${MECH_UNIT}[ \t]*${MECH_DONE}` +
+    String.raw`|\b${MECH_NOUN}\`?[ \t]+${MECH_ADJ}${MECH_UNIT}[ \t]*${MECH_DONE}` +
     String.raw`|\b${MECH_COUNT}[ \t]+verify[ \t]+pass(?:es)?\b` +
     String.raw`|\bverify[ \t]+pass(?:es)?[ \t]+(?:ran|stated|closed|landed)\b`,
   "i",
@@ -3318,6 +3326,15 @@ export function soleClosingItem(quote: string): EnumeratedPr | null {
   return { ...items[0]!, mechanism: items.some((e) => e.mechanism) };
 }
 
+/**
+ * A slate fraction is not a repo (review 5 finding 12): `PR 2b/8 #195` gave
+ * `REPO_TOKEN_BEFORE_RE` the token `b/8`, which resolves to nothing and cost
+ * #195 its gate. Closing gates only; the verify-scope key keeps its reader.
+ */
+const SLATE_FRACTION_BEFORE_RE = /(?<![\w./-])\d+[a-z]?\/\d+[ \t]*$/i;
+const closingRepoTokenBefore = (before: string): string | undefined =>
+  SLATE_FRACTION_BEFORE_RE.test(before) ? undefined : REPO_TOKEN_BEFORE_RE.exec(before)?.[1];
+
 /** Every PR a closing gate names, in text order, with its tokens and mechanism. */
 function closingItems(quote: string): EnumeratedPr[] {
   const out: EnumeratedPr[] = [];
@@ -3339,7 +3356,7 @@ function closingItems(quote: string): EnumeratedPr[] {
         // A reference that CARRIES its repo (a URL, `owner/repo#N`) says so
         // itself; a bare `#N` is qualified by the token in front of it; and a
         // collapsed pair of the two says both.
-        repoTokens: [here.repo, REPO_TOKEN_BEFORE_RE.exec(seg.slice(0, here.at))?.[1]].filter(
+        repoTokens: [here.repo, closingRepoTokenBefore(seg.slice(0, here.at))].filter(
           (t): t is string => !!t,
         ),
         mechanism: !!mech && !itemDenies(window, mech),

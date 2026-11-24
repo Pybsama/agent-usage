@@ -77,6 +77,7 @@ import {
 } from "./server";
 import { DEFAULT_SESSION_REGISTRY_DIR } from "./reaper";
 import { readBuildInfo, serveCommitLine } from "./buildinfo";
+import { registerServe } from "./serve-registry";
 import {
   CONFIG_PATH_ENV,
   codexRootDir,
@@ -1283,6 +1284,20 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
   assertAbsoluteRoots(cfg, roots);
   assertNarrowRoots(cfg, roots);
   const dbPath = resolveDb(db, cfg, dbExplicit);
+  // Before the store opens (its migrations write too): the registry
+  // `backfill-pipeline --rebuild` refuses on. Removed by an exit hook.
+  if (dbPath !== ":memory:") {
+    const reg = registerServe(dbPath, port);
+    if ("refused" in reg) {
+      console.error(`serve refused: ${reg.refused} — it would write ${dbPath} while the rebuild deletes and re-walks it`);
+      exit(1);
+    }
+    if ("error" in reg) {
+      // Unregistered, it would be invisible to a rebuild of a copy (fix round 1 batch 2).
+      console.error(`serve refused: could not write the serve registry pidfile beside ${dbPath} (${reg.error})`);
+      exit(1);
+    }
+  }
   const store = openStore(dbPath, cfg, roots, undefined, {
     pageCacheKiB: SERVE_PAGE_CACHE_KIB,
   });

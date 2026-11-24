@@ -301,8 +301,7 @@ instant in its tooltip.
 **`markersVersionCaveat`** — one sentence, the server's own, when some rows in the
 window were extracted by an older marker version. A half-extracted table renders
 byte-identically to a rebuilt one, which is the whole reason the stamp is read and
-shown; the fix it names is `make backup && make backfill-pipeline ARGS="--force
---rebuild"`.
+shown; the fix it names is `make rebuild-pipeline`.
 
 **Plans (`#/plans`).** The header's **`▤`** pill opens it at desktop width. At
 ≤560px that pill is hidden everywhere **except on the ledger**, where it replaces
