@@ -525,6 +525,29 @@ scrape it would then censor. So the serve tick asks for **priming**: for a
 `remote: true` root it has not read yet in this process, the pre-pass runs
 regardless of the gate. Per root, and once — every later tick is gated as before.
 
+Since 2026-11-24 that boot read is **warm across restarts**: serve persists the
+memo to a sidecar beside its database (`data/prepass-memo.json`) and seeds the
+memo from it before the boot tick. The key is unchanged — exact size and
+`mtimeMs`, so a mirror file rsync grew since the write misses and is re-read —
+and the boot pass still runs (priming), now as a stat per file. Measured on a
+copy of the production database over the real 47k-file mirror: the boot pre-pass
+went from 10–25 s to 0.10–0.19 s, and `/api/version` answered 3.85–9.97 s after
+process start over six warm boots (17–32 s cold). The plans stage, not the
+pre-pass, sets that spread: the 9.97 s boot spent 8.2 s in it. The file holds,
+per remote root, only the files that root's latest pass walked and only entries
+with a cwd (7.7 MB for 47,123 entries; one write 21–27 ms, one load ~17 ms). It is written by tmp-and-rename after the first
+tick, then at most every 10 min, and at shutdown — and only when something
+changed. The file records a derivation key — a hash of the source of the code
+that derives a start cwd (`firstCwd`, `isApiRequestLine`, `stripWorktree`,
+`collectStartCwds`) — and a file written by different code is not used, so a
+change to that derivation re-reads the mirror once instead of never. Only the
+configured remote roots are loaded and written; a root removed from the config
+drops out at the next write. A missing, truncated or malformed file seeds nothing and the boot pass
+is the cold read. To reset it, stop serve first — `make stop`,
+`rm data/prepass-memo.json`, `make start`: serve writes its in-memory memo at
+shutdown, so a file deleted under a running serve comes back at the next
+`make restart`. `ingest`, `sync` and the backfill neither read nor write it.
+
 Priming is **opt-in, and only `serve` opts in** (`IngestSources.primeStartCwds`,
 default false). It buys a long-lived process cheap later ticks; a one-shot
 `usage ingest` / `usage sync` is a fresh process with no later tick to spend a

@@ -29,7 +29,7 @@
 import { join } from "node:path";
 import type { OpencodeReportedReading } from "./config";
 import type { AgentTypeRecord } from "./parse";
-import { makeScanner, type RootConfig } from "./scan";
+import { makeScanner, startCwdMemoSidecar, type RootConfig } from "./scan";
 import type { FolderNameTest, SqliteStore } from "./store";
 import { liveSessionTitle, shortHostname } from "./store";
 import { stylesheet } from "./styles";
@@ -348,6 +348,13 @@ export interface StartServerOptions {
    * `DEFAULT_SESSION_REGISTRY_DIR`, so production gets it and nothing else does.
    */
   sessionRegistryDir?: string | null;
+  /**
+   * The prepass memo sidecar (`startCwdMemoSidecar`): loaded before the boot
+   * tick so its pre-pass reads warm, written after a tick at most every 10 min
+   * and at `stop()`. `main.ts serve` passes one beside its database; absent or
+   * null, nothing is read or written — the default for every test server.
+   */
+  startCwdMemoPath?: string | null;
   /**
    * Sweep cadence for the in-process reaper. Defaults to `REAPER_INTERVAL_MS`
    * (60 s — the interval the acceptance test's "gone within one reaper interval"
@@ -1726,14 +1733,27 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   } catch (e) {
     console.warn(`[names] folder set warm failed: ${(e as Error).message}`);
   }
-  tick();
+  // The boot tick's pre-pass is ~23 s cold over the macpro mirror, ~0.3 s warm:
+  // seed the memo first, then persist it after ticks (throttled) and at stop.
+  const memoSidecar = opts.startCwdMemoPath
+    ? startCwdMemoSidecar(opts.startCwdMemoPath, { roots: remoteRoots.map((r) => r.dir) })
+    : null;
+  memoSidecar?.load();
+  const tickThenPersist = () => {
+    try {
+      tick();
+    } finally {
+      memoSidecar?.afterTick(Date.now());
+    }
+  };
+  tickThenPersist();
   if (intervalMinutes > 0) {
     // FROM THE END OF THE TICK, not from its start: see `startTickLoop`. With
     // `setInterval` a 93.8 s tick on a 60 s interval had the next one already
     // due when it returned, so ticks chained and the request path got the
     // sliver between them (measured 2026-09-06).
     tickLoop = startTickLoop({
-      tick,
+      tick: tickThenPersist,
       intervalMs: tickIntervalMs,
       // A CAUGHT THROW IS STILL A FAILED TICK, and without this handler it was
       // invisible to everything except the log. `claudeusage_ingest_errors_total`
@@ -1849,6 +1869,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       // The same argument as the forced mirror below: an orderly restart is
       // exactly when a buffered write should be paid, not dropped.
       flushAgentFinishes();
+      memoSidecar?.atShutdown();
       // Force the mirror out on the way down: an orderly restart is exactly the
       // case the mirror exists for, and the normal write throttle would
       // otherwise drop the last ~15s of heartbeats on the floor.

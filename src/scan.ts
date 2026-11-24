@@ -16,6 +16,7 @@ import {
   type Dirent,
   type Stats,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { basename } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -23,6 +24,7 @@ import {
   agentLinksFromEntry,
   agentTypeFromEntry,
   agentIdFromPath,
+  API_REQUEST_LINE_PREFIX,
   customTitleFromEntry,
   firstUserTextFromEntry,
   isApiRequestLine,
@@ -54,7 +56,7 @@ import {
   type ReviewRun,
   type SubagentMeta,
 } from "./pipeline-markers";
-import { remoteProjectRoot, stripWorktree, type IsProjectRoot } from "./project";
+import { remoteProjectRoot, stripWorktree, stripWorktreeSource, type IsProjectRoot } from "./project";
 import {
   jiraKeysFromEntry,
   SessionFileAggregate,
@@ -64,6 +66,7 @@ import {
 } from "./session-files";
 // The filesystem half of the same vocabulary, split off so `project.ts` can stay
 // a browser-safe leaf — see `projectroot.ts`.
+import { writeJsonAtomic } from "./jsonfile";
 import { gitProjectRoot } from "./projectroot";
 import { jsonlEntryTest } from "./walk";
 
@@ -1201,7 +1204,9 @@ function* walkFrom(
  * BETWEEN the walk and the stat is evicted.
  *
  * STALENESS, accepted: a rewrite that preserves byte length within one
- * `mtimeMs` reads as unchanged and keeps the memoised cwd. The cursor path
+ * `mtimeMs` reads as unchanged and keeps the memoised cwd — across restarts
+ * too, since the sidecar carries the entry until the file changes or the
+ * derivation key does. The cursor path
  * already accepts exactly this (`needsRead`/`scanFile` compare the same pair).
  * On the only tree this actually runs over the window is a whole SECOND, not a
  * millisecond: rsync stamps whole-second mtimes on the mirror. `size` still
@@ -1229,6 +1234,229 @@ const primedRoots = new Set<string>();
 export function resetStartCwdMemo(): void {
   startCwdMemo.clear();
   primedRoots.clear();
+  lastPassByRoot.clear();
+  memoChangedSinceSave = false;
+  savedPaths = null;
+}
+
+/**
+ * Per remote root, the files its LATEST `collectStartCwds` pass walked and kept
+ * in the memo — or, for a root with no pass in this process yet, the files the
+ * sidecar listed for it. This is what the sidecar persists, so an entry for a
+ * file `rsync --delete` removed drops out at the next write, where the memo
+ * itself keeps it until the process restarts.
+ *
+ * Every pass walks the WHOLE root (`scan` hands in `walkJsonl(cfg.dir)`, the
+ * backfill walks it itself), so "the latest pass" is the root's complete file
+ * set. Per ROOT, not process-wide: a pass over one mirror says nothing about
+ * another's files, and pruning to the union of the latest pass would drop them.
+ */
+const lastPassByRoot = new Map<string, string[]>();
+/** A pass stored a new or changed entry WITH a cwd, or the load dropped a root, since the last load/save. */
+let memoChangedSinceSave = false;
+/** The paths the sidecar held when last loaded or written; null = never. */
+let savedPaths: Set<string> | null = null;
+
+/** On-disk shape of the prepass memo sidecar. Paths are relative to their root. */
+interface StartCwdMemoFile {
+  v: 1;
+  /** `startCwdDerivationKey()` of the code that derived these cwds. */
+  derivation: string;
+  roots: Record<string, Array<[string, number, number, string]>>;
+}
+
+/**
+ * The code the persisted cwds came from, as text: everything between a
+ * transcript's bytes and the memoised value — `firstCwd` (and the
+ * `isApiRequestLine` skip it applies), `stripWorktree`, and `collectStartCwds`,
+ * which composes them. A sidecar entry is a hit on (size, mtimeMs) alone, so
+ * without this a change to any of them would never reach an unchanged mirror
+ * file; before the sidecar, every restart re-derived it.
+ *
+ * Bun's `Function.prototype.toString` returns the TRANSPILED body, so a
+ * comment-only edit keeps the key and a Bun upgrade that reformats output costs
+ * one cold pass.
+ */
+export function startCwdDerivationSource(): string {
+  return [
+    String(firstCwd),
+    API_REQUEST_LINE_PREFIX,
+    String(isApiRequestLine),
+    stripWorktreeSource(),
+    String(collectStartCwds),
+  ].join("\n");
+}
+
+let derivationKey: string | null = null;
+/** sha256 (first 16 hex) of `startCwdDerivationSource()`; a mismatch retires the sidecar. */
+export function startCwdDerivationKey(): string {
+  derivationKey ??= createHash("sha256").update(startCwdDerivationSource()).digest("hex").slice(0, 16);
+  return derivationKey;
+}
+
+/**
+ * Seed the in-memory `firstCwd` memo from the sidecar at `path` (the BOOT
+ * MEMO): the cold pre-pass is ~23 s over 47k mirror files, the warm one a stat
+ * per file. Entries are trusted only as far as the in-memory ones are — the
+ * pass still compares exact size and `mtimeMs` and re-reads on any mismatch.
+ *
+ * A missing, truncated or malformed file seeds nothing and the boot pass is
+ * the full cold read it always was; a malformed ENTRY in an otherwise valid file
+ * is skipped alone. Never throws. Does NOT mark any root primed: the boot tick
+ * still runs the (now warm) pass, which is what re-validates every entry.
+ */
+export function loadStartCwdMemo(
+  path: string,
+  opts: { roots?: Iterable<string> } = {},
+): { ok: true; entries: number } | { ok: false; reason: string } {
+  const configured = opts.roots === undefined ? null : new Set(opts.roots);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    return { ok: false, reason: code === "ENOENT" ? "no sidecar" : (e as Error).message };
+  }
+  const file = parsed as Partial<StartCwdMemoFile> | null;
+  if (
+    !file || file.v !== 1 ||
+    typeof file.roots !== "object" || file.roots === null || Array.isArray(file.roots) ||
+    !Object.values(file.roots).every(Array.isArray)
+  ) {
+    return { ok: false, reason: "unrecognised sidecar shape" };
+  }
+  if (file.derivation !== startCwdDerivationKey()) {
+    return { ok: false, reason: "derived by different code" };
+  }
+  const seen = new Set<string>();
+  // A root no longer configured is not loaded, and the next write drops it.
+  let dropped = false;
+  for (const [root, rows] of Object.entries(file.roots)) {
+    if (configured && !configured.has(root)) {
+      dropped = true;
+      continue;
+    }
+    const paths: string[] = [];
+    for (const row of rows) {
+      if (!Array.isArray(row) || row.length !== 4) continue;
+      const [rel, size, mtimeMs, cwd] = row as unknown[];
+      if (
+        typeof rel !== "string" || !rel ||
+        typeof size !== "number" || !Number.isFinite(size) ||
+        typeof mtimeMs !== "number" || !Number.isFinite(mtimeMs) ||
+        typeof cwd !== "string" || !cwd
+      ) continue;
+      const full = rel.startsWith("/") ? rel : `${root}/${rel}`;
+      // The process's own entry, if any, is fresher than the file's.
+      if (!startCwdMemo.has(full)) startCwdMemo.set(full, { size, mtimeMs, cwd });
+      paths.push(full);
+      seen.add(full);
+    }
+    if (!lastPassByRoot.has(root)) lastPassByRoot.set(root, paths);
+  }
+  savedPaths = seen;
+  memoChangedSinceSave = dropped;
+  return { ok: true, entries: seen.size };
+}
+
+/**
+ * Write the memo's persistable entries to `path` by tmp-and-rename: for each
+ * root, the files its latest pass walked (see `lastPassByRoot`), and of those
+ * only the ones with a cwd — a cwd-less entry is a cheap miss and 325 of 47,448
+ * mirror files would otherwise be dead weight. With `roots`, only those roots
+ * are written (serve passes its configured remotes, so a removed or re-spelled
+ * root does not ride along forever). Returns null, writing nothing, when no
+ * pass has run or nothing changed since the last load or write. Throws on an
+ * I/O failure; the caller decides how loud that is.
+ */
+export function saveStartCwdMemo(
+  path: string,
+  opts: { roots?: Iterable<string> } = {},
+): { entries: number; bytes: number } | null {
+  if (lastPassByRoot.size === 0) return null;
+  const configured = opts.roots === undefined ? null : new Set(opts.roots);
+  const roots: StartCwdMemoFile["roots"] = {};
+  const paths = new Set<string>();
+  for (const [root, files] of lastPassByRoot) {
+    if (configured && !configured.has(root)) continue;
+    const rows: Array<[string, number, number, string]> = [];
+    const prefix = `${root}/`;
+    for (const f of files) {
+      const m = startCwdMemo.get(f);
+      if (!m || !m.cwd || paths.has(f)) continue; // load refuses "" too
+      paths.add(f);
+      rows.push([f.startsWith(prefix) ? f.slice(prefix.length) : f, m.size, m.mtimeMs, m.cwd]);
+    }
+    roots[root] = rows;
+  }
+  if (!memoChangedSinceSave && savedPaths && sameSet(paths, savedPaths)) return null;
+  const body: StartCwdMemoFile = { v: 1, derivation: startCwdDerivationKey(), roots };
+  writeJsonAtomic(path, body, 0);
+  savedPaths = paths;
+  memoChangedSinceSave = false;
+  return { entries: paths.size, bytes: statSync(path).size };
+}
+
+function sameSet(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const x of a) if (!b.has(x)) return false;
+  return true;
+}
+
+/** Ten minutes between sidecar writes — a write is ~7.7 MB of JSON. */
+export const START_CWD_MEMO_WRITE_INTERVAL_MS = 10 * 60_000;
+
+/**
+ * The serve process's handle on the sidecar: `afterTick` writes at most once per
+ * `intervalMs` (the first pass's result at once, so a cold boot leaves a
+ * sidecar behind even if the process is later killed), `atShutdown` writes
+ * whatever changed. Neither throws; both report through `log`. A FAILED write
+ * also starts the interval — an unwritable target would otherwise re-serialise
+ * and fsync the whole memo on every tick. `roots` is the configured remote set:
+ * only those are loaded and written.
+ */
+export function startCwdMemoSidecar(
+  path: string,
+  opts: { roots: Iterable<string>; intervalMs?: number; log?: (line: string) => void },
+): { load(): void; afterTick(nowMs: number): void; atShutdown(): void } {
+  const roots = [...opts.roots];
+  const intervalMs = opts.intervalMs ?? START_CWD_MEMO_WRITE_INTERVAL_MS;
+  const log = opts.log ?? ((line: string) => console.log(line));
+  let lastWriteMs = -Infinity;
+  const write = (why: string): void => {
+    const started = performance.now();
+    try {
+      const r = saveStartCwdMemo(path, { roots });
+      if (r) {
+        log(
+          `[prepass] memo sidecar written (${why}): ${r.entries} entries, ` +
+            `${(r.bytes / 1e6).toFixed(1)} MB in ${Math.round(performance.now() - started)} ms`,
+        );
+      }
+    } catch (e) {
+      log(`[prepass] memo sidecar write failed (${why}): ${(e as Error).message}`);
+    }
+  };
+  return {
+    load() {
+      const started = performance.now();
+      const r = loadStartCwdMemo(path, { roots });
+      const ms = Math.round(performance.now() - started);
+      log(
+        r.ok
+          ? `[prepass] memo sidecar loaded: ${r.entries} entries in ${ms} ms`
+          : `[prepass] memo sidecar not used (${r.reason}); boot pass reads cold`,
+      );
+    },
+    afterTick(nowMs) {
+      if (nowMs - lastWriteMs < intervalMs) return;
+      lastWriteMs = nowMs;
+      write("tick");
+    },
+    atShutdown() {
+      write("shutdown");
+    },
+  };
 }
 
 /**
@@ -1274,6 +1502,7 @@ export function collectStartCwds(
   files?: Iterable<string>,
 ): Set<string> {
   const cwds = new Set<string>();
+  const walked: string[] = [];
   for (const file of files ?? walkJsonl(root)) {
     let st: Stats;
     try {
@@ -1300,7 +1529,12 @@ export function collectStartCwds(
       }
       cwd = read.cwd === undefined ? undefined : stripWorktree(read.cwd);
       startCwdMemo.set(file, { size: st.size, mtimeMs: st.mtimeMs, cwd });
+      // Only an entry with a cwd changes what the sidecar holds: a cwd-less
+      // one (or an all-slash `""`) is never written, and a persisted path
+      // turning cwd-less shows up as a changed path set at save.
+      if (cwd) memoChangedSinceSave = true;
     }
+    walked.push(file);
     // Tested on the STRIPPED value, where the pre-memo code tested the raw one
     // (`if (cwd) cwds.add(stripWorktree(cwd))`). Only all-slash cwds move (`//`,
     // `///`, …): truthy, but they strip to `""`. It used to add `""` as a
@@ -1313,6 +1547,7 @@ export function collectStartCwds(
     if (cwd) cwds.add(cwd);
   }
   primedRoots.add(root);
+  lastPassByRoot.set(root, walked);
   return cwds;
 }
 

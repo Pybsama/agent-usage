@@ -157,8 +157,15 @@ returns once the job is *spawned*, not once its listener is *bound*, so a single
 curl fails intermittently on a perfectly healthy deploy; measured on the
 reference host, the first attempt is refused and the second answers, and a total
 failure takes ~57 s to report. The budget was 30 s until 2026-11-16, when
-serve's boot (store open, first ingest, plans rollup, all before the bind)
-measured ~33 s on a 762k-row database and healthy restarts false-failed. Every attempt but the last is `-fs` (an expected
+serve's boot measured ~33 s on a 762k-row database and healthy restarts
+false-failed. Serve **binds before** its boot tick (`Bun.serve` in
+`startServer`, then the synchronous first `tick()`: first ingest, plans
+rollup), so a probe during that tick is accepted and **times out** at
+`--max-time 2` rather than being refused. Since the prepass memo sidecar
+(`data/prepass-memo.json`, see [cross-machine](./cross-machine.md)) a restart
+answered in 3.85–9.97 s over six boots, the spread set by the plans stage
+rather than the pre-pass; a boot without one — first deploy, file deleted or unreadable
+— still took 17–32 s, which is why the budget stays at 60 s. Every attempt but the last is `-fs` (an expected
 refusal on the way to a green restart is not worth printing); the last is
 `-fsS`, so the one failure you do see says *why* — refused, timed out, or a 500.
 `restart` and `deploy` both end in it.

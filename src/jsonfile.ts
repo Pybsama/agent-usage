@@ -17,7 +17,8 @@ import {
 import { basename, dirname, join } from "node:path";
 
 /**
- * Write `value` as pretty-printed JSON to `path` (creating the parent dir).
+ * Write `value` as JSON to `path` (creating the parent dir), pretty-printed
+ * unless `indent` is 0 — the prepass memo sidecar is ~7.7 MB and nobody reads it.
  *
  * TEMP + RENAME, not a plain write. A truncating `writeFileSync` is visible to
  * readers in its half-written state, and these files have readers that hit them
@@ -42,14 +43,14 @@ import { basename, dirname, join } from "node:path";
  * zero-length file. Which is precisely the silent fallback this function's whole
  * design is arguing against, arrived at by the other door.
  */
-export function writeJsonAtomic(path: string, value: unknown): void {
+export function writeJsonAtomic(path: string, value: unknown, indent = 2): void {
   const dir = dirname(path);
   mkdirSync(dir, { recursive: true });
   const tmp = join(dir, `.${basename(path)}.${process.pid}.tmp`);
   try {
     const fd = openSync(tmp, "w");
     try {
-      writeFileSync(fd, JSON.stringify(value, null, 2) + "\n");
+      writeFileSync(fd, JSON.stringify(value, null, indent) + "\n");
       fsyncSync(fd);
     } finally {
       closeSync(fd);

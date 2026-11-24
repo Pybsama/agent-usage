@@ -42,6 +42,16 @@ export function stripWorktree(cwd: string): string {
 }
 
 /**
+ * The code `stripWorktree` runs, as text — part of the prepass memo sidecar's
+ * derivation key (`startCwdDerivationKey` in `scan.ts`), so changing how a
+ * worktree is stripped retires every persisted cwd without anyone bumping a
+ * version.
+ */
+export function stripWorktreeSource(): string {
+  return [String(WORKTREE_RE), String(trimSlash), String(stripWorktree)].join("\n");
+}
+
+/**
  * Build an `IsProjectRoot` predicate for a REMOTE transcript tree from the set
  * of session START `cwd`s observed in that tree (the first cwd of each
  * transcript file, already worktree-stripped).

@@ -100,8 +100,9 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   of a per-process TTL cache (`FOLD_CACHE_MS`, `src/routes.ts`); a `?hours=` read
   is deliberately outside it. Measure the STORE method, not the route, or restart
   between arms. Same shape for memory: `serve` alone opens SQLite with a 64 MiB
-  page cache (`SERVE_PAGE_CACHE_KIB`, `src/main.ts`), which is ~270 MB of RSS
-  after an overview paint — see `docs/api.md#cached-folds` and
+  page-cache BUDGET (`SERVE_PAGE_CACHE_KIB`, `src/main.ts`) — a ceiling the cache
+  grows into, not RSS; the whole process measured ~271 MB RSS (2026-09-06) after an overview
+  paint (115 MB with SQLite's default cache) — see `docs/api.md#cached-folds` and
   `docs/architecture.md`.
 - `scripts/live-attach.sh` is zsh and is excluded from shellcheck (SC1071). The file
   set is spelled once, in the Makefile's `SHELL_SRC`.

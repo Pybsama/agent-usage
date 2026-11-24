@@ -111,8 +111,9 @@ two-argument form the scanner now calls, it is 60-70 ms in-process, and 0.068 s
 as `stage="prepass"` on a scratch serve whose gate was re-opened the same way —
 by removing one mirror cursor from a copy of the database.
 
-The **boot** tick still pays the full ~10-13 s read, so a scrape that lands on
-it is still censored — one tick per process start. That read is deliberately
+The **boot** tick still pays the full 10–25 s read when it has no memo
+sidecar (see [cross-machine](./cross-machine.md)) — 0.1–0.2 s when it has one —
+so a scrape that lands on a cold boot is still censored, one tick per process start. That read is deliberately
 pinned there: the serve tick asks for **priming**, so a remote root whose memo is
 cold runs its pre-pass even when the cursor gate is shut, and a restart during an
 idle mirror cannot defer the cold read onto a later `phase="steady"` tick. The

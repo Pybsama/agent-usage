@@ -31,7 +31,7 @@
 
 import { homedir } from "node:os";
 import { mkdirSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import type { RootConfig } from "./scan";
 import { OPENCODE_PROVIDER } from "./opencode-ingest";
 import {
@@ -1356,6 +1356,10 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // inside `startServer` so no test constructing a server starts writing to
     // the production record.
     weeklyGaugePath: DEFAULT_WEEKLY_GAUGE_PATH,
+    // The prepass memo sidecar sits beside the database it was built for; an
+    // in-memory database gets none. To reset it, stop serve before deleting:
+    // shutdown writes the in-memory memo back.
+    startCwdMemoPath: dbPath === ":memory:" ? null : join(dirname(dbPath), "prepass-memo.json"),
     // ...and where a counter reset declared on the card persists (same rule).
     weeklyResetPath: DEFAULT_WEEKLY_RESET_PATH,
     fableResetPath: DEFAULT_FABLE_RESET_PATH,

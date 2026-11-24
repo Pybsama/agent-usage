@@ -567,7 +567,7 @@ endif
 # the same gap for a `Type=simple` unit: it returns once the process is forked,
 # and "forked" is not "bound". Measured on this host: the first
 # attempt is refused outright and the second, a second later, answers. Poll
-# instead, for 30 seconds, which is well past that.
+# instead, for 60 seconds (why 60, below).
 #
 # Bounded on the WALL CLOCK ($$SECONDS) rather than on an attempt count. An
 # attempt costs a curl (up to `--max-time 2`) plus a 1s sleep, so a 30-ITERATION
@@ -579,11 +579,16 @@ endif
 # EXPECTED to fail, and `curl: (7) Failed to connect` on the way to a green
 # restart reads like a broken deploy. The last attempt is `-fsS` precisely
 # because it is the one that ends in a failure message, and "connection refused"
-# (job never came up) vs "operation timed out" (up but wedged) vs a 500 are
-# three different mornings.
+# (job never came up) vs "operation timed out" (up but wedged, or still in its
+# boot tick) vs a 500 are three different mornings.
 #
-# 60, not 30: serve binds only after its boot ingest and plans rollup, measured
-# at ~33s on 2026-11-16 (762k rows), so 30s false-failed healthy restarts.
+# 60, not 30: serve BINDS before its boot tick (`Bun.serve` in `startServer`,
+# then the synchronous first `tick()`), so a probe during that tick is accepted
+# and times out at --max-time 2 rather than being refused. The tick took ~33s on
+# 2026-11-16 (762k rows) and 30s false-failed healthy restarts. A restart with
+# the prepass memo sidecar answered in 3.85-9.97s (six boots, 2026-11-24; the
+# plans stage sets the spread), but a boot without one
+# (first deploy, deleted or unreadable file) still took 17-32s.
 .PHONY: smoke
 smoke: ## Curl the running dashboard until it answers (up to 60s)
 	@budget=60; \
