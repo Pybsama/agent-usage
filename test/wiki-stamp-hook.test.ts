@@ -37,23 +37,52 @@ afterAll(cleanupTempDirs);
  * to resolve would build a PATH identical to the ordinary one and make the
  * absence tests vacuously green.
  */
-function binWith(opts: { jq?: boolean; bun?: string | false }): string {
+function binWith(opts: { jq?: boolean; bun?: string | false; trace?: string }): string {
   const bin = tempDir("cu-wikistamp-bin-");
   const tools = ["bash", "cat", "awk", "date", "dirname", "mkdir", "rm", "sleep"];
   if (opts.jq !== false) tools.push("jq");
+  const place = (real: string, t: string) =>
+    opts.trace && t !== "bash" ? traceShim(real, t, join(bin, t), opts.trace) : symlinkSync(real, join(bin, t));
   for (const t of tools) {
     const real = Bun.which(t);
     expect(real, `${t} must be on this host's PATH for the fake bin to be honest`).toBeTruthy();
-    symlinkSync(real!, join(bin, t));
+    place(real!, t);
   }
   if (opts.bun === false) {
     expect(Bun.which("bun")).toBeTruthy();
   } else if (typeof opts.bun === "string") {
-    symlinkSync(opts.bun, join(bin, "bun"));
+    place(opts.bun, "bun");
   } else {
-    symlinkSync(Bun.which("bun")!, join(bin, "bun"));
+    place(Bun.which("bun")!, "bun");
   }
   return bin;
+}
+
+/**
+ * A tool that logs `<name>\t<stdout kind>\t<stdin bytes>` and then runs the real
+ * one. The stdout kind tells the hook's two `cat`s apart — `$(cat)` (the slow
+ * path, a pipe) from the EXIT trap's drain (`/dev/null`). Only `awk`'s and
+ * `cat`'s stdin is counted, since counting means reading it: `cat`'s count is
+ * what shows the drain received the unread rest, rather than the shell reading
+ * it first with a builtin.
+ */
+function traceShim(real: string, name: string, at: string, log: string): void {
+  const [wc, mktemp, rm] = ["wc", "mktemp", "rm"].map((t) => Bun.which(t)!);
+  const q = JSON.stringify;
+  const counted = name === "awk" || name === "cat"
+    ? `t=$(${q(mktemp)}); ${q(Bun.which("cat")!)} > "$t"; n=$(${q(wc)} -c < "$t"); n=\${n//[[:space:]]/}\n` +
+      `printf '%s\t%s\t%s\n' ${q(name)} "$o" "$n" >> ${q(log)}\n${q(real)} "$@" < "$t"; rc=$?; ${q(rm)} -f "$t"; exit $rc\n`
+    : `printf '%s\t%s\t-\n' ${q(name)} "$o" >> ${q(log)}\nexec ${q(real)} "$@"\n`;
+  writeFileSync(
+    at,
+    `#!/bin/bash\nif [ -p /dev/stdout ]; then o=pipe; elif [ -c /dev/stdout ]; then o=dev; else o=file; fi\n${counted}`,
+  );
+  chmodSync(at, 0o755);
+}
+
+/** The trace `binWith({ trace })` wrote, one `[name, stdout, stdinBytes]` per exec. */
+function readTrace(log: string): string[][] {
+  return existsSync(log) ? readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => l.split("\t")) : [];
 }
 
 /**
@@ -308,62 +337,34 @@ describe("end to end, with the real CLI", () => {
 });
 
 describe("the cost on the tool path", () => {
-  // The measurements live in ONE place — the banner of
-  // `scripts/wiki-stamp-hook.sh` — because two copies drifted (a bun start was
-  // 8.2 ms there and 7.5 ms in the CLI suite, and "25 runs" described a loop
-  // that ran 15).
-  //
-  // The ceilings asserted here are the plan's budgets — 20 ms for the no-op
-  // path and 150 ms for a stamp — not the measurements: the point is to fail
-  // when the gate grows a dependency, not to pin this machine's speed. MEDIAN,
-  // not max, because a shared CI runner's worst sample says nothing about the
-  // hook.
-  const N = 15;
+  // Structural, not timed: the millisecond budgets these replace (20 ms no-op,
+  // 150 ms stamp) failed on shared CI runners. A trace records one thing:
+  // each exec of a shimmed file in the fake `bin` (every `binWith` tool except
+  // `bash`). The tests pin that sequence exactly, so adding or removing a
+  // shimmed exec (say `dirname` -> `${self%/*}`) fails. Everything else the
+  // hook does is unseen. The 4 MiB
+  // test below bounds the one builtin cost that matters, reading the payload,
+  // through the drain's byte count. The ms figures live in the banner of
+  // `scripts/wiki-stamp-hook.sh` as measurements; nothing asserts them.
 
-  async function medianMs(fn: () => Promise<unknown>): Promise<number> {
-    const samples: number[] = [];
-    for (let i = 0; i < N; i++) {
-      const t0 = performance.now();
-      await fn();
-      samples.push(performance.now() - t0);
-    }
-    samples.sort((a, b) => a - b);
-    return samples[Math.floor(samples.length / 2)]!;
-  }
-
-  test("the no-op path costs about what an empty shell costs", async () => {
-    const bin = binWith({});
+  test("the no-op path execs one awk and nothing else", async () => {
+    const trace = join(tempDir("cu-wikistamp-trace-"), "trace.tsv");
+    const bin = binWith({ trace });
     const payload = payloadFor(WRITE_PAYLOAD, "/nonexistent-repo/src/server.ts");
-    const shell = await medianMs(async () => {
-      const p = Bun.spawn({ cmd: ["/bin/bash", "-c", ":"], stdout: "ignore", stderr: "ignore" });
-      await p.exited;
-    });
-    const hook = await medianMs(() =>
-      runHook(payload, { WIKI_STAMP_ROOTS: "/nonexistent-wiki-root" }, bin),
-    );
-    expect(hook).toBeLessThan(20);
-    // And it is a spawn cost, not a gate cost: the gate itself is within a few
-    // milliseconds of doing nothing at all.
-    expect(hook - shell).toBeLessThan(15);
+    const out = await runHook(payload, { WIKI_STAMP_ROOTS: "/nonexistent-wiki-root" }, bin);
+    expect(out).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(readTrace(trace).map(([name]) => name)).toEqual(["awk"]);
   });
 
-  test("an uncontended stamp stays under the 150 ms budget", async () => {
+  test("an uncontended stamp execs two awks, one dirname and one bun", async () => {
     const root = tempDir("cu-wikistamp-budget-");
     const state = tempDir("cu-wikistamp-budget-state-");
-    const bin = binWith({});
-    let n = 0;
-    const hook = await medianMs(async () => {
-      // A FRESH page each run: stamping an already-stamped page skips the write
-      // and would measure the cheap path while claiming to measure the dear one.
-      const page = join(root, `p${n++}.md`);
-      writeFileSync(page, "# Page\n");
-      await runHook(payloadFor(WRITE_PAYLOAD, page), {
-        WIKI_STAMP_ROOTS: root,
-        WIKI_STAMP_STATE_DIR: state,
-      }, bin);
-      expect(readFileSync(page, "utf8")).toContain("sessions: [");
-    });
-    expect(hook).toBeLessThan(150);
+    const trace = join(tempDir("cu-wikistamp-trace-"), "trace.tsv");
+    const page = join(root, "p.md");
+    writeFileSync(page, "# Page\n");
+    await runHook(payloadFor(WRITE_PAYLOAD, page), { WIKI_STAMP_ROOTS: root, WIKI_STAMP_STATE_DIR: state }, binWith({ trace }));
+    expect(readFileSync(page, "utf8")).toContain("sessions: [");
+    expect(readTrace(trace).map(([name]) => name)).toEqual(["awk", "awk", "dirname", "bun"]);
   });
 });
 
@@ -695,27 +696,23 @@ describe("the cost of a large payload", () => {
     return JSON.stringify({ ...base, tool_input: toolInput, tool_response: { filePath: file } });
   }
 
-  const N = 9;
-  async function medianMs(fn: () => Promise<unknown>): Promise<number> {
-    const samples: number[] = [];
-    for (let i = 0; i < N; i++) {
-      const t0 = performance.now();
-      await fn();
-      samples.push(performance.now() - t0);
-    }
-    samples.sort((a, b) => a - b);
-    return samples[Math.floor(samples.length / 2)]!;
-  }
-
-  test("a 4 MiB no-op payload costs the no-op budget, not a pass over 4 MiB", async () => {
+  test("a 4 MiB no-op payload never reads past the prefix: awk sees 8 KiB and cat only drains", async () => {
     // `input="$(cat)"` plus an awk pass over the whole payload measured 199 ms
-    // on 4 MiB — paid on EVERY Write in every repo, wiki or not.
-    const bin = binWith({});
+    // on 4 MiB — paid on EVERY Write in every repo, wiki or not. The EXIT
+    // trap's drain runs `cat` either way, so what tells the paths apart is
+    // where `cat` writes: `/dev/null` (drain) or a pipe (`$(cat)`). The drain's
+    // byte count closes the other hole: a builtin read of the rest (`read -d ""`,
+    // over a second on 4 MiB) execs nothing, so only an EMPTY drain gives it away. The
+    // payload is ASCII and bash reads a pipe byte by byte for `read -n`, so the
+    // split is exact: the 8 KiB prefix plus everything else, to the byte.
+    const trace = join(tempDir("cu-wikistamp-trace-"), "trace.tsv");
     const payload = bigPayload("/nonexistent-repo/src/server.ts", 4 * 1024 * 1024, false);
-    const hook = await medianMs(() =>
-      runHook(payload, { WIKI_STAMP_ROOTS: "/nonexistent-wiki-root" }, bin),
-    );
-    expect(hook).toBeLessThan(20);
+    const out = await runHook(payload, { WIKI_STAMP_ROOTS: "/nonexistent-wiki-root" }, binWith({ trace }));
+    expect(out).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(readTrace(trace)).toEqual([
+      ["awk", "pipe", "8192"],
+      ["cat", "dev", String(Buffer.byteLength(payload) - 8192)],
+    ]);
   });
 
   test("a large payload does not break the WRITER's pipe", async () => {

@@ -26,8 +26,8 @@
 # the roots, and only a match spends a process on `bun`.
 #
 # THE ONE PLACE THE NUMBERS LIVE. Measured on example-laptop (M4 Max),
-# 2026-09-15, medians of 15 runs each, all in one pass — the test suite asserts
-# budgets (20 ms / 150 ms), not these:
+# 2026-09-15, medians of 15 runs each, all in one pass — nothing asserts these;
+# the test suite traces which tools the hook execs and how many bytes they read:
 #
 #   bare `bash -c :`                       1.6 ms
 #   `bun -e 1`                             8.0 ms

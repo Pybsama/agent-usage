@@ -269,10 +269,17 @@ the page is known; the id itself never reaches the record, since escaping
 untrusted text into JSON is exactly the machinery this hook does not have.
 
 **Measured on example-laptop (M4 Max), medians of 15 runs**, and stated in one
-place — the banner of `scripts/wiki-stamp-hook.sh`. The suite asserts the plan's
-budgets (20 ms for the no-op path, 150 ms for a stamp), not those numbers.
+place — the banner of `scripts/wiki-stamp-hook.sh`. They are measurements, and
+nothing asserts them: the millisecond budgets the suite once held (20 ms no-op,
+150 ms stamp) failed on shared CI runners. The suite instead traces what the
+hook execs, through shims in its fake `bin`: the no-op path runs exactly one
+`awk`, over at most an 8 KiB prefix, a stamp runs `awk`, `awk`, `dirname`, `bun`, and on a
+4 MiB no-op payload the EXIT trap's drain `cat` receives every byte past the
+prefix — so the shell did not read the rest with a builtin either. A trace records
+only execs of the shimmed files in the fake `bin` (every tool there except
+`bash`); everything else the hook does is unseen.
 
-**The no-op budget is a claim about `file_path`-first payloads**, which is the
+**The cheap no-op path is a property of `file_path`-first payloads**, which is the
 shape Claude Code 2.1.272 emits — both real captured payloads in
 `test/fixtures/wiki-stamp/posttooluse-payloads.jsonl` spell `tool_input` as
 `{"file_path": …, "content": …}`. A payload whose `content` comes first defeats
@@ -400,5 +407,5 @@ is met.
 |---|---|
 | `test/wiki-stamp.test.ts` | the path gate and the line upsert for all four keys, plus the shape fixture |
 | `test/wiki-stamp-cli.test.ts` | the CLI as a subprocess: exit-0 invariant, atomic write, the lock and its two failure modes, the action flags and `--report` |
-| `test/wiki-stamp-hook.test.ts` | the shell hook: the `awk` extractor on real payloads, the gate, the root spellings the CLI accepts (symlinked, `//`, `..`, nested), no-jq, no-bun, the session-id rules, and the cost budgets |
+| `test/wiki-stamp-hook.test.ts` | the shell hook: the `awk` extractor on real payloads, the gate, the root spellings the CLI accepts (symlinked, `//`, `..`, nested), no-jq, no-bun, the session-id rules, and the cost on the tool path as exec traces (which tools run, how many bytes `awk` and the drain `cat` read) |
 | `test/wiki-stamp-plugin.test.ts` | the opencode plugin: what it exports, the parent walk, relative paths, `apply_patch` metadata, the spawn's two failure records — each asserting a stamp LANDED, or that no `bun` was started |

@@ -270,12 +270,12 @@ describe("v38: opencode reads the create's output", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  const part = (ms: number, command: string, output: string, updated = ms + 1000) => {
+  const part = (ms: number, command: string, output: string, updated = ms + 1000, session = "ses_root") => {
     n++;
     const msg = `msg_${String(n).padStart(4, "0")}`;
     db.query("INSERT INTO message VALUES (?, ?, ?, ?, ?)").run(
       msg,
-      "ses_root",
+      session,
       ms,
       updated,
       JSON.stringify({ role: "assistant", path: { cwd: API, root: API }, time: { created: ms } }),
@@ -283,7 +283,7 @@ describe("v38: opencode reads the create's output", () => {
     db.query("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)").run(
       `prt_${String(n).padStart(4, "0")}`,
       msg,
-      "ses_root",
+      session,
       ms,
       updated,
       JSON.stringify({
@@ -315,6 +315,17 @@ describe("v38: opencode reads the create's output", () => {
     part(T0 - 600_000, "gh pr create --draft --title t --body b", OUT, old);
     part(T0, compose(3339), "");
     expect(composed(read(T0 - 3_600_000).events)).toEqual([[3339, "example-org/meadow-web"]]);
+  });
+
+  test("a fork made after the parent's finished `gh pr create` reads the copied create's output", () => {
+    // opencode copies every part into the fork, under the call's own start, so
+    // the create's copy started before the fork existed: hints only, result included.
+    const create = "git push -q -u origin HEAD; gh pr create --draft --title t --body b";
+    part(T0, create, OUT);
+    db.query("INSERT INTO session VALUES (?, ?, ?, ?, ?)").run("ses_fork", null, API, "fork", T0 + 30_000);
+    part(T0, create, OUT, T0 + 31_000, "ses_fork");
+    part(T0 + 40_000, compose(3339), "", undefined, "ses_fork");
+    expect(composed(read().events)).toEqual([[3339, "example-org/meadow-web"]]);
   });
 
   test("without a create the compose keeps the session's directory", () => {

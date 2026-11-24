@@ -19,7 +19,7 @@ import { LivePlanIndex } from "../src/planlive";
 import { PlanRollupIndex } from "../src/planrollup";
 import { startServer } from "../src/server";
 import { SqliteStore } from "../src/store";
-import { EXEC, LINKED_REPO, SLATED_SLUG, seedPlanMerges, seedPlanStore, writePlanDir } from "./plan-fixture";
+import { EXEC, LINKED_REPO, SLATED_SLUG, seedPlanStore, writePlanDir } from "./plan-fixture";
 
 const T0 = Date.parse("2026-10-03T18:48:13.427Z");
 const at = (sec: number) => new Date(T0 + sec * 1000).toISOString();
@@ -120,17 +120,39 @@ describe("item 1: a branch target credits by head or not at all (v37, was the cl
 });
 
 describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () => {
-  /** Seed the plan fixture plus a branch-target review in a session that merged nothing. */
+  // Every date the tests join on sits one day back: /api/pipeline clamps
+  // `since` to now - PIPELINE_MAX_DAYS, so the shared fixture's fixed
+  // 2026-08-14 merge aged out of its window.
+  const D = Date.now() - 86_400_000;
+  const d = (min: number) => new Date(D + min * 60_000).toISOString();
+  const MERGED_AT = new Date(D + 45 * 60_000 + 5_000).toISOString();
+  // The export is listed after the merge it holds, as a real one is.
+  const LISTED_AT = d(60);
+  /** Seed the plan fixture, EXEC's #41 merge, and a branch-target review in a session that merged nothing. */
   const seedReview = (store: SqliteStore) => {
     seedPlanStore(store);
-    seedPlanMerges(store);
+    for (const kind of ["merge-cmd", "merge-ok"] as const) {
+      store.upsertPipelineEvent({
+        sessionId: EXEC,
+        uuid: `tu-41-${kind}`,
+        toolUseId: "tu-41",
+        seq: 0,
+        timestamp: d(45),
+        project: LINKED_REPO,
+        kind,
+        prNumber: kind === "merge-cmd" ? 41 : null,
+        repo: LINKED_REPO,
+        quote: "gh pr merge 41 --squash",
+        markersVersion: 5,
+      });
+    }
     store.upsertPipelineEvent({
       host: "mini",
       sessionId: "s_review",
       uuid: "launch",
       toolUseId: "tu_l",
       seq: 0,
-      timestamp: "2026-08-14T09:00:00.000Z",
+      timestamp: d(0),
       project: LINKED_REPO,
       kind: "review-launch",
       prNumber: null,
@@ -142,7 +164,7 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
     store.upsertReviewRun({
       agentId: "ag_l",
       sessionId: "s_review",
-      timestamp: "2026-08-14T09:20:00.000Z",
+      timestamp: d(20),
       findingsCount: 2,
       empirical: true,
       verdictQuote: "Verdict: 2 findings",
@@ -160,16 +182,16 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
     writeFileSync(
       join(remoteRoot, CONFIRM_EXPORT_FILE),
       JSON.stringify({
-        generatedAt: "2026-10-06T06:00:00.000Z",
+        generatedAt: LISTED_AT,
         host: "example-laptop",
         owners: ["RuneLind"],
         user: "RuneLind",
         repos: {
           "RuneLind/claude-usage": [
-            { pr: 41, sha: "abcdef41", subject: "t (#41)", mergedAt: "2026-08-14T09:45:05.000Z", author: "RuneLind", mergedBy: "RuneLind", headRef: "feat-x" },
+            { pr: 41, sha: "abcdef41", subject: "t (#41)", mergedAt: MERGED_AT, author: "RuneLind", mergedBy: "RuneLind", headRef: "feat-x" },
           ],
         },
-        listedAt: { "RuneLind/claude-usage": "2026-10-06T06:00:00.000Z" },
+        listedAt: { "RuneLind/claude-usage": LISTED_AT },
       }),
     );
     const srv = await startServer({
@@ -202,7 +224,7 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
       const store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
       seedReview(store);
       const heads: PrHeadRef[] = [
-        { repo: "RuneLind/claude-usage", prNumber: 41, headRef: "feat-x", mergedAt: "2026-08-14T09:45:05.000Z" },
+        { repo: "RuneLind/claude-usage", prNumber: 41, headRef: "feat-x", mergedAt: MERGED_AT },
       ];
       const planDir = writePlanDir(dir);
       const index = new LivePlanIndex({ planDir, muninnUrl: null });

@@ -72,7 +72,9 @@ describe("merge-confirm records open heads (round 15)", () => {
           upsertPrHeadOpen: (h) => void opens.push(h),
         },
         repos: [HUGINN],
-        repoPaths: undefined,
+        // Mapped only for a checkout case: unmapped, `resolveRepoPath` stats the
+        // real HUGINN/.git, which exists on the laptop and not on CI.
+        repoPaths: checkout ? { [HUGINN]: HUGINN } : undefined,
         repoUrls: { [HUGINN]: "RuneLind/huginn" },
         unconfirmed: [{ repo: HUGINN, prNumber: 7 }],
         merged: [],

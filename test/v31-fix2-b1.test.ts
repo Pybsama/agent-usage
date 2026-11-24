@@ -50,20 +50,25 @@ function claude(commands: string[], cwd: string, ctxOver: Record<string, unknown
 }
 
 describe("Q1: the plan rollup and /api/merges confirm an export-merged enqueue as /api/pipeline does", () => {
-  const ENQ_AT = "2026-08-14T10:00:00.000Z";
+  // Relative to now, together: /api/pipeline clamps `since` to
+  // now - PIPELINE_MAX_DAYS, so fixed dates age out of its window.
+  const ENQ_MS = Date.now() - 86_400_000;
+  const ENQ_AT = new Date(ENQ_MS).toISOString();
+  const MERGED_AT = new Date(ENQ_MS + 4 * 60_000).toISOString();
+  const LISTED_AT = new Date(Date.now() - 60_000).toISOString();
   const enqueue = `gh api graphql -f query='mutation{enqueuePullRequest(input:{pullRequestId:"${NODE}"}){clientMutationId}}'`;
   const exportJson = (nodeId: string) =>
     JSON.stringify({
-      generatedAt: "2026-10-06T06:00:00.000Z",
+      generatedAt: LISTED_AT,
       host: "example-laptop",
       owners: ["example-org"],
       user: "RuneLind",
       repos: {
         [SLUG]: [
-          { pr: 372, sha: "3fafe46", subject: "Merge the thing (#372)", mergedAt: "2026-08-14T10:04:00.000Z", author: "RuneLind", mergedBy: "RuneLind", nodeId },
+          { pr: 372, sha: "3fafe46", subject: "Merge the thing (#372)", mergedAt: MERGED_AT, author: "RuneLind", mergedBy: "RuneLind", nodeId },
         ],
       },
-      listedAt: { [SLUG]: "2026-10-06T06:00:00.000Z" },
+      listedAt: { [SLUG]: LISTED_AT },
     });
 
   test("GET /api/pipeline, /api/plans and /api/merges: merged and confirmed on all three", async () => {
@@ -101,7 +106,7 @@ describe("Q1: the plan rollup and /api/merges confirm an export-merged enqueue a
       // the resolution.
       const st = statSync(exportPath);
       writeFileSync(exportPath, exportJson(NODE.replace("GGg", "XXx")));
-      utimesSync(exportPath, st.atime, st.mtime);
+      utimesSync(exportPath, st.atimeMs / 1000, st.mtimeMs / 1000);
       expect((await merges())?.subject).toBe("Merge the thing (#372)");
     } finally {
       srv.stop();
