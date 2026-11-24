@@ -404,6 +404,17 @@ export interface SyncConfig {
    */
   planDir?: string;
   /**
+   * Run the serve tick's plans stage (plan index + rollup) on every Nth tick
+   * instead of every tick. Default 5; `1` is every tick, the behaviour before
+   * this key existed. A positive integer — anything else is refused.
+   *
+   * The boot tick always runs it, and it composes with the overrun shed
+   * (`PlanShedBackoff`): a tick this cadence skips spends no shed skip. Plan
+   * data, the live strip's plan pill and P-slice label with it, can lag by
+   * about N ticks — see `docs/live-sessions.md`.
+   */
+  plansEveryNTicks?: number;
+  /**
    * Base URL of the muninn wiki reader, for a plan row's link to its plan.
    *
    *   "muninnUrl": "https://example-mini.tailnet0000.ts.net"
@@ -738,6 +749,14 @@ export function parseConfig(text: string): SyncConfig {
   if (o.planDir !== undefined && (typeof o.planDir !== "string" || !o.planDir)) {
     throw new Error("config.planDir must be a non-empty string (the mimir plans/ directory)");
   }
+  if (
+    o.plansEveryNTicks !== undefined &&
+    (typeof o.plansEveryNTicks !== "number" ||
+      !Number.isSafeInteger(o.plansEveryNTicks) ||
+      o.plansEveryNTicks < 1)
+  ) {
+    throw new Error("config.plansEveryNTicks must be a positive integer (1 = every tick)");
+  }
 
   // `repoPaths` is the shipping-pipeline ledger's repo-key → checkout resolver.
   // Values must be ABSOLUTE: this is the directory `git log` is run in, from a
@@ -905,6 +924,9 @@ export function parseConfig(text: string): SyncConfig {
     ...(confirmExportOwners ? { confirmExportOwners } : {}),
     ...(confirmExportRepos ? { confirmExportRepos } : {}),
     planDir: o.planDir as string | undefined,
+    ...(o.plansEveryNTicks !== undefined
+      ? { plansEveryNTicks: o.plansEveryNTicks as number }
+      : {}),
     muninnUrl,
     ...(hiddenProviders ? { hiddenProviders } : {}),
   };

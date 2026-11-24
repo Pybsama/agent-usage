@@ -12,7 +12,14 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MAX_PLAN_SHED_TICKS, PlanShedBackoff, startTickLoop } from "../src/tickloop";
+import {
+  DEFAULT_PLANS_EVERY_N_TICKS,
+  MAX_PLAN_SHED_TICKS,
+  PlanCadence,
+  PlanShedBackoff,
+  startTickLoop,
+} from "../src/tickloop";
+import * as tickloopModule from "../src/tickloop";
 import { startServer } from "../src/server";
 import { SqliteStore } from "../src/store";
 import { seedPlanStore, writePlanDir } from "./plan-fixture";
@@ -788,6 +795,9 @@ describe("an overrunning tick on the real server", () => {
       rateLimitsDir: join(dir, "no-ratelimits"),
       heartbeatPath: null,
       intervalMinutes: INTERVAL_MS / 60_000,
+      // Every tick: this suite pins the SHED, and the cadence would put four
+      // unrelated skipped ticks between each pair of shed decisions.
+      plansEveryNTicks: 1,
       onIngest: () => {
         tickStarts.push(Date.now());
         planCallsAtTick.push(store.planCalls);
@@ -1146,5 +1156,391 @@ describe("a throw out of the whole tick on the real server", () => {
     const reported = stderr.filter((l) => l.startsWith("ingest tick threw:"));
     expect(reported.length).toBe(throwingTicks);
     expect(reported[0]).toContain("stderr is gone");
+  });
+});
+
+/**
+ * The `plansEveryNTicks` cadence in front of the shed. A spy stands in for
+ * `PlanShedBackoff` so "a cadence-skipped tick never reaches the shed" is an
+ * observed call log, not an inference from the outcome.
+ */
+describe("PlanCadence: every Nth tick, composed with the shed", () => {
+  class SpyShed {
+    calls: string[] = [];
+    /** What `beginTick` answers — true = the shed lets the tick run. */
+    answers: boolean[] = [];
+    beginTick(): boolean {
+      this.calls.push("begin");
+      return this.answers.shift() ?? true;
+    }
+    endTick(_elapsedMs: number, plansMs: number | null): string | null {
+      this.calls.push(`end:${plansMs === null ? "null" : "ran"}`);
+      return null;
+    }
+    readonly nextRefreshInTicks = 1;
+    readonly shedTotal = 0;
+    readonly shedding = false;
+  }
+  /** Drive `n` ticks; returns which ticks (1-based) ran plans, and the spy. */
+  const drive = (everyN: number, n: number, answers: boolean[] = []) => {
+    const spy = new SpyShed();
+    spy.answers = answers;
+    const cadence = new PlanCadence(everyN, spy);
+    const ran: number[] = [];
+    const callsPerTick: string[][] = [];
+    for (let t = 1; t <= n; t++) {
+      const before = spy.calls.length;
+      const run = cadence.beginTick();
+      if (run) ran.push(t);
+      cadence.endTick(1000, run ? 10 : null);
+      callsPerTick.push(spy.calls.slice(before));
+    }
+    return { ran, callsPerTick, spy };
+  };
+
+  test("the default is 5", () => {
+    expect(DEFAULT_PLANS_EVERY_N_TICKS).toBe(5);
+  });
+
+  test("N = 5 runs plans on ticks 1, 6, 11 and skips 2-5, 7-10", () => {
+    expect(drive(5, 12).ran).toEqual([1, 6, 11]);
+  });
+
+  test("the boot tick always runs plans, whatever N is", () => {
+    for (const n of [1, 2, 5, 60]) expect(drive(n, 1).ran).toEqual([1]);
+  });
+
+  test("N = 1 is every tick — the behaviour before the cadence", () => {
+    expect(drive(1, 6).ran).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  test("a cadence-skipped tick calls neither beginTick nor endTick", () => {
+    const { callsPerTick } = drive(5, 11);
+    for (const t of [2, 3, 4, 5, 7, 8, 9, 10]) expect(callsPerTick[t - 1]).toEqual([]);
+    for (const t of [1, 6, 11]) expect(callsPerTick[t - 1]).toEqual(["begin", "end:ran"]);
+  });
+
+  test("shed skips are spent only on ticks that would have run plans", () => {
+    // The shed says "skip" on its second and third consultations. Those are
+    // the due ticks 6 and 11 (tick 1 is consulted first and answered true), so
+    // the stage next runs on 16 — not on 4, which a shed counting every tick
+    // would have reached after spending its skips on ticks 2 and 3.
+    const { ran, spy } = drive(5, 16, [true, false, false]);
+    expect(ran).toEqual([1, 16]);
+    // A shed due tick still reaches `endTick`, with null — the shed's own
+    // "this tick decided nothing" contract.
+    expect(spy.calls).toEqual([
+      "begin", "end:ran", "begin", "end:null", "begin", "end:null", "begin", "end:ran",
+    ]);
+  });
+
+  test("with the real backoff, a shed decision skips due ticks, not cadence ticks", () => {
+    // 60 s interval; tick 1 runs plans and overruns because of them (cell 1),
+    // so the backoff arms ONE skip. That skip lands on tick 4 (the next due
+    // tick at N = 3), and plans run again on tick 7.
+    const shed = new PlanShedBackoff(60_000);
+    const cadence = new PlanCadence(3, shed);
+    const ran: number[] = [];
+    for (let t = 1; t <= 8; t++) {
+      const run = cadence.beginTick();
+      if (run) ran.push(t);
+      cadence.endTick(t === 1 ? 70_000 : 5_000, run ? (t === 1 ? 20_000 : 1_000) : null);
+    }
+    expect(ran).toEqual([1, 7]);
+    expect(shed.shedTotal).toBe(1);
+  });
+
+  test("a non-integer, zero or negative N is refused", () => {
+    const spy = new SpyShed();
+    for (const bad of [0, -1, 2.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new PlanCadence(bad, spy)).toThrow(/positive integer/);
+    }
+  });
+});
+
+/**
+ * THE WIRING on the real server: `plansEveryNTicks` from `startServer` reaches
+ * the tick. Same seam as the overrun suite above — a fractional
+ * `intervalMinutes` — and the same marker for "the plan stage ran":
+ * `pipelineLedgerInput`, which only `PlanRollupIndex.refresh` calls here.
+ */
+describe("plansEveryNTicks on the real server", () => {
+  class CountingStore extends SqliteStore {
+    planCalls = 0;
+    override pipelineLedgerInput(
+      sinceIso: string,
+      opts: { repoPaths?: Record<string, string> } = {},
+    ): ReturnType<SqliteStore["pipelineLedgerInput"]> {
+      this.planCalls++;
+      return super.pipelineLedgerInput(sinceIso, opts);
+    }
+  }
+  /**
+   * Run the server until `ticks` ticks have completed, and return which ticks
+   * (1-based) ran the plans stage, plus the stage labels on the `/metrics`
+   * scrape taken right after boot.
+   */
+  const run = async (plansEveryNTicks: number | undefined, ticks: number) => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-cadence-"));
+    const store = new CountingStore(join(dir, "tick.db"), { host: "test-host" });
+    seedPlanStore(store);
+    const root = join(dir, "roots");
+    mkdirSync(root, { recursive: true });
+    /** `store.planCalls` at each tick's `onIngest`, before its plan stage. */
+    const atTick: number[] = [];
+    try {
+      const srv = await startServer({
+        store,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [root],
+        planDir: writePlanDir(dir),
+        rateLimitsDir: join(dir, "no-ratelimits"),
+        heartbeatPath: null,
+        intervalMinutes: 50 / 60_000,
+        ...(plansEveryNTicks !== undefined ? { plansEveryNTicks } : {}),
+        onIngest: () => {
+          atTick.push(store.planCalls);
+        },
+      });
+      // The boot tick ran synchronously inside `startServer`.
+      const bootText = await (await fetch(`http://127.0.0.1:${srv.port}/metrics`)).text();
+      const bootStages = [
+        ...bootText.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\}/gm),
+      ].map((m) => m[1]!);
+      const until = Date.now() + 15_000;
+      while (atTick.length < ticks + 1 && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      srv.stop();
+      // Tick i ran the stage iff the counter moved between its `onIngest` and
+      // the next tick's.
+      const ran: number[] = [];
+      for (let i = 0; i + 1 < atTick.length && i < ticks; i++) {
+        if (atTick[i + 1]! > atTick[i]!) ran.push(i + 1);
+      }
+      return { ran, bootStages, observed: Math.min(atTick.length - 1, ticks) };
+    } finally {
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("the default cadence runs the boot tick, then every 5th", async () => {
+    const r = await run(undefined, 11);
+    expect(r.observed).toBe(11);
+    expect(r.ran).toEqual([1, 6, 11]);
+    // ...and the boot tick's plan stage is on the scrape.
+    expect(r.bootStages).toContain("plans");
+  }, 20_000);
+
+  test("plansEveryNTicks: 3 is read from the server options", async () => {
+    const r = await run(3, 7);
+    expect(r.observed).toBe(7);
+    expect(r.ran).toEqual([1, 4, 7]);
+  }, 20_000);
+
+  test("plansEveryNTicks: 1 runs plans on every tick", async () => {
+    const r = await run(1, 4);
+    expect(r.observed).toBe(4);
+    expect(r.ran).toEqual([1, 2, 3, 4]);
+  }, 20_000);
+});
+
+/**
+ * What the shed SERVES under the cadence (fix round 1 of #309): the backoff
+ * counts due ticks, and everything `/api/plans` and the log say is in real
+ * ticks. Driven on the real backoff behind the real cadence, with every tick
+ * that runs the stage overrunning because of it (cell 1 of `PlanShedBackoff`).
+ */
+describe("the shed under the cadence, in real ticks", () => {
+  /** Drive `n` ticks; per tick, what the cadence serves after both ends. */
+  const drive = (everyN: number, n: number) => {
+    const shed = new PlanShedBackoff(60_000, everyN);
+    const cadence = new PlanCadence(everyN, shed);
+    const ran: number[] = [];
+    const lines: string[] = [];
+    const after: Array<{ since: number; next: number }> = [];
+    for (let t = 1; t <= n; t++) {
+      const run = cadence.beginTick();
+      if (run) ran.push(t);
+      const line = cadence.endTick(run ? 70_000 : 5_000, run ? 20_000 : null);
+      if (line) lines.push(`${t}: ${line}`);
+      after.push({ since: cadence.ticksSinceRefresh, next: cadence.nextRefreshInTicks });
+    }
+    return { ran, lines, after, shed, cadence };
+  };
+
+  test("N = 5: served counts are the real distances to the last and next run", () => {
+    const { ran, after } = drive(5, 40);
+    for (let c = 1; c <= 40; c++) {
+      const last = Math.max(...ran.filter((r) => r <= c));
+      const nextRun = ran.find((r) => r > c);
+      expect({ c, since: after[c - 1]!.since }).toEqual({ c, since: c - last });
+      if (nextRun !== undefined) {
+        expect({ c, next: after[c - 1]!.next }).toEqual({ c, next: nextRun - c });
+      }
+    }
+  });
+
+  test("N = 1: the served counts are exactly the backoff's own", () => {
+    const shed = new PlanShedBackoff(60_000);
+    const cadence = new PlanCadence(1, shed);
+    for (let t = 1; t <= 40; t++) {
+      const run = cadence.beginTick();
+      expect(cadence.ticksSinceRefresh).toBe(shed.skippedSinceRefresh);
+      expect(cadence.nextRefreshInTicks).toBe(shed.nextRefreshInTicks);
+      cadence.endTick(70_000, run ? 20_000 : null);
+      expect(cadence.ticksSinceRefresh).toBe(shed.skippedSinceRefresh);
+      expect(cadence.nextRefreshInTicks).toBe(shed.nextRefreshInTicks);
+    }
+  });
+
+  test("the shed log line names the real tick distance to the next refresh", () => {
+    const { lines } = drive(5, 12);
+    // Decided at the bottom of tick 1; due tick 6 is shed; tick 11 runs.
+    expect(lines[0]).toBe(
+      "1: [plans] shed (tick 70.0 s > 60.0 s interval, skipping the plan refresh " +
+        "on the next 1 due tick, next refresh in 10 ticks)",
+    );
+  });
+
+  test("the cap is the fewest due-tick skips that keep the gap at 17+ ticks", () => {
+    // N = 5: skips ramp 1, 2, then cap at 3, so the gaps are 10, 15, 20, 20.
+    const { ran } = drive(5, 90);
+    expect(ran).toEqual([1, 11, 26, 46, 66, 86]);
+    expect([1, 2, 5, 8, 9, 17, 18, 60].map((n) => tickloopModule.maxPlanShedSkips(n))).toEqual([
+      16, 8, 3, 2, 1, 1, 1, 1,
+    ]);
+    // N = 1 is the cap it always was.
+    expect(tickloopModule.maxPlanShedSkips(1)).toBe(MAX_PLAN_SHED_TICKS);
+  });
+});
+
+/**
+ * The same, served by the REAL server on the DEFAULT cadence: `/api/plans`
+ * `shed` and the `/metrics` plans-stage gauge, read between ticks and checked
+ * against which ticks actually ran the stage.
+ */
+describe("the default cadence on the real server, under a shed", () => {
+  const PLAN_BURN_MS = 120;
+  class BurningPlanStore extends SqliteStore {
+    planCalls = 0;
+    override pipelineLedgerInput(
+      sinceIso: string,
+      opts: { repoPaths?: Record<string, string> } = {},
+    ): ReturnType<SqliteStore["pipelineLedgerInput"]> {
+      this.planCalls++;
+      Bun.sleepSync(PLAN_BURN_MS);
+      return super.pipelineLedgerInput(sinceIso, opts);
+    }
+  }
+  /** One between-ticks reading: ticks completed, the shed field, plans gauge present. */
+  const samples: Array<{
+    c: number;
+    shed: { skippedTicks: number; nextRefreshInTicks: number } | null;
+    plansGauge: boolean;
+  }> = [];
+  /** 1-based ticks that ran the plan stage. */
+  const ran: number[] = [];
+  /** `[plans] shed` decision lines, each with the ticks completed when it was logged. */
+  const shedLines: Array<{ c: number; line: string }> = [];
+
+  beforeAll(async () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-usage-cadence-shed-"));
+    const store = new BurningPlanStore(join(dir, "tick.db"), { host: "test-host" });
+    seedPlanStore(store);
+    const root = join(dir, "roots");
+    mkdirSync(root, { recursive: true });
+    const atTick: number[] = [];
+    // The decision line is logged at the bottom of the tick, after `onIngest`
+    // has recorded it, so `atTick.length` is the tick that decided.
+    const realLog = console.log;
+    console.log = (...args: unknown[]) => {
+      const line = args.map(String).join(" ");
+      if (line.startsWith("[plans] shed")) shedLines.push({ c: atTick.length, line });
+    };
+    try {
+      const srv = await startServer({
+        store,
+        port: 0,
+        host: "127.0.0.1",
+        roots: [root],
+        planDir: writePlanDir(dir),
+        rateLimitsDir: join(dir, "no-ratelimits"),
+        heartbeatPath: null,
+        // 40 ms: a tick that runs the 120 ms plan stage overruns it.
+        intervalMinutes: 40 / 60_000,
+        onIngest: () => {
+          atTick.push(store.planCalls);
+        },
+      });
+      const base = `http://127.0.0.1:${srv.port}`;
+      const until = Date.now() + 15_000;
+      while (atTick.length < 30 && Date.now() < until) {
+        const before = atTick.length;
+        const plans = (await (await fetch(base + "/api/plans")).json()) as {
+          shed: { skippedTicks: number; nextRefreshInTicks: number } | null;
+        };
+        const text = await (await fetch(base + "/metrics")).text();
+        // Both reads between the same two ticks, or the pair says nothing.
+        if (atTick.length === before) {
+          samples.push({
+            c: before,
+            shed: plans.shed,
+            plansGauge: /^claudeusage_tick_stage_seconds\{stage="plans"\}/m.test(text),
+          });
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      srv.stop();
+      for (let i = 0; i + 1 < atTick.length; i++) {
+        if (atTick[i + 1]! > atTick[i]!) ran.push(i + 1);
+      }
+    } finally {
+      console.log = realLog;
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("the server's shed line names the real gap to the next run", () => {
+    // Pins the wiring: a backoff built without the server's cadence logs the
+    // N = 1 line ("on the next 1 tick"), which this rejects.
+    const checked = shedLines.filter((s) => ran.some((r) => r > s.c));
+    expect(checked.length).toBeGreaterThan(0);
+    for (const s of checked) {
+      const next = ran.find((r) => r > s.c)!;
+      const m = /on the next (\d+) due ticks?, next refresh in (\d+) ticks\)$/.exec(s.line);
+      expect({ c: s.c, line: s.line, ok: m !== null }).toEqual({ c: s.c, line: s.line, ok: true });
+      expect({ c: s.c, inTicks: Number(m![2]) }).toEqual({ c: s.c, inTicks: next - s.c });
+    }
+  });
+
+  test("the shed's tick counts are real ticks to the last and next run", () => {
+    const lastTick = ran.length > 0 ? ran[ran.length - 1]! : 0;
+    const checked = samples.filter(
+      (s) => s.shed !== null && s.c >= 1 && ran.some((r) => r > s.c) && s.c < lastTick,
+    );
+    // Enough readings inside the 1-skip and 2-skip runs to mean something.
+    expect(checked.length).toBeGreaterThan(10);
+    for (const s of checked) {
+      const last = Math.max(...ran.filter((r) => r <= s.c));
+      const next = ran.find((r) => r > s.c)!;
+      expect({ c: s.c, ...s.shed }).toEqual({
+        c: s.c,
+        skippedTicks: s.c - last,
+        nextRefreshInTicks: next - s.c,
+      });
+    }
+  });
+
+  test("the plans-stage gauge is absent after a cadence-skipped tick, present after a run", () => {
+    const skipped = samples.filter((s) => s.c >= 1 && (s.c - 1) % 5 !== 0);
+    const runs = samples.filter((s) => ran.includes(s.c));
+    expect(skipped.length).toBeGreaterThan(0);
+    expect(runs.length).toBeGreaterThan(0);
+    for (const s of skipped) expect({ c: s.c, plansGauge: s.plansGauge }).toEqual({ c: s.c, plansGauge: false });
+    for (const s of runs) expect({ c: s.c, plansGauge: s.plansGauge }).toEqual({ c: s.c, plansGauge: true });
   });
 });

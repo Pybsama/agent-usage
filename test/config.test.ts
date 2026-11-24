@@ -706,3 +706,22 @@ describe("parseConfig: hiddenProviders", () => {
     }
   });
 });
+
+describe("plansEveryNTicks", () => {
+  test("absent stays absent — the server applies the default", () => {
+    expect(parseConfig(JSON.stringify({})).plansEveryNTicks).toBeUndefined();
+  });
+
+  test("a positive integer is kept, 1 included", () => {
+    expect(parseConfig(JSON.stringify({ plansEveryNTicks: 5 })).plansEveryNTicks).toBe(5);
+    expect(parseConfig(JSON.stringify({ plansEveryNTicks: 1 })).plansEveryNTicks).toBe(1);
+  });
+
+  test("a non-integer, zero, negative or non-number value is refused", () => {
+    for (const bad of [0, -1, 2.5, "5", null, true, 1e300]) {
+      expect(() => parseConfig(JSON.stringify({ plansEveryNTicks: bad }))).toThrow(
+        /plansEveryNTicks must be a positive integer/,
+      );
+    }
+  });
+});

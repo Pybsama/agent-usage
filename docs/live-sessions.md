@@ -1374,13 +1374,25 @@ chosen so the two terms print under 100 `[plans]` lines a day between them
 breakdown are now exported too — `claudeusage_tick_duration_seconds` and
 `claudeusage_tick_stage_seconds{stage="plans"}` on `/metrics`.
 
-Both halves run on **every tick that is not shed**. A tick whose wall clock
+Both halves run on **every `plansEveryNTicks`-th tick that is not shed** —
+ticks 1, 6, 11, … at the default of 5 (config key `plansEveryNTicks`, a
+positive integer; `1` runs them on every tick). The boot tick always runs
+them. At 5, plan data — the live strip's plan pill and P-slice label included —
+can lag by about 5–6 minutes, since a tick starts 60 s after the previous one
+ends; a shed adds to that, up to a 20-tick gap between runs at 5. A
+cadence-skipped tick is not a shed tick: it spends no shed skip and reaches
+neither half of the backoff below, so the backoff counts DUE ticks, the ones
+that would have run the pair. A tick whose wall clock
 exceeds the ingest interval and **either would have fitted inside it without
 them** (`elapsed − plans ≤ interval`) **or spent at least half itself on them**
 (`plans ≥ elapsed / 2`) sheds the pair — the attribution refresh and the
 rollup together, since the rollup is built off `planIndex.corpus()` — on the
-next 1, 2, 4, 8 then 16 ticks, doubling per consecutive overrun and resetting on
-the first tick that fits with them included (`src/tickloop.ts`). An overrun that is neither — a small
+next 1, 2, 4 … due ticks, doubling per consecutive overrun, capped at the
+fewest due-tick skips (never under one) that stretch the gap between runs to
+17 ticks (at 5: 1, 2 then 3 due ticks, a 20-tick gap; at 1: 16 ticks), and
+resetting on the first tick that fits with them included (`src/tickloop.ts`).
+What `/api/plans` `shed` serves is in real ticks; at N > 1 the shed line gives
+both the due ticks skipped and the real ticks to the next refresh. An overrun that is neither — a small
 rollup behind a slow scan, a cold boot — sheds nothing and logs
 `[plans] overrun (… not shed)` once per run instead: shedding would neither make
 those ticks fit nor meaningfully shorten them, so it would buy a stale page for

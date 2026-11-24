@@ -227,10 +227,11 @@ so an unanchored grep cannot tell "absent" from "present".
 **Scrape cost.** The handler is synchronous. Typical scrape is **0.1–0.5 s**;
 measured worst case **2.6 s** when a scrape lands on the same tick as an ingest
 and waits behind it. The ~130 ms figure quoted for the transport-freshness tree
-walk is one component of that, not the total — and both the walk and the
-`GROUP BY host` scan behind `claudeusage_last_message_timestamp_seconds` are
-cached for 60 s, so the expensive path is at most once a minute rather than once
-a scrape. Keep the Prometheus `scrape_timeout` comfortably above 3 s.
+walk is one component of that, not the total — and the walk and the per-series
+row totals are cached for 115 s (`METRICS_CACHE_MS`), so at Prometheus's 60 s
+scrape interval every other scrape skips them. The per-host newest-message read
+behind `claudeusage_last_message_timestamp_seconds` is NOT cached: it runs on
+every scrape, off `idx_messages_host_timestamp`. Keep the Prometheus `scrape_timeout` comfortably above 3 s.
 
 **Nothing consumes these yet.** No Grafana panel and no alert rule reads any of
 the five series; the dashboards and alerting rules live in the

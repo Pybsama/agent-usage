@@ -130,10 +130,12 @@ export interface OpsMetricsInput {
    * one number), `warm` (the caller's `onIngest` callback, the agent-finish
    * flush and the hourly-window warm) and `plans` (both plan refreshes).
    *
-   * THREE ON A SHED TICK, AND ON A TICK THAT THREW. `plans` is the one stage
-   * that can be ABSENT rather than 0, for two reasons. The overrun backoff
-   * skips it under load (`src/tickloop.ts`), and a tick that did not run it has
-   * no duration for it — see `tickStageShed`, which is what says so. And a
+   * THREE ON A CADENCE-SKIPPED OR SHED TICK, AND ON A TICK THAT THREW. `plans`
+   * is the one stage that can be ABSENT rather than 0, for three reasons. The
+   * `plansEveryNTicks` cadence runs it only on every Nth tick (`PlanCadence`).
+   * The overrun backoff skips it under load (`src/tickloop.ts`), and a tick
+   * that did not run it has no duration for it — see `tickStageShed`, which is
+   * what says so. And a
    * throw that escapes the tick body leaves the stage at whatever the tick had
    * reached, which before the plan block is the top-of-tick 0: a rollup that
    * ran for free. `errorsTotal` is what says so there. The other three are

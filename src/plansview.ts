@@ -2538,15 +2538,16 @@ function noteNode(payload: PlansPayload): HTMLElement {
     ),
   );
   // ...and WHY it is old, when it is old on purpose. The line above alone reads
-  // as a dead loop at the shed's 16-tick cap — "Rolled up 17 minutes ago on the
-  // ingest tick (663 ms)" is the same sentence a hung tick would print. One
+  // as a dead loop at the shed's cap — "Rolled up 25 minutes ago on the ingest
+  // tick (663 ms)" at the default cadence is the same sentence a hung tick
+  // would print. One
   // line, only while the shed is actually on (the field is null otherwise), so
   // the healthy page is unchanged.
   if (payload.shed) {
     const { skippedTicks, nextRefreshInTicks } = payload.shed;
     // ZERO SKIPPED IS A REAL STATE, and it lasts a whole interval: the loop
-    // decides to shed at the BOTTOM of the tick that overran and does not skip
-    // anything until the top of the next one (`PlanShedBackoff.shedding`). "0
+    // decides to shed at the BOTTOM of the tick that overran, and the page
+    // counts from the next tick on (`PlanShedBackoff.shedding`). "0
     // ticks since the last rollup" would read as a bug, so that first interval
     // says only the half that is true yet.
     note.append(

@@ -78,6 +78,8 @@ import { SearchIndex } from "./search";
 import { LivePlanIndex, PLAN_INDEX_BUDGET_MS } from "./planlive";
 import { PLAN_ROLLUP_BUDGET_MS, PlanRollupIndex } from "./planrollup";
 import {
+  DEFAULT_PLANS_EVERY_N_TICKS,
+  PlanCadence,
   PlanShedBackoff,
   startTickLoop,
   type TickLoopHandle,
@@ -298,6 +300,11 @@ export interface StartServerOptions {
    * on one machine, so this is a per-host fact and not a default.
    */
   planDir?: string;
+  /**
+   * `config.plansEveryNTicks` — run the plans stage on every Nth tick (default
+   * `DEFAULT_PLANS_EVERY_N_TICKS`; 1 = every tick). See `PlanCadence`.
+   */
+  plansEveryNTicks?: number;
   /**
    * `config.muninnUrl` — the base the strip's reader link is built from. Absent,
    * the strip still renders; it just has nothing to click.
@@ -1186,7 +1193,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       /**
        * `planIndex.refresh` + `planRollup.refresh` — see `planTickLine`.
        *
-       * NULL, not 0, on a tick the backoff shed (`PlanShedBackoff`): 0 ms reads
+       * NULL, not 0, on a tick the cadence skipped (`PlanCadence`) or the
+       * backoff shed (`PlanShedBackoff`): 0 ms reads
        * as "ran, instantly", and the whole point of shedding is that it did not
        * run. `/metrics` drops the sample instead, the way an unmeasured
        * `phase="steady"` is dropped, and `claudeusage_tick_stage_shed_total`
@@ -1378,11 +1386,17 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // trigger — see `PlanShedBackoff`. Under `--interval 0` there IS no interval
   // and no second tick to shed: `Infinity` is what stops the one tick that runs
   // from logging a shed decision nothing would ever act on.
+  const plansEveryNTicks = opts.plansEveryNTicks ?? DEFAULT_PLANS_EVERY_N_TICKS;
   const planShed = new PlanShedBackoff(
     intervalMinutes > 0 ? tickIntervalMs : Infinity,
+    plansEveryNTicks,
   );
+  // ...behind the CADENCE, which only lets every Nth tick reach it: the boot
+  // tick always runs plans, and a tick the cadence skips spends no shed skip.
+  const planCadence = new PlanCadence(plansEveryNTicks, planShed);
   /**
-   * Copy the backoff's state onto `tickStats` for the routes to read.
+   * Copy the shed's state onto `tickStats` for the routes to read — through
+   * the cadence, which turns the backoff's due-tick counts into real ticks.
    *
    * CALLED TWICE PER TICK, at both ends, because the state machine moves at
    * both ends: `beginTick` at the top decides whether this tick refreshes, and
@@ -1392,10 +1406,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
    * decided to shed. See `PlanShedBackoff.shedding`.
    */
   const mirrorShed = (): void => {
-    tickStats.shed.plansTotal = planShed.shedTotal;
-    tickStats.shed.skippedSinceRefresh = planShed.skippedSinceRefresh;
-    tickStats.shed.nextRefreshInTicks = planShed.nextRefreshInTicks;
-    tickStats.shed.shedding = planShed.shedding;
+    tickStats.shed.plansTotal = planCadence.shedTotal;
+    tickStats.shed.skippedSinceRefresh = planCadence.ticksSinceRefresh;
+    tickStats.shed.nextRefreshInTicks = planCadence.nextRefreshInTicks;
+    tickStats.shed.shedding = planCadence.shedding;
   };
   // THE TICK, and the `merge_confirm` refresh in its `finally` (v15, fix round
   // 1): FIRED and not awaited, so its `git log`s run on the event loop after
@@ -1608,10 +1622,11 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // built off `planIndex.corpus()`, so shedding one and keeping the other
     // would pay the expensive half and skip the cheap one. The live strip's
     // plan attribution goes stale by the same ticks — see `docs/live-sessions.md`.
-    const runPlans = planShed.beginTick();
+    const runPlans = planCadence.beginTick();
     // MIRRORED UNCONDITIONALLY, on every tick and not only in the shed branch
-    // below: `skippedSinceRefresh` going back to 0 is exactly what tells
-    // `/api/plans` the shed is OVER, and a sync that only ran while shedding
+    // below: `shedding` going back to false is exactly what tells `/api/plans`
+    // the shed is OVER (at N > 1 `skippedSinceRefresh` is non-zero on every
+    // cadence-skipped tick, shed or not), and a sync that only ran while shedding
     // could never deliver that edge. The other end of the tick mirrors again —
     // see `mirrorShed`.
     mirrorShed();
@@ -1635,8 +1650,10 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       tickStats.stages.plansMs = Date.now() - plansStartedMs;
       logPlanTick();
     } else {
-      // No reading rather than a zero one — see the field. It is also what
-      // `endTick` reads to know this tick decided nothing.
+      // No reading rather than a zero one — see the field — on a shed tick and
+      // a cadence-skipped one alike, so the plans-stage series on `/metrics`
+      // holds only ticks that ran the stage. It is also what `endTick` reads
+      // to know this tick decided nothing.
       tickStats.stages.plansMs = null;
     }
     // ...and then the one thing on this tick that WRITES something no rebuild
@@ -1688,7 +1705,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // null on a tick that already shed, which is how `endTick` knows this tick
     // decides nothing. One line per DECISION — not per tick that goes without —
     // which is what keeps a long overrun to a single line.
-    const shedLine = planShed.endTick(elapsedMs, tickStats.stages.plansMs);
+    const shedLine = planCadence.endTick(elapsedMs, tickStats.stages.plansMs);
     // ...and mirror AGAIN, because that call is what arms the next run: without
     // this line `/api/plans` reported "keeping up" for the whole interval
     // between the decision to shed and the tick that acts on it.

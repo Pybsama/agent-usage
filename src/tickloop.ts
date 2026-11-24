@@ -91,20 +91,37 @@ export function startTickLoop(opts: TickLoopOptions): TickLoopHandle {
 }
 
 /**
- * The most consecutive-overrun doublings the backoff will take: 1, 2, 4, 8, 16
- * ticks shed, and then 16 forever. A cap because the shed is a load-shedding
- * measure, not a disable switch.
+ * The gap between refreshes, in TICKS, that a capped shed stretches to: 17, the
+ * gap N = 1's 16-skip cap gives. The backoff counts DUE ticks (`PlanCadence`),
+ * so its skip cap is derived from this per cadence — see `maxPlanShedSkips`.
+ */
+export const PLAN_SHED_MAX_GAP_TICKS = 17;
+
+/**
+ * The most due ticks one shed may skip at cadence N: the fewest whose gap
+ * between refreshes, `(skips + 1) × N` ticks, is at least
+ * `PLAN_SHED_MAX_GAP_TICKS` — and never below one, or the shed could not shed.
+ * N = 1 → 16 (gap 17); N = 5 → 3 (gap 20); N >= 9 → 1 (gap 2N).
+ */
+export function maxPlanShedSkips(everyN: number): number {
+  return Math.max(1, Math.ceil(PLAN_SHED_MAX_GAP_TICKS / everyN) - 1);
+}
+
+/**
+ * The cap at N = 1: 1, 2, 4, 8, 16 ticks shed, and then 16 forever. A cap
+ * because the shed is a load-shedding measure, not a disable switch.
  *
- * WHAT 16 TICKS IS IN MINUTES, derived rather than assumed — it is NOT 16 × the
- * interval, because the interval is measured from the END of a tick, so a tick
- * costs `intervalMs + its own duration`. On the production reading (60 s
- * interval; a 93.842 s tick of which the plan stage was 80.488, so a SHED tick
- * is 13.354 s) one capped run between two rollups is 16 × (60 + 13.354) plus
- * the 60 + 93.842 of the refresh tick that ends it — **22.1 min** of plan
- * staleness, and the 1, 2, 4, 8 ramp takes another 28.6 min to get there. The
+ * WHAT A CAPPED RUN IS IN MINUTES — NOT the gap × the interval, because the
+ * interval is measured from the END of a tick, so a tick costs `intervalMs +
+ * its own duration`. On the production reading (60 s interval; a 93.842 s tick
+ * of which the plan stage was 80.488, so a tick without it is 13.354 s), at
+ * N = 1 one capped run is 16 × (60 + 13.354) plus the 60 + 93.842 of the
+ * refresh tick — **22.1 min** of plan staleness, after a 28.6 min ramp. At
+ * the default N = 5 the cap is 3 due ticks, a 20-tick gap: 19 × 73.354 +
+ * 153.842 s = **25.8 min**, after a 10- then 15-tick ramp of 33.2 min. The
  * page says how old its rollup is (`/api/plans` `refreshedAt` and `shed`).
  */
-export const MAX_PLAN_SHED_TICKS = 16;
+export const MAX_PLAN_SHED_TICKS = maxPlanShedSkips(1);
 
 /**
  * Whether the plan stage runs on this tick, and the backoff when it does not.
@@ -137,9 +154,10 @@ export const MAX_PLAN_SHED_TICKS = 16;
  *      (measured 553 s), a slow mirror pre-pass, a swapping box whose plan
  *      corpus is still warm. Shedding takes it from 70.7 s to 70.0 s: still
  *      over, no benefit, and under the doubling the page would saturate at one
- *      rollup per 17 ticks for a cost the plan stage never imposed. NOT SHED —
- *      but real and worth seeing, so it gets its own line, once per consecutive
- *      run of them rather than once per tick.
+ *      rollup per capped gap (17 ticks at N = 1, 20 at N = 5) for a cost the
+ *      plan stage never imposed. NOT SHED — but real and worth seeing, so it
+ *      gets its own line, once per consecutive run of them rather than once
+ *      per tick.
  *
  * The production reading (scan 10.6 + warm 2.8 + plans 80.5 = 93.8 s) is in
  * both sheddable cells at once: 13.3 s without the rollup, and 80.5 of 93.8.
@@ -169,7 +187,19 @@ export class PlanShedBackoff {
    */
   private overrunLogged = false;
 
-  constructor(private readonly intervalMs: number) {}
+  /** The skip cap for this cadence — `maxPlanShedSkips`. */
+  private readonly maxSkips: number;
+
+  /**
+   * `everyN` is the plans cadence this backoff sits behind (`PlanCadence`): it
+   * sets the skip cap and lets the decision line give the real tick count.
+   */
+  constructor(
+    private readonly intervalMs: number,
+    private readonly everyN = 1,
+  ) {
+    this.maxSkips = maxPlanShedSkips(everyN);
+  }
 
   /**
    * Plan stages skipped since this object was made.
@@ -183,17 +213,18 @@ export class PlanShedBackoff {
   }
 
   /**
-   * Shed ticks since the last refresh — 0 when the last tick carried one.
-   * What `/api/plans` renders as "plan refresh shed under load, N ticks since
-   * the last rollup".
+   * Shed ticks since the last refresh — 0 when the last tick carried one. In
+   * DUE ticks: behind a cadence the page reads `PlanCadence.ticksSinceRefresh`
+   * instead, which equals this at N = 1.
    */
   get skippedSinceRefresh(): number {
     return this.skippedRun;
   }
 
   /**
-   * Ticks until the next refresh: the skips still owed PLUS the tick that then
-   * carries it, so 1 means "the next tick runs it". Served from the tick that
+   * Due ticks until the next refresh: the skips still owed PLUS the tick that
+   * then carries it, so 1 means "the next due tick runs it" (the page reads
+   * `PlanCadence.nextRefreshInTicks`, in real ticks). Served from the tick that
    * arms the shed onward (`shedding`), so it can read 2 while
    * `skippedSinceRefresh` is still 0 — the page says a refresh is coming
    * before one has been skipped.
@@ -282,10 +313,102 @@ export class PlanShedBackoff {
     this.overrunLogged = false;
     const skips = this.nextSkips;
     this.skipsRemaining = skips;
-    this.nextSkips = Math.min(skips * 2, MAX_PLAN_SHED_TICKS);
+    this.nextSkips = Math.min(skips * 2, this.maxSkips);
+    // A decision is only ever taken on a due tick, so the refresh it defers to
+    // is `skips + 1` due ticks — `(skips + 1) × N` ticks — away.
+    const plural = (n: number) => (n === 1 ? "" : "s");
+    const what =
+      this.everyN === 1
+        ? `the next ${skips} tick${plural(skips)}`
+        : `the next ${skips} due tick${plural(skips)}, next refresh in ` +
+          `${(skips + 1) * this.everyN} ticks`;
     return (
       `[plans] shed (tick ${sec(elapsedMs)} s > ${sec(this.intervalMs)} s interval, ` +
-      `skipping the plan refresh on the next ${skips} tick${skips === 1 ? "" : "s"})`
+      `skipping the plan refresh on ${what})`
     );
+  }
+}
+
+/** `plansEveryNTicks` when the config leaves it out. */
+export const DEFAULT_PLANS_EVERY_N_TICKS = 5;
+
+/**
+ * The plans stage's CADENCE, composed with its overrun shed: the stage is due
+ * on ticks 1, 1 + N, 1 + 2N, … of the process, and only a due tick reaches the
+ * shed at all. So the boot tick always runs the stage (it is tick 1 and the
+ * shed has decided nothing yet), and a shed skip is spent only on a tick that
+ * would otherwise have run plans — a cadence-skipped tick calls neither
+ * `beginTick` nor `endTick`. N = 1 is every tick, the behaviour before the
+ * cadence existed.
+ *
+ * The count is of ticks, not of plan runs: a shed skip on a due tick does not
+ * move the next due tick, so under a 1-tick shed the stage next runs 2N ticks
+ * after the last one. The backoff counts due ticks; what this class SERVES
+ * (`ticksSinceRefresh`, `nextRefreshInTicks`) is in real ticks.
+ */
+export class PlanCadence {
+  /** Ticks begun so far — the 1-based number of the tick in progress. */
+  private tickNo = 0;
+  /** The 1-based tick that last ran the stage; 0 before the first. */
+  private lastRunTick = 0;
+  /** Whether the tick in progress is a due one — what `endTick` reads. */
+  private due = false;
+
+  constructor(
+    private readonly everyN: number,
+    private readonly shed: Pick<
+      PlanShedBackoff,
+      "beginTick" | "endTick" | "nextRefreshInTicks" | "shedTotal" | "shedding"
+    >,
+  ) {
+    if (!Number.isSafeInteger(everyN) || everyN < 1) {
+      throw new Error(`plansEveryNTicks must be a positive integer, got ${everyN}`);
+    }
+  }
+
+  /** Call at the top of a tick: true = run the plan refresh this tick. */
+  beginTick(): boolean {
+    this.due = this.tickNo % this.everyN === 0;
+    this.tickNo++;
+    const run = this.due && this.shed.beginTick();
+    if (run) this.lastRunTick = this.tickNo;
+    return run;
+  }
+
+  /**
+   * Ticks since the one that last ran the stage, counting the tick in progress
+   * — 0 on a tick that ran it. `/api/plans` `shed.skippedTicks`.
+   */
+  get ticksSinceRefresh(): number {
+    return this.tickNo - this.lastRunTick;
+  }
+
+  /**
+   * Ticks until the one that will next run the stage, 1 = the next tick: the
+   * distance to the next due tick, plus N for every due tick the shed still
+   * owes a skip. `/api/plans` `shed.nextRefreshInTicks`.
+   */
+  get nextRefreshInTicks(): number {
+    const toNextDue = Math.ceil(this.tickNo / this.everyN) * this.everyN + 1 - this.tickNo;
+    return toNextDue + (this.shed.nextRefreshInTicks - 1) * this.everyN;
+  }
+
+  /** `PlanShedBackoff.shedTotal`: due ticks the shed skipped, ever. */
+  get shedTotal(): number {
+    return this.shed.shedTotal;
+  }
+
+  /** `PlanShedBackoff.shedding`. */
+  get shedding(): boolean {
+    return this.shed.shedding;
+  }
+
+  /**
+   * Call at the bottom of the tick, as `PlanShedBackoff.endTick`. A tick the
+   * cadence skipped returns null without consulting the shed: its duration has
+   * no plans stage in it and says nothing about whether the stage fits.
+   */
+  endTick(elapsedMs: number, plansMs: number | null): string | null {
+    return this.due ? this.shed.endTick(elapsedMs, plansMs) : null;
   }
 }

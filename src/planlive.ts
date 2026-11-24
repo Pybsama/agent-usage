@@ -12,9 +12,10 @@
 // `message_text`, `session_meta` and `agent_links`, all of which are written by
 // transcript INGEST. There is no hook path for any of it: the Task
 // `description` a round label comes from reaches the hook layer only as a
-// transient `toolSummary`. So the strip is at most one ingest tick old — one
-// MINUTE on the shipping host, which passes `--interval 1` — and refreshing it
-// on the 10-second poll instead would spend 60x the work to display the same
+// transient `toolSummary`. So the strip is at most one plans refresh old —
+// every `plansEveryNTicks`-th ingest tick (default 5, about 5 minutes on the
+// shipping host's `--interval 1`), longer under a shed — and refreshing it on
+// the 10-second poll instead would spend far more work to display the same
 // answer. That is why `refresh` is called from `tick` in `src/server.ts`, beside
 // `warmWindowHourly`, and outside the roots guard for the same reason that one
 // is: a pure remote receiver ingests nothing itself and is the host most
@@ -170,7 +171,7 @@ export class LivePlanIndex {
    * a `true` is never re-queried (a session that dispatched an implementer half
    * an hour ago still did), a `false` is dropped on every refresh so a campaign
    * that has just launched its first executor picks the strip up on the next
-   * tick. Latching the negative would make the gate a race against the first
+   * plans refresh (`plansEveryNTicks`). Latching the negative would make the gate a race against the first
    * dispatch; not latching the positive would make it a query per session per
    * poll for an answer that cannot change.
    *
@@ -258,8 +259,8 @@ export class LivePlanIndex {
    * ledger names as merging and this map has never seen, so a plan's page can
    * count a leg the strip does not know about. And a live session attributed
    * between two ticks moves the leg universe for both readers at different
-   * instants: they can disagree by one leg for up to the tick interval, 60 s as
-   * deployed. What is ruled out is the thing worth ruling out — a SECOND
+   * instants: they can disagree by one leg until the next plans refresh, every
+   * `plansEveryNTicks`-th tick (about 5 minutes at the default 5). What is ruled out is the thing worth ruling out — a SECOND
    * attribution, computed by different code, disagreeing about which plan a
    * session is on and staying wrong indefinitely.
    *
@@ -608,8 +609,8 @@ class PlanPollSnapshot implements LivePlanSnapshot {
    * (a folded block is one quiet line). What it does NOT throw away is the
    * ghost's membership of its plan's leg universe — and that is right rather
    * than sloppy: a ghost is a real session that really worked the plan, the
-   * corpus attribution will count it as a leg the moment the next tick runs
-   * anyway, and excluding it would make `leg 2 of 3` become `leg 2 of 2` because
+   * corpus attribution will count it as a leg the moment the next plans refresh
+   * runs anyway, and excluding it would make `leg 2 of 3` become `leg 2 of 2` because
    * a sibling session's tab went quiet for half an hour. The cost is bounded and
    * already paid before this point: one batched `sessionPromptTitles` entry and one
    * batched gate query per ghost in `observeLive`. What a ghost does not pay is

@@ -281,6 +281,11 @@ cp claude-usage.example.json claude-usage.json
   4. `make restart`. The map is canonicalized once at boot
      (`PlanRollupIndex`'s constructor), not re-read on the tick, so an edited
      config does nothing until the server restarts.
+- `plansEveryNTicks` (optional, default `5`) — run the plan refresh (index +
+  rollup) on every Nth serve tick instead of every tick; `1` is every tick. A
+  positive integer, anything else refuses the config. The boot tick always
+  runs it, and plan data can lag by about N ticks — see
+  [the live strip's refresh](./live-sessions.md#the-plan-strip-which-plan-which-round-which-leg).
 - `planDir` (optional) — the mimir `plans/` directory on **this** machine, the
   source of plan files for the plan↔session join (`src/plandir.ts`).
 

@@ -215,17 +215,26 @@ import {
 } from "./search";
 
 /**
- * TTL for the cached `/metrics` render. Rendering is a full-table `GROUP BY`
- * with no time bound, and ingest only ticks every few minutes, so a sub-minute
- * scrape re-aggregating every hit buys nothing — size the cache to the intended
- * 60s scrape interval instead.
+ * TTL for the cached `/metrics` row totals. Rendering is a full-table
+ * `GROUP BY` with no time bound, so a scrape that re-aggregates on every hit
+ * pays it for counters that move once a tick.
+ *
+ * JUST UNDER TWO SCRAPE INTERVALS, not one. Prometheus scrapes every 60 s, so
+ * a 60 s TTL had expired by nearly every scrape and the cache saved almost
+ * nothing; at 115 s every other scrape is a hit, and the 5 s margin under 120
+ * keeps scrape jitter from stretching one build across three scrapes. The
+ * counters and the transport-freshness gauge (the other reading on this TTL)
+ * read up to 115 s old; the tick, ingest and rate-limit gauges are built per
+ * scrape and are not affected.
  */
-const METRICS_CACHE_MS = 60_000;
+const METRICS_CACHE_MS = 115_000;
 /**
  * TTL for the cached all-time FOLDS behind the overview's slow routes, on the
- * same reasoning as `METRICS_CACHE_MS` one line up and deliberately the same
- * number: these are whole-corpus `GROUP BY`s with no time bound, and the ingest
- * they can move with ticks once a minute in production.
+ * same reasoning as `METRICS_CACHE_MS` above but NOT the same number: these are
+ * whole-corpus `GROUP BY`s with no time bound, and the ingest they can move
+ * with ticks once a minute in production. The metrics TTL is sized to the
+ * scrape interval; this one is sized to the tick, since a reader reloading the
+ * overview should not wait two ticks for a row.
  *
  * WHAT IT COSTS, said out loud: worst-case staleness roughly DOUBLES. A row
  * ingested just after a fold was built is invisible for up to the tick (60 s)
@@ -734,7 +743,10 @@ export interface ServerContext {
   tickStats: {
     bootMs: number | null;
     steadyMs: number | null;
-    /** `plansMs` is null on a tick the overrun backoff shed, or one that threw out of the body — no reading, not 0. */
+    /**
+     * `plansMs` is null on a tick the `plansEveryNTicks` cadence skipped, one the
+     * overrun backoff shed, or one that threw out of the body — no reading, not 0.
+     */
     stages: {
       prepassMs: number;
       scanMs: number;
@@ -742,7 +754,8 @@ export interface ServerContext {
       plansMs: number | null;
     };
     /**
-     * The overrun backoff's state, mirrored at both ends of a tick (`PlanShedBackoff`).
+     * The overrun backoff's state in real ticks, mirrored at both ends of a
+     * tick through `PlanCadence` (which sits in front of `PlanShedBackoff`).
      * A ROUTE-CONTEXT ADDITION read by two surfaces, not one: `/metrics`
      * publishes `plansTotal` as `claudeusage_tick_stage_shed_total`, and
      * `/api/plans` renders the other three so the plan page can say its rollup is
@@ -751,9 +764,9 @@ export interface ServerContext {
     shed: {
       /** Plan stages skipped since the process started — monotonic. */
       plansTotal: number;
-      /** Shed ticks since the last refresh; 0 when the last tick carried one. */
+      /** Ticks since the last refresh; 0 when the last tick carried one. */
       skippedSinceRefresh: number;
-      /** Ticks until the next refresh — 1 means "the next tick runs it". */
+      /** Ticks until the tick that runs the next refresh — 1 means "the next tick". */
       nextRefreshInTicks: number;
       /**
        * A shed run is in progress. NOT `skippedSinceRefresh > 0`: the decision
@@ -3625,8 +3638,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       // needs it. Null once the loop catches up (`shedding` goes back to false
       // on the next tick that carries a refresh), so "shed" on the page means
       // "right now", not "at some point" — and non-null from the moment the
-      // decision is taken, which is a whole interval before the first tick
-      // actually goes without.
+      // decision is taken, which is at least a whole interval (N of them at
+      // cadence N) before the first tick actually goes without.
       const s = ctx.tickStats.shed;
       return json({
         ...filterPlansSince(ctx.planRollup.payload(), sinceIso),
@@ -5163,11 +5176,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           { stage: "prepass", sec: tickStats.stages.prepassMs / 1000 },
           { stage: "scan", sec: tickStats.stages.scanMs / 1000 },
           { stage: "warm", sec: tickStats.stages.warmMs / 1000 },
-          // DROPPED on a tick the backoff shed AND on a tick that threw, on the
-          // same rule as an unmeasured `phase`: a 0 s plan stage reads as a
-          // rollup that ran and cost nothing, which is the opposite of what
-          // happened in either case. `tickStageShed` below is where a shed tick
-          // is visible; `ingest_errors_total` is where a thrown one is.
+          // DROPPED on a tick the cadence skipped, one the backoff shed, and one
+          // that threw, on the same rule as an unmeasured `phase`: a 0 s plan
+          // stage reads as a rollup that ran and cost nothing, which is the
+          // opposite of what happened in each case. `tickStageShed` below is
+          // where a shed tick is visible; `ingest_errors_total` is where a
+          // thrown one is; a cadence skip is the configured schedule.
           ...(tickStats.stages.plansMs === null
             ? []
             : [{ stage: "plans", sec: tickStats.stages.plansMs / 1000 }]),

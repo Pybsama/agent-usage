@@ -532,8 +532,9 @@ export interface PlansPayload {
   /**
    * The ingest loop is SHEDDING this rollup's refresh under load, or null when
    * it is not — the counterpart to `refreshedAt`, which alone reads as a dead
-   * loop. At the 16-tick cap `refreshedAt` sits ~22 min back (`src/tickloop.ts`)
-   * with nothing on the page saying why; this is what says why.
+   * loop. At the shed's cap (a 20-tick gap at the default cadence of 5)
+   * `refreshedAt` sits ~26 min back (`src/tickloop.ts`) with nothing on the
+   * page saying why; this is what says why.
    *
    * Filled by the ROUTE, not by the rollup build: it is the loop's state at the
    * moment of the request, and a field stamped into the memo would be the state
@@ -541,9 +542,9 @@ export interface PlansPayload {
    * shed, so it would read `null` for the whole of every shed run.
    */
   shed: {
-    /** Ticks that have skipped the refresh since the last one that ran it. */
+    /** Ticks since the last one that ran the refresh — real ticks, not due ones. */
     skippedTicks: number;
-    /** Ticks until the next refresh; 1 means "the next tick runs it". */
+    /** Ticks until the one that runs the next refresh; 1 means "the next tick runs it". */
     nextRefreshInTicks: number;
   } | null;
   /**

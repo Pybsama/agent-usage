@@ -496,7 +496,7 @@ describe("the rendered row", () => {
 
   test("a shed rollup says so, instead of reading as a dead loop", async () => {
     // "Rolled up 17 minutes ago on the ingest tick (663 ms)" is the same
-    // sentence a hung tick would print, and at the backoff's 16-tick cap it is
+    // sentence a hung tick would print, and at the backoff's cap it is
     // what the page shows while the loop is perfectly healthy and shedding on
     // purpose (`src/tickloop.ts`). One line beside it, from the payload's
     // `shed`, is the difference.

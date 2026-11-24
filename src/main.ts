@@ -1339,6 +1339,9 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     // than guessing a path — `planDir` arrives ABSOLUTE, resolved against the
     // config file's own directory by `absolutizeConfig`.
     planDir: cfg?.planDir,
+    // How often the tick runs the plans stage (`SyncConfig.plansEveryNTicks`);
+    // absent, the server's default.
+    ...(cfg?.plansEveryNTicks !== undefined ? { plansEveryNTicks: cfg.plansEveryNTicks } : {}),
     muninnUrl: cfg?.muninnUrl,
     // Providers the header's switch does not offer on this host (see
     // `SyncConfig.hiddenProviders`). Ingest is not affected.
