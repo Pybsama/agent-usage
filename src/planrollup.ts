@@ -68,6 +68,7 @@ import {
 import { reworkSplit, type ReworkInput } from "./rework";
 import type { CampaignCensusRow, CampaignUsage, SqliteStore } from "./store";
 import { UNLINKED_AGENT } from "./store";
+import { SessionAggregateMemo, type SessionMemoStore } from "./sessionmemo";
 
 // ---------------------------------------------------------------- the window
 //
@@ -692,6 +693,11 @@ export interface PlanRollupOptions {
    * confirm a node-id-resolved enqueue as `/api/pipeline` does (v31 fix round 2).
    */
   pipelineExports?: () => { headRefs: PrHeadRef[]; prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
+  /**
+   * Serve the three per-session reads from a `SessionAggregateMemo` when the
+   * store can feed one (default true). False is the unmemoized control arm.
+   */
+  memoizeSessionReads?: boolean;
 }
 
 /**
@@ -714,6 +720,9 @@ export class PlanRollupIndex {
   private readonly repoPaths?: Record<string, string>;
   private readonly pipelineExports?: () => { headRefs: PrHeadRef[]; prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
   private warm: PlansPayload | null = null;
+  private readonly memoizeSessionReads: boolean;
+  /** The per-session memo and the store it listens to — rebuilt if the store changes. */
+  private sessionMemo: { store: PlanRollupStore; memo: SessionAggregateMemo } | null = null;
 
   /**
    * How long the last refresh took, for the tick log. Null until one runs — and
@@ -745,6 +754,36 @@ export class PlanRollupIndex {
     if (opts.repoUrls) this.configRepoUrls = opts.repoUrls;
     if (opts.repoPaths) this.repoPaths = opts.repoPaths;
     if (opts.pipelineExports) this.pipelineExports = opts.pipelineExports;
+    this.memoizeSessionReads = opts.memoizeSessionReads ?? true;
+  }
+
+  /**
+   * The store with its three per-session reads answered by the memo. A store
+   * that cannot feed one (a test's fake) is read directly.
+   */
+  private memoized(store: PlanRollupStore): PlanRollupStore {
+    if (!this.memoizeSessionReads) return store;
+    const s = store as PlanRollupStore & Partial<SessionMemoStore>;
+    if (!s.subscribeSessionDirt || !s.sessionAgentIds || !s.dataVersion) return store;
+    if (this.sessionMemo?.store !== store) {
+      this.dropSessionMemo();
+      this.sessionMemo = { store, memo: new SessionAggregateMemo(s as SessionMemoStore) };
+    }
+    const memo = this.sessionMemo.memo;
+    return {
+      pipelineLedgerInput: (...a) => store.pipelineLedgerInput(...a),
+      sessionNames: (...a) => store.sessionNames(...a),
+      planVerdictTimes: (...a) => store.planVerdictTimes(...a),
+      planSessionAggregates: (ids) => memo.planSessionAggregates(ids),
+      planDispatchSpend: (ids) => memo.planDispatchSpend(ids),
+      campaignUsage: (ids) => memo.campaignUsage(ids),
+    };
+  }
+
+  /** Unsubscribe the memo from its store's dirt feed, and forget it. */
+  private dropSessionMemo(): void {
+    this.sessionMemo?.memo.dispose();
+    this.sessionMemo = null;
   }
 
   /**
@@ -763,6 +802,7 @@ export class PlanRollupIndex {
   refresh(store: PlanRollupStore, corpus: PlanCorpus | null): void {
     if (!corpus || !corpus.plans.length) {
       this.warm = null;
+      this.dropSessionMemo();
       this.lastDurationMs = null;
       this.lastError = null;
       return;
@@ -770,7 +810,7 @@ export class PlanRollupIndex {
     const startedMs = Date.now();
     try {
       const built = buildPlansRollup(
-        readPlansRollupInput(store, corpus, {
+        readPlansRollupInput(this.memoized(store), corpus, {
           muninnUrl: this.muninnUrl,
           repoUrls: this.repoUrls,
           configured: this.configured,

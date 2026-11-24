@@ -16,7 +16,7 @@
 // idempotent and aged-out files (whose rows are simply no longer re-inserted)
 // are never lost.
 
-import { Database } from "bun:sqlite";
+import { Database, type Statement } from "bun:sqlite";
 import { hostname } from "node:os";
 import { existsSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
@@ -1503,6 +1503,30 @@ export interface PlanDispatchSpendRow extends PlanDispatchRow {
   costUSD: number;
 }
 
+/**
+ * `planDispatchSpend`'s order: launch time, then `agent_id`, then session — the
+ * last only breaks the tie of one agent id in two sessions at one instant, which
+ * left the order to SQLite. Exported so the per-session memo, which concatenates
+ * cached sessions, sorts with the same rule.
+ */
+export function compareDispatchSpend(a: PlanDispatchSpendRow, b: PlanDispatchSpendRow): number {
+  if (a.at !== b.at) return a.at < b.at ? -1 : 1;
+  if (a.agentId !== b.agentId) return a.agentId < b.agentId ? -1 : 1;
+  if (a.sessionId !== b.sessionId) return a.sessionId < b.sessionId ? -1 : 1;
+  return 0;
+}
+
+/**
+ * What one subscriber of `SqliteStore.subscribeSessionDirt` has been told since
+ * it last drained: sessions whose `messages` rows changed (old AND new
+ * `session_id` of a moved row) and agents whose `agent_links`/`agent_types`
+ * rows changed. Mutated by the store, drained by the memo.
+ */
+export interface SessionDirtSink {
+  sessions: Set<string>;
+  agents: Set<string>;
+}
+
 /** One session's span and spend, for the plan join's leg rollups. */
 export interface PlanSessionAggregate {
   sessionId: string;
@@ -2306,6 +2330,23 @@ export class SqliteStore
    */
   private msgWriteSeq = 0;
   private msgOldestWriteMs = Number.POSITIVE_INFINITY;
+
+  /**
+   * The per-session memo's dirty feed (`src/sessionmemo.ts`). Undefined until a
+   * memo subscribes, and then the three upserts that can change what the
+   * memoized reads return — `upsert`, `upsertLink`, `upsertAgentType` — mark
+   * into every sink. No initializer: `openReadOnly` builds the object without
+   * running it, and absent reads as "nobody is listening".
+   */
+  private sessionDirtSinks: SessionDirtSink[] | undefined;
+  /**
+   * The old-value reads the three upserts take while a sink listens. Their
+   * presence IS the "listening" switch: set while at least one sink is
+   * subscribed, unset when the last one leaves. The statements themselves are
+   * prepared once (`dirtStmts`) and kept across re-subscriptions.
+   */
+  private dirtPreReads: { session: Statement; link: Statement } | undefined;
+  private dirtStmts: { session: Statement; link: Statement } | undefined;
 
   /**
    * Folder names for `displayName`, filled lazily by `knownFolderNames`. No
@@ -4300,7 +4341,16 @@ export class SqliteStore
       const reachesTo = Number.isFinite(writtenMs) ? writtenMs : 0;
       if (reachesTo < this.msgOldestWriteMs) this.msgOldestWriteMs = reachesTo;
     }
-    this.upsertStmt.run({
+    // THE SESSION DIRT (see `subscribeSessionDirt`). The upsert can rewrite
+    // `session_id` along with tokens, model, project, host and agent_id, and
+    // does not return the old row — so the OLD session is read first, by the
+    // primary key, and only while a memo listens.
+    const oldSession = this.dirtPreReads
+      ? ((this.dirtPreReads.session.get(row.messageId, row.requestId ?? "") as {
+          s: string | null;
+        } | null) ?? undefined)
+      : undefined;
+    const written = this.upsertStmt.run({
       $message_id: row.messageId,
       $request_id: row.requestId ?? "",
       $timestamp: row.timestamp,
@@ -4318,6 +4368,11 @@ export class SqliteStore
       $cache_write_1h: row.cacheWrite1h,
       $agent_id: row.agentId,
     });
+    // `changes` is 0 when the timestamp guard refused the write: nothing moved.
+    if (this.dirtPreReads && written.changes > 0) {
+      this.markDirtySession(row.sessionId);
+      if (oldSession) this.markDirtySession(oldSession.s);
+    }
   }
 
   count(): number {
@@ -4352,7 +4407,13 @@ export class SqliteStore
   // --- AgentLinkStore ---------------------------------------------------------
 
   upsertLink(link: AgentLink): void {
-    this.upsertLinkStmt.run({
+    // The row's agent before the write: a link can move from one agent to
+    // another (`COALESCE(excluded.agent_id, …)`), and both agents' latest link
+    // then changes. Read only while a memo listens — see `upsert`.
+    const before = this.dirtPreReads
+      ? ((this.dirtPreReads.link.get(link.toolUseId) as { a: string | null } | null) ?? null)
+      : null;
+    const written = this.upsertLinkStmt.run({
       $tool_use_id: link.toolUseId,
       $agent_id: link.agentId ?? null,
       $agent_type: link.agentType ?? null,
@@ -4367,16 +4428,24 @@ export class SqliteStore
       // harmless, bounded line — cannot be bypassed by a future caller.
       $description: sanitizeOneLine(link.description, AGENT_DESCRIPTION_MAX_CHARS),
     });
+    // `changes` is 0 when the no-op guard skipped the update.
+    if (this.dirtPreReads && written.changes > 0) {
+      this.markDirtyAgent(link.agentId ?? before?.a);
+      this.markDirtyAgent(before?.a);
+    }
   }
 
   // --- AgentTypeStore ---------------------------------------------------------
 
   upsertAgentType(rec: AgentTypeRecord): void {
-    this.upsertAgentTypeStmt.run({
+    const written = this.upsertAgentTypeStmt.run({
       $agent_id: rec.agentId,
       $agent_type: rec.agentType ?? null,
       $finished_at: rec.finishedAt ?? null,
     });
+    // Over-marks a `finished_at`-only change, which no memoized read uses: one
+    // session recomputed, against a pre-read to tell the two apart.
+    if (this.dirtPreReads && written.changes > 0) this.markDirtyAgent(rec.agentId);
   }
 
   // --- TagStore ---------------------------------------------------------------
@@ -7566,10 +7635,13 @@ export class SqliteStore
    * bearing: `MIN(m.timestamp)` inside each per-model group, and a second `MIN`
    * in the JS below across the groups — the per-model rows arrive in
    * `(session, agent, model)` order, so the group holding the earliest message is
-   * not in general the first one seen. The sort then reproduces `planDispatches`'s
-   * `ORDER BY at, m.agent_id`, including its `agent_id` tiebreak, so the two
-   * methods return the same rows in the same order (`test/store.test.ts` pins the
-   * equality over a fixture where dropping either rule reorders the array).
+   * not in general the first one seen. The sort then follows `planDispatches`'s
+   * `ORDER BY at, m.agent_id`, including its `agent_id` tiebreak
+   * (`test/store.test.ts` pins the equality over a fixture where dropping either
+   * rule reorders the array), plus a `session_id` tiebreak the per-session memo
+   * needs for a total order. That last key makes the order inexact against
+   * `planDispatches` where one `agent_id` sits in two sessions at the same `at`,
+   * which SQLite decides there (0 such ties in production, 2026-11-24).
    *
    * The type and description resolutions are `planDispatches`'s, token for
    * token — that method's header carries the reasoning for both, and this one
@@ -7630,9 +7702,78 @@ export class SqliteStore
       prev.agentType ??= r.agentType;
       prev.description ??= r.description;
     }
-    return [...byDispatch.values()].sort(
-      (a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : a.agentId < b.agentId ? -1 : a.agentId > b.agentId ? 1 : 0),
-    );
+    return [...byDispatch.values()].sort(compareDispatchSpend);
+  }
+
+  /**
+   * `(session, agent_id)` pairs for the Claude rows of a set of sessions — the
+   * per-session memo's reverse index, so a changed `agent_links`/`agent_types`
+   * row can be traced to the sessions whose joins read it. An agent's rows live
+   * under its PARENT's `session_id`, and `agent_id` has no index (a corpus-wide
+   * lookup by it measured 175-200 ms), so the memo asks by session instead,
+   * once per session it fills.
+   */
+  sessionAgentIds(sessionIds: string[]): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    if (!sessionIds.length) return out;
+    const holes = sessionIds.map(() => "?").join(", ");
+    for (const r of this.db
+      .query(
+        `SELECT DISTINCT session_id AS s, agent_id AS a FROM messages
+          WHERE provider = 'claude' AND agent_id IS NOT NULL
+            AND session_id IN (${holes})`,
+      )
+      .all(...(sessionIds as never[])) as { s: string; a: string }[]) {
+      const list = out.get(r.s) ?? [];
+      list.push(r.a);
+      out.set(r.s, list);
+    }
+    return out;
+  }
+
+  /**
+   * Subscribe a dirty sink (see `SessionDirtSink`). From now on every changing
+   * `upsert`/`upsertLink`/`upsertAgentType` on THIS connection marks it; writes
+   * by other connections are invisible here and are what `dataVersion()` is for.
+   * `unsubscribe` removes the sink; nothing drains a sink but its subscriber,
+   * so a memo that is replaced or dropped must call it.
+   */
+  subscribeSessionDirt(): { sink: SessionDirtSink; unsubscribe: () => void } {
+    const sink: SessionDirtSink = { sessions: new Set(), agents: new Set() };
+    (this.sessionDirtSinks ??= []).push(sink);
+    this.dirtPreReads = this.dirtStmts ??= {
+      session: this.own(
+        this.db.prepare("SELECT session_id AS s FROM messages WHERE message_id = ? AND request_id = ?"),
+      ),
+      link: this.own(this.db.prepare("SELECT agent_id AS a FROM agent_links WHERE tool_use_id = ?")),
+    };
+    const unsubscribe = () => {
+      const sinks = this.sessionDirtSinks;
+      const at = sinks ? sinks.indexOf(sink) : -1;
+      if (at < 0) return;
+      sinks!.splice(at, 1);
+      if (!sinks!.length) this.dirtPreReads = undefined;
+    };
+    return { sink, unsubscribe };
+  }
+
+  /**
+   * `PRAGMA data_version`: moves when ANOTHER connection commits, never for this
+   * one's writes (see `takeMessagesWriteMark`).
+   */
+  dataVersion(): number {
+    const dv = this.db.query("PRAGMA data_version").get() as { data_version: number } | null;
+    return dv?.data_version ?? 0;
+  }
+
+  private markDirtySession(sessionId: string | null | undefined): void {
+    if (!sessionId || !this.sessionDirtSinks) return;
+    for (const s of this.sessionDirtSinks) s.sessions.add(sessionId);
+  }
+
+  private markDirtyAgent(agentId: string | null | undefined): void {
+    if (!agentId || !this.sessionDirtSinks) return;
+    for (const s of this.sessionDirtSinks) s.agents.add(agentId);
   }
 
   /**
