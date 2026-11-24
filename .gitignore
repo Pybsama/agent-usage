@@ -13,10 +13,10 @@ claude-usage.json
 # Machine-specific, so it must not travel with the repo.
 CLAUDE.local.md
 
-# Generated prototype pages and their archives. `scripts/proto-*.ts --inject`
-# fills these with THIS MACHINE'S data — real project names, session ids and
-# absolute home paths (~1,300 in one proto-opencode-view.html) — so they are
-# regenerated locally, never committed. ROOT-ANCHORED, all three: the leading
+# Generated prototype pages and their archives. The retired `scripts/proto-*.ts
+# --inject` generators filled these with THIS MACHINE'S data — real project names, session ids and
+# absolute home paths (~1,300 in one proto-opencode-view.html) — so pages left
+# on disk from them must never be committed. ROOT-ANCHORED, all three: the leading
 # slash keeps `proto/proto-ship.html` and the other tracked pages under `proto/`
 # unaffected (verify with `git check-ignore -v`).
 /proto-*.html

@@ -56,10 +56,10 @@ import {
   MergeConfirmRefresher,
   parseGitLog,
   refreshFromServe,
-  resolveGhBinary,
   spawnGhPrView,
   resolveRepoPath,
 } from "../src/merge-confirm";
+import { resolveGhBinary } from "../src/gh";
 
 const T0 = Date.parse("2026-08-06T12:00:00.000Z");
 /** An instant `sec` seconds after the fixture epoch. */

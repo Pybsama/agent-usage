@@ -171,6 +171,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
 | [docs/api.md](./docs/api.md) | The JSON API — every route, its envelope, and the privacy note |
 | [docs/architecture.md](./docs/architecture.md) | File-by-file table: what each `src/`, `scripts/` and `deploy/` file is for |
 | [docs/testing.md](./docs/testing.md) | `make test`, the suite's shape, CI, the gates around a restart, and **what `make test` cannot reach** — the rendered page, measured by `scripts/measure-live-row.ts` |
+| [docs/pipeline-markers-changelog.md](./docs/pipeline-markers-changelog.md) | What each `PIPELINE_MARKERS_VERSION` bump changed (v2 onward) |
 | [docs/wiki-stamp.md](./docs/wiki-stamp.md) | **Wiki-page provenance**: the `sessions` frontmatter contract, the Claude Code `PostToolUse` hook and the opencode plugin that write it, the shared CLI and its lock |
 | [docs/otel-grafana.md](./docs/otel-grafana.md) | The companion live-metrics setup: Claude Code's own OpenTelemetry export → Grafana |
 | [docs/frozen-ratelimit-blobs.md](./docs/frozen-ratelimit-blobs.md) | Incident note (2026-07-07): why the weekly gauge flapped, and the fix |
@@ -186,7 +187,10 @@ The detail lives under [`docs/`](./docs); this README is the map.
   `opencode-ingest.ts` (read-only reader for opencode's own SQLite store) and
   `opencode-scan.ts` (the pass that writes what it reads),
   `pricing.ts` (static price table — **edit prices here**).
-- `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
+- `test/` — `*.test.ts` suites: most `src/` modules have a namesake, but about
+  60% of the suites are named for a feature, script or review round instead
+  (`fix-round*`, `ledger-counts-v30*`, `review5-p6`), so grep for a symbol
+  rather than guessing a file name. `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.
 - `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from
   `__BUN__`/`__REPO__` templates. The serve plist and the unit describe one

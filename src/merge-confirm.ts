@@ -43,6 +43,7 @@
 import { existsSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
+import { GH_FALLBACK_PATHS, resolveGhBinary } from "./gh";
 import { PIPELINE_MAX_DAYS, canonRepoKey, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
 import {
   exportCoversOwner,
@@ -427,26 +428,6 @@ export type GhRunner = (
   slug: string,
   prNumber: number,
 ) => Promise<{ ok: boolean; out: string; error?: string; notFound?: boolean }>;
-
-/**
- * Where `gh` is looked for after `PATH` (fix round 1). The mini's launchd job
- * runs with launchd's default `PATH=/usr/bin:/bin:/usr/sbin:/sbin`, and
- * Homebrew installs `gh` under `/opt/homebrew/bin` (Apple silicon) or
- * `/usr/local/bin` (Intel), so a bare `"gh"` argv was `Executable not found`
- * on the one host the `gh` path exists for.
- */
-export const GH_FALLBACK_PATHS = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"] as const;
-
-/** The `gh` binary: `PATH` first, then `GH_FALLBACK_PATHS`, or null. */
-export function resolveGhBinary(
-  which: (cmd: string) => string | null = (cmd) => Bun.which(cmd),
-  isFile: (path: string) => boolean = existsSync,
-): string | null {
-  const onPath = which("gh");
-  if (onPath) return onPath;
-  for (const path of GH_FALLBACK_PATHS) if (isFile(path)) return path;
-  return null;
-}
 
 /**
  * `gh pr view` for one PR, as an ARGV ARRAY through `Bun.spawn` — never a

@@ -1054,7 +1054,8 @@ one place, `src/pipeline-markers.ts`, as named constants with a version stamp
 (`PIPELINE_MARKERS_SOURCE`) — they are one end of a contract whose other end is
 claude-skills' `global/CLAUDE.md` plus the `review-floor/SKILL.md` it points to
 (`MANDATE_FILES` in the checker), and changing a phrase's shape there means
-changing it here in the same sitting.
+changing it here in the same sitting. What each version bump changed is in
+[the markers changelog](./pipeline-markers-changelog.md).
 
 **What tells you it drifted is `make check-markers`, not the pin.** The mandated
 statements are transcribed once, into `test/fixtures/gate-shapes.json`, and read

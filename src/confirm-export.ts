@@ -34,7 +34,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { writeJsonAtomic } from "./jsonfile";
-import { resolveGhBinary, GH_FALLBACK_PATHS } from "./merge-confirm";
+import { resolveGhBinary, GH_FALLBACK_PATHS } from "./gh";
 import { PIPELINE_MAX_DAYS, PIPELINE_OPEN_HEAD_MAX_AGE_DAYS, PR_NODE_ID_RE } from "./pipeline-ledger";
 
 /** The export's file name, inside a pushed tree (`~/.claude/projects/` on the laptop). */

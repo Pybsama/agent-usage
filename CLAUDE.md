@@ -38,7 +38,10 @@ verb — `install`, `restart`, `start`, `stop`, `status`, `logs` — dispatches 
   (HTTP + HTML), `styles.ts` (the dashboard stylesheet, one static template
   literal), `webclient.ts` (browser entry, bundled to `/app.js`),
   `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts` (static price table).
-- `test/` — one `*.test.ts` per module; `fixtures/` holds real transcript samples.
+- `test/` — `*.test.ts` suites: most `src/` modules have a namesake, but about
+  60% of the suites are named for a feature, script or review round instead
+  (`fix-round*`, `ledger-counts-v30*`, `review5-p6`), so grep for a symbol
+  rather than guessing a file name. `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hooks) + `*.ts` one-shot tools.
 - `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from
   `__BUN__`/`__REPO__` templates. The serve plist and the unit must stay in step;

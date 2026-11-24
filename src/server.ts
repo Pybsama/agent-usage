@@ -1864,10 +1864,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
 
 // Single self-contained page. Inline CSS, dark-friendly; the JS is served from
 // /app.js (bundled from webclient.ts). No CDN, no external assets.
-// EXPORTED for the two readers that need the sheet AS SERVED rather than as a
-// module: test/stylesheet.test.ts (which slices it back out of this string on
-// purpose — see that file's header) and scripts/proto-plan-progress.ts, which
-// reuses the real page's CSS in a prototype.
+// EXPORTED for test/stylesheet.test.ts, which needs the sheet AS SERVED and
+// slices it back out of this string on purpose — see that file's header.
 // The sheet still has no compiler — `tsc` sees a string, the browser sees CSS.
 // It moved to `styles.ts` for its own sake, not because that changed.
 export const INDEX_HTML = `<!doctype html>
