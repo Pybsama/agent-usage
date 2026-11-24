@@ -135,7 +135,6 @@ import {
   canonicalRepoUrls,
   filterPlansSince,
   OWNER_REPO_RE,
-  planPrUrl,
   PLANS_DEFAULT_DAYS,
   PLANS_MAX_DAYS,
   type PlanRollupIndex,
@@ -181,7 +180,7 @@ import {
   loadWeeklyResetHistory,
   saveWeeklyResetHistory,
 } from "./weeklyreset";
-import { MERGE_CONFIRM_STALE_CAVEAT } from "./merge-confirm";
+import { MERGE_CONFIRM_STALE_CAVEAT, mergeCoordinateResolver } from "./merge-confirm";
 import { isConfirmExportFileName } from "./confirm-export";
 import {
   buildPipelineLedger,
@@ -679,15 +678,19 @@ export interface ServerContext {
    */
   readonly repoPaths?: Record<string, string>;
   /**
-   * `config.repoUrls` — repo key → `owner/repo`, the ONLY source of a PR link.
-   * `GET /api/merges` resolves links server-side through the SAME
-   * `canonicalRepoUrls` / `planPrUrl` pair the plan surfaces use, rather than
+   * `config.repoUrls` — repo key → `owner/repo`. The plan surfaces link through
+   * it alone (`planPrUrl`). `GET /api/merges` resolves links server-side through
+   * a merges-only map that starts from it (`mergeCoordinates`), rather than
    * handing the raw map to a caller who would have to re-implement the
    * canonicalization (`stripWorktree`, then the `repoPaths` alias map) and would
-   * get it subtly wrong. A repo with no entry yields `url: null`; a coordinate
-   * is never guessed from a checkout path.
+   * get it subtly wrong. A coordinate is never guessed from a checkout's name.
    */
   readonly repoUrls?: Record<string, string>;
+  /**
+   * `config.ghConfirmOwners`: owners whose `repoPaths` slugs `/api/merges` may
+   * link with no confirm export vouching for them (`mergeCoordinates`).
+   */
+  readonly ghConfirmOwners?: string[];
   /**
    * The pushed confirm exports, parsed once per file change
    * (`cachedConfirmExports`) — one small JSON file per remote: the merges by their user (`exportedMergesByUser`, R13-3)
@@ -698,6 +701,8 @@ export interface ServerContext {
     exportedMerges: LedgerExportedMerge[];
     headRefs: PrHeadRef[];
     prNodeIds?: LedgerPrNodeId[];
+    /** Every export's `owners` and `user`, lower-cased — see `mergeCoordinates`. */
+    owners?: string[];
   };
   /**
    * The warm plan index (`config.planDir`), refreshed on the ingest tick and
@@ -2023,20 +2028,27 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    * the mapping runs over the LEDGER's reconciled rows and in the one direction
    * that has no fold to undo.
    *
-   * Two sources, in order: the configured `repoUrls` value (the map `planPrUrl`
-   * reads), and failing that the key ITSELF when it already has the
-   * `owner/repo` shape — a merge recorded under a coordinate the config does
-   * not name is still a merge of that coordinate, which is the case that
+   * The source is `mergeCoordinates`, built once per request; its second step
+   * — the key ITSELF when it already has the `owner/repo` shape — is what keeps
+   * a merge recorded under a coordinate the config does not name (the case that
    * dropped `acme/widget#42`'s confirmed row when only the reverse map was
-   * consulted. A checkout path is never turned into a coordinate: `planPrUrl`'s
-   * rule, that a plausible-looking link to somebody else's repository is the
-   * worst output an audit surface can have.
+   * consulted).
    */
-  const coordinateOf = (repo: string): string | null => {
-    const configured = mergeRepoUrls.get(repo);
-    if (configured && OWNER_REPO_RE.test(configured)) return configured;
-    return OWNER_REPO_RE.test(repo) ? repo : null;
-  };
+  type CoordinateOf = (repo: string) => string | null;
+
+  /**
+   * The merges-only coordinate map (`mergeCoordinateResolver`), built once per
+   * request: `owners` is that request's one read of the export view, and the
+   * covered set adds `config.ghConfirmOwners`, so the configured owner links
+   * with no export at all. The plan page keeps the never-guessed `planPrUrl` map.
+   */
+  const mergeCoordinates = (owners: readonly string[] | undefined): CoordinateOf =>
+    mergeCoordinateResolver({
+      configured: mergeRepoUrls,
+      repoPaths: ctx.repoPaths,
+      repoUrls: ctx.repoUrls,
+      covered: [...(ctx.ghConfirmOwners ?? []), ...(owners ?? [])],
+    });
 
   /**
    * The shipping-pipeline ledger over EXACTLY these sessions, plus the join both
@@ -2065,10 +2077,10 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    * verdict `/api/pipeline` shows rather than a second, disagreeing assignment.
    */
   /** The export's node ids and merges for one `/api/merges` request — the cached view, not a re-parse. */
-  type MergeExports = { prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
+  type MergeExports = { prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[]; owners?: string[] };
   const mergeExports = (): MergeExports => {
     const view = ctx.pipelineExports?.();
-    return view ? { prNodeIds: view.prNodeIds, exportedMerges: view.exportedMerges } : {};
+    return view ? { prNodeIds: view.prNodeIds, exportedMerges: view.exportedMerges, owners: view.owners } : {};
   };
   const exportedFor = (exports: MergeExports) =>
     exports.exportedMerges?.length ? { merges: exports.exportedMerges, repoUrls: ctx.repoUrls } : undefined;
@@ -2113,6 +2125,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     return { ledgerMerges, twin };
   };
 
+  const mergeUrl = (coordinate: string | null, prNumber: number | null): string | null =>
+    coordinate && prNumber !== null ? `https://github.com/${coordinate}/pull/${prNumber}` : null;
+
   /**
    * One merges row, with the gate its ledger twin assigns it.
    *
@@ -2126,14 +2141,13 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    *     client renders "gate not matched" rather than nothing at all.
    *   * `{ matched: true, gated, gatedBy, gates }` — the ledger's own verdict.
    */
-  const mergeRow = (m: SessionMergeRow, hit: PipelineMerge | null) => ({
+  const mergeRow = (m: SessionMergeRow, hit: PipelineMerge | null, coordinateOf: CoordinateOf) => ({
     sessionId: m.sessionId,
     repo: m.repo,
     prNumber: m.prNumber,
-    // Resolved HERE, through the ledger's own canonicalization — see
-    // `ServerContext.repoUrls`. Null for a repo with no entry, never a
-    // guess.
-    url: planPrUrl(mergeRepoUrls, m.repo, m.prNumber),
+    // Resolved HERE, through the merges-only map (`mergeCoordinates`). Null
+    // with no PR number or for a repo it does not resolve.
+    url: mergeUrl(m.prNumber === null ? null : coordinateOf(m.repo), m.prNumber),
     subject: m.subject,
     mergedAt: m.mergedAt,
     mergeOk: m.mergeOk,
@@ -2157,7 +2171,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     const exports = mergeExports();
     const rows = store.mergesForSessions(ids, mergeRepoAliases, exports.prNodeIds, exportedFor(exports));
     const { twin } = gateJoin([...new Set(rows.map((r) => r.sessionId))], exports);
-    return rows.map((m) => mergeRow(m, twin(m)));
+    const coordinateOf = mergeCoordinates(exports.owners);
+    return rows.map((m) => mergeRow(m, twin(m), coordinateOf));
   };
 
   /**
@@ -2212,6 +2227,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     const sessionIds = store.sessionsMergingPrs(wanted.map((w) => w.prNumber));
     const exports = mergeExports();
     const { ledgerMerges, twin } = gateJoin(sessionIds, exports);
+    const coordinateOf = mergeCoordinates(exports.owners);
     const asked = new Set(
       wanted.map((w) => `${w.coordinate.toLowerCase()}\u0000${w.prNumber}`),
     );
@@ -2249,7 +2265,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
             cmp(a.row.sessionId, b.row.sessionId) ||
             cmp(a.row.repo, b.row.repo),
         )
-        .map(({ row, hit }) => mergeRow(row, hit)),
+        .map(({ row, hit }) => mergeRow(row, hit, coordinateOf)),
       unmapped: wanted
         .filter(
           (w) =>

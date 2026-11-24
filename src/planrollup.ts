@@ -709,6 +709,8 @@ export class PlanRollupIndex {
   private readonly configured: boolean;
   private readonly muninnUrl: string | null;
   private readonly repoUrls: Map<string, string>;
+  /** `config.repoUrls` as configured — the ledger input takes the raw map, as `/api/pipeline` passes it. */
+  private readonly configRepoUrls?: Record<string, string>;
   private readonly repoPaths?: Record<string, string>;
   private readonly pipelineExports?: () => { headRefs: PrHeadRef[]; prNodeIds?: LedgerPrNodeId[]; exportedMerges?: LedgerExportedMerge[] };
   private warm: PlansPayload | null = null;
@@ -740,6 +742,7 @@ export class PlanRollupIndex {
     this.configured = !!opts.planDir;
     this.muninnUrl = opts.muninnUrl || null;
     this.repoUrls = canonicalRepoUrls(opts.repoUrls, opts.repoPaths);
+    if (opts.repoUrls) this.configRepoUrls = opts.repoUrls;
     if (opts.repoPaths) this.repoPaths = opts.repoPaths;
     if (opts.pipelineExports) this.pipelineExports = opts.pipelineExports;
   }
@@ -775,6 +778,7 @@ export class PlanRollupIndex {
           // passes it: without it one real merge is recorded under two repo keys
           // and the plan counts it twice.
           ...(this.repoPaths ? { repoPaths: this.repoPaths } : {}),
+          ...(this.configRepoUrls ? { configRepoUrls: this.configRepoUrls } : {}),
           // ...and its head refs, so a branch-target review credits the same
           // PR here as on `/api/pipeline`, and its node ids.
           ...(this.pipelineExports?.() ?? {}),
@@ -833,6 +837,8 @@ export function readPlansRollupInput(
     muninnUrl: string | null;
     repoUrls: ReadonlyMap<string, string>;
     repoPaths?: Record<string, string>;
+    /** `config.repoUrls` as configured, for the ledger — `/api/pipeline` passes the same (review 5 finding 10). */
+    configRepoUrls?: Record<string, string>;
     /** The pushed exports' head refs — see `PlanRollupOptions.pipelineExports`. */
     headRefs?: PrHeadRef[];
     /** The pushed exports' PR node ids — see `PlanRollupOptions.pipelineExports`. */
@@ -851,6 +857,7 @@ export function readPlansRollupInput(
   const ledger = buildPipelineLedger(
     store.pipelineLedgerInput(sinceIso, {
       ...(opts.repoPaths ? { repoPaths: opts.repoPaths } : {}),
+      ...(opts.configRepoUrls ? { repoUrls: opts.configRepoUrls } : {}),
       ...(opts.headRefs?.length ? { headRefs: opts.headRefs } : {}),
       ...(opts.prNodeIds?.length ? { prNodeIds: opts.prNodeIds } : {}),
       ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges } : {}),

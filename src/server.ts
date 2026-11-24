@@ -1275,6 +1275,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // ...and the coordinate map beside it: `/api/merges` resolves PR links
     // server-side through the same pair the plan surfaces use.
     ...(opts.repoUrls ? { repoUrls: opts.repoUrls } : {}),
+    // ...and the owners `/api/merges` links without an export vouching for them.
+    ...(opts.ghConfirmOwners ? { ghConfirmOwners: opts.ghConfirmOwners } : {}),
     // The pushed exports, cached per file change: their merges for the
     // `landed-unledgered` rows, their head refs for branch targets.
     pipelineExports: confirmExports,

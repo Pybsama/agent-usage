@@ -771,8 +771,12 @@ example-org checkout and its `gh` is not authorized for example-org SAML SSO (ru
    slug the file lists has its **unconfirmed** PRs confirmed from it
    (`merge_confirm.source = 'remote-gh'`, `confirmed_at` = that repo's
    `listedAt`), under the same key the ledger rows use, and held to the same
-   provenance rule as a `gh` row. The report line names the repo's `listedAt`,
-   and says when it is older than the file's `generatedAt`. An owner the file
+   provenance rule as a `gh` row. `generatedAt` is when the export run
+   started, and each repo's `listedAt` is stamped after its own `gh` call, so a
+   repo listed in that run reads at or after `generatedAt` and one whose call
+   failed carries a previous run's stamp, before it. The report line names the
+   repo's `listedAt`, and says its list keeps failing only when it is before
+   `generatedAt`. An owner the file
    lists in `owners` is never asked of `gh`, even for a repo the file does not
    cover (`gh-not-allowed: <slug> is not in any export`) — **while the export is
    under 24 hours old** (`CONFIRM_EXPORT_COVERAGE_MAX_MS`). Past that, the

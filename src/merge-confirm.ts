@@ -177,10 +177,12 @@ export interface RepoConfirmResult {
    */
   slug?: string;
   /**
-   * `via: "remote"`: the remote that pushed the export, when the file was
-   * generated, and when this repo's list in it was last fetched (older than
-   * `generatedAt` when the laptop's call for it keeps failing). `scanned`
-   * counts the unconfirmed PRs looked up in it.
+   * `via: "remote"`: the remote that pushed the export, when the file's run
+   * started, and when this repo's list in it was last fetched. The exporter
+   * stamps `listedAt` after each repo's `gh` call, so a repo listed in that run
+   * reads at or after `generatedAt`; one whose call failed keeps a previous
+   * run's stamp, before it (`listFailing`). `scanned` counts the unconfirmed
+   * PRs looked up in it.
    */
   remoteHost?: string;
   generatedAt?: string;
@@ -191,6 +193,15 @@ export interface RepoConfirmResult {
    * are asked first (fix round 1). Absent when none were deferred.
    */
   deferred?: number;
+}
+
+/**
+ * A remote repo whose list in the export predates the run that wrote the file:
+ * its `gh` call failed there and the previous list was kept. A file from
+ * before per-repo stamps reads `listedAt === generatedAt`, which is listed.
+ */
+export function listFailing(r: Pick<RepoConfirmResult, "listedAt" | "generatedAt">): boolean {
+  return !!r.listedAt && !!r.generatedAt && Date.parse(r.listedAt) < Date.parse(r.generatedAt);
 }
 
 /**
@@ -215,7 +226,7 @@ export function formatConfirmLine(r: RepoConfirmResult): string {
     return (
       `\`${r.repo}\` — ${plural(r.confirmed, "confirmation")} from ${r.remoteHost}'s export ` +
       `(${r.slug} listed ${r.listedAt}` +
-      (r.listedAt !== r.generatedAt ? `, OLDER than the file's ${r.generatedAt}: its gh list keeps failing there` : "") +
+      (listFailing(r) ? `, OLDER than the file's ${r.generatedAt}: its gh list keeps failing there` : "") +
       `) for ${plural(r.scanned, "unconfirmed PR")} on ${r.slug} ` +
       `(no checkout here; confirmed by remote export, gh not asked; only PRs ${r.remoteHost}'s gh user ` +
       `authored or merged are exported, so a PR nobody there authored or merged stays unconfirmed here)`
@@ -367,6 +378,44 @@ export function ghSlugFor(repo: string, repoPaths: RepoPaths, repoUrls: RepoUrls
     }
   }
   return !repo.startsWith("/") && SLUG_RE.test(repo) ? repo : null;
+}
+
+/**
+ * `/api/merges`' MERGES-ONLY coordinate map (review 5 finding 7), memoized per
+ * repo key. In order: (1) `configured` — `canonicalRepoUrls`, the map the plan
+ * page's `planPrUrl` reads; (2) a key that already has the `owner/repo` shape,
+ * as itself — BEFORE `ghSlugFor`, which would re-map a `example-org/x` key whose
+ * checkout `repoPaths` shares with `RuneLind/x` (a fork's origin, a renamed
+ * repo) to that other slug; (3) `ghSlugFor` — the `repoPaths` slug keys, the
+ * derived checkouts included — kept only when its owner is in `covered`
+ * (compared case-insensitively). A link to somebody else's repository is the
+ * worst output an audit surface can have, so a slug `ghSlugFor` derives for
+ * an owner nobody covers stays unlinked. Step (2) has no owner check: a literal
+ * key is the repo a `gh pr merge -R owner/repo` named, not a derivation, so it
+ * links even when that repo does not exist (two failed `nobody/none` probes).
+ */
+export function mergeCoordinateResolver(opts: {
+  configured: ReadonlyMap<string, string>;
+  repoPaths: RepoPaths;
+  repoUrls: RepoUrls;
+  covered: Iterable<string>;
+}): (repo: string) => string | null {
+  const covered = new Set([...opts.covered].map((o) => o.toLowerCase()));
+  const memo = new Map<string, string | null>();
+  return (repo) => {
+    const hit = memo.get(repo);
+    if (hit !== undefined) return hit;
+    let out: string | null = null;
+    const configured = opts.configured.get(repo);
+    if (configured && SLUG_RE.test(configured)) out = configured;
+    else if (SLUG_RE.test(repo)) out = repo;
+    else {
+      const slug = ghSlugFor(repo, opts.repoPaths, opts.repoUrls);
+      if (slug && SLUG_RE.test(slug) && covered.has(slug.split("/")[0]!.toLowerCase())) out = slug;
+    }
+    memo.set(repo, out);
+    return out;
+  };
 }
 
 /**

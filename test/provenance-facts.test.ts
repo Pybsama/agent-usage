@@ -554,9 +554,9 @@ describe("/api/merges?prs= answers by GitHub coordinate", () => {
     expect(body.merges[0].sessionId).toBe("p-literal");
     expect(body.merges[0].repo).toBe("acme/gadget");
     expect(body.merges[0].mergeOk).toBe(true);
-    // No `repoUrls` entry under that KEY, so no link — `planPrUrl` never guesses
-    // a coordinate, not even from one it just matched.
-    expect(body.merges[0].url).toBeNull();
+    // No `repoUrls` entry, but the key IS a coordinate: the merges-only map
+    // links a literal `owner/repo` key as itself (review 5 P6).
+    expect(body.merges[0].url).toBe("https://github.com/acme/gadget/pull/42");
   });
 
   // ---- fix round 2: the key is the MATCHED COORDINATE ----
@@ -628,7 +628,8 @@ describe("/api/merges?prs= answers by GitHub coordinate", () => {
     expect(zeta.unmapped).toEqual([]);
     expect(zeta.merges.map((m: any) => m.sessionId)).toEqual(["p-loose"]);
     expect(zeta.merges[0].repo).toBe("acme/zeta");
-    expect(zeta.merges[0].url).toBeNull();
+    // A literal `owner/repo` key links as itself (review 5 P6).
+    expect(zeta.merges[0].url).toBe("https://github.com/acme/zeta/pull/50");
     // Same PR number, so the same candidates and the same ledger — and this
     // coordinate is named by neither half of the mapping.
     const loose = await prs("acme/loose#50");

@@ -133,9 +133,10 @@ export interface ConfirmExportFile {
    */
   open?: Record<string, ExportedOpenPr[]>;
   /**
-   * Per repo: when its list was last fetched successfully. Equal to
-   * `generatedAt` for a repo listed this run; older for one whose call failed
-   * and kept its previous list. A file without it reads as `generatedAt`.
+   * Per repo: when its list was last fetched successfully, stamped after its
+   * `gh` call returned (review 5 C). At or after `generatedAt` (the run's
+   * start) for a repo listed this run; before it for one whose call failed and
+   * kept a previous run's list. A file without it reads as `generatedAt`.
    */
   listedAt: Record<string, string>;
   /**
@@ -465,12 +466,16 @@ export async function runConfirmExport(opts: {
       const truncated = parsed.listed >= limit && parsed.endsInWindow;
       const openParsed = res.openOut === undefined ? null : parseGhOpenListCounted(res.openOut, user);
       if (openParsed?.prs.length) open[slug] = openParsed.prs;
-      listedAt[slug] = generatedAt;
+      // When THIS repo's list came back, not when the run started: a PR merged
+      // while earlier repos were listed read confirmed before GitHub merged it
+      // (review 5: 2 of 70 confirmations).
+      const at = new Date((opts.now ?? Date.now)()).toISOString();
+      listedAt[slug] = at;
       results.push({
         slug,
         ok: true,
         prs: prs.length,
-        listedAt: generatedAt,
+        listedAt: at,
         // gh's raw count, not the user's slice of it: `--limit` cuts the list
         // before the filter runs (fix round 1).
         ...(truncated ? { truncated: true } : {}),
@@ -670,6 +675,8 @@ export interface RemoteExportFile {
   generatedAt: string;
   /** Lower-cased. */
   owners: string[];
+  /** The file's `user`, lower-cased; absent for an older exporter. */
+  user?: string;
 }
 
 /**
@@ -739,7 +746,12 @@ export function readRemoteConfirmExports(remotes: { host: string; dir: string }[
       index.errors.push(`${path}: not a confirm export`);
       continue;
     }
-    index.exports.push({ host: r.host, generatedAt: file.generatedAt, owners: file.owners.map((o) => o.toLowerCase()) });
+    index.exports.push({
+      host: r.host,
+      generatedAt: file.generatedAt,
+      owners: file.owners.map((o) => o.toLowerCase()),
+      ...(file.user ? { user: file.user.toLowerCase() } : {}),
+    });
     index.paths!.push(...(file.paths ?? []));
     for (const [slug, list] of Object.entries(file.repos)) {
       const key = slug.toLowerCase();
@@ -870,6 +882,8 @@ export interface ConfirmExportsView {
   readonly exportedMerges: ExportedMerge[];
   readonly headRefs: PrHeadRef[];
   readonly prNodeIds: PrNodeId[];
+  /** Every export's `owners` and `user`, lower-cased: owners `/api/merges` may link through `ghSlugFor`. */
+  readonly owners: string[];
 }
 
 /**
@@ -903,6 +917,7 @@ export function cachedConfirmExports(remotes: () => { host: string; dir: string 
     const merges = memo(() => exportedMergesByUser(index));
     const heads = memo(() => indexHeadRefs(index));
     const ids = memo(() => indexPrNodeIds(index));
+    const owners = memo(() => [...new Set(index.exports.flatMap((e) => (e.user ? [...e.owners, e.user] : e.owners)))]);
     sig = next;
     view = {
       get exportedMerges() {
@@ -913,6 +928,9 @@ export function cachedConfirmExports(remotes: () => { host: string; dir: string 
       },
       get prNodeIds() {
         return ids();
+      },
+      get owners() {
+        return owners();
       },
     };
     return view;
