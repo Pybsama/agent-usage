@@ -173,9 +173,10 @@ Skips are recorded one JSON line each in
 | `bom` | CLI | the page opens with a UTF-8 BOM, which makes the reader see no frontmatter at all |
 | `write-failed` | CLI | the read or the atomic write threw |
 | `missing-bun` | hook, plugin | `bun` is not on PATH, or the spawn failed |
-| `no-session` | hook | the payload carried no `session_id` |
+| `no-session` | hook, plugin | the payload or tool event carried no session id; the plugin records it only for a path that passes its root filter, or, on v2, a relative path with no base directory under the `no-session-dir` rule |
 | `bad-session` | hook | the `session_id` was longer than 128 characters or outside `[A-Za-z0-9._-]` |
 | `timeout` | plugin | the spawned CLI did not exit within 2 s and was killed |
+| `no-session-dir` | plugin (v2) | a relative markdown path with no base directory to resolve it on: neither the session lookup nor the plugin instance's `ctx.location` gave one, a ctx shape 2.4.2 was not seen to produce; `path` is the path as spelled. A path the CLI's skip list names (`index.md`, `CLAUDE.md`, …) is not recorded |
 
 **Not recorded**, because every non-wiki write on the machine reaches them and a
 log of those is a log of everything: `not-absolute`, `not-markdown`,
@@ -289,9 +290,15 @@ the unconditional `$(cat)` this replaced). That path is correctness, not speed.
 
 ## opencode
 
-`deploy/opencode-wiki-stamp.js`, a plugin on `tool.execute.after` for
-`edit` / `write` / `apply_patch`. The operator copies it out of this repo, into
-either the global plugin directory or a project-local one:
+`deploy/opencode-wiki-stamp.js` is one file that both opencode generations load:
+
+| opencode | entry point it calls | hook | tools |
+|---|---|---|---|
+| v1 (measured on 1.19.0) | `server(input)` | `tool.execute.after(input, output)` | `edit` / `write` / `apply_patch` |
+| v2 (measured on 2.4.2) | `setup(ctx)` | `ctx.tool.hook("execute.after", event)` | `edit` / `write` / `patch` |
+
+The operator copies it out of this repo, into either the global plugin
+directory or a project-local one:
 
 ```bash
 cp deploy/opencode-wiki-stamp.js ~/.config/opencode/plugins/      # global
@@ -299,12 +306,30 @@ cp deploy/opencode-wiki-stamp.js <project>/.opencode/plugin/      # this project
 ```
 
 Both directory spellings are loaded — verified on opencode 1.18.30 by pointing
-`XDG_CONFIG_HOME` at a scratch tree holding one plugin under each.
+`XDG_CONFIG_HOME` at a scratch tree holding one plugin under each. v2 loads
+`.js` files from `$XDG_CONFIG_HOME/opencode/plugins/` too; the project-local
+`<project>/.opencode/plugin/` path is **unverified on v2**.
 
-**The file exports the plugin and nothing else, and that is load-bearing.**
-opencode's loader treats *every* export as a plugin ("a plugin module exports
-`default` (or any named export) of type `Plugin`"). Measured on 1.18.30 against
-a scratch project:
+**The file's only export is one object literal, `export default { id,
+setup(ctx), server(input) }`, and that is load-bearing.** 1.19.0 calls
+`server()` AND `setup()`, the second time with a reduced ctx that has no
+`tool`, `session` or `permission`, so `setup()` returns at once when
+`ctx.tool?.hook` is missing; v2 calls only `setup()`. Each generation stamps a
+write once. The `id` is load-bearing on 1.19.0: its loader detects a plugin
+object by `id`/`server`/`tui`, and a plugin loaded from a path without one is
+refused (`Path plugin ${z} must export id`). The file imports nothing from `@opencode/plugin`: v2 resolves it,
+1.19.0 does not and drops the whole file silently.
+
+When the default export is not an object with `id`/`server`, v1's loader
+treats *every* export as a plugin ("a plugin module exports `default` (or any
+named export) of type `Plugin`"). 1.19.0's loader, read out of the binary,
+first detects a default object carrying `id`, `server` or `tui`
+(`if(J==="detect"&&!("id"in H)&&!("server"in H)&&!("tui"in H))return`); when
+it finds one it calls `default.server()` and returns
+(`if(X){…Q.push(await X.server(Z,$.options));return}`). Only otherwise does it
+walk `Object.values(module)`, taking each function or an object's `server`, and
+throw `Plugin export is not a function` on anything else. Measured on 1.18.30,
+with the function default the file had then, against a scratch project:
 
 | what the file exports | what happens |
 |---|---|
@@ -312,9 +337,18 @@ a scratch project:
 | the four helpers as well | `plugin config hook failed: undefined is not an object (evaluating 'N.config')`, then `POST /session/{id}/shell` → **500 UnknownError** |
 | the helpers as one object, or any non-function value | `failed to load plugin … Plugin export is not a function` — the whole plugin is unloaded |
 
-So the helpers are module-private, in that one file, and are tested through the
-hook's behaviour. A sibling module would be worse: everything in a plugin
-directory is loaded the same way.
+The last row is not a version difference: an object without `server` is
+refused on 1.19.0 too. What decides is whether the object carries `server`;
+1.19.0 detects the object by any of `id`, `server` or `tui`, and then refuses a
+plugin loaded from a path that has no `id`. Whether 1.18.30 loads the file's
+current object was not measured: 1.19.0 is the only v1 version measured
+loading it. The first
+row's named `WikiStamp` function is gone as well. On 1.19.0 it would be
+harmless, since an object default with `id`/`server` means the named exports
+are never walked, but the single-export rule stays for any loader that falls
+back to walking them. So the helpers stay module-private, in that one file, and are tested
+through the hooks' behaviour. A sibling module would be worse: everything in a
+plugin directory is loaded the same way.
 
 The plugin needs three variables in the environment opencode runs in:
 
@@ -346,7 +380,7 @@ missing, the plugin records `missing-bun` — that record is how the operator fi
 out.
 
 Verified against the installed toolchain (@opencode-ai/plugin 1.14.41, opencode
-1.18.30), not assumed:
+1.18.30), not assumed — the v1 hook:
 
 - `edit` and `write` carry the path as `args.filePath` (camelCase), possibly
   relative — resolved against `PluginInput.directory`.
@@ -357,10 +391,53 @@ Verified against the installed toolchain (@opencode-ai/plugin 1.14.41, opencode
   and `movePath` the new one, so the stamp goes on `movePath`; a `type: "delete"`
   entry is skipped rather than spending a `bun` start on a file that is gone.
 - The tool set is `apply_patch, edit, glob, grep, lsp, plan_exit, question,
-  read, skill, todowrite, webfetch, write`. There is no `patch` tool.
+  read, skill, todowrite, webfetch, write`. There is no `patch` tool, and
+  `server()` does not accept one.
 - `input.sessionID` is the **executing** session, so a `task` subagent's own id.
   The plugin therefore walks `parentID` through `client.session.get` to the root
   — the same id the Claude Code side gets for free.
+
+The v2 hook, from events a probe plugin logged on opencode 2.4.2 (2026-11-27):
+
+- One `event` per call: `{tool, sessionID, id (the callID), input, status,
+  result | error, …}`. Only `status: "completed"` is stamped.
+- `write` and `edit` carry `input.path` — there is no `filePath` — relative or
+  absolute. `write`'s result has no `metadata`.
+- `edit` and `patch` list what they changed in `result.metadata.files[]`, each
+  `{file, status, …}` with `file` **relative to the session's working dir**. A
+  patch that moves `m.md` to `moved.md` lists `{file: "moved.md", status:
+  "modified"}` — the new name, and no `movePath`. A deleted file is
+  `status: "deleted"` and is skipped.
+- `ctx.session.get({sessionID})` returns the session itself, with no `{data}`
+  wrapper. A child carries `parentID`; a root has no `parentID` key at all. The
+  walk to the root is the v1 walk with that lookup swapped in.
+- A relative path is resolved against the **executing session's**
+  `location.directory`, and against the plugin instance's
+  `ctx.location.directory` when the lookup fails or the session has no
+  `location`. Measured on 2.4.2 with one `serve` and sessions in `wiki/sub`
+  and `repoB`: v2 set up one plugin instance per session directory, with
+  `ctx.location.directory` equal to that directory (`wiki/sub`, not the
+  directory `serve` started in), and each instance's `execute.after` hook saw
+  only the events of sessions in its own directory, whose looked-up
+  `location.directory` was the same; a second session in `repoB` reached the
+  same instance. The session's directory stays first because a moved session
+  could differ from the instance's; that case is not measured.
+  A markdown path is checked by its spelling first, so a source edit costs no
+  session lookup. When the lookup fails, an absolute page is still stamped with
+  the executing id, and a relative one is stamped against the instance
+  directory. Only with no directory from either is a relative path recorded,
+  as `no-session-dir`.
+
+A page written through the `shell` tool is **not stamped** on v2: only
+`write`, `edit` and `patch` are matched, so a page created with a shell
+heredoc (`cat > page.md <<EOF`) carries no stamp. (2.4.2 gives gpt models
+`patch` in place of `write`/`edit`, and `patch` is stamped.) The same holds on v1, where `server()` matches only
+`edit`, `write` and `apply_patch`, and for Bash writes on the Claude Code side.
+
+Run on both binaries in a sandbox on 2026-11-27, with the model delegating the
+write to a subagent (`subagent` on v2, `task` on 1.19.0): the page's
+`sessions:` gained the ROOT session's `opencode:` id on both, and a logging
+`WIKI_STAMP_BUN` shim saw exactly one spawn per write on each.
 
 The spawned CLI is **killed after 2 s** and the kill recorded as `timeout`; it
 takes a lock for at most 250 ms and bounds its own run at 5 s, so anything past
@@ -408,4 +485,4 @@ is met.
 | `test/wiki-stamp.test.ts` | the path gate and the line upsert for all four keys, plus the shape fixture |
 | `test/wiki-stamp-cli.test.ts` | the CLI as a subprocess: exit-0 invariant, atomic write, the lock and its two failure modes, the action flags and `--report` |
 | `test/wiki-stamp-hook.test.ts` | the shell hook: the `awk` extractor on real payloads, the gate, the root spellings the CLI accepts (symlinked, `//`, `..`, nested), no-jq, no-bun, the session-id rules, and the cost on the tool path as exec traces (which tools run, how many bytes `awk` and the drain `cat` read) |
-| `test/wiki-stamp-plugin.test.ts` | the opencode plugin: what it exports, the parent walk, relative paths, `apply_patch` metadata, the spawn's two failure records — each asserting a stamp LANDED, or that no `bun` was started |
+| `test/wiki-stamp-plugin.test.ts` | the opencode plugin, both entry points: what it exports and imports, the parent walk, relative paths, `apply_patch` metadata (v1), `setup()` with a fake v2 ctx and with 1.19's reduced one, `patch` metadata and `location.directory` (v2), the spawn's failure records — each asserting a stamp LANDED, or that no `bun` was started |

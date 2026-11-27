@@ -1,23 +1,29 @@
 // `deploy/opencode-wiki-stamp.js` — the opencode side of the write-time stamp.
 //
-// The exported hook is driven DIRECTLY, with a fake SDK client, and every test
+// Both hooks are driven DIRECTLY — v1's through `server()` with a fake SDK
+// client, v2's through `setup()` with a fake ctx — and every test
 // asserts that a stamp LANDED on a real temp page (or that a recording `bun`
 // was never started). That is deliberate: the hook swallows every error to keep
 // from interrupting a turn, so an exit-0 no-op and a working stamp are
 // indistinguishable from the outside. Only the page can tell them apart.
 //
 // NOTHING BUT THE PLUGIN IS IMPORTED, because nothing but the plugin is
-// exported — opencode loads every named export as a plugin of its own, which
-// broke a whole session (see the file's banner, and the load-semantics test at
+// exported — a loader that walks the exports (1.18.30 did, for a function
+// default) loads every named export as a plugin of its own, which broke a whole
+// session (see the file's banner, and the load-semantics test at
 // the bottom of this one). The path gate, the root split and the parent walk
-// are therefore driven through `tool.execute.after` rather than called.
+// are therefore driven through the hooks rather than called.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { cleanupTempDirs, tempDir } from "./capture-env.ts";
-import { WikiStamp } from "../deploy/opencode-wiki-stamp.js";
+import plugin from "../deploy/opencode-wiki-stamp.js";
+import { SKIP_PATHS } from "../src/wiki-stamp.ts";
+
+/** v1's entry point: `server(input)` returns the hooks object. */
+const WikiStamp = (input: { client: unknown; directory: string }) => plugin.server(input);
 
 const CLI = join(import.meta.dir, "..", "scripts", "wiki-stamp.ts");
 const BUN = Bun.which("bun")!;
@@ -489,7 +495,7 @@ describe("the hook, end to end against the real CLI", () => {
 });
 
 describe("what opencode LOADS out of this file", () => {
-  test("every export is the plugin itself — a named helper is loaded as a PLUGIN", async () => {
+  test("the default object is the ONLY export — a named function is loaded as a PLUGIN", async () => {
     // MEASURED on opencode 1.18.30, not inferred from the docs ("a plugin
     // module exports `default` (or any named export) of type `Plugin`"): the
     // loader calls EVERY exported function as `(PluginInput, options)` and
@@ -498,14 +504,37 @@ describe("what opencode LOADS out of this file", () => {
     // event then threw `undefined is not an object (evaluating 'N.config')`,
     // which took out `POST /session/{id}/shell` for the whole session.
     //
-    // Exporting the helpers as one OBJECT is not a fix either: the loader then
-    // throws "Plugin export is not a function" and unloads the plugin.
+    // With an OBJECT default carrying `id`/`server`, 1.19.0 calls only
+    // `default.server()` and never walks the named exports, so a leftover named
+    // function would be ignored there. The single-export rule stays for any
+    // loader that falls back to walking every export (1.18.30 did).
     const mod = await import("../deploy/opencode-wiki-stamp.js");
-    const values = Object.values(mod);
-    expect(values.length).toBeGreaterThan(0);
-    for (const v of values) expect(typeof v).toBe("function");
-    expect(new Set(values).size).toBe(1);
-    expect(mod.default).toBe(mod.WikiStamp);
+    expect(Object.keys(mod)).toEqual(["default"]);
+    const d = mod.default as Record<string, unknown>;
+    expect(Object.keys(d).sort()).toEqual(["id", "server", "setup"]);
+    expect(typeof d.id).toBe("string");
+    expect(typeof d.setup).toBe("function");
+    expect(typeof d.server).toBe("function");
+  });
+
+  test("the file imports nothing from @opencode/plugin, which 1.19.0 cannot resolve", () => {
+    // 1.19.0 drops a plugin whose import fails without a log line on stderr.
+    // Comments are stripped first (the banner names the package); then every
+    // static import must be `node:`, and no dynamic `import(…)`, `require(…)`,
+    // re-export or `@opencode` spelling may remain anywhere in the code.
+    const src = readFileSync(join(import.meta.dir, "..", "deploy", "opencode-wiki-stamp.js"), "utf8");
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .split("\n")
+      .filter((l) => !/^\s*\/\//.test(l))
+      .join("\n");
+    const imports = code.split("\n").filter((l) => /^\s*import\b/.test(l));
+    expect(imports.length).toBeGreaterThan(0);
+    for (const l of imports) expect(l).toMatch(/^import \{[^}]*\} from "node:[a-z_]+";$/);
+    expect(code).not.toMatch(/\bimport\s*\(/);
+    expect(code).not.toMatch(/\brequire\s*\(/);
+    expect(code).not.toMatch(/^\s*export\b[^\n]*\bfrom\b/m);
+    expect(code).not.toMatch(/@opencode/);
   });
 });
 
@@ -630,6 +659,16 @@ describe("the spawned child", () => {
     ]);
   });
 
+  test("a v1 edit with no sessionID spawns nothing and records the page as no-session", async () => {
+    const r = rig();
+    const p = page(r, "projects/nosid.md");
+    const { client, asked } = fakeClient({});
+    const calls = await stampCalls(r, client, { tool: "edit", callID: "c1", args: { filePath: p } });
+    expect(calls).toEqual([]);
+    expect(asked).toEqual([]);
+    expect(records(r)).toEqual([{ at: expect.any(String), path: p, reason: "no-session" }]);
+  });
+
   test("a child that never exits is killed and recorded, not awaited forever", async () => {
     const r = rig();
     const p = page(r, "projects/slow.md");
@@ -650,4 +689,274 @@ describe("the spawned child", () => {
     expect(waited).toBeLessThan(4_000);
     expect(records(r).map((e) => e.reason)).toEqual(["timeout"]);
   }, 10_000);
+});
+
+// ---------------------------------------------------------------------------
+// opencode v2 (2.4.2): `setup(ctx)` registers `ctx.tool.hook("execute.after")`.
+// The event and session shapes below are the ones a probe plugin logged on a
+// real 2.4.2 run (see the plugin's banner), not the SDK's types.
+// ---------------------------------------------------------------------------
+
+type V2Session = { parentID?: string; directory: string };
+
+/**
+ * A v2 ctx whose `session.get({sessionID})` answers with the session object
+ * itself — no `{data}` — and, like 2.4.2, leaves the `parentID` KEY out of a
+ * root session rather than setting it to undefined. `location` is the plugin
+ * instance's directory: by default one no page lives under, so a relative path
+ * resolved against it instead of the session's directory misses. `null` leaves
+ * `location` out of the ctx.
+ */
+function fakeV2Ctx(sessions: Record<string, V2Session>, location?: string | null) {
+  const asked: string[] = [];
+  const answered: Record<string, unknown>[] = [];
+  let handler: ((event: Record<string, unknown>) => Promise<void>) | null = null;
+  const ctx = {
+    ...(location === null ? {} : { location: { directory: location ?? tempDir("cu-ocstamp-v2-pluginloc-") } }),
+    tool: {
+      hook: async (name: string, fn: (event: Record<string, unknown>) => Promise<void>) => {
+        if (name === "execute.after") handler = fn;
+      },
+    },
+    session: {
+      get: async ({ sessionID }: { sessionID: string }) => {
+        asked.push(sessionID);
+        const s = sessions[sessionID];
+        if (!s) throw new Error(`no session ${sessionID}`);
+        const out: Record<string, unknown> = { id: sessionID, location: { directory: s.directory } };
+        if (s.parentID !== undefined) out.parentID = s.parentID;
+        answered.push(out);
+        return out;
+      },
+    },
+  };
+  return { ctx, asked, answered, hasHandler: () => handler !== null, after: (e: Record<string, unknown>) => handler!(e) };
+}
+
+/** A completed v2 `execute.after` event. */
+function v2Event(tool: string, sessionID: string, input: Record<string, unknown>, files?: { file: string; status: string }[]) {
+  return {
+    tool,
+    sessionID,
+    id: "toolu_1",
+    messageID: "msg_1",
+    agent: "build",
+    codemode: false,
+    input,
+    status: "completed",
+    result: files ? { output: "", content: [], metadata: { files } } : { output: "", content: [] },
+  };
+}
+
+/** Run `setup()` on the fake ctx, then fire each event through the registered hook. */
+async function runV2(env: Record<string, string | undefined>, fake: ReturnType<typeof fakeV2Ctx>, events: Record<string, unknown>[]) {
+  await withEnv(env, async () => {
+    await plugin.setup(fake.ctx);
+    expect(fake.hasHandler()).toBe(true);
+    for (const e of events) await fake.after(e);
+  });
+}
+
+const STAMPED = (id: string, body = "# Page\n\nbody\n") => `---\nsessions: [opencode:${id}]\n---\n${body}`;
+
+describe("v2: setup() and execute.after", () => {
+  test("write, edit and patch stamp, with RELATIVE paths resolved against the session's location.directory", async () => {
+    const r = rig();
+    const wrote = page(r, "projects/wrote.md");
+    const edited = page(r, "projects/edited.mdx");
+    const patched = page(r, "projects/patched.md");
+    const moved = page(r, "projects/moved.md");
+    const html = page(r, "projects/patched.html", "<h1>P</h1>\n");
+    // On disk although the event calls it deleted, so a stamp that ignored
+    // `status` would land on it — the only way to see the skip from the page.
+    const gone = page(r, "projects/gone.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: join(r.root, "projects") } });
+    await runV2(r.env, fake, [
+      // write: no metadata at all, only input.path.
+      v2Event("write", "ses_root", { path: "wrote.md", content: "x" }),
+      // edit: input.path AND metadata.files name the same file.
+      v2Event("edit", "ses_root", { path: "edited.mdx", oldString: "a", newString: "b" }, [
+        { file: "edited.mdx", status: "modified" },
+      ]),
+      // patch: no input.path; a move lists the NEW name, a delete is skipped.
+      v2Event("patch", "ses_root", { patchText: "*** Begin Patch\n" }, [
+        { file: "patched.md", status: "modified" },
+        { file: "moved.md", status: "modified" },
+        { file: "patched.html", status: "added" },
+        { file: "gone.md", status: "deleted" },
+      ]),
+    ]);
+    for (const p of [wrote, edited, patched, moved]) expect({ p, text: readFileSync(p, "utf8") }).toEqual({ p, text: STAMPED("ses_root") });
+    expect(readFileSync(html, "utf8")).toBe("<h1>P</h1>\n");
+    expect(readFileSync(gone, "utf8")).toBe("# Page\n\nbody\n");
+    expect(existsSync(join(r.state, "wiki-stamp-skipped.jsonl"))).toBe(false);
+  });
+
+  test("an edit naming one file twice (input.path and metadata.files) spends ONE bun start", async () => {
+    const r = rig();
+    const p = page(r, "projects/once.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const bun = recordingBun();
+    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
+      v2Event("edit", "ses_root", { path: p }, [{ file: "projects/once.md", status: "modified" }]),
+    ]);
+    expect(filesOf(bun.calls())).toEqual([p]);
+  });
+
+  test("a `deleted` patch entry spends no bun start on a file that is gone", async () => {
+    const r = rig();
+    const kept = page(r, "projects/kept.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const bun = recordingBun();
+    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
+      v2Event("patch", "ses_root", { patchText: "*** Begin Patch\n" }, [
+        { file: "projects/gone.md", status: "deleted" },
+        { file: "projects/kept.md", status: "added" },
+      ]),
+    ]);
+    expect(filesOf(bun.calls())).toEqual([kept]);
+  });
+
+  test("a CHILD session's write stamps the ROOT session's id", async () => {
+    const r = rig();
+    const p = page(r, "projects/sub.md");
+    const fake = fakeV2Ctx({
+      ses_child: { parentID: "ses_root", directory: r.root },
+      ses_root: { directory: r.root },
+    });
+    await runV2(r.env, fake, [v2Event("write", "ses_child", { path: "projects/sub.md" })]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
+    expect(fake.asked).toEqual(["ses_child", "ses_root"]);
+  });
+
+  test("a ROOT session — no parentID key at all — stamps its own id in one lookup", async () => {
+    const r = rig();
+    const p = page(r, "projects/root.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2(r.env, fake, [v2Event("edit", "ses_root", { path: p })]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
+    expect(fake.asked).toEqual(["ses_root"]);
+    expect("parentID" in fake.answered[0]!).toBe(false);
+  });
+
+  test("setup() with 1.19.0's reduced ctx (no tool, session or permission) returns without throwing", async () => {
+    // 1.19.0 calls server() AND setup(); its setup ctx carries options, agent,
+    // aisdk, catalog, command, integration, plugin, reference and skill only.
+    // Two guards keep this green, deliberately: the `ctx.tool?.hook` check and
+    // the try around the registration. Either alone suffices, so no single
+    // mutation kills this test.
+    const reduced = { options: {}, agent: {}, aisdk: {}, catalog: {}, command: {}, integration: {}, plugin: {}, reference: {}, skill: {} };
+    expect(await plugin.setup(reduced)).toBeUndefined();
+    expect(await plugin.setup({ ...reduced, tool: {} })).toBeUndefined();
+    expect(await plugin.setup(undefined)).toBeUndefined();
+  });
+
+  test("a failed, non-edit or v1-named call does nothing and costs no session lookup", async () => {
+    const r = rig();
+    const p = page(r, "projects/untouched.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const bun = recordingBun();
+    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
+      { ...v2Event("edit", "ses_root", { path: p }), status: "error", result: undefined, error: { message: "x" } },
+      v2Event("shell", "ses_root", { command: `touch ${p}`, path: p }),
+      v2Event("apply_patch", "ses_root", { path: p }),
+      v2Event("edit", "ses_root", { path: join(r.root, "src.ts") }, [{ file: "src.ts", status: "modified" }]),
+    ]);
+    expect(bun.calls()).toEqual([]);
+    expect(fake.asked).toEqual([]);
+    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
+  });
+
+  test("a failed session lookup stamps an absolute page with the executing id and a relative one against the instance directory", async () => {
+    const r = rig();
+    const abs = page(r, "projects/abs.md");
+    const rel = page(r, "projects/rel.md");
+    const fake = fakeV2Ctx({}, join(r.root, "projects")); // every get() throws
+    await runV2(r.env, fake, [
+      v2Event("write", "ses_lost", { path: abs }),
+      v2Event("write", "ses_lost", { path: "rel.md" }),
+    ]);
+    expect(readFileSync(abs, "utf8")).toBe(STAMPED("ses_lost"));
+    expect(readFileSync(rel, "utf8")).toBe(STAMPED("ses_lost"));
+    expect(records(r)).toEqual([]);
+  });
+
+  test("a failed lookup on an edit naming its page absolutely AND relatively stamps it and records nothing", async () => {
+    const r = rig();
+    const p = page(r, "p/a.md");
+    const fake = fakeV2Ctx({}, null); // every get() throws, and no instance directory
+    await runV2(r.env, fake, [v2Event("edit", "ses_lost", { path: p }, [{ file: "p/a.md", status: "modified" }])]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_lost"));
+    expect(records(r)).toEqual([]);
+  });
+
+  test("a failed lookup from an unrelated instance directory records nothing for README.md, CLAUDE.md or index.md the root also holds", async () => {
+    const r = rig();
+    for (const name of ["README.md", "CLAUDE.md", "index.md", "log.md"]) page(r, name);
+    const other = tempDir("cu-ocstamp-v2-other-");
+    for (const name of ["README.md", "CLAUDE.md", "index.md", "log.md"]) writeFileSync(join(other, name), "# Other\n");
+    const bun = recordingBun();
+    const fake = fakeV2Ctx({}, other);
+    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
+      v2Event("edit", "ses_lost", { path: "README.md" }, [{ file: "README.md", status: "modified" }]),
+      v2Event("write", "ses_lost", { path: "CLAUDE.md" }),
+      v2Event("write", "ses_lost", { path: "index.md" }),
+      v2Event("write", "ses_lost", { path: "./log.md" }),
+    ]);
+    expect(records(r)).toEqual([]);
+    expect(bun.calls()).toEqual([]);
+  });
+
+  test("a failed lookup stamps a page the instance directory reaches through a differently named symlink", async () => {
+    const r = rig();
+    const p = page(r, "p/a.md");
+    const base = tempDir("cu-ocstamp-v2-base-");
+    symlinkSync(r.root, join(base, "w"));
+    const fake = fakeV2Ctx({}, base);
+    await runV2(r.env, fake, [v2Event("write", "ses_lost", { path: "w/p/a.md" })]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_lost"));
+    expect(records(r)).toEqual([]);
+  });
+
+  test("with no directory from the session or the instance, a relative path is recorded unless the CLI skips its name", async () => {
+    const r = rig();
+    page(r, "projects/rel.md");
+    const fake = fakeV2Ctx({}, null);
+    await runV2(r.env, fake, [
+      v2Event("write", "ses_lost", { path: "projects/rel.md" }),
+      v2Event("write", "ses_lost", { path: "README.md" }),
+      // Every name on the CLI's own list, in another case, which the CLI ignores.
+      ...SKIP_PATHS.map((s) => v2Event("write", "ses_lost", { path: s.toUpperCase() })),
+    ]);
+    expect(records(r)).toEqual([
+      { at: expect.any(String), session: "opencode:ses_lost", path: "projects/rel.md", reason: "no-session-dir" },
+      { at: expect.any(String), session: "opencode:ses_lost", path: "README.md", reason: "no-session-dir" },
+    ]);
+  });
+
+  test("a v2 write with no sessionID stamps nothing and records the page as no-session", async () => {
+    const r = rig();
+    const p = page(r, "projects/nosid.md");
+    const q = page(r, "projects/emptysid.md");
+    const fake = fakeV2Ctx({}, join(r.root, "projects"));
+    const { sessionID: _drop, ...noSid } = v2Event("write", "x", { path: p });
+    await runV2(r.env, fake, [noSid, v2Event("write", "", { path: q }), v2Event("write", "", { path: "emptysid.md" })]);
+    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
+    expect(readFileSync(q, "utf8")).toBe("# Page\n\nbody\n");
+    expect(records(r)).toEqual([
+      { at: expect.any(String), path: p, reason: "no-session" },
+      { at: expect.any(String), path: q, reason: "no-session" },
+      { at: expect.any(String), path: q, reason: "no-session" },
+    ]);
+    expect(fake.asked).toEqual([]);
+  });
+
+  test("with WIKI_STAMP_BIN unset the v2 hook is inert too", async () => {
+    const r = rig();
+    const p = page(r, "projects/inert.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...r.env, WIKI_STAMP_BIN: undefined }, fake, [v2Event("write", "ses_root", { path: p })]);
+    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
+    expect(fake.asked).toEqual([]);
+  });
 });
