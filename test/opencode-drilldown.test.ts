@@ -104,6 +104,10 @@ function countingDb(rowCount: number, rowBytes: number) {
   };
   const db = {
     query(sql: string) {
+      // The reader asks which tables exist (`opencodeSchema`): a v1 database.
+      if (sql.includes("sqlite_master"))
+        return { all: () => [{ name: "session" }, { name: "message" }, { name: "part" }] };
+      if (sql.includes("pragma_table_info")) return { all: () => [] };
       if (sql.includes("FROM session"))
         return { get: () => ({ ok: 1 }), all: () => [], iterate: () => [][Symbol.iterator]() };
       return walk;

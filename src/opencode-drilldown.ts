@@ -49,6 +49,20 @@ import {
   STEP_TEXT_BUDGET,
 } from "./transcripts";
 import { SKILL_FOOTER_RE } from "./session-files";
+import { opencodeSchema, opencodeSessionExists, readV2OnlyParts, type V2Part } from "./opencode-v2";
+
+/** A v2-only message's part (`opencode-v2.ts`) in the v1 SQL's row shape. */
+function v2PartRow(p: V2Part): PartRow {
+  return {
+    id: p.id,
+    message_id: p.messageId,
+    time_created: p.timeCreated,
+    msg_time_created: p.msgTimeCreated,
+    role: p.role,
+    data: JSON.stringify(p.data),
+    n: p.bytes,
+  };
+}
 
 /**
  * Bytes of `part.data` one drill-down request will read for one session.
@@ -181,10 +195,9 @@ export function readOpencodeSessionParts(
   /** The walk's own statement, finalized below however the walk ends. */
   let walk: Statement | null = null;
   try {
-    const found =
-      db.query("SELECT 1 AS ok FROM session WHERE id = ? LIMIT 1").get(sessionId) !== null;
-    if (!found) return { found: false, parts: [], byBytes: false };
-    walk = db
+    const schema = opencodeSchema(db);
+    if (!opencodeSessionExists(db, schema, sessionId)) return { found: false, parts: [], byBytes: false };
+    walk = !schema.v1 ? null : db
       .prepare(
         // `length(CAST(p.data AS BLOB))` is BYTES; bare `length()` on a TEXT
         // column is CHARACTERS, which is what this used to spend and is not what
@@ -200,8 +213,13 @@ export function readOpencodeSessionParts(
           WHERE p.session_id = ?
           ORDER BY m.time_created, m.id, p.id`,
       );
-    const rows = walk.iterate(sessionId) as Iterable<PartRow>;
-    for (const r of rows) {
+    // v1 parts first, then the v2-only messages' (a session migrated mid-way
+    // continues in v2 after its v1 history).
+    function* rows(): Generator<PartRow> {
+      if (walk) yield* walk.iterate(sessionId) as Iterable<PartRow>;
+      for (const p of readV2OnlyParts(db, schema, { sessionId })) yield v2PartRow(p);
+    }
+    for (const r of rows()) {
       if (spent + r.n > budget) {
         byBytes = true;
         break;
@@ -800,10 +818,9 @@ export function readOpencodeHandoffParts(
 ): OpencodeSessionRead {
   const db = opts.db ?? openOpencodeDb(dbPath);
   try {
-    const found =
-      db.query("SELECT 1 AS ok FROM session WHERE id = ? LIMIT 1").get(sessionId) !== null;
-    if (!found) return { found: false, parts: [], byBytes: false };
-    const rows = db
+    const schema = opencodeSchema(db);
+    if (!opencodeSessionExists(db, schema, sessionId)) return { found: false, parts: [], byBytes: false };
+    const v1Rows = !schema.v1 ? [] : db
       .query(
         // `json_valid` guards both blobs, as in the full read: `json_extract`
         // raises on a malformed one. Always through CASE — SQLite does not
@@ -825,6 +842,21 @@ export function readOpencodeHandoffParts(
           ORDER BY m.time_created, m.id, p.id`,
       )
       .all({ $sid: sessionId, $pre: HANDOFF_FENCE_PREFILTER }) as PartRow[];
+    // The v2-only messages, by the same rule: text parts of a non-compaction
+    // message in which some part carries the prefilter.
+    const v2ByMessage = new Map<string, V2Part[]>();
+    for (const p of readV2OnlyParts(db, schema, { sessionId })) {
+      const list = v2ByMessage.get(p.messageId);
+      if (list) list.push(p);
+      else v2ByMessage.set(p.messageId, [p]);
+    }
+    const v2Rows: PartRow[] = [];
+    for (const list of v2ByMessage.values()) {
+      if (list[0]!.message?.compaction === true) continue;
+      if (!list.some((p) => JSON.stringify(p.data).includes(HANDOFF_FENCE_PREFILTER))) continue;
+      for (const p of list) if (p.data?.type === "text") v2Rows.push({ ...v2PartRow(p), n: 0 });
+    }
+    const rows = [...v1Rows, ...v2Rows];
     const parts: OpencodePart[] = [];
     for (const r of rows) {
       const part = partFromRow(r);

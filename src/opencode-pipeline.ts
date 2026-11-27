@@ -52,6 +52,7 @@ import { OPENCODE_PROVIDER, OPENCODE_UNATTRIBUTED_PROJECT, OPENCODE_WATERMARK_OV
 import type { AgentLink, ParseContext } from "./parse";
 import {
   addReviewerActivity,
+  hasClosingVerdict,
   newPipelineScanState,
   pipelineEventsFromEntry,
   repoHintsFromEntry,
@@ -63,6 +64,15 @@ import {
 } from "./pipeline-markers";
 import { gitProjectRoot } from "./projectroot";
 import type { IsProjectRoot } from "./project";
+import {
+  opencodeSchema,
+  readOpencodeSessions,
+  readV2OnlyParts,
+  v2SubagentReport,
+  v2SubagentReportsSince,
+  type OpencodeSchema,
+  type OpencodeSessionRow,
+} from "./opencode-v2";
 
 /**
  * opencode's `ParseContext.isKnownRepo` (#267): the configured checkouts
@@ -122,11 +132,36 @@ const OPENCODE_PRIOR_HINTS_SQL = `SELECT p.id, p.data,
           AND json_extract(CASE WHEN json_valid(p.data) THEN p.data ELSE '{}' END, '$.tool') = 'bash'
         ORDER BY p.id`;
 
-interface SessionRow {
+type SessionRow = OpencodeSessionRow;
+
+/** A pipeline row: the v1 SQL's columns, or a v2-only part shaped like one. */
+interface PipelineRow {
   id: string;
-  parent_id: string | null;
-  directory: string;
-  time_created: number | null;
+  session_id: string;
+  data: string;
+  cwd: string | null;
+  summary: unknown;
+  mode: unknown;
+}
+
+/** The v2-only parts `OPENCODE_PIPELINE_SQL` would select, in its row shape. */
+function* v2PipelineRows(
+  db: Database,
+  schema: OpencodeSchema,
+  filter: { since?: number; upTo?: number; sessionId?: string },
+  wanted: (data: any, role: string) => boolean,
+): Generator<PipelineRow> {
+  for (const p of readV2OnlyParts(db, schema, filter)) {
+    if (!wanted(p.data, p.role)) continue;
+    yield {
+      id: p.id,
+      session_id: p.sessionId,
+      data: JSON.stringify(p.data),
+      cwd: typeof p.message?.path?.cwd === "string" ? p.message.path.cwd : null,
+      summary: null,
+      mode: null,
+    };
+  }
 }
 
 /** Same walk as the usage reader's: the top-most session, cycle-safe. */
@@ -190,6 +225,21 @@ function cwdOf(messageCwd: string | null | undefined, sessionDir: string | undef
 }
 
 /**
+ * The child session a `task` part names: `metadata.sessionId` (v2's
+ * `sessionID`, translated), else on v2 the `(sessionID: ses_…)` its "working in
+ * the background" result carries — both present on every real v2 `subagent`
+ * part read 2026-11-27. A call nested in an `execute` names none: its text is
+ * the whole execute's output, which may name a sibling's child, and no probe
+ * database holds a nested `subagent` to show the ids come in call order.
+ */
+function namedChild(data: any): string {
+  const id = data?.state?.metadata?.sessionId;
+  if (typeof id === "string" && id) return id;
+  if (data?.v2 !== true || data?.nested === true || typeof data?.state?.output !== "string") return "";
+  return /\(sessionID: (ses_[A-Za-z0-9]+)\)/.exec(data.state.output)?.[1] ?? "";
+}
+
+/**
  * The head of one session for `PipelineScanState.priorText`: its bash calls
  * the windowed read does not reach, as the JSONL lines of the assistant
  * entries `readOpencodePipeline` shapes them into, so `seedRepoHints` reads
@@ -198,16 +248,21 @@ function cwdOf(messageCwd: string | null | undefined, sessionDir: string | undef
  */
 function priorHintText(
   db: Database,
+  schema: OpencodeSchema,
   sid: string,
   effectiveSince: number,
+  v2EffectiveSince: number,
   byId: Map<string, SessionRow>,
 ): string {
   const lines: string[] = [];
-  const rows = db.query(OPENCODE_PRIOR_HINTS_SQL).all(sid, effectiveSince) as {
-    id: string;
-    data: string;
-    cwd: string | null;
-  }[];
+  const rows = [
+    ...((schema.v1 ? db.query(OPENCODE_PRIOR_HINTS_SQL).all(sid, effectiveSince) : []) as {
+      id: string;
+      data: string;
+      cwd: string | null;
+    }[]),
+    ...v2PipelineRows(db, schema, { sessionId: sid, upTo: v2EffectiveSince }, (d) => d?.tool === "bash"),
+  ];
   for (const r of rows) {
     let data: any;
     try {
@@ -249,14 +304,19 @@ function priorHintText(
 }
 
 /** The tool calls a child session made, as `ReviewerActivity`. */
-function childActivity(db: Database, childId: string): ReviewerActivity {
+function childActivity(db: Database, schema: OpencodeSchema, childId: string): ReviewerActivity {
   const acc: ReviewerActivity = { toolUses: 0, executing: 0 };
-  const rows = db
-    .query(
-      `SELECT data FROM part WHERE session_id = ?
-          AND json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.type') = 'tool'`,
-    )
-    .all(childId) as { data: string }[];
+  const rows = [
+    ...((schema.v1
+      ? db
+          .query(
+            `SELECT data FROM part WHERE session_id = ?
+                AND json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.type') = 'tool'`,
+          )
+          .all(childId)
+      : []) as { data: string }[]),
+    ...v2PipelineRows(db, schema, { sessionId: childId }, (d) => d?.type === "tool"),
+  ];
   for (const r of rows) {
     let d: any;
     try {
@@ -291,6 +351,8 @@ export function readOpencodePipeline(
   opts: {
     host: string;
     sinceTimeUpdated?: number;
+    /** As on `readOpencodeUsage`: the v2 tables' cursor, defaulting to `sinceTimeUpdated`. */
+    v2SinceTimeUpdated?: number;
     isProjectRoot?: IsProjectRoot;
     repoKeyOf?: (repo: string) => string;
     /**
@@ -304,6 +366,7 @@ export function readOpencodePipeline(
 ): OpencodePipeline {
   const since = opts.sinceTimeUpdated ?? 0;
   const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
+  const v2EffectiveSince = (opts.v2SinceTimeUpdated ?? since) - OPENCODE_WATERMARK_OVERLAP_MS;
   const ctx: ParseContext = {
     sourceFile: dbPath,
     isProjectRoot: opts.isProjectRoot ?? gitProjectRoot,
@@ -316,18 +379,20 @@ export function readOpencodePipeline(
   const out: OpencodePipeline = { events: [], runs: [], links: [] };
   const db = openOpencodeDb(dbPath);
   try {
-    const sessions = db
-      .query("SELECT id, parent_id, directory, time_created FROM session")
-      .all() as SessionRow[];
+    const schema = opencodeSchema(db);
+    const sessions = readOpencodeSessions(db, schema);
     const byId = new Map(sessions.map((s) => [s.id, s]));
-    const rows = db.query(OPENCODE_PIPELINE_SQL).all(effectiveSince) as {
-      id: string;
-      session_id: string;
-      data: string;
-      cwd: string | null;
-      summary: unknown;
-      mode: unknown;
-    }[];
+    // v1 rows, then the v2-only messages' parts (`opencode-v2.ts`) — the same
+    // filter `OPENCODE_PIPELINE_SQL` applies, on the translated blobs.
+    const rows: PipelineRow[] = [
+      ...((schema.v1 ? db.query(OPENCODE_PIPELINE_SQL).all(effectiveSince) : []) as PipelineRow[]),
+      ...v2PipelineRows(
+        db,
+        schema,
+        { since: v2EffectiveSince },
+        (d, role) => d?.tool === "bash" || d?.tool === "task" || (d?.type === "text" && role === "assistant"),
+      ),
+    ];
     // ONE SCAN STATE PER SESSION (v31), as the Claude side keeps one per
     // file: a composition reads the repo hints the session's earlier `gh pr`
     // calls left (`composedRepo`), and a state per part saw none — session
@@ -338,13 +403,97 @@ export function readOpencodePipeline(
     const scanOf = (sid: string): PipelineScanState => {
       let st = scans.get(sid);
       if (!st) {
-        st = newPipelineScanState([], () => priorHintText(db, sid, effectiveSince, byId));
+        st = newPipelineScanState([], () => priorHintText(db, schema, sid, effectiveSince, v2EffectiveSince, byId));
         scans.set(sid, st);
       }
       return st;
     };
     const mark = (events: PipelineEvent[]) =>
       out.events.push(...events.map((e) => ({ ...e, provider: OPENCODE_PROVIDER })));
+    // The v2 children another call already names (`metadata.sessionID`, or the
+    // `(sessionID: ses_…)` its result text carries), per launching session:
+    // the `parent_id` fallback never claims one of them (J7).
+    const claimedBySession = new Map<string, Set<string>>();
+    const claimedIn = (sid: string): Set<string> => {
+      let set = claimedBySession.get(sid);
+      if (!set) {
+        set = new Set();
+        for (const r of v2PipelineRows(db, schema, { sessionId: sid }, (d) => d?.tool === "task")) {
+          try {
+            const named = namedChild(JSON.parse(r.data));
+            if (named) set.add(named);
+          } catch {
+            // a malformed blob names nothing
+          }
+        }
+        claimedBySession.set(sid, set);
+      }
+      return set;
+    };
+    // A `task` part's child session: the one the call names, else (v2 only) the
+    // launching session's only unclaimed child created while the call ran. An
+    // errored call created none (a permission rejection still ends `error`).
+    const childOf = (sid: string, data: any): string => {
+      const named = namedChild(data);
+      const state = data?.state ?? {};
+      if (named || data?.v2 !== true || state.status === "error") return named;
+      const start = timestampMs(state?.time?.start);
+      const end = timestampMs(state?.time?.end);
+      if (start === null || end === null) return "";
+      const claimed = claimedIn(sid);
+      const kids = sessions.filter(
+        (s) =>
+          s.parent_id === sid &&
+          !claimed.has(s.id) &&
+          typeof s.time_created === "number" &&
+          s.time_created >= start &&
+          s.time_created <= end,
+      );
+      return kids.length === 1 ? kids[0]!.id : "";
+    };
+    // A reviewer launch's link and, once its report is in, its run.
+    const v2Runs = new Set<string>();
+    const review = (r: PipelineRow, data: any, subagentType: string, input: any, root: string, end: number) => {
+      const state = data?.state ?? {};
+      const child = childOf(r.session_id, data);
+      if (!child) return;
+      out.links.push({
+        toolUseId: r.id,
+        agentId: child,
+        agentType: subagentType,
+        ...(typeof input.description === "string" ? { description: input.description } : {}),
+      });
+      // A v2 subagent runs in the background: its call returns at once and the
+      // report arrives later as a `synthetic` message, which is when the run
+      // happened (J5) — the call's own end is ~300 ms after the launch.
+      const v2 = data.v2 === true ? v2SubagentReport(db, schema, r.session_id, child, hasClosingVerdict) : null;
+      const report = data.v2 === true ? v2?.text : state.output;
+      if (state.status !== "completed" || typeof report !== "string") return;
+      // One run per v2 child per read: every launch naming it shares one report.
+      if (v2 && v2Runs.has(child)) return;
+      const run = reviewRunFromEntry(
+        {
+          type: "assistant",
+          isSidechain: true,
+          attributionAgent: subagentType,
+          agentId: child,
+          sessionId: root,
+          timestamp: iso(v2 ? v2.timeCreated : end),
+          message: { role: "assistant", content: [{ type: "text", text: report }] },
+        },
+        ctx,
+        dbPath,
+        true,
+        () => childActivity(db, schema, child),
+        // Known, not unknown: the child of a ROOT session's `task` part was
+        // launched by the main session (no parent agent), and it is a
+        // subagent, never a Claude fork, so `is_fork` stores 0.
+        { parentAgentId: null, isFork: false },
+      );
+      if (!run) return;
+      out.runs.push(run);
+      if (v2) v2Runs.add(child);
+    };
     for (const r of rows) {
       // Main sessions only — see the header.
       const root = rootOf(r.session_id, byId);
@@ -443,7 +592,12 @@ export function readOpencodePipeline(
         }
         mark(pipelineEventsFromEntry(call, ctx, scan));
         if (!finished) continue;
-        mark(pipelineEventsFromEntry(result, ctx, scan));
+        // A call nested in an `execute` mints no merge result: its status and
+        // text are the execute's (see `v2ExecuteCalls`), so a failed merge can
+        // read as a success. Its merge stays unconfirmed until the
+        // `merge_confirm` refresh finds it in the repo's history.
+        if (data.nested === true) repoHintsFromEntry(result, ctx, scan);
+        else mark(pipelineEventsFromEntry(result, ctx, scan));
         continue;
       }
 
@@ -475,35 +629,71 @@ export function readOpencodePipeline(
       );
       mark(launch);
       if (!launch.some((e) => e.kind === "review-launch")) continue;
-      const child = typeof state?.metadata?.sessionId === "string" ? state.metadata.sessionId : "";
-      if (!child) continue;
-      out.links.push({
-        toolUseId: r.id,
-        agentId: child,
-        agentType: subagentType,
-        ...(typeof input.description === "string" ? { description: input.description } : {}),
-      });
-      if (state.status !== "completed" || typeof state.output !== "string") continue;
-      const run = reviewRunFromEntry(
-        {
-          type: "assistant",
-          isSidechain: true,
-          attributionAgent: subagentType,
-          agentId: child,
-          sessionId: root,
-          timestamp: iso(end),
-          message: { role: "assistant", content: [{ type: "text", text: state.output }] },
-        },
-        ctx,
-        dbPath,
-        true,
-        () => childActivity(db, child),
-        // Known, not unknown: the child of a ROOT session's `task` part was
-        // launched by the main session (no parent agent), and it is a
-        // subagent, never a Claude fork, so `is_fork` stores 0.
-        { parentAgentId: null, isFork: false },
-      );
-      if (run) out.runs.push(run);
+      review(r, data, subagentType, input, root, end);
+    }
+
+    // A LATE V2 REPORT (fix round 1, J4). The launching part's message stops
+    // updating when its turn ends, so a report landing past launch + the
+    // overlap is read only here: the report row is the trigger, and its
+    // launch is found in the whole session. A run the main loop minted is not
+    // minted twice; a re-read re-offers the same row, and `upsertReviewRun`
+    // writes nothing for an unchanged timestamp. Each session's `task` rows
+    // are walked once for all its reported children (fix round 2 batch 2),
+    // the first reviewer launch per child winning; runs are minted in the
+    // pairs' (session, child) order.
+    const reported = new Map<string, string[]>();
+    for (const { sessionId: sid, childId } of v2SubagentReportsSince(db, schema, v2EffectiveSince)) {
+      const list = reported.get(sid);
+      if (list) list.push(childId);
+      else reported.set(sid, [childId]);
+    }
+    for (const [sid, children] of reported) {
+      if (rootOf(sid, byId) !== sid) continue;
+      const pending = new Set(children.filter((c) => !v2Runs.has(c)));
+      if (pending.size === 0) continue;
+      const created = byId.get(sid)?.time_created;
+      const launches = new Map<string, { r: PipelineRow; data: any; subagentType: string; input: any; end: number }>();
+      for (const r of v2PipelineRows(db, schema, { sessionId: sid }, (d) => d?.tool === "task")) {
+        let data: any;
+        try {
+          data = JSON.parse(r.data);
+        } catch {
+          continue;
+        }
+        const state = data?.state ?? {};
+        const start = timestampMs(state?.time?.start);
+        if (start === null || (typeof created === "number" && start < created)) continue;
+        const input = state?.input ?? {};
+        const subagentType = typeof input.subagent_type === "string" ? input.subagent_type : "";
+        if (!subagentType) continue;
+        const child = childOf(r.session_id, data);
+        if (!pending.has(child) || launches.has(child)) continue;
+        // Classified as the main loop does; its events were minted when the
+        // launch was read, so a throwaway scan state keeps the session's clean.
+        const launch = pipelineEventsFromEntry(
+          {
+            sessionId: sid,
+            type: "assistant",
+            uuid: r.id,
+            timestamp: iso(start),
+            message: {
+              role: "assistant",
+              content: [
+                { type: "tool_use", id: r.id, name: "Task", input: { subagent_type: subagentType, prompt: input.prompt } },
+              ],
+            },
+          },
+          ctx,
+          newPipelineScanState([], () => ""),
+        );
+        if (!launch.some((e) => e.kind === "review-launch")) continue;
+        launches.set(child, { r, data, subagentType, input, end: timestampMs(state?.time?.end) ?? start });
+        if (launches.size === pending.size) break;
+      }
+      for (const childId of children) {
+        const l = launches.get(childId);
+        if (l) review(l.r, l.data, l.subagentType, l.input, sid, l.end);
+      }
     }
   } finally {
     db.close();

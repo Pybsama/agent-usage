@@ -6544,6 +6544,15 @@ export function parseVerdict(
 }
 
 /**
+ * Does this report carry a closing verdict line, read as `reviewRunFromEntry`
+ * reads it (capped, through `parseVerdict`)? opencode v2 uses it to pick which
+ * of a child's reports mints the run.
+ */
+export function hasClosingVerdict(report: string): boolean {
+  return parseVerdict(report.slice(0, MAX_MARKER_TEXT_LEN))?.verdictMissing === false;
+}
+
+/**
  * Which lines are a fenced block's, fence lines included. An opener that
  * never closes fences only itself: reviewers nest fences ambiguously (a
  * ```` ``` ```` block holding a ```` ```ts ```` block closes early and leaves a

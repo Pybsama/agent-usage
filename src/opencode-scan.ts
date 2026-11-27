@@ -152,12 +152,18 @@ export function ingestOpencode(
     return skip(`no opencode database at ${dbPath}`);
   }
 
-  const since = store.opencodeWatermark(dbPath);
+  const state = store.opencodeIngestState(dbPath);
+  const since = state?.watermark ?? null;
+  // A watermark a v1-only reader stored never covered `session_message`
+  // (`migrateOpencodeV2Aware`): the v2 side reads from 0 once. It yields only
+  // ids `message` lacks, so the cost is the v2-native rows.
+  const v2 = state && !state.v2Aware ? { v2SinceTimeUpdated: 0 } : {};
   let result;
   try {
     result = readOpencodeUsage(dbPath, {
       host: opts.host,
       ...(since === null ? {} : { sinceTimeUpdated: since }),
+      ...v2,
       ...(opts.isProjectRoot ? { isProjectRoot: opts.isProjectRoot } : {}),
     });
   } catch (err) {
@@ -224,6 +230,7 @@ export function ingestOpencode(
     const t = readOpencodeTouches(dbPath, {
       host: opts.host,
       ...(since === null ? {} : { sinceTimeUpdated: since }),
+      ...v2,
     });
     const agg = new SessionFileAggregate();
     for (const f of t.files) agg.addFile(f);
@@ -246,6 +253,7 @@ export function ingestOpencode(
     pipelineRead = readOpencodePipeline(dbPath, {
       host: opts.host,
       ...(since === null ? {} : { sinceTimeUpdated: since }),
+      ...v2,
       ...(opts.isProjectRoot ? { isProjectRoot: opts.isProjectRoot } : {}),
       ...(opts.repoKeyOf ? { repoKeyOf: opts.repoKeyOf } : {}),
       isKnownRepo: opencodeKnownRepoTest(opts.knownRepos, store.knownRepoKeys()),

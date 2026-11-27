@@ -2769,12 +2769,12 @@ export class SqliteStore
     // migration list runs from `user_version` 0 on a fresh database too, so
     // step 10 creates it on every path.
     this.getOpencodeWatermarkStmt = this.own(this.db.query(
-      "SELECT watermark FROM opencode_ingest_state WHERE db_path = ?",
+      "SELECT watermark, v2_aware FROM opencode_ingest_state WHERE db_path = ?",
     ));
     this.setOpencodeWatermarkStmt = this.own(this.db.query(
-      `INSERT INTO opencode_ingest_state (db_path, watermark)
-       VALUES ($db_path, $watermark)
-       ON CONFLICT(db_path) DO UPDATE SET watermark = excluded.watermark`,
+      `INSERT INTO opencode_ingest_state (db_path, watermark, v2_aware)
+       VALUES ($db_path, $watermark, 1)
+       ON CONFLICT(db_path) DO UPDATE SET watermark = excluded.watermark, v2_aware = 1`,
     ));
     // ALL-PROVIDERS: `count()` is the INGEST row counter ("N new rows", see
     // `main.ts`/`scan.ts`/`server.ts`, which all take a before/after difference
@@ -2927,6 +2927,12 @@ export class SqliteStore
       name: "session-custom-title",
       phase: "post-schema",
       run: (s) => s.migrateSessionCustomTitle(),
+    },
+    {
+      version: 20,
+      name: "opencode-v2-aware",
+      phase: "post-schema",
+      run: (s) => s.migrateOpencodeV2Aware(),
     },
   ];
 
@@ -3571,6 +3577,30 @@ export class SqliteStore
            DROP TABLE session_meta;
            ALTER TABLE session_meta_v19 RENAME TO session_meta;`,
         );
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Twentieth upgrade: `opencode_ingest_state.v2_aware`, 0 on every existing
+   * row. A watermark stored before the opencode reader knew the v2 tables
+   * (`opencode-v2.ts`) was advanced by `message` writes while nothing read
+   * `session_message`, so a v2-native message older than it by more than the
+   * overlap would never be read. `ingestOpencode` reads the v2 tables from 0
+   * once for a row with `v2_aware = 0`, and every watermark written since sets
+   * it to 1.
+   */
+  private migrateOpencodeV2Aware(): boolean {
+    if (this.hasColumn("opencode_ingest_state", "v2_aware")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("opencode_ingest_state", "v2_aware")) {
+        this.db.exec("ALTER TABLE opencode_ingest_state ADD COLUMN v2_aware INTEGER NOT NULL DEFAULT 0");
       }
       this.db.exec("COMMIT");
     } catch (e) {
@@ -5799,10 +5829,20 @@ export class SqliteStore
    * `migrateOpencodeIngestState`).
    */
   opencodeWatermark(dbPath: string): number | null {
+    return this.opencodeIngestState(dbPath)?.watermark ?? null;
+  }
+
+  /**
+   * The stored cursor and whether the reader that stored it read the v2
+   * tables (`migrateOpencodeV2Aware`). `v2Aware: false` means the v2 side
+   * has to be read from 0 once; re-reading ids already stored is harmless for
+   * the reason above.
+   */
+  opencodeIngestState(dbPath: string): { watermark: number; v2Aware: boolean } | null {
     const r = this.getOpencodeWatermarkStmt.get(dbPath) as
-      | { watermark: number }
+      | { watermark: number; v2_aware: number }
       | null;
-    return r ? r.watermark : null;
+    return r ? { watermark: r.watermark, v2Aware: r.v2_aware === 1 } : null;
   }
 
   /**
@@ -5811,7 +5851,8 @@ export class SqliteStore
    * Written AFTER the rows land, never before: a crash between the read and the
    * write leaves the old watermark, and the next pass re-reads a window it has
    * already stored. The reverse order would skip whatever the crash interrupted,
-   * permanently.
+   * permanently. Marks the row `v2_aware`: every reader in this code reads
+   * both table generations.
    */
   setOpencodeWatermark(dbPath: string, watermark: number): void {
     this.setOpencodeWatermarkStmt.run({

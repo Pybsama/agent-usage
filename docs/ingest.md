@@ -135,6 +135,40 @@ ingesting them. The label therefore comes from `opencodeSource(cfg)`, which
 answers `opencodeHostLabel` for the bare-string spelling and the config's own
 `host` for the object one; see `docs/cross-machine.md`.
 
+#### opencode 2.x databases
+
+opencode 2.x migrates `opencode.db` in place: it imports the history into
+`session_v2` / `session_message` / `session_part` once (keeping the v1 message
+ids) and never writes `session` / `message` / `part` again; a database 2.x
+creates has no v1 tables at all. `src/opencode-v2.ts` detects which tables
+exist and every opencode reader (usage, touches, pipeline, drill-down) reads
+both: **the frozen v1 tables stay the source for every id they hold**, so a
+migrated database yields the rows it yielded before, and the v2 tables add
+only the sessions and messages v1 lacks. Each v2 message and part is
+translated into the v1 blob it stands in for — `model.id` → `modelID`,
+`tokens` given the `total` that marks reasoning as outside `output`, the
+session's `directory` as `path.cwd` and as `path.root` when the session's
+`project` is a git one (class A of `opencodeProjectKey`), or `path.root = "/"`
+when its `project.vcs` is NULL (class B — 2.x files a non-repository directory
+as a vcs-NULL project where 1.x wrote `/`, so one directory keys alike on both
+paths), a text part's `time.end` from its message's `time.completed` and
+none while that is absent (an unfinished message's prose mints no gate line), `shell`/`subagent`/`patch` →
+`bash`/`task`/`apply_patch`, `input.path` and `metadata.files[].file`
+resolved against the session directory into `filePath`, and
+`metadata.files[].status` (`added`/`modified`/`deleted`) as v1's `type`, so a
+deleted file is no touch. A code-mode `execute` part is followed by one part
+per call in its `metadata.toolCalls` (`{tool, status, input}`, no output of
+their own: each takes the `execute`'s time and combined output), so a merge,
+gate line or file write made inside `execute` is read like a top-level call,
+and the drill-down shows the `execute` step followed by its calls. The watermark
+is the larger `MAX(time_updated)` of `message` and `session_message`. A
+database with neither complete table set (`session` + `message`, or
+`session_v2` + `session_message` + `session_part`) is refused with `not an
+opencode database`, so a wrong `opencodeDb` path skips the pass with a warning instead of reading 0 rows
+and advancing the watermark. A v2
+subagent runs in the background, so a review run's report is the
+`<background-result>` synthetic message the launching session received.
+
 
 #### Which host an opencode row is filed under
 
@@ -303,8 +337,11 @@ still admits only the configured labels on any run that carries a config.
 4. store the returned watermark, **last**.
 
 - **The watermark lives in its own table**, `opencode_ingest_state(db_path
-  PRIMARY KEY, watermark)`, added by migration 10 — one row per source database,
-  keyed by its absolute path. Not a `cursors` row: two migrations
+  PRIMARY KEY, watermark, v2_aware)`, added by migration 10 — one row per source
+  database, keyed by its absolute path. Migration 20 added `v2_aware` (0 on every
+  existing row): a watermark a v1-only reader stored was advanced by `message`
+  writes while nothing read `session_message`, so a row with `v2_aware = 0` has
+  the v2 tables read from 0 once, and every watermark written since sets it to 1. Not a `cursors` row: two migrations
   `DELETE FROM cursors` wholesale and `resetNonSubagentCursors` (reachable any
   time through `ingest --relink`) would take it with them without mentioning it.
   Losing the row is safe — it means a full re-read, and the upsert dedups on

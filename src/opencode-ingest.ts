@@ -59,6 +59,14 @@ import {
   type SessionJiraTouch,
 } from "./session-files";
 import { gitProjectRoot } from "./projectroot";
+import {
+  opencodeMaxUpdated,
+  opencodeSchema,
+  readOpencodeSessions,
+  readV2OnlyAssistantMessages,
+  readV2OnlyParts,
+  type OpencodeSessionRow,
+} from "./opencode-v2";
 
 /** `messages.provider` value every row this reader emits carries. */
 export const OPENCODE_PROVIDER = "opencode";
@@ -191,6 +199,13 @@ export interface OpencodeReadOptions {
    */
   sinceTimeUpdated?: number;
   /**
+   * The cursor for the v2 tables, when it differs from `sinceTimeUpdated`:
+   * `ingestOpencode` passes 0 once for a watermark a v1-only reader stored,
+   * which never read `session_message` (see `opencodeIngestState`). Defaults
+   * to `sinceTimeUpdated`.
+   */
+  v2SinceTimeUpdated?: number;
+  /**
    * Project-root predicate, injected for testability. Defaults to
    * `gitProjectRoot` (a directory containing a `.git` entry) — the same
    * predicate the local Claude scan uses, which is what makes an opencode row
@@ -262,12 +277,7 @@ export interface OpencodeReadResult {
   titles: OpencodeSessionTitle[];
 }
 
-interface SessionRow {
-  id: string;
-  parent_id: string | null;
-  directory: string;
-  title: string;
-}
+type SessionRow = OpencodeSessionRow;
 
 interface MessageRow {
   id: string;
@@ -502,6 +512,7 @@ export function readOpencodeUsage(
   // the same read asks `> -3600000` and returns it. Nothing else changes: SQLite
   // compares a negative cursor exactly as it compares a positive one.
   const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
+  const v2EffectiveSince = (opts.v2SinceTimeUpdated ?? since) - OPENCODE_WATERMARK_OVERLAP_MS;
   const sourceFile = opencodeSourceFile(dbPath);
 
   const db = openOpencodeDb(dbPath);
@@ -511,9 +522,8 @@ export function readOpencodeUsage(
   try {
     db.exec("BEGIN DEFERRED");
     try {
-      sessions = db
-        .query("SELECT id, parent_id, directory, title FROM session")
-        .all() as SessionRow[];
+      const schema = opencodeSchema(db);
+      sessions = readOpencodeSessions(db, schema);
       // ROLE LIVES IN THE BLOB, not in a column: `message` has no `role`, and
       // ~8% of its rows are `role: "user"` entries that carry no top-level
       // `modelID`, no `path` and no `tokens`. `messages.model` and
@@ -530,7 +540,7 @@ export function readOpencodeUsage(
       // keeps the AND terms in written order, which it does not promise;
       // substituting `'{}'` inside a `CASE` is short-circuiting by construction,
       // and `json_extract('{}', '$.role')` is NULL, so the row is filtered out.
-      messages = db
+      const v1Messages = !schema.v1 ? [] : db
         .query(
           `SELECT id, session_id, time_created, time_updated, data
              FROM message
@@ -540,10 +550,10 @@ export function readOpencodeUsage(
             ORDER BY time_updated, id`,
         )
         .all(effectiveSince) as MessageRow[];
-      maxUpdated =
-        (db.query("SELECT MAX(time_updated) AS m FROM message").get() as {
-          m: number | null;
-        }).m ?? 0;
+      // v2 adds only the ids `message` lacks (see `opencode-v2.ts`), so the
+      // frozen v1 rows stay what they were before the upgrade.
+      messages = [...v1Messages, ...readV2OnlyAssistantMessages(db, schema, v2EffectiveSince)];
+      maxUpdated = opencodeMaxUpdated(db, schema);
     } finally {
       // ROLLBACK, not COMMIT: nothing in here writes, so the two leave the same
       // state behind and no test can distinguish the substitution. That is the
@@ -744,34 +754,50 @@ export interface OpencodeTouches {
  */
 export function readOpencodeTouches(
   dbPath: string,
-  opts: { host: string; sinceTimeUpdated?: number },
+  opts: { host: string; sinceTimeUpdated?: number; v2SinceTimeUpdated?: number },
 ): OpencodeTouches {
   const since = opts.sinceTimeUpdated ?? 0;
   const effectiveSince = since - OPENCODE_WATERMARK_OVERLAP_MS;
+  const v2EffectiveSince = (opts.v2SinceTimeUpdated ?? since) - OPENCODE_WATERMARK_OVERLAP_MS;
   const db = openOpencodeDb(dbPath);
   const files: SessionFileTouch[] = [];
   const jira: SessionJiraTouch[] = [];
   try {
-    const sessions = db
-      .query("SELECT id, parent_id, directory, title FROM session")
-      .all() as SessionRow[];
+    const schema = opencodeSchema(db);
+    const sessions = readOpencodeSessions(db, schema);
     const byId = new Map<string, SessionRow>(sessions.map((s) => [s.id, s]));
-    const walk = db.prepare(OPENCODE_TOUCHES_SQL);
-    try {
-      for (const r of walk.iterate(effectiveSince) as Iterable<{
-        session_id: string;
-        data: string;
-        time_created: number;
-        role: string | null;
-      }>) {
-        let data: any;
-        try {
-          data = JSON.parse(r.data);
-        } catch {
-          // One corrupt blob is one missing touch, not a failed pass — the same
-          // skip-do-not-throw policy the usage reader applies.
-          continue;
+    const walk = schema.v1 ? db.prepare(OPENCODE_TOUCHES_SQL) : null;
+    // The v1 parts, then the v2-only messages' parts translated to v1 blobs.
+    function* touchRows(): Generator<{ session_id: string; data: any; time_created: number; role: string | null }> {
+      if (walk) {
+        for (const r of walk.iterate(effectiveSince) as Iterable<{
+          session_id: string;
+          data: string;
+          time_created: number;
+          role: string | null;
+        }>) {
+          let data: any;
+          try {
+            data = JSON.parse(r.data);
+          } catch {
+            // One corrupt blob is one missing touch, not a failed pass — the same
+            // skip-do-not-throw policy the usage reader applies.
+            continue;
+          }
+          yield { ...r, data };
         }
+      }
+      for (const p of readV2OnlyParts(db, schema, { since: v2EffectiveSince })) {
+        if (p.data?.type !== "tool" && p.data?.type !== "text") continue;
+        yield { session_id: p.sessionId, data: p.data, time_created: p.msgTimeCreated, role: p.role };
+      }
+    }
+    // The keys an `execute` part's input named: its nested calls (yielded
+    // right after it) repeat its code, and count as the same part.
+    let executeKeys: Set<string> | null = null;
+    try {
+      for (const r of touchRows()) {
+        const data = r.data;
         const root = rootSessionId(r.session_id, byId);
         // ONE REFERENCE PER KEY PER PART, which is the unit the Claude half
         // counts in (`jiraKeysFromEntry` folds an entry through a Set). `refs`
@@ -789,6 +815,7 @@ export function readOpencodeTouches(
             partKeys.add(key);
           }
           for (const key of partKeys) jira.push({ sessionId: root, key });
+          executeKeys = null;
           continue;
         }
         const state = data?.state ?? {};
@@ -802,7 +829,16 @@ export function readOpencodeTouches(
             for (const key of jiraKeysInText(v)) partKeys.add(key);
           }
         }
-        for (const key of partKeys) jira.push({ sessionId: root, key });
+        if (data?.nested === true && executeKeys) {
+          for (const key of partKeys) {
+            if (executeKeys.has(key)) continue;
+            executeKeys.add(key);
+            jira.push({ sessionId: root, key });
+          }
+        } else {
+          for (const key of partKeys) jira.push({ sessionId: root, key });
+          if (data?.nested !== true) executeKeys = data?.tool === "execute" ? partKeys : null;
+        }
         if (state?.status === "error") continue;
         const ms = timestampMs(state?.time?.start) ?? timestampMs(r.time_created);
         if (ms === null) continue;
@@ -852,7 +888,7 @@ export function readOpencodeTouches(
         }
       }
     } finally {
-      walk.finalize();
+      walk?.finalize();
     }
   } finally {
     db.close();
