@@ -82,8 +82,10 @@ file in the two wikis — mimir also has a root `README.md`, which is deliberate
 not on it. Adding to the list is a contract change.
 
 The roots come from **`WIKI_STAMP_ROOTS`**, a `PATH`-style `:` list of absolute
-directories, set on the hook entry and read by the CLI — one source per machine,
-no config key. Each entry is trimmed and stripped of every trailing slash; blank
+directories, read by the CLI from its environment. Claude Code's hook entry sets
+it; the opencode plugin takes it from `plugin-settings.json` first and hands it
+down to the CLI (see [opencode](#opencode)). So a machine running both has two
+places to keep in step. Each entry is trimmed and stripped of every trailing slash; blank
 and relative entries are dropped, and so is **`/`**, which as a root would make
 every markdown file on the machine a wiki page.
 
@@ -350,29 +352,55 @@ back to walking them. So the helpers stay module-private, in that one file, and 
 through the hooks' behaviour. A sibling module would be worse: everything in a
 plugin directory is loaded the same way.
 
-The plugin needs three variables in the environment opencode runs in:
+The plugin reads three settings (four with `WIKI_STAMP_STATE_DIR`) from
+**`$XDG_CONFIG_HOME/opencode/plugin-settings.json`** first (an empty or
+relative `XDG_CONFIG_HOME` is ignored in favour of `$HOME/.config`): one
+flat JSON object whose keys are the variable names and whose values are strings.
+Other plugins keep their keys in the same file; this one ignores them.
 
-```
-WIKI_STAMP_BIN=/Users/rune/source/private/claude-usage/scripts/wiki-stamp.ts
-WIKI_STAMP_ROOTS=/Users/rune/source/private/mimir:/Users/rune/source/acme/meadow-kode-wiki
-WIKI_STAMP_BUN=/Users/rune/.bun/bin/bun      # optional; defaults to `bun` on PATH
+```json
+{
+  "WIKI_STAMP_BIN": "/Users/rune/source/private/claude-usage/scripts/wiki-stamp.ts",
+  "WIKI_STAMP_ROOTS": "/Users/rune/source/private/mimir:/Users/rune/source/acme/meadow-kode-wiki",
+  "WIKI_STAMP_BUN": "/Users/rune/.bun/bin/bun"
+}
 ```
 
-With `WIKI_STAMP_BIN` or `WIKI_STAMP_ROOTS` unset the plugin is inert.
+`WIKI_STAMP_BUN` is optional and defaults to `bun` on PATH. A key whose value
+is missing, empty or not a string falls back to the environment variable of the
+same name, and a missing, unreadable or malformed file counts as empty. The file
+is read once per edit, write or patch call, and every key of that call comes
+from that one read, so an edit applies without restarting opencode.
+The plugin hands `WIKI_STAMP_ROOTS` and `WIKI_STAMP_STATE_DIR` down to the CLI
+in the child's environment, since the CLI reads them from there.
+
+Why a file: opencode v2 runs every plugin inside ONE shared background server,
+which keeps the environment of whatever process started it, and `opencode
+service` has no setting for that environment. Measured 2026-11-27: a server
+started from a non-interactive shell had no `WIKI_STAMP_*`, and the plugin was
+inert (ruling D9, 2026-11-28).
+
+With `WIKI_STAMP_BIN` or `WIKI_STAMP_ROOTS` unset in both places the plugin is
+inert.
 
 Its path filter is the same kind of cost filter the shell hook's is, and carries
 the same superset rule and the same two steps in the same order: every root is
-normalised textually and then `realpath`ed once per process (a memo on the value
+normalised textually and then `realpath`ed once per value (a memo on the value
 of `WIKI_STAMP_ROOTS`, so the sync I/O is not paid per tool call), both
 spellings are matched, and a markdown path that misses is retried with its
 directory resolved. Its declared residual is the same one: a page that is itself
 a symlink.
 
-**How opencode's process gets them: from whatever launched it, and nothing
-else.** opencode 1.18.30's config schema has no key that sets variables for its
-own process — `env` appears only under `provider` (names of credential
-variables) and `environment` only under an MCP server. So they go in the shell
-profile that starts `opencode`, or in a wrapper script. `WIKI_STAMP_BUN` is
+**The environment fallback: from whatever started the opencode process, and
+nothing else.** opencode's config schema has no key that sets variables for its
+own process — on 1.18.30 `env` appears only under `provider` (names of credential
+variables) and `environment` only under an MCP server. On v1 the shell profile
+that starts `opencode` therefore works. On v2 it works only if that shell is the
+one that started the shared background server; a later TUI's environment never
+reaches the plugin, so on v2 use the settings file. A malformed settings file
+is silent: it counts as empty, and with nothing in the server's environment the
+plugin is inert without a skip record. An empty value in the file cannot switch
+stamping off either: it falls back to the environment. `WIKI_STAMP_BUN` is
 worth setting to the output of `command -v bun` for the same reason: opencode
 started from a GUI launcher inherits a PATH that a version manager's shim is not
 on, and the plugin cannot know which `bun` installed this repo. When it does go

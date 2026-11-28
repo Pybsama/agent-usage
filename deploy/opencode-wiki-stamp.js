@@ -60,15 +60,22 @@
 //
 //   cp deploy/opencode-wiki-stamp.js ~/.config/opencode/plugins/
 //
-// and give opencode's environment these variables — see
-// `docs/wiki-stamp.md#opencode` for HOW an opencode process gets them:
+// and put the settings in `$XDG_CONFIG_HOME/opencode/plugin-settings.json` (an absolute
+// XDG_CONFIG_HOME only, else `~/.config`), one flat JSON object of strings shared
+// with other plugins:
 //
-//   WIKI_STAMP_BIN=/Users/rune/source/private/claude-usage/scripts/wiki-stamp.ts
-//   WIKI_STAMP_ROOTS=/Users/rune/source/private/mimir:/Users/rune/source/acme/meadow-kode-wiki
-//   WIKI_STAMP_BUN=/Users/rune/.bun/bin/bun            # optional
+//   { "WIKI_STAMP_BIN": "/Users/rune/source/private/claude-usage/scripts/wiki-stamp.ts",
+//     "WIKI_STAMP_ROOTS": "/Users/rune/source/private/mimir:/Users/rune/source/acme/meadow-kode-wiki",
+//     "WIKI_STAMP_BUN": "/Users/rune/.bun/bin/bun" }
 //
-// With `WIKI_STAMP_BIN` or `WIKI_STAMP_ROOTS` unset the plugin is inert — it
-// never guesses a repo path.
+// (`WIKI_STAMP_BUN` is optional; the file is plain JSON, so no comments in it.)
+//
+// Each key falls back to the environment variable of the same name. The file
+// comes first because v2 runs every plugin in ONE shared background server that
+// keeps the environment of whatever started it (ruling D9, 2026-11-28); it is
+// re-read on every edit, write or patch call, so an edit applies without a restart. See
+// `docs/wiki-stamp.md#opencode`. With `WIKI_STAMP_BIN` or `WIKI_STAMP_ROOTS`
+// unset in both places the plugin is inert — it never guesses a repo path.
 //
 // VERIFIED against the installed toolchain rather than assumed.
 //
@@ -119,7 +126,7 @@
 //
 // It never throws: a hook that rejects is a hook that can interrupt a turn.
 
-import { appendFileSync, mkdirSync, realpathSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -148,12 +155,34 @@ const CLI_SKIP_PATHS = ["index.md", "log.md", "plans/index.md", "archive/index.m
  */
 const STAMP_TIMEOUT_MS = 2_000;
 
-/** Same file, same shape and same key names as the CLI and the shell hook. */
-function recordSkip(session, path, reason) {
+/**
+ * `plugin-settings.json`, read and parsed ONCE per hook call so every key of
+ * that call comes from one snapshot. `XDG_CONFIG_HOME` counts only when it is
+ * an absolute path. A missing, unreadable or non-object file is `{}`.
+ */
+function readSettings() {
   try {
-    const dir =
-      process.env.WIKI_STAMP_STATE_DIR ||
-      join(process.env.HOME || homedir(), ".local", "state", "claude-usage");
+    const home = process.env.HOME || homedir();
+    const xdgEnv = process.env.XDG_CONFIG_HOME;
+    const xdg = xdgEnv && isAbsolute(xdgEnv) ? xdgEnv : join(home, ".config");
+    const parsed = JSON.parse(readFileSync(join(xdg, "opencode", "plugin-settings.json"), "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {
+    /* no usable file: the environment decides */
+  }
+  return {};
+}
+
+/** One setting: the snapshot's value when it is a non-empty string, else `process.env[key]`. */
+function setting(file, key) {
+  const v = file[key];
+  return typeof v === "string" && v !== "" ? v : process.env[key];
+}
+
+/** Same file, same shape and same key names as the CLI and the shell hook. */
+function recordSkip(stateDir, session, path, reason) {
+  try {
+    const dir = stateDir || join(process.env.HOME || homedir(), ".local", "state", "claude-usage");
     mkdirSync(dir, { recursive: true });
     appendFileSync(
       join(dir, "wiki-stamp-skipped.jsonl"),
@@ -225,8 +254,8 @@ function parseRoots(raw) {
 /**
  * `parseRoots`, but computed ONCE per value of `WIKI_STAMP_ROOTS` rather than
  * per tool call. `realpathSync` is synchronous filesystem I/O and this runs on
- * opencode's tool path; the variable cannot change inside a process, so the
- * first call is the plugin's init and every later one is a string compare.
+ * opencode's tool path; the value changes only when the settings file is
+ * edited, so nearly every call is a string compare.
  */
 let rootsKey = null;
 let rootsValue = [];
@@ -360,7 +389,7 @@ async function rootSessionId(client, sessionID) {
  * start is the same silence the shell hook records as `missing-bun`, and a
  * child that never exits would otherwise hold the turn open forever.
  */
-function runStamp(bun, bin, ref, file) {
+function runStamp(cfg, ref, file) {
   return new Promise((done) => {
     let settled = false;
     let timer = null;
@@ -368,11 +397,11 @@ function runStamp(bun, bin, ref, file) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      if (reason) recordSkip(ref, file, reason);
+      if (reason) recordSkip(cfg.stateDir, ref, file, reason);
       done();
     };
     try {
-      const child = spawn(bun, [bin, "--session", ref, "--file", file], { stdio: "ignore" });
+      const child = spawn(cfg.bun, [cfg.bin, "--session", ref, "--file", file], { stdio: "ignore", env: cfg.env });
       timer = setTimeout(() => {
         try {
           child.kill("SIGKILL");
@@ -391,12 +420,19 @@ function runStamp(bun, bin, ref, file) {
 
 /** The CLI, the bun to run it with and the roots — or null when the plugin is inert. */
 function config() {
-  const bin = process.env.WIKI_STAMP_BIN;
-  const roots = rootsFor(process.env.WIKI_STAMP_ROOTS);
+  const file = readSettings();
+  const bin = setting(file, "WIKI_STAMP_BIN");
+  const rawRoots = setting(file, "WIKI_STAMP_ROOTS");
+  const roots = rootsFor(rawRoots);
   if (!bin || roots.length === 0) return null;
+  // The CLI reads its roots and state dir from ITS environment, so a value
+  // that came from the settings file has to be handed down explicitly.
+  const env = { ...process.env, WIKI_STAMP_ROOTS: rawRoots };
+  const stateDir = setting(file, "WIKI_STAMP_STATE_DIR");
+  if (stateDir) env.WIKI_STAMP_STATE_DIR = stateDir;
   // `bun` by name, because this plugin runs inside opencode's own compiled
   // binary — `process.execPath` is opencode, which cannot run a .ts file.
-  return { bin, roots, bun: process.env.WIKI_STAMP_BUN || "bun" };
+  return { bin, roots, env, stateDir, bun: setting(file, "WIKI_STAMP_BUN") || "bun" };
 }
 
 /** v1's hooks, built by `server()`. Behaviour unchanged from the v1-only plugin. */
@@ -404,9 +440,9 @@ function v1Hooks({ client, directory }) {
   return {
     "tool.execute.after": async (input, output) => {
       try {
+        if (!V1_EDIT_TOOLS.has(input?.tool)) return;
         const cfg = config();
         if (!cfg) return;
-        if (!V1_EDIT_TOOLS.has(input?.tool)) return;
 
         const files = pathsFrom(input, output, directory).filter((p) => looksStampable(p, cfg.roots));
         if (files.length === 0) return;
@@ -414,11 +450,11 @@ function v1Hooks({ client, directory }) {
         // A known page and no session to stamp it with: record it, as the shell
         // hook records a payload with no `session_id`.
         if (!validSessionId(input.sessionID)) {
-          for (const file of files) recordSkip(undefined, file, "no-session");
+          for (const file of files) recordSkip(cfg.stateDir, undefined, file, "no-session");
           return;
         }
         const ref = `opencode:${await rootSessionId(client, input.sessionID)}`;
-        for (const file of files) await runStamp(cfg.bun, cfg.bin, ref, file);
+        for (const file of files) await runStamp(cfg, ref, file);
       } catch {
         /* never reject out of a tool hook */
       }
@@ -429,9 +465,9 @@ function v1Hooks({ client, directory }) {
 /** v2's `execute.after` handler, registered by `setup()`. */
 async function v2After(ctx, event) {
   try {
+    if (!V2_EDIT_TOOLS.has(event?.tool) || event?.status !== "completed") return;
     const cfg = config();
     if (!cfg) return;
-    if (!V2_EDIT_TOOLS.has(event?.tool) || event?.status !== "completed") return;
 
     // Only a markdown path can be a page; checking the spelling first keeps a
     // source edit from costing a session lookup.
@@ -469,7 +505,7 @@ async function v2After(ctx, event) {
           // handled it.
           const rel = p.split("/").filter((s) => s && s !== ".").join("/");
           if (absolute.some((a) => normalizeAbsPath(a).endsWith(`/${rel}`))) continue;
-          if (!CLI_SKIP_PATHS.includes(rel.toLowerCase())) recordSkip(ref, p, hasSession ? "no-session-dir" : "no-session");
+          if (!CLI_SKIP_PATHS.includes(rel.toLowerCase())) recordSkip(cfg.stateDir, ref, p, hasSession ? "no-session-dir" : "no-session");
           continue;
         }
         abs = resolve(directory, p);
@@ -477,8 +513,8 @@ async function v2After(ctx, event) {
       if (!files.includes(abs) && looksStampable(abs, cfg.roots)) files.push(abs);
     }
     for (const file of files) {
-      if (ref) await runStamp(cfg.bun, cfg.bin, ref, file);
-      else recordSkip(undefined, file, "no-session");
+      if (ref) await runStamp(cfg, ref, file);
+      else recordSkip(cfg.stateDir, undefined, file, "no-session");
     }
   } catch {
     /* never reject out of a tool hook */

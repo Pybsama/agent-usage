@@ -14,9 +14,9 @@
 // the bottom of this one). The path gate, the root split and the parent walk
 // are therefore driven through the hooks rather than called.
 
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, isAbsolute, join, relative } from "node:path";
 
 import { cleanupTempDirs, tempDir } from "./capture-env.ts";
 import plugin from "../deploy/opencode-wiki-stamp.js";
@@ -29,6 +29,19 @@ const CLI = join(import.meta.dir, "..", "scripts", "wiki-stamp.ts");
 const BUN = Bun.which("bun")!;
 
 afterAll(cleanupTempDirs);
+
+// The plugin reads `$XDG_CONFIG_HOME/opencode/plugin-settings.json` before the
+// environment. Point it at an empty dir for the whole file, so this machine's
+// real settings can never stand in for a test's variables.
+let savedXdg: string | undefined;
+beforeAll(() => {
+  savedXdg = process.env.XDG_CONFIG_HOME;
+  process.env.XDG_CONFIG_HOME = tempDir("cu-ocstamp-xdg-empty-");
+});
+afterAll(() => {
+  if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+  else process.env.XDG_CONFIG_HOME = savedXdg;
+});
 
 /**
  * A `client` whose `session.get` answers from a parent map, exactly as the SDK
@@ -958,5 +971,264 @@ describe("v2: setup() and execute.after", () => {
     await runV2({ ...r.env, WIKI_STAMP_BIN: undefined }, fake, [v2Event("write", "ses_root", { path: p })]);
     expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
     expect(fake.asked).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Settings: `$XDG_CONFIG_HOME/opencode/plugin-settings.json` first, then the
+// environment (ruling D9). v2 runs every plugin in one shared server whose
+// environment is whatever started it, so the file is the reliable channel.
+// ---------------------------------------------------------------------------
+
+/** An XDG config dir holding `contents` (an object, or raw text) as plugin-settings.json. */
+function settingsHome(contents: Record<string, unknown> | string): { xdg: string; write: (c: Record<string, unknown> | string) => void } {
+  const xdg = tempDir("cu-ocstamp-xdg-");
+  mkdirSync(join(xdg, "opencode"), { recursive: true });
+  const write = (c: Record<string, unknown> | string) =>
+    writeFileSync(join(xdg, "opencode", "plugin-settings.json"), typeof c === "string" ? c : JSON.stringify(c));
+  write(contents);
+  return { xdg, write };
+}
+
+const NO_ENV = { WIKI_STAMP_BIN: undefined, WIKI_STAMP_ROOTS: undefined, WIKI_STAMP_BUN: undefined, WIKI_STAMP_STATE_DIR: undefined };
+
+describe("settings: plugin-settings.json before the environment", () => {
+  test("the file alone (no WIKI_STAMP_* in the environment) activates v2 and v1, state dir included", async () => {
+    const r = rig();
+    const { xdg } = settingsHome({ ...r.env, OTHER_PLUGIN_KEY: "ignored" });
+    const v2Page = page(r, "projects/file-v2.md");
+    const v1Page = page(r, "projects/file-v1.md");
+    const nosid = page(r, "projects/file-nosid.md");
+    const fake = fakeV2Ctx({ ses_child: { directory: r.root, parentID: "ses_root" }, ses_root: { directory: r.root } });
+    await runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [
+      v2Event("write", "ses_child", { path: v2Page }),
+      v2Event("write", "", { path: nosid }),
+    ]);
+    const { client } = fakeClient({ ses_root: undefined });
+    await withEnv({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, async () => {
+      const hooks = await WikiStamp({ client, directory: r.root });
+      await hooks["tool.execute.after"](
+        { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: v1Page } },
+        { title: "edit", output: "", metadata: {} },
+      );
+    });
+    expect(readFileSync(v2Page, "utf8")).toBe(STAMPED("ses_root"));
+    expect(readFileSync(v1Page, "utf8")).toBe(STAMPED("ses_root"));
+    // WIKI_STAMP_STATE_DIR came from the file too: the skip landed in r.state.
+    expect(records(r)).toEqual([{ at: expect.any(String), path: nosid, reason: "no-session" }]);
+  });
+
+  test("the environment alone still activates it when the settings dir has no file", async () => {
+    const r = rig();
+    const p = page(r, "projects/env-only.md");
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...r.env, XDG_CONFIG_HOME: tempDir("cu-ocstamp-xdg-none-") }, fake, [v2Event("write", "ses_root", { path: p })]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
+  });
+
+  test("the file's value beats the environment's, key by key", async () => {
+    const r = rig();
+    const p = page(r, "projects/beats.md");
+    const fileBun = recordingBun();
+    const envBun = recordingBun();
+    // The environment's roots miss the page, and its bun and CLI are different ones.
+    const { xdg } = settingsHome({ WIKI_STAMP_BIN: CLI, WIKI_STAMP_ROOTS: r.root, WIKI_STAMP_BUN: fileBun.path });
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2(
+      {
+        ...r.env,
+        WIKI_STAMP_BIN: "/env/only/wiki-stamp.ts",
+        WIKI_STAMP_ROOTS: tempDir("cu-ocstamp-elsewhere-"),
+        WIKI_STAMP_BUN: envBun.path,
+        XDG_CONFIG_HOME: xdg,
+      },
+      fake,
+      [v2Event("write", "ses_root", { path: p })],
+    );
+    expect(filesOf(fileBun.calls())).toEqual([p]);
+    expect(fileBun.calls()[0]?.[0]).toBe(CLI);
+    expect(envBun.calls()).toEqual([]);
+  });
+
+  test("a malformed or non-object file falls back to the environment and never throws", async () => {
+    for (const bad of ["{not json", "[\"WIKI_STAMP_ROOTS\"]", "null", "\"/a:/b\"", ""]) {
+      const r = rig();
+      const p = page(r, "projects/malformed.md");
+      const { xdg } = settingsHome(bad);
+      const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+      await runV2({ ...r.env, XDG_CONFIG_HOME: xdg }, fake, [v2Event("write", "ses_root", { path: p })]);
+      expect({ bad, text: readFileSync(p, "utf8") }).toEqual({ bad, text: STAMPED("ses_root") });
+    }
+  });
+
+  test("a non-string or empty value counts as absent", async () => {
+    const r = rig();
+    const p = page(r, "projects/nonstring.md");
+    const { xdg } = settingsHome({ WIKI_STAMP_BIN: "", WIKI_STAMP_ROOTS: 42, WIKI_STAMP_BUN: { path: "x" }, WIKI_STAMP_STATE_DIR: null });
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...r.env, XDG_CONFIG_HOME: xdg }, fake, [v2Event("write", "ses_root", { path: p })]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
+  });
+
+  test("an edit to the file between two calls applies on the second, with no new setup()", async () => {
+    const r = rig();
+    const first = page(r, "projects/first.md");
+    const second = page(r, "projects/second.md");
+    const elsewhere = tempDir("cu-ocstamp-elsewhere-");
+    const { xdg, write } = settingsHome({ ...r.env, WIKI_STAMP_ROOTS: elsewhere });
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await withEnv({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, async () => {
+      await plugin.setup(fake.ctx);
+      await fake.after(v2Event("write", "ses_root", { path: first }));
+      expect(readFileSync(first, "utf8")).toBe("# Page\n\nbody\n");
+      write({ ...r.env, WIKI_STAMP_ROOTS: r.root });
+      await fake.after(v2Event("write", "ses_root", { path: second }));
+    });
+    expect(readFileSync(second, "utf8")).toBe(STAMPED("ses_root"));
+  });
+});
+
+describe("settings: where the file lives, and what reaches the CLI", () => {
+  test("the file's ROOTS reach the real CLI over different roots in the environment", async () => {
+    const r = rig();
+    const p = page(r, "projects/child-roots.md");
+    const { xdg } = settingsHome(r.env);
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...r.env, WIKI_STAMP_ROOTS: tempDir("cu-ocstamp-elsewhere-"), XDG_CONFIG_HOME: xdg }, fake, [
+      v2Event("write", "ses_root", { path: p }),
+    ]);
+    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
+  });
+
+  test("a skip the CLI records lands in the file's STATE_DIR, not the environment's", async () => {
+    const r = rig();
+    // The CLI refuses a page that starts with a BOM and records it as `bom`.
+    const p = page(r, "projects/bom.md", "﻿# Page\n");
+    const envState = tempDir("cu-ocstamp-envstate-");
+    const { xdg } = settingsHome(r.env);
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...r.env, WIKI_STAMP_STATE_DIR: envState, XDG_CONFIG_HOME: xdg }, fake, [
+      v2Event("write", "ses_root", { path: p }),
+    ]);
+    expect(records(r).map((e) => [e.session, e.path, e.reason])).toEqual([["opencode:ses_root", p, "bom"]]);
+    expect(existsSync(join(envState, "wiki-stamp-skipped.jsonl"))).toBe(false);
+  });
+
+  test("with XDG_CONFIG_HOME empty or unset the file is read from $HOME/.config", async () => {
+    for (const xdgValue of ["", undefined]) {
+      const r = rig();
+      const p = page(r, "projects/home-default.md");
+      const home = tempDir("cu-ocstamp-home-");
+      mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+      writeFileSync(join(home, ".config", "opencode", "plugin-settings.json"), JSON.stringify(r.env));
+      const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+      await runV2({ ...NO_ENV, HOME: home, XDG_CONFIG_HOME: xdgValue }, fake, [v2Event("write", "ses_root", { path: p })]);
+      expect({ xdgValue, text: readFileSync(p, "utf8") }).toEqual({ xdgValue, text: STAMPED("ses_root") });
+    }
+  });
+
+  test("a RELATIVE XDG_CONFIG_HOME is ignored in favour of $HOME/.config", async () => {
+    const r = rig();
+    const p = page(r, "projects/rel-xdg.md");
+    const homeBun = recordingBun();
+    const decoyBun = recordingBun();
+    const home = tempDir("cu-ocstamp-home-");
+    mkdirSync(join(home, ".config", "opencode"), { recursive: true });
+    writeFileSync(join(home, ".config", "opencode", "plugin-settings.json"), JSON.stringify({ ...r.env, WIKI_STAMP_BUN: homeBun.path }));
+    // A real settings file the relative value DOES reach from the cwd, so
+    // honouring it would be visible rather than merely a missing file.
+    const decoy = settingsHome({ ...r.env, WIKI_STAMP_BUN: decoyBun.path }).xdg;
+    const rel = relative(process.cwd(), decoy);
+    expect(isAbsolute(rel)).toBe(false);
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    await runV2({ ...NO_ENV, HOME: home, XDG_CONFIG_HOME: rel }, fake, [v2Event("write", "ses_root", { path: p })]);
+    expect(filesOf(homeBun.calls())).toEqual([p]);
+    expect(decoyBun.calls()).toEqual([]);
+  });
+});
+
+/** Count JSON.parse calls on the settings text while `fn` runs; `onParse` sees each one. */
+async function countSettingsParses(fn: () => Promise<void>, onParse: (n: number) => void = () => {}): Promise<number> {
+  const real = JSON.parse;
+  let n = 0;
+  JSON.parse = ((text: string, reviver?: (k: string, v: unknown) => unknown) => {
+    if (typeof text === "string" && text.includes('"WIKI_STAMP_BIN"')) onParse(++n);
+    return real(text, reviver);
+  }) as typeof JSON.parse;
+  try {
+    await fn();
+  } finally {
+    JSON.parse = real;
+  }
+  return n;
+}
+
+describe("settings: one snapshot per hook call", () => {
+  test("every key of one call comes from ONE parse, even when the file changes under it", async () => {
+    const r = rig();
+    const p = page(r, "projects/snapshot.md");
+    const nosid = page(r, "projects/snapshot-nosid.md");
+    const bunA = recordingBun();
+    const bunB = recordingBun();
+    const { xdg, write } = settingsHome({ ...r.env, WIKI_STAMP_BUN: bunA.path });
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const parses = await countSettingsParses(
+      () =>
+        runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [
+          v2Event("write", "ses_root", { path: p }),
+          // A recorded skip takes its state dir from the same snapshot.
+          v2Event("write", "", { path: nosid }),
+        ]),
+      // The first read is followed at once by a save that swaps the bun.
+      (n) => {
+        if (n === 1) write({ ...r.env, WIKI_STAMP_BUN: bunB.path });
+      },
+    );
+    expect(filesOf(bunA.calls())).toEqual([p]);
+    expect(bunB.calls()).toEqual([]);
+    expect(records(r).map((e) => [e.path, e.reason])).toEqual([[nosid, "no-session"]]);
+    expect(parses).toBe(2);
+  });
+
+  test("a skip the spawn records (missing bun) takes its state dir from the same snapshot", async () => {
+    const r = rig();
+    const p = page(r, "projects/snapshot-nobun.md");
+    const laterState = tempDir("cu-ocstamp-laterstate-");
+    const settings = { ...r.env, WIKI_STAMP_BUN: join(r.root, "no-such-bun") };
+    const { xdg, write } = settingsHome(settings);
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const parses = await countSettingsParses(
+      () => runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [v2Event("write", "ses_root", { path: p })]),
+      (n) => {
+        if (n === 1) write({ ...settings, WIKI_STAMP_STATE_DIR: laterState });
+      },
+    );
+    expect(records(r).map((e) => [e.path, e.reason])).toEqual([[p, "missing-bun"]]);
+    expect(existsSync(join(laterState, "wiki-stamp-skipped.jsonl"))).toBe(false);
+    expect(parses).toBe(1);
+  });
+
+  test("a call that is not an edit, write or patch never reads the file", async () => {
+    const r = rig();
+    const p = page(r, "projects/noread.md");
+    const { xdg } = settingsHome(r.env);
+    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
+    const { client } = fakeClient({ ses_root: undefined });
+    const parses = await countSettingsParses(async () => {
+      await runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [
+        v2Event("read", "ses_root", { path: p }),
+        v2Event("shell", "ses_root", { command: "ls" }),
+        { ...v2Event("write", "ses_root", { path: p }), status: "error", result: undefined, error: { message: "x" } },
+      ]);
+      await withEnv({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, async () => {
+        const hooks = await WikiStamp({ client, directory: r.root });
+        await hooks["tool.execute.after"](
+          { tool: "read", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
+          { title: "read", output: "", metadata: {} },
+        );
+      });
+    });
+    expect(parses).toBe(0);
+    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
   });
 });
