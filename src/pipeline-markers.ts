@@ -92,7 +92,7 @@ import { dirname, join } from "node:path";
  * current one — is in `docs/pipeline-markers-changelog.md`. A bump adds its
  * entry there.
  */
-export const PIPELINE_MARKERS_VERSION = 38;
+export const PIPELINE_MARKERS_VERSION = 39;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -300,9 +300,14 @@ export const PIPELINE_MARKERS_VERSION = 38;
  * follows. Seven commits in between changed the mandate files (the round-18
  * rulings `5e9890d` and the round-19 shape line `5614b90` among them); every
  * anchor is still present and no pinned count moves.
+ *
+ * 2aee800 → 1c01ecd (v39, round-20 D1, P3; claude-skills #49's squash
+ * commit): the re-check line is optional, so its two mandate anchors, the
+ * fable-orchestrate clause and the opencode clause are re-pinned; the
+ * `re-check (` count stays 2.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 2aee800";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 1c01ecd";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -632,7 +637,18 @@ export type PipelineEventKind =
    * `pipeline_event`, like `gate-verify`: the launch itself is read as before,
    * by its parseable target lines or, with none, by the prose rules.
    */
-  | "review-target-malformed";
+  | "review-target-malformed"
+  /**
+   * A tool call a gate hook REFUSED (markers v39, round-20 P3), keyed on the
+   * call's `tool_use_id` (an opencode part id), quoting the refusal. Minted
+   * from the RESULT, since the call's own rows (`review-launch`, `merge-cmd`,
+   * a `# gate:` line) are minted from the tool_use before any result exists,
+   * and rows are insert-only. A refused call never ran: the ledger reads a
+   * refused launch as no review and no verify launch, and a refused command's
+   * `# gate:` line as no gate. The merge-cmd row itself stays, as unconfirmed
+   * evidence. What reads as a refusal: `hookRefusal`.
+   */
+  | "hook-refused";
 
 /**
  * What a reviewer subagent said about its own review, keyed on the agent id.
@@ -5664,6 +5680,49 @@ export function forkedReviewLaunch(content: string): { agentId: string; descript
 }
 
 /**
+ * THE GATE HOOKS' REFUSALS (markers v39, round-20 P3), each anchored at the
+ * start of the errored result, so a result that only QUOTES a refusal is not
+ * one (499cc4fe). Case table: `test/fixtures/hook-refusal-cases.json`.
+ *
+ * Claude Code wraps a PreToolUse hook's exit-2 stderr as
+ * `[Error: ]PreToolUse:<tool> hook error: [<command>]: <stderr>`, where the
+ * bracket may instead read `[command hook N]` (2.1.319+; session ee41d10a), so
+ * the opener alone names the hook there.
+ * - The merge gate: `DENIAL_RE` in claude-skills `hooks/merge-gate-deny.sh`,
+ *   verbatim, so the hook and the ledger read one denial alike. Its openers:
+ *   `Merge DENIED`/`Compose DENIED`, and `broken()`'s fail-closed
+ *   `merge-gate hook broken (python exit N): denying …` (fix round 1).
+ * - The verify gate (P1's `hooks/verify-gate-deny.sh`, not built yet): its
+ *   opener `Launch DENIED`, on an `Agent` or `Task` call, fixed here first.
+ */
+export const MERGE_GATE_REFUSAL_RE =
+  /^(?:Error: )?PreToolUse:Bash hook error: (?:\[(?:[^\]\n]*merge-gate-deny[^\]\n]*|command hook \d+)\]: )?(?:(?:Merge|Compose) DENIED|merge-gate hook broken \()/;
+export const VERIFY_GATE_REFUSAL_RE =
+  /^(?:Error: )?PreToolUse:(?:Agent|Task) hook error: (?:\[(?:[^\]\n]*verify-gate-deny[^\]\n]*|command hook \d+)\]: )?Launch DENIED/;
+/**
+ * opencode stores a plugin's thrown message bare, as the part's `state.error`
+ * (no harness wrapper; v1 parts on the laptop read 2026-11-30). The merge-gate
+ * plugin throws the shell hook's stderr — `Merge DENIED`/`Compose DENIED`,
+ * after the one-line `--help` note when the merge carried `--help`, or the
+ * plugin-payload opener `DENIED — the merge-gate plugin sent` — or its own
+ * `merge-gate: … denied` / `merge-gate hook …: denied` messages, or
+ * `merge-gate plugin could not run …`, or the hook's fail-closed
+ * `merge-gate hook broken (…` stderr (fix round 1). The verify plugin (P2) throws
+ * `Launch DENIED`.
+ */
+export const OPENCODE_MERGE_GATE_REFUSAL_RE =
+  /^(?:Error: )?(?:(?:For the usage, run `gh help pr merge`[^\n]*\n)?(?:Merge|Compose) DENIED|DENIED — the merge-gate plugin sent |merge-gate(?::| hook )[^\n]*: denied\b|merge-gate hook broken \(|merge-gate plugin could not run )/;
+export const OPENCODE_VERIFY_GATE_REFUSAL_RE = /^(?:Error: )?Launch DENIED/;
+
+/** Which gate hook refused the call whose errored result reads `text`, or null. */
+export function hookRefusal(text: string, opencode: boolean): "merge" | "verify" | null {
+  const t = text.trimStart();
+  if ((opencode ? OPENCODE_MERGE_GATE_REFUSAL_RE : MERGE_GATE_REFUSAL_RE).test(t)) return "merge";
+  if ((opencode ? OPENCODE_VERIFY_GATE_REFUSAL_RE : VERIFY_GATE_REFUSAL_RE).test(t)) return "verify";
+  return null;
+}
+
+/**
  * Every pipeline marker one transcript entry carries.
  *
  * TWO GATES run before any phrase is looked for, and both are noise defenses
@@ -5796,6 +5855,22 @@ export function pipelineEventsFromEntry(
       const kind = mergeOutcome(text, pending, false);
       if (kind === "merge-failed" || kind === null) continue;
       push(kind, seq, quote(text || "(no output)"), where);
+    }
+  }
+
+  // A call a gate hook refused (v39) — see `hook-refused` and `hookRefusal`.
+  // opencode: only the entry `refused()` builds from a part in `error` (fix
+  // round 1 F1) — a completed shell part with a non-zero exit is an errored
+  // result here too, and its output is the command's, not a plugin's.
+  if (Array.isArray(content) && (ctx.opencode !== true || obj.opencodeRefusal === true)) {
+    let seq = -1;
+    for (const block of content) {
+      seq++;
+      if (block?.type !== "tool_result" || block.is_error !== true) continue;
+      const id = block.tool_use_id;
+      if (typeof id !== "string" || !id) continue;
+      const text = messageContentText(block.content, false) ?? "";
+      if (hookRefusal(text, ctx.opencode === true)) push("hook-refused", seq, quote(text), { toolUseId: id });
     }
   }
 

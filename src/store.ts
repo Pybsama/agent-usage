@@ -2218,6 +2218,18 @@ export interface CheckpointResult {
 }
 
 /**
+ * SQL: the row aliased `alias` is not a call a gate hook refused (markers v39,
+ * `hook-refused`): no refusal of its `tool_use_id` in its own session. A
+ * refused launch never ran, so it is no review and no verify launch, and a
+ * refused command's `# gate:` line is no gate. A row with no tool_use_id
+ * (prose) is never refused. The `tool_use_id` index carries the lookup.
+ */
+export const notHookRefused = (alias: string): string =>
+  `NOT EXISTS (SELECT 1 FROM pipeline_event h
+                WHERE h.kind = 'hook-refused' AND h.tool_use_id = ${alias}.tool_use_id
+                  AND ${alias}.tool_use_id <> '' AND h.session_id IS ${alias}.session_id)`;
+
+/**
  * How long that checkpoint waits for other readers, in ms.
  *
  * NAMED rather than inline because a test has to be able to say what the close
@@ -6201,6 +6213,38 @@ export class SqliteStore
   }
 
   /**
+   * The calls a gate hook refused (markers v39), by `tool_use_id` — for one
+   * call, or every refusal in the given sessions. A refused call's own rows
+   * (`review-launch`, `merge-cmd`, a `# gate:` line) are minted before its
+   * result and kept; this is how a reader tells they never ran.
+   */
+  hookRefusals(q: { toolUseId?: string; sessionIds?: readonly string[] }): {
+    sessionId: string | null;
+    toolUseId: string;
+    timestamp: string;
+    quote: string;
+    provider: string | null;
+  }[] {
+    const where: string[] = ["kind = 'hook-refused'"];
+    const args: string[] = [];
+    if (q.toolUseId !== undefined) {
+      where.push("tool_use_id = ?");
+      args.push(q.toolUseId);
+    }
+    if (q.sessionIds !== undefined) {
+      if (!q.sessionIds.length) return [];
+      where.push(`session_id IN (${q.sessionIds.map(() => "?").join(", ")})`);
+      args.push(...q.sessionIds);
+    }
+    return this.db
+      .query(
+        `SELECT session_id AS sessionId, tool_use_id AS toolUseId, timestamp, quote, provider
+           FROM pipeline_event WHERE ${where.join(" AND ")} ORDER BY timestamp, seq, rowid`,
+      )
+      .all(...(args as never[])) as ReturnType<SqliteStore["hookRefusals"]>;
+  }
+
+  /**
    * The `(repo, PR) → head branch` source the ledger credits branch targets
    * through (`PrHeadRef`), for the named branches: GitHub's own `headRefName`
    * from the pushed confirm export (`indexHeadRefs`, R13-3), its slug re-keyed
@@ -6333,16 +6377,13 @@ export class SqliteStore
           ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerFixLoopEvent[];
-    // ...and the re-check lines (v33): the window's, plus every earlier one of a
-    // session with a verify line in the window, since a re-check stated before
-    // `sinceIso` still answers that verify line. The ledger counts only the
-    // window's (fix round 1).
+    // ...and the window's re-check lines (v33), counted only: the earlier rows
+    // this read also took answered the `recheck-unstated` flag, retired in v39
+    // (round-20 D1).
     const recheckEvents = this.db
       .query(
         `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event
-          WHERE kind = 'fix-recheck'
-            AND (timestamp >= ?1 OR session_id IN (
-              SELECT session_id FROM pipeline_event WHERE kind = 'gate-verify' AND timestamp >= ?1))
+          WHERE kind = 'fix-recheck' AND timestamp >= ?1
           ORDER BY timestamp, seq, rowid`,
       )
       .all(sinceIso) as LedgerRecheckEvent[];
@@ -6351,9 +6392,10 @@ export class SqliteStore
     // applies the template itself.
     const verifyLaunches = this.db
       .query(
-        `SELECT tool_use_id AS toolUseId, session_id AS sessionId, timestamp, quote FROM pipeline_event
-          WHERE kind = 'review-launch' AND timestamp >= ?1 AND quote LIKE '%verif%'
-          ORDER BY timestamp, seq, rowid`,
+        `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp, p.quote FROM pipeline_event p
+          WHERE p.kind = 'review-launch' AND p.timestamp >= ?1 AND p.quote LIKE '%verif%'
+            AND ${notHookRefused("p")}
+          ORDER BY p.timestamp, p.seq, p.rowid`,
       )
       .all(sinceIso) as NonNullable<LedgerInput["verifyLaunches"]>;
 
@@ -6464,9 +6506,11 @@ export class SqliteStore
          FROM pipeline_merge_event e
         WHERE session_id IN (${holes}) ORDER BY timestamp`,
     );
+    // A `# gate:` line on a command a hook refused is no gate (v39): the
+    // command never ran. Prose gates carry no tool_use_id and are never dropped.
     const gates = bySession<LedgerEvent>(
-      `SELECT ${evCols} FROM pipeline_gate_event
-        WHERE session_id IN (${holes}) ORDER BY timestamp`,
+      `SELECT ${evCols} FROM pipeline_gate_event g
+        WHERE session_id IN (${holes}) AND ${notHookRefused("g")} ORDER BY timestamp`,
     );
     // The typed `/code-review`, read straight from `pipeline_event` rather than
     // through `pipeline_gate_event`: it is not a gate, it has its own window,
@@ -6517,7 +6561,7 @@ export class SqliteStore
     };
     const launches = bySession<LaunchRow>(
       `SELECT ${launchCols}
-        WHERE p.kind = 'review-launch' AND p.session_id IN (${holes})`,
+        WHERE p.kind = 'review-launch' AND p.session_id IN (${holes}) AND ${notHookRefused("p")}`,
     );
     // ...plus launches from OTHER sessions that name a PR these sessions merged
     // (markers v16, R11-2): the review-before-handoff shape. Bounded by
@@ -6538,7 +6582,7 @@ export class SqliteStore
         ...(this.db
           .query(
             `SELECT ${launchCols}
-              WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+              WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL AND ${notHookRefused("p")}
                 AND p.tool_use_id IN (
                   SELECT q.tool_use_id FROM pipeline_event q
                    WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''
@@ -6569,7 +6613,7 @@ export class SqliteStore
           ...(this.db
             .query(
               `SELECT ${launchCols}
-                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL AND ${notHookRefused("p")}
                   AND p.tool_use_id IN (
                     SELECT q.tool_use_id FROM pipeline_event q
                      WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''
@@ -6605,7 +6649,7 @@ export class SqliteStore
           this.db
             .query(
               `SELECT ${launchCols}
-                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL
+                WHERE p.kind = 'review-launch' AND p.session_id IS NOT NULL AND ${notHookRefused("p")}
                   AND p.tool_use_id IN (
                     SELECT q.tool_use_id FROM pipeline_event q
                      WHERE q.kind = 'review-launch' AND q.timestamp >= ? AND q.tool_use_id <> ''

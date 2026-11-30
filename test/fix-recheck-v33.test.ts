@@ -97,7 +97,6 @@ const rc = (sessionId: string, timestamp: string, quote: string): LedgerRecheckE
 const vf = (sessionId: string, timestamp: string, quote: string): LedgerVerifyEvent => ({ sessionId, timestamp, quote });
 const AFTER = "2026-10-20T10:00:00.000Z";
 const LATER = "2026-10-20T10:30:00.000Z";
-const BEFORE_CUT = "2026-10-19T18:00:00.000Z";
 const B2 = "verify pass (P3 fix round 1 batch 2, 2 items): 1 findings, 1 defects (1 injected) — red→green 1/1";
 
 describe("re-check dedup (E1)", () => {
@@ -120,61 +119,30 @@ describe("re-check dedup (E1)", () => {
   });
 });
 
-describe("recheck-unstated (E1)", () => {
-  const flags = (verify: LedgerVerifyEvent[], recheck: LedgerRecheckEvent[]) =>
-    silenceFlags([], [], verify, [], recheck).filter((f) => f.kind === "recheck-unstated");
-
-  test("a batch-2 verify line with no re-check before it is flagged", () => {
-    expect(flags([vf("s1", LATER, B2)], [])).toEqual([
-      { kind: "recheck-unstated", sessionId: "s1", timestamp: LATER, target: "p3 fix round 1 batch 2" },
-    ]);
-  });
-
-  test("...and is not flagged with a re-check of the same session, scope, round and batch before it", () => {
-    expect(flags([vf("s1", LATER, B2)], [rc("s1", AFTER, VALID)])).toEqual([]);
-  });
-
-  test("a re-check AFTER the verify line, or of another session, scope, round or batch, does not answer it", () => {
-    const other = [
-      rc("s1", "2026-10-20T11:00:00.000Z", VALID),
-      rc("s2", AFTER, VALID),
-      rc("s1", AFTER, "re-check (P4 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten"),
-      rc("s1", AFTER, "re-check (P3 fix round 2 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten"),
-      rc("s1", AFTER, "re-check (P3 fix round 1 batch 3): 3 remaining, 2 still apply, 1 dropped, 1 rewritten"),
+describe("recheck-unstated is retired (v39, round-20 D1)", () => {
+  test("no verify line is flagged for a missing re-check, whatever stands before it", () => {
+    const verify = [
+      vf("s1", LATER, B2),
+      vf("s1", LATER, "verify pass skipped (P3 fix round 1 batch 2, 1 items): docs-only"),
+      vf("s1", LATER, "verify pass (P3 fix round 1 batch 3, 1 items): 0 findings, 0 defects (0 injected)"),
     ];
-    expect(flags([vf("s1", LATER, B2)], other).length).toBe(1);
-  });
-
-  test("a bad-arithmetic re-check answers nothing", () => {
     const bad = rc("s1", AFTER, "re-check (P3 fix round 1 batch 2): 3 remaining, 2 still apply, 2 dropped, 0 rewritten");
-    expect(flags([vf("s1", LATER, B2)], [bad]).length).toBe(1);
-  });
-
-  test("a verify line stated before the rule landed is not flagged", () => {
-    expect(flags([vf("s1", BEFORE_CUT, B2)], [])).toEqual([]);
-  });
-
-  test("batch 1 and a batchless line are never flagged", () => {
-    expect(
-      flags(
-        [
-          vf("s1", LATER, "verify pass (P3 fix round 1 batch 1, 3 items): 1 findings, 0 defects (0 injected)"),
-          vf("s1", LATER, "verify pass (P3 fix round 1, 3 items): 1 findings, 0 defects (0 injected)"),
-        ],
-        [],
-      ),
-    ).toEqual([]);
-  });
-
-  test("a restated verify line is one flag; a batched skip is flagged like a pass", () => {
-    expect(flags([vf("s1", LATER, B2), vf("s1", "2026-10-20T10:31:00.000Z", B2)], []).length).toBe(1);
-    expect(flags([vf("s1", LATER, "verify pass skipped (P3 fix round 1 batch 2, 1 items): docs-only")], []).length).toBe(1);
-  });
-
-  test("a repo-qualified PR scope and the bare `#N` are one scope", () => {
-    const v = vf("s1", LATER, "verify pass (claude-usage #250 fix round 1 batch 2, 2 items): 0 findings, 0 defects (0 injected)");
-    const r = rc("s1", AFTER, "re-check (#250 fix round 1 batch 2): 2 remaining, 2 still apply, 0 dropped, 0 rewritten");
-    expect(flags([v], [r])).toEqual([]);
+    expect(silenceFlags([], [], verify, [])).toEqual([]);
+    const l = buildPipelineLedger({
+      merges: [],
+      gates: [],
+      reviewTyped: [],
+      reviews: [],
+      confirms: [],
+      campaignSessions: new Set(),
+      verifyEvents: verify,
+      recheckEvents: [bad],
+      sinceIso: "2026-10-20T00:00:00.000Z",
+    });
+    expect(l.silences).toEqual([]);
+    expect(renderPipelineMarkdown(l, { generatedAt: LATER, sinceIso: "2026-10-20T00:00:00.000Z" })).not.toContain(
+      "recheck-unstated",
+    );
   });
 });
 

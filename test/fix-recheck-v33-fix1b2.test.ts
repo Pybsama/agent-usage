@@ -1,6 +1,8 @@
 /**
  * MARKERS v33, fix round 1 batch 2 (PR #279): how a re-check's scope pairs with
  * a verify line's, the re-check row's label, and the per-item row's plurals.
+ * Since v39 the pairing is read through the re-check dedup: the
+ * `recheck-unstated` flag is retired (round-20 D1).
  */
 import { describe, expect, test } from "bun:test";
 import { newPipelineScanState, pipelineEventsFromEntry } from "../src/pipeline-markers";
@@ -9,7 +11,6 @@ import {
   dedupRecheckStatements,
   parseRecheckStatement,
   renderPipelineMarkdown,
-  silenceFlags,
   type LedgerRecheckEvent,
   type LedgerVerifyEvent,
 } from "../src/pipeline-ledger";
@@ -39,33 +40,34 @@ const vf = (scope: string, sessionId = "s1", timestamp = LATER): LedgerVerifyEve
   timestamp,
   quote: `verify pass (${scope} fix round 1 batch 2, 2 items): 0 findings, 0 defects (0 injected)`,
 });
-const flags = (verify: LedgerVerifyEvent[], recheck: LedgerRecheckEvent[]) =>
-  silenceFlags([], [], verify, [], recheck).filter((f) => f.kind === "recheck-unstated").length;
+// v39 (round-20 D1): the \`recheck-unstated\` flag is retired, so a scope's
+// pairing is read where it still decides a count: the re-check dedup.
+const pairs = (a: string, b: string) => dedupRecheckStatements([rc(a), rc(b)]).rechecks.length === 1;
 
 describe("(1) a re-check's scope pairs with a verify line's", () => {
   test("two repos with one PR number are two re-checks, and one does not answer the other", () => {
     expect(dedupRecheckStatements([rc("meadow-api #250"), rc("meadow-web #250")]).rechecks.length).toBe(2);
-    expect(flags([vf("meadow-web #250")], [rc("meadow-api #250")])).toBe(1);
+    expect(pairs("meadow-web #250", "meadow-api #250")).toBe(false);
   });
 
   test("a side naming no repo pairs by number, in both directions and in the dedup", () => {
-    expect(flags([vf("#250")], [rc("claude-usage #250")])).toBe(0);
-    expect(flags([vf("claude-usage #250")], [rc("#250")])).toBe(0);
+    expect(pairs("#250", "claude-usage #250")).toBe(true);
+    expect(pairs("claude-usage #250", "#250")).toBe(true);
     expect(dedupRecheckStatements([rc("claude-usage #250"), rc("#250")]).rechecks.length).toBe(1);
-    expect(flags([vf("#251")], [rc("claude-usage #250")])).toBe(1);
+    expect(pairs("#251", "claude-usage #250")).toBe(false);
   });
 
   test("`slice P3` and `P3` are one slice", () => {
-    expect(flags([vf("slice P3")], [rc("P3")])).toBe(0);
-    expect(flags([vf("P3")], [rc("slice P3")])).toBe(0);
+    expect(pairs("slice P3", "P3")).toBe(true);
+    expect(pairs("P3", "slice P3")).toBe(true);
   });
 
   test("a one-word scope with `fix round` after it reads, mints and answers its verify line", () => {
     const line = rc("frontend").quote;
     expect(parseRecheckStatement(line)?.scope).toBe("frontend");
     expect(mint(line).filter((e) => e.kind === "fix-recheck").length).toBe(1);
-    expect(flags([vf("frontend")], [rc("frontend")])).toBe(0);
-    expect(flags([vf("frontend")], [rc("backend")])).toBe(1);
+    expect(pairs("frontend", "frontend")).toBe(true);
+    expect(pairs("frontend", "backend")).toBe(false);
   });
 
   test("...but a negation is still no scope", () => {
@@ -74,13 +76,13 @@ describe("(1) a re-check's scope pairs with a verify line's", () => {
   });
 
   test("a slice-plus-PR scope keys by its PR: a slice-only re-check does not answer it", () => {
-    expect(flags([vf("P3 #629")], [rc("P3")])).toBe(1);
-    expect(flags([vf("P3 #629")], [rc("#629")])).toBe(0);
+    expect(pairs("P3 #629", "P3")).toBe(false);
+    expect(pairs("P3 #629", "#629")).toBe(true);
   });
 
   test("two-PR scopes pair only ref by ref", () => {
-    expect(flags([vf("#1, #2")], [rc("#2")])).toBe(1);
-    expect(flags([vf("muninn #1, #2")], [rc("#1, huginn #2")])).toBe(0);
+    expect(pairs("#1, #2", "#2")).toBe(false);
+    expect(pairs("muninn #1, #2", "#1, huginn #2")).toBe(true);
   });
 });
 

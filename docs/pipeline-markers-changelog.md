@@ -723,3 +723,19 @@ line for (opencode writes no `pr-link`; a Claude session that never printed
 the PR has none) is still keyed by its `cd`, and so is a merge that stood in
 a checkout when the session has only a `pr-link` line for its PR
 (`mergeRepo`'s table).
+
+v39 (round-20 D1, P3). (a) Ledger-side: the `recheck-unstated` silence flag
+and its report row are retired, since the re-check line is optional in the
+skills rule text from the same sitting; `fix-recheck` is still minted and
+counted, and the store reads only the window's re-check rows. (b) A new kind,
+`hook-refused`, minted from an `is_error` result that opens with a gate hook's
+refusal (`hookRefusal`, cases in `test/fixtures/hook-refusal-cases.json`): the
+merge gate's `DENIAL_RE` verbatim, the verify gate's `Launch DENIED` (P1's
+hook, fixed here before it exists) on an `Agent` or `Task` call, and in
+opencode the plugins' bare openers on a part in `error`, read when the part is
+re-read. The store drops a refused `review-launch` from reviews and verify
+launches, and a refused command's `# gate:` line from gates
+(`notHookRefused`); the `merge-cmd` row stays, as unconfirmed evidence.
+`SqliteStore.hookRefusals` reads the events by `tool_use_id` or session (P4).
+(b) needs `--force --rebuild` on stored rows. `PIPELINE_MARKERS_SOURCE` moves
+2aee800 → 1c01ecd (claude-skills #49's squash commit).

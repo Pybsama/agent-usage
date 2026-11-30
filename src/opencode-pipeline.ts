@@ -410,6 +410,33 @@ export function readOpencodePipeline(
     };
     const mark = (events: PipelineEvent[]) =>
       out.events.push(...events.map((e) => ({ ...e, provider: OPENCODE_PROVIDER })));
+    // A call a gate plugin refused (markers v39): a part in `error` whose
+    // `state.error` opens with the refusal (`hookRefusal`), shaped as the
+    // errored tool_result Claude writes, so the extractor mints `hook-refused`
+    // on the part id. Read when the part is: a part first read running is
+    // re-read when its message's `time_updated` moves, and an errored part
+    // whose error is anything else mints nothing and keeps counting.
+    const refused = (r: PipelineRow, base: object, state: any, end: number) => {
+      if (state?.status !== "error" || typeof state.error !== "string" || !state.error) return;
+      mark(
+        pipelineEventsFromEntry(
+          {
+            ...base,
+            type: "user",
+            uuid: `${r.id}/refused`,
+            timestamp: iso(end),
+            // The one opencode entry the extractor reads a refusal from (fix round 1 F1).
+            opencodeRefusal: true,
+            message: {
+              role: "user",
+              content: [{ type: "tool_result", tool_use_id: r.id, content: state.error, is_error: true }],
+            },
+          },
+          ctx,
+          newPipelineScanState([], () => ""),
+        ),
+      );
+    };
     // The v2 children another call already names (`metadata.sessionID`, or the
     // `(sessionID: ses_…)` its result text carries), per launching session:
     // the `parent_id` fallback never claims one of them (J7).
@@ -592,6 +619,12 @@ export function readOpencodePipeline(
         }
         mark(pipelineEventsFromEntry(call, ctx, scan));
         if (!finished) continue;
+        // DECLARED GAP: a nested call's refusal is not read. 2.4.2 stores a
+        // nested call as `{tool, status, input}` with no error text, and the
+        // execute's output is the script's, so a denial in it names no one
+        // call. A nested merge the plugin refused keeps its gate (pinned in
+        // test/hook-refused-v39.test.ts, "declared gap").
+        if (data.nested !== true) refused(r, base, state, end);
         // A call nested in an `execute` mints no merge result: its status and
         // text are the execute's (see `v2ExecuteCalls`), so a failed merge can
         // read as a success. Its merge stays unconfirmed until the
@@ -628,6 +661,7 @@ export function readOpencodePipeline(
         scan,
       );
       mark(launch);
+      refused(r, base, state, end);
       if (!launch.some((e) => e.kind === "review-launch")) continue;
       review(r, data, subagentType, input, root, end);
     }

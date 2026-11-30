@@ -528,11 +528,11 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. It states the result in prose before dispatching the batch: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1)."
+          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. The re-check's line, *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1), is optional since round-20 D1 (2026-11-30): the ledger counts a stated one and flags no missing one."
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. It states the result in prose before dispatching the batch: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1)."
+          "text": "Before batch 2 or later, the main loop re-checks every remaining finding of the set against the current head, because an earlier batch changed the code it was raised on: it drops a finding that no longer applies, rewrites one whose code moved, and K counts only what the batch still sets out to fix. The re-check's line, *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"* (ruled 2026-10-19, round-15 O1), is optional since round-20 D1 (2026-11-30): the ledger counts a stated one and flags no missing one."
         }
       ],
       "expectCount": 2,
@@ -693,9 +693,9 @@
       "text": "as a weak scope), `batch B` appears only when the set has more than 3 findings, and K is the number of findings this round — or this batch, when the set runs in batches — set out to fix, at most 3"
     },
     {
-      "name": "re-check before a later batch (fable-orchestrate: the line the review-floor batch cap defines)",
+      "name": "re-check before a later batch, its line optional (fable-orchestrate, round-20 D1)",
       "file": "fable-orchestrate/SKILL.md",
-      "text": "Before batch 2 or later, re-check the remaining findings against the current head and state the re-check line (the `review-floor` skill's batch cap) before the dispatch."
+      "text": "Before batch 2 or later, re-check the remaining findings against the current head (the `review-floor` skill's batch cap) before the dispatch. The re-check's line is optional."
     },
     {
       "name": "rebuild-check disposition: two decisions, every verb form the parser reads (review-floor, E3)",
@@ -723,9 +723,9 @@
       "text": "- Verify pass: *\"verify pass (<scope> fix round N batch B, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition>\"*."
     },
     {
-      "name": "opencode review floor: the re-check line",
+      "name": "opencode review floor: the re-check line, optional (round-20 D1)",
       "file": "opencode/review-floor.md",
-      "text": "- Re-check, before batch 2 or later: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"*."
+      "text": "This re-check is a step, not one of the lines above: stating its line is optional (round-20 D1). A stated line takes this shape: *\"re-check (<scope> fix round N batch B): M remaining, A still apply, X dropped, W rewritten\"*, and its counts must add up: A + X = M and W ≤ A, or the ledger parses no re-check."
     },
     {
       "name": "opencode review floor: the class-check line",

@@ -30,7 +30,7 @@ const rechecks = (text: string) => mint(text).filter((e) => e.kind === "fix-rech
 const B2 = "re-check (P3 fix round 1 batch 2): 3 remaining, 2 still apply, 1 dropped, 1 rewritten";
 const B3 = "re-check (P3 fix round 1 batch 3): 2 remaining, 2 still apply, 0 dropped, 0 rewritten";
 
-describe("(1) a re-check stated before the window's start answers a verify line inside it", () => {
+describe("(1) a re-check stated before the window's start is not counted (v39: and no flag asks for one)", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "recheck-fix1-"));
@@ -52,28 +52,28 @@ describe("(1) a re-check stated before the window's start answers a verify line 
     }
   };
 
-  test("re-check at since−2 min, batch-2 verify at since+2 min: no flag, and the re-check is not counted", () => {
+  test("re-check at since−2 min, batch-2 verify at since+2 min: the re-check is not counted", () => {
     const c = ledger([
       [at(-2), B2],
       [at(2), VERIFY],
     ]);
-    expect([c.recheckUnstated, c.rechecks, c.recheckStatements]).toEqual([0, 0, 0]);
-    // An in-window re-check is counted; an unanswered later batch still flags.
+    expect([c.rechecks, c.recheckStatements]).toEqual([0, 0]);
+    // An in-window re-check is counted.
     const d = ledger([
       [at(-2), B3],
       [at(1), B2],
       [at(2), VERIFY],
       [at(3), "verify pass (P3 fix round 1 batch 4, 1 items): 0 findings, 0 defects (0 injected)"],
     ]);
-    expect([d.recheckUnstated, d.rechecks, d.recheckStatements]).toEqual([1, 1, 1]);
+    expect([d.rechecks, d.recheckStatements]).toEqual([1, 1]);
   });
 
-  test("...and a re-check an hour before the window, in the same session, still answers it", () => {
+  test("...nor is a re-check an hour before the window, in the same session", () => {
     const c = ledger([
       [at(-60), B2],
       [at(2), VERIFY],
     ]);
-    expect([c.recheckUnstated, c.rechecks, c.recheckStatements]).toEqual([0, 0, 0]);
+    expect([c.rechecks, c.recheckStatements]).toEqual([0, 0]);
   });
 });
 

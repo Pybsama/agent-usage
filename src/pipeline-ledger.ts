@@ -673,9 +673,9 @@ export interface LedgerInput {
    */
   fixLoopEvents?: LedgerFixLoopEvent[];
   /**
-   * The window's `fix-recheck` rows (v33), plus the earlier rows of any session
-   * with a verify line in the window: those answer `recheck-unstated` and are
-   * not counted.
+   * The window's `fix-recheck` rows (v33). Counted, never required: the
+   * `recheck-unstated` flag they used to answer was retired in v39 (round-20
+   * D1), when the line became optional.
    */
   recheckEvents?: LedgerRecheckEvent[];
   /**
@@ -1656,13 +1656,12 @@ export interface PipelineCompliance {
   verifyUnmatched: number;
   rebuildUnmatched: number;
   /**
-   * v33 (ruling E1): re-check lines parsed (`recheckStatements`), the same
-   * deduplicated per (session, scope, round, batch) (`rechecks`), and the
-   * `recheck-unstated` flags (`silenceFlags`).
+   * v33 (ruling E1): re-check lines parsed (`recheckStatements`) and the same
+   * deduplicated per (session, scope, round, batch) (`rechecks`). The line is
+   * optional since v39 (round-20 D1), so no flag counts a missing one.
    */
   recheckStatements: number;
   rechecks: number;
-  recheckUnstated: number;
 }
 
 /** One bucket of `verifyByBatch` / `verifyByItems` (v33). */
@@ -1701,14 +1700,11 @@ export interface PipelineLedger {
  * line — or (v30) one whose evidence pairs only weakly, `*-unmatched`.
  */
 export interface SilenceFlag {
-  kind: "verify-unstated" | "rebuild-check-missing" | "verify-unmatched" | "rebuild-unmatched" | "recheck-unstated";
+  kind: "verify-unstated" | "rebuild-check-missing" | "verify-unmatched" | "rebuild-unmatched";
   sessionId: string | null;
-  /** The verify launch's, the merge's, or (`recheck-unstated`) the verify line's. */
+  /** The verify launch's or the merge's. */
   timestamp: string;
-  /**
-   * The verify brief's `Review target:` refs, or the merge's `#N`; for
-   * `recheck-unstated`, the line's `<scope> fix round N batch B`.
-   */
+  /** The verify brief's `Review target:` refs, or the merge's `#N`. */
   target: string;
 }
 
@@ -4950,7 +4946,7 @@ const VERIFY_SKIP_RESTATE_MS = 5 * 60_000;
  * B): M remaining, A still apply, X dropped, W rewritten`. The scope and batch
  * compose the verify line's own grammar (`VERIFY_ROUND_SCOPE`, `VERIFY_BATCH`),
  * so a later scope fix reaches both. A batch is required: the rule is about a
- * later batch, and a batchless line answers no `recheck-unstated` flag.
+ * later batch. Counted only: the line is optional since v39 (round-20 D1).
  * Groups: 1 scope, 2 round, 3 batch token, 4–7 M, A, X, W.
  *
  * ONE PLAIN WORD before `fix round` is a scope here too (fix round 1 batch 2):
@@ -6927,7 +6923,6 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     [...input.reviews, ...(input.verifyLaunches ?? [])].filter((r) => !sinceIso || r.timestamp >= sinceIso),
     input.verifyEvents ?? [],
     input.fixLoopEvents ?? [],
-    input.recheckEvents ?? [],
   ).filter((f) => !sinceIso || f.timestamp >= sinceIso);
   const flagged = (m: PipelineMerge, kind: SilenceFlag["kind"]) =>
     silences.some(
@@ -6951,7 +6946,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   );
   // `merges` stays the ledger's own count (fix round 1): the rows sit BESIDE
   // it, so `landed / merges` and every share over `merges` keep their series.
-  // The re-check counts are the window's own; earlier rows only answer flags.
+  // The re-check counts are the window's own.
   const windowRechecks = (input.recheckEvents ?? []).filter(
     (e) => !sinceIso || (!!e.timestamp && e.timestamp >= sinceIso),
   );
@@ -7626,7 +7621,6 @@ function complianceOf(
     rebuildUnmatched: silences.filter((f) => f.kind === "rebuild-unmatched").length,
     recheckStatements: rechecked.statements,
     rechecks: rechecked.rechecks.length,
-    recheckUnstated: silences.filter((f) => f.kind === "recheck-unstated").length,
   };
 }
 
@@ -7781,7 +7775,6 @@ export function silenceFlags(
   reviews: readonly Pick<LedgerReview, "toolUseId" | "sessionId" | "timestamp" | "quote">[],
   verifyEvents: readonly LedgerVerifyEvent[],
   fixLoopEvents: readonly LedgerFixLoopEvent[],
-  recheckEvents: readonly LedgerRecheckEvent[] = [],
 ): SilenceFlag[] {
   const out: SilenceFlag[] = [];
   type Launch = {
@@ -8025,52 +8018,6 @@ export function silenceFlags(
         target: m.prNumber !== null ? `#${m.prNumber}` : "",
       });
   }
-  out.push(...recheckUnstated(verifyEvents, recheckEvents));
-  return out;
-}
-
-/**
- * `recheck-unstated` (v33, ruling E1): a verify line, pass or skip, stating
- * `batch B` with B >= 2 after `RECHECK_UNSTATED_SINCE`, with no re-check line
- * of the same session, scope, round and batch at or before it. One flag per
- * (session, scope, round, batch), at the first such verify line: a recap that
- * restates the round is not a second silence.
- */
-function recheckUnstated(
-  verifyEvents: readonly LedgerVerifyEvent[],
-  recheckEvents: readonly LedgerRecheckEvent[],
-): SilenceFlag[] {
-  // Per (session, round, batch), every stated re-check scope and when: any
-  // re-check whose scope pairs (`recheckScopesPair`) before the verify line answers it.
-  const stated = new Map<string, { key: string; at: string }[]>();
-  for (const e of recheckEvents) {
-    const st = e.timestamp ? parseRecheckStatement(e.quote) : null;
-    if (!st) continue;
-    const slot = recheckSlot(e.sessionId, st.round, st.batch);
-    const list = stated.get(slot) ?? [];
-    list.push({ key: recheckScope(st.scope), at: e.timestamp! });
-    stated.set(slot, list);
-  }
-  const out: SilenceFlag[] = [];
-  const flagged = new Map<string, string[]>();
-  for (const v of verifyEvents) {
-    if (!v.timestamp || v.timestamp < RECHECK_UNSTATED_SINCE) continue;
-    for (const st of parseVerifyStatements(v.quote)) {
-      if (st.batch === null || st.batch < 2) continue;
-      const slot = recheckSlot(v.sessionId, st.round, st.batch);
-      const key = recheckScope(st.scope);
-      const done = flagged.get(slot) ?? [];
-      if (done.some((k) => recheckScopesPair(k, key))) continue;
-      if ((stated.get(slot) ?? []).some((r) => r.at <= v.timestamp! && recheckScopesPair(r.key, key))) continue;
-      flagged.set(slot, [...done, key]);
-      out.push({
-        kind: "recheck-unstated",
-        sessionId: v.sessionId,
-        timestamp: v.timestamp,
-        target: `${st.scope ? `${st.scope} ` : ""}fix round ${st.round ?? "?"} batch ${st.batch}`,
-      });
-    }
-  }
   return out;
 }
 
@@ -8095,8 +8042,6 @@ function gateOwnPrIndex(gate: string, pr: number): number | null {
 const PLAN_PR_RE =
   /\bcampaign[ \t]+gate[ \t]+PR[ \t]*\d+[ \t]*\/[ \t]*\d+[ \t]*\([ \t]*plan[ \t]+PR[ \t]?#?(\d{1,3}[a-z]?)(?![\wæøå])/i;
 
-/** The re-check rule's skills commit 55c2889, as it landed: batched verify lines read from here on. */
-const RECHECK_UNSTATED_SINCE = "2026-10-19T18:25:47.000Z";
 /** The Review target rule's skills commit 16b2888, as it landed: verify launches read from here on. */
 const VERIFY_UNSTATED_SINCE = "2026-10-02T20:23:23.000Z";
 /** The rebuild-check rule's skills commit f1379d8, as it landed: campaign merges read from here on. */
@@ -8775,7 +8720,6 @@ export function renderPipelineMarkdown(
   out.push(`| Verify briefs answered only by a weak or targetless pair (verify-unmatched) | ${c.verifyUnmatched} | | |`);
   out.push(`| Campaign merges whose fix-round evidence pairs only weakly (rebuild-unmatched) | ${c.rebuildUnmatched} | | |`);
   out.push(`| Re-check lines, one per session, scope, round and batch | ${c.rechecks} | | ${c.recheckStatements} statements |`);
-  out.push(`| Batch 2+ verify lines with no re-check before them (recheck-unstated) | ${c.recheckUnstated} | | |`);
   row("Reviewed (a verdict landed, or /code-review typed or model-run)", c.reviewed, c.landed, " landed");
   row("Unreviewed (no verdict, no stated triviality)", c.unreviewed, c.landed, " landed");
   // THE ALARM, never a percentage under any flag, for the reason it is never one

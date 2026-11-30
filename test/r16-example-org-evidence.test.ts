@@ -25,8 +25,8 @@ import {
 } from "../src/pipeline-markers";
 import { SqliteStore } from "../src/store";
 
-test("markers v38", () => {
-  expect(PIPELINE_MARKERS_VERSION).toBe(38);
+test("markers v39", () => {
+  expect(PIPELINE_MARKERS_VERSION).toBe(39);
 });
 
 // ---------------------------------------------------------------------------

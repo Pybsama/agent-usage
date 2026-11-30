@@ -1,0 +1,362 @@
+[
+  {
+    "text": "PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": "merge",
+    "note": "merge gate, bracketed command"
+  },
+  {
+    "text": "Error: PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": "merge",
+    "note": "merge gate, leading Error:"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: Compose DENIED (a squash subject composed for a UI merge needs the same gate as a merge) — the `# gate:` line states no gate the ledger parses:",
+    "opencode": false,
+    "want": "merge",
+    "note": "compose refusal, no bracketed command"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: For the usage, run `gh help pr merge`: it prints the same text and is no merge. `gh pr merge` with `--help`/`-h` is denied like a merge (ruling C4, 2026-10-06): every other word beside --help can make it one.\nMerge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": null,
+    "note": "help note first: DENIAL_RE does not read it, nor does the ledger (parity with the hook)"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/pkill-guard.py]: Merge DENIED",
+    "opencode": false,
+    "want": null,
+    "note": "another hook's bracketed command"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": null,
+    "note": "merge refusal on an Agent call is not the merge gate"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Agent, bracketed command"
+  },
+  {
+    "text": "Error: PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Agent, leading Error:"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Agent, no bracketed command"
+  },
+  {
+    "text": "Error: PreToolUse:Agent hook error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Agent, leading Error:, no bracketed command"
+  },
+  {
+    "text": "PreToolUse:Task hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Task, bracketed command"
+  },
+  {
+    "text": "Error: PreToolUse:Task hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Task, leading Error:"
+  },
+  {
+    "text": "PreToolUse:Task hook error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Task, no bracketed command"
+  },
+  {
+    "text": "Error: PreToolUse:Task hook error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Task, leading Error:, no bracketed command"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": null,
+    "note": "verify opener on a Bash call"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: Launch DENIED",
+    "opencode": false,
+    "want": null,
+    "note": "another hook's bracketed command"
+  },
+  {
+    "text": "The agent said: PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": null,
+    "note": "a result that quotes the refusal mid-text"
+  },
+  {
+    "text": "Agent failed: the brief quoted \"PreToolUse:Bash hook error: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.\"",
+    "opencode": false,
+    "want": null,
+    "note": "a result that quotes the merge refusal mid-text"
+  },
+  {
+    "text": "Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": null,
+    "note": "the bare opener is opencode's form, not Claude's"
+  },
+  {
+    "text": "Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": null,
+    "note": "the bare merge opener is opencode's form, not Claude's"
+  },
+  {
+    "text": "Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.\nShapes (the line OPENS with the phrase, as the ledger parses it):",
+    "opencode": true,
+    "want": "merge",
+    "note": "shell hook stderr, Merge DENIED"
+  },
+  {
+    "text": "Compose DENIED (a squash subject composed for a UI merge needs the same gate as a merge) — the `# gate:` line states no gate the ledger parses:",
+    "opencode": true,
+    "want": "merge",
+    "note": "shell hook stderr, Compose DENIED"
+  },
+  {
+    "text": "Merge DENIED — `gh pr merge --help` is gated like a merge. For the usage, run `gh help pr merge`: it prints the same text and is no merge. `gh pr merge` with `--help`/`-h` is denied like a merge (ruling C4, 2026-10-06): every other word beside --help can make it one.",
+    "opencode": true,
+    "want": "merge",
+    "note": "the bare --help probe"
+  },
+  {
+    "text": "For the usage, run `gh help pr merge`: it prints the same text and is no merge. `gh pr merge` with `--help`/`-h` is denied like a merge (ruling C4, 2026-10-06): every other word beside --help can make it one.\nMerge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": true,
+    "want": "merge",
+    "note": "the --help note first, then the denial"
+  },
+  {
+    "text": "For the usage, run `gh help pr merge`: it prints the same text and is no merge. `gh pr merge` with `--help`/`-h` is denied like a merge (ruling C4, 2026-10-06): every other word beside --help can make it one.\nShapes (the line OPENS with the phrase)",
+    "opencode": true,
+    "want": null,
+    "note": "the --help note with no denial after it"
+  },
+  {
+    "text": "DENIED — the merge-gate plugin sent `prior_prs` = 3, which is not a list of PR keys. The plugin (opencode-merge-gate.js) and this hook ship together in ~/.claude/skills/hooks; pull that repo, then restart opencode.",
+    "opencode": true,
+    "want": "merge",
+    "note": "the hook's plugin-payload opener"
+  },
+  {
+    "text": "merge-gate: this shell call carries no command string the gate can read, and it is too deep or holds too many strings to judge one by one: denied. Send the command as one string in `command`, its `# gate:` line first.",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: unreadable call"
+  },
+  {
+    "text": "merge-gate: this shell call carries no command string the gate can read, and the gate refuses a string in it as a command: denied. Send the command as one string in `command`, its `# gate:` line first.\nMerge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: unreadable call, the hook's text after"
+  },
+  {
+    "text": "merge-gate: this automation would run a merge or squash compose on a trigger that is not one `{type: \"at\"}` run (or whose trigger cannot be read), so one `# gate:` line would authorize every firing: denied. Run the merge directly as a shell call, its `# gate:` line first.",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: stored merge on a repeating trigger"
+  },
+  {
+    "text": "merge-gate hook timed out after 8000 ms: denied",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: hook timeout"
+  },
+  {
+    "text": "merge-gate hook exited 3: denied",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: hook exit with no stderr"
+  },
+  {
+    "text": "merge-gate plugin could not run /Users/x/.claude/skills/hooks/merge-gate-deny.sh: spawn bash ENOENT",
+    "opencode": true,
+    "want": "merge",
+    "note": "plugin: hook could not run"
+  },
+  {
+    "text": "Error: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": true,
+    "want": "merge",
+    "note": "a leading Error: is read too"
+  },
+  {
+    "text": "Permission denied: external_directory",
+    "opencode": true,
+    "want": null,
+    "note": "a permission rejection is a real errored call"
+  },
+  {
+    "text": "Working directory does not exist: /tmp/x",
+    "opencode": true,
+    "want": null,
+    "note": "another errored shell call"
+  },
+  {
+    "text": "gh: Merge DENIED by branch protection",
+    "opencode": true,
+    "want": null,
+    "note": "quotes the opener mid-text"
+  },
+  {
+    "text": "rune.merge-gate: this opencode's plugin ctx has no callable tool.hook, so the merge gate cannot hook shell calls",
+    "opencode": true,
+    "want": null,
+    "note": "the plugin's setup failure, not a call refusal"
+  },
+  {
+    "text": "merge-gate: counted merge RuneLind/x#5",
+    "opencode": true,
+    "want": null,
+    "note": "the hook's allow line"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [bash ~/.claude/skills/hooks/merge-gate-deny.sh]: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": true,
+    "want": null,
+    "note": "Claude's wrapped form is not opencode's"
+  },
+  {
+    "text": "Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": true,
+    "want": "verify",
+    "note": "verify plugin bare opener, as a v2 part stores it"
+  },
+  {
+    "text": "Error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": true,
+    "want": "verify",
+    "note": "verify plugin opener after Error:"
+  },
+  {
+    "text": "Subagent failed (task_id: ses_x): The user rejected permission to use this specific tool call.",
+    "opencode": true,
+    "want": null,
+    "note": "a rejected subagent is a real errored launch"
+  },
+  {
+    "text": "The subagent reported: Launch DENIED earlier",
+    "opencode": true,
+    "want": null,
+    "note": "quotes the opener mid-text"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": true,
+    "want": null,
+    "note": "Claude's wrapped form is not opencode's"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [~/.claude/skills/hooks/merge-gate-deny.sh]: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": false,
+    "want": "merge",
+    "note": "merge gate fail-closed refusal (broken), bracketed command (fix round 1 F2; agent-a95012c67752061e8)"
+  },
+  {
+    "text": "Error: PreToolUse:Bash hook error: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": false,
+    "want": "merge",
+    "note": "merge gate fail-closed refusal, leading Error:, no bracketed command (fix round 1 F2)"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [command hook 3]: Merge DENIED — no gate line found. Prose written in this turn is not visible here yet.",
+    "opencode": false,
+    "want": "merge",
+    "note": "merge gate under Claude Code's [command hook N] label (fix round 1 F3)"
+  },
+  {
+    "text": "Error: PreToolUse:Bash hook error: [command hook 12]: Compose DENIED (a squash subject composed for a UI merge needs the same gate as a merge) — x",
+    "opencode": false,
+    "want": "merge",
+    "note": "compose refusal under [command hook N], leading Error: (fix round 1 F3)"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [command hook 3]: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": false,
+    "want": "merge",
+    "note": "fail-closed refusal under [command hook N] (fix round 1 F2+F3)"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [command hook 3]: pkill-guard: refusing a pattern kill",
+    "opencode": false,
+    "want": null,
+    "note": "another hook under [command hook N] (session ee41d10a): its opener is not a gate's"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [command hook x]: Merge DENIED",
+    "opencode": false,
+    "want": null,
+    "note": "[command hook] label without a number is not the harness's"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [command hook 2]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Agent, under [command hook N] (fix round 1 F3)"
+  },
+  {
+    "text": "Error: PreToolUse:Task hook error: [command hook 2]: Launch DENIED — the verify pass for P3 fix round 1 handed back with no verify line. State it in prose, then launch again.",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, Task, under [command hook N], leading Error: (fix round 1 F3)"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [command hook 2]: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": false,
+    "want": null,
+    "note": "merge gate's fail-closed text on an Agent call is not the merge gate"
+  },
+  {
+    "text": "Exit code 2\nPreToolUse:Bash hook error: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": false,
+    "want": null,
+    "note": "fail-closed text after a Bash exit line is a quote, not a refusal"
+  },
+  {
+    "text": "merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": true,
+    "want": "merge",
+    "note": "merge-gate plugin throws the hook's fail-closed stderr bare (fix round 1 F2)"
+  },
+  {
+    "text": "Error: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": true,
+    "want": "merge",
+    "note": "fail-closed stderr after Error: (fix round 1 F2)"
+  },
+  {
+    "text": "PreToolUse:Bash hook error: [~/.claude/skills/hooks/merge-gate-deny.sh]: merge-gate hook broken (python exit 1): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).\n  File \"<string>\", line 108\n    SHELLS = (('bash', 'sh', 'zsh', 'dash', 'ksh')\n             ^\nSyntaxError: '(' was never closed",
+    "opencode": false,
+    "want": "merge",
+    "note": "fail-closed refusal of a hook whose Python fails to compile (exit 1): refusal line first, traceback after (real stderr, fix round 2)"
+  },
+  {
+    "text": "merge-gate hook broken (python exit 1): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).\n  File \"<string>\", line 108\n    SHELLS = (('bash', 'sh', 'zsh', 'dash', 'ksh')\n             ^\nSyntaxError: '(' was never closed",
+    "opencode": true,
+    "want": "merge",
+    "note": "merge-gate plugin throws the exit-1 fail-closed stderr bare: refusal line first, traceback after (real stderr, fix round 2)"
+  },
+  {
+    "text": "The log said: merge-gate hook broken (python exit 3): denying a command that may merge or compose. Fix ~/.claude/skills/hooks/merge-gate-deny.sh (python3 -m py_compile on its embedded Python, then python3 hooks/merge-gate-deny.test.py).",
+    "opencode": true,
+    "want": null,
+    "note": "quotes the fail-closed refusal mid-text"
+  }
+]

@@ -197,7 +197,6 @@ function payload(over: Partial<PipelinePayload> = {}): PipelinePayload {
       verifyByItems: [],
       recheckStatements: 0,
       rechecks: 0,
-      recheckUnstated: 0,
     },
     campaigns: [campaign()],
     merges: [
