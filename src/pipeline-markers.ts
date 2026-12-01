@@ -65,6 +65,7 @@ import {
   VERIFY_ROUND_PHRASE,
   VERIFY_TERMINATED_BY_COUNT,
   verifyBatchRefused,
+  verifyTemplateRefused,
   VERIFY_RUN,
   parseFixLoopStatement,
   parseRecheckStatement,
@@ -92,7 +93,7 @@ import { dirname, join } from "node:path";
  * current one — is in `docs/pipeline-markers-changelog.md`. A bump adds its
  * entry there.
  */
-export const PIPELINE_MARKERS_VERSION = 39;
+export const PIPELINE_MARKERS_VERSION = 40;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -305,9 +306,19 @@ export const PIPELINE_MARKERS_VERSION = 39;
  * commit): the re-check line is optional, so its two mandate anchors, the
  * fable-orchestrate clause and the opencode clause are re-pinned; the
  * `re-check (` count stays 2.
+ *
+ * 1c01ecd → cf06045 (v40, round-20 P1, claude-skills #50's squash commit): the
+ * channel rule's defining sentence gains the `# verify:` channel in both
+ * mandate files (four anchors re-pinned), the verify gate's bullet in
+ * `review-floor/SKILL.md` names `verify pass skipped:` once more (5 → 6) and
+ * `Review target:` three times more with the global sentence (9 → 12), and
+ * three clauses pin the new channel and what answers the gate. Fix round 2
+ * batch 3 re-pins two review-floor anchors (the template sentence names the
+ * slot positions; "what answers it" names the skip's item count); no count
+ * moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 1c01ecd";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ cf06045";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -5555,13 +5566,14 @@ function fixLoopQuote(kind: FixLoopStatement["kind"], stmt: string, st: FixLoopS
  * resumed.
  */
 const VERIFY_GLOBAL = new Map<RegExp, RegExp>();
-function verifyHit(re: RegExp, line: string): RegExpExecArray | null {
+function verifyHit(re: RegExp, line: string, insideCode: (at: number) => boolean = () => false): RegExpExecArray | null {
   let g = VERIFY_GLOBAL.get(re);
   if (!g) VERIFY_GLOBAL.set(re, (g = new RegExp(re.source, re.flags.replace("g", "") + "g")));
   g.lastIndex = 0;
   for (let hit = g.exec(line); hit; hit = g.exec(line)) {
     const at = hit.index + hit[0].search(/verify/i);
-    if (!verifyBatchRefused(line, at)) return hit;
+    // ...and the template guard (v40, fix round 1 batch 2): an unfilled slot.
+    if (!verifyBatchRefused(line, at) && !verifyTemplateRefused(line, at, insideCode)) return hit;
     g.lastIndex = hit.index + 1;
   }
   return null;
@@ -5590,7 +5602,7 @@ function gatesInLine(
     }
     const hit =
       marker.kind === "gate-verify"
-        ? verifyHit(marker.re, line)
+        ? verifyHit(marker.re, line, insideCode)
         : marker.kind === "gate-split-check"
           ? splitHit(marker.re, line, insideCode)
           : (FIX_LOOP_DOORS.get(marker.kind) ?? marker.re).exec(line);
@@ -5633,7 +5645,7 @@ function gatesInLine(
     for (const clause of inline ?? []) {
       const c =
         clause.kind === "gate-verify"
-          ? verifyHit(clause.re, line)
+          ? verifyHit(clause.re, line, insideCode)
           : clause.kind === "gate-split-check"
             ? splitHit(clause.re, line, insideCode)
             : clause.re.exec(line);
@@ -5643,6 +5655,38 @@ function gatesInLine(
     }
   }
   return out;
+}
+
+/**
+ * THE `# verify:` CHANNEL (markers v40, round-20 P1, E8): a held implementer
+ * launch may carry its verify line as a `# verify: <line>` comment at the top
+ * of its prompt, and that line IS the statement, as `# gate:` is on a merge
+ * command. claude-skills `hooks/verify-gate-deny.sh` reads the same lines with
+ * this anchor: case-sensitive, leading only (blank lines allowed, the first
+ * other line ends the block), the text after `verify:` read by the prose
+ * grammar (`gatesInLine`). A reviewer launch's `# verify:` line is no
+ * statement: the extractor reads it only on `IMPLEMENTER_AGENT_TYPES`.
+ * Shared case table: `test/fixtures/verify-answer-cases.json`.
+ */
+export const VERIFY_COMMENT_RE = /^[ \t]*#[ \t]*verify:[ \t]*/;
+
+/** The text after `verify:` of each leading `# verify:` line of a launch prompt. */
+export function leadingVerifyComments(prompt: string): string[] {
+  const out: string[] = [];
+  for (const line of prompt.split("\n")) {
+    if (!line.trim()) continue;
+    const m = VERIFY_COMMENT_RE.exec(line);
+    if (!m) break;
+    out.push(line.slice(m[0].length).trim());
+  }
+  return out;
+}
+
+/** The leading `# verify:` lines that state a verify line `gatesInLine` mints, quoted. */
+export function verifyCommentStatements(prompt: string): string[] {
+  return leadingVerifyComments(prompt)
+    .filter((rest) => gatesInLine(rest).some((g) => g.kind === "gate-verify"))
+    .map((rest) => quote(rest));
 }
 
 /**
@@ -5692,8 +5736,9 @@ export function forkedReviewLaunch(content: string): { agentId: string; descript
  *   verbatim, so the hook and the ledger read one denial alike. Its openers:
  *   `Merge DENIED`/`Compose DENIED`, and `broken()`'s fail-closed
  *   `merge-gate hook broken (python exit N): denying …` (fix round 1).
- * - The verify gate (P1's `hooks/verify-gate-deny.sh`, not built yet): its
- *   opener `Launch DENIED`, on an `Agent` or `Task` call, fixed here first.
+ * - The verify gate (P1's `hooks/verify-gate-deny.sh`, built in v40): its
+ *   opener `Launch DENIED`, on an `Agent` or `Task` call, fixed here first;
+ *   the hook's harness checks its real refusal against this regex.
  */
 export const MERGE_GATE_REFUSAL_RE =
   /^(?:Error: )?PreToolUse:Bash hook error: (?:\[(?:[^\]\n]*merge-gate-deny[^\]\n]*|command hook \d+)\]: )?(?:(?:Merge|Compose) DENIED|merge-gate hook broken \()/;
@@ -6047,6 +6092,13 @@ export function pipelineEventsFromEntry(
       // named in the prompt and nowhere else.
       const prompt = typeof block.input?.prompt === "string" ? block.input.prompt : "";
       const text = prompt.slice(0, MAX_MARKER_TEXT_LEN);
+      // An implementer launch's `# verify:` lines (v40, E8): each one a
+      // statement, keyed on the launch's id.
+      if (IMPLEMENTER_AGENT_TYPES.has(type)) {
+        verifyCommentStatements(text).forEach((q, k) =>
+          push("gate-verify", seq + k * LAUNCH_REF_SEQ_STRIDE, q, { toolUseId: id }),
+        );
+      }
       // A reviewer BY NAME, or by the brief's shape under the classifier the
       // launch's date and provider pick (v35) — see `isReviewLaunch`.
       if (!isReviewLaunch(type, text, { at: timestamp, opencode: ctx.opencode === true })) continue;

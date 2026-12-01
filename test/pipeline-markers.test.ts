@@ -1741,8 +1741,13 @@ describe("the mandated statements still mint (markers v12)", () => {
       // its probe carries one — still with the fixture's phrase as its head.
       // v28 fix round 1: a batch token needs digits on both sides of `batch`
       // (`fix round batch 2` and `batch B` refuse), so the batch shape's
-      // placeholders are filled; every other phrase keeps its letters.
-      const head = phrase.replace("<scope>", "plan-card").replace("fix round N batch B", "fix round 2 batch 1");
+      // placeholders are filled; every other phrase keeps its letters. v40 fix
+      // round 1 batch 2: an unfilled verify template slot (`K items`) mints
+      // nothing, so the probe fills it too.
+      const head = phrase
+        .replace("<scope>", "plan-card")
+        .replace("fix round N batch B", "fix round 2 batch 1")
+        .replace("K items", "2 items");
       const probe = kinds.includes("class-check")
         ? `${phrase}: round 3 on the probe — enumerating the state space`
         : kinds.includes("rebuild-check")

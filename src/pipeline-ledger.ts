@@ -3842,6 +3842,146 @@ const VERIFY_SKIP_TERMINATOR_RE = new RegExp(VERIFY_TERMINATOR, "y");
 const VERIFY_SKIP_REASON_ROUND_RE = /\((?:fix[ \t-]?|fiks[ \t-]?)?(?:round|runde)\b/gi;
 
 /**
+ * THE VERIFY TEMPLATES' OWN UNFILLED SLOTS (v40, fix round 1 batch 2): `<why>`,
+ * `<scope>`, `<scope of the pass>`, `<disposition>`, `K items`, `round N` or
+ * `round R`, `batch B`, `X findings`, `D defects`, `(I injected)`, `Y/Y`,
+ * `N/M`. A statement holding one is the template pasted (review-floor's Verify
+ * gate bullet shows `verify pass skipped: <why>`), so it mints nothing and
+ * answers no hand-back. Only these tokens: the merge gate's generic
+ * `<lowercase>` slot refused an HTML tag and `mcp__<x>` in real lines (#298).
+ * claude-skills `hooks/verify-gate-deny.sh` ports it as `VERIFY_TEMPLATE_SLOT_RE`.
+ *
+ * ONLY IN A SLOT POSITION (fix round 2 batch 3): a token anywhere on the line
+ * refused a filled line whose disposition said "see fix round N's rule". The
+ * head (`verify pass … ` to its terminator, scope bracket included) takes every
+ * token; the tally takes `X findings`, `D defects` and `(I injected)`; the
+ * red→green clause right after it takes `Y/Y`; a skip's reason and a
+ * disposition are free text, refused only when the whole of it is one
+ * placeholder (`VERIFY_TEMPLATE_PLACEHOLDER_RE`).
+ */
+const VERIFY_TEMPLATE_SLOT_RE =
+  /<(?:why|scope(?: of the pass)?|disposition)>|\bK[ \t]+items?\b|\bround[ \t]+[NR]\b|\bbatch[ \t]+B\b|\bX[ \t]+findings\b|\bD[ \t]+defects\b|\(I[ \t]+injected\)|\bY\/Y\b|\bN\/M\b/g;
+const VERIFY_TEMPLATE_TALLY_RE = /\bX[ \t]+findings\b|\bD[ \t]+defects\b|\(I[ \t]+injected\)/g;
+const VERIFY_TEMPLATE_RED_GREEN_RE = /red[ \t]*(?:→|->)[ \t]*green[ \t*_:]*/gi;
+const VERIFY_TEMPLATE_Y_RE = /Y\/Y(?![A-Za-z0-9_/])/y;
+const VERIFY_TEMPLATE_CLAUSE_GAP_RE = /^[ \t*_]*[—–;,][ \t*_]*$/;
+const VERIFY_TEMPLATE_PAD = String.raw`[ \t*_\x60"'“”‘’.,;:!?()\[\]—–-]*`;
+const VERIFY_TEMPLATE_PLACEHOLDER_RE = new RegExp(
+  String.raw`^${VERIFY_TEMPLATE_PAD}(<(?:why|scope(?: of the pass)?|disposition)>)${VERIFY_TEMPLATE_PAD}$`,
+);
+const VERIFY_TEMPLATE_SKIP_VALUE_RE = /[ \t]{0,4}[*_]{0,3}[ \t]{0,4}(?:skipped|skippet|hoppet[ \t]+over|sløyfet)\b[ \t*_]{0,4}[:—–]?/iy;
+const VERIFY_TEMPLATE_SKIP_HEAD_RE = /^verify\s+pass\s*skipped\b/i;
+const VERIFY_NEXT_STATEMENT_RE = /verify\s+pass/gi;
+
+/**
+ * Is `at` inside a CommonMark code span on its line (fix round 2 batch 3)? A
+ * run of N backticks opens one, closed by the next run of exactly N; a run
+ * with no closer is literal text. Parity read ``round N`` as outside code.
+ * Backslash escapes are not read.
+ */
+export function codeSpanAt(text: string, at: number): boolean {
+  const from = text.lastIndexOf("\n", at - 1) + 1;
+  const nl = text.indexOf("\n", at);
+  const end = nl < 0 ? text.length : nl;
+  const runAt = (i: number) => {
+    let n = 0;
+    while (i + n < end && text[i + n] === "`") n++;
+    return n;
+  };
+  for (let i = from; i < end && i <= at; ) {
+    if (text[i] !== "`") {
+      i++;
+      continue;
+    }
+    const n = runAt(i);
+    let close = -1;
+    for (let j = i + n; j < end; ) {
+      if (text[j] !== "`") {
+        j++;
+        continue;
+      }
+      const m = runAt(j);
+      if (m === n) {
+        close = j;
+        break;
+      }
+      j += m;
+    }
+    if (close < 0) {
+      i += n;
+      continue;
+    }
+    if (at < close + n) return true;
+    i = close + n;
+  }
+  return false;
+}
+
+/**
+ * Is the verify statement whose `verify` word sits at `at` the template, with a
+ * slot POSITION left unfilled outside a code span? The statement runs to the
+ * next `verify pass` on its line or the line's end. A position is code when
+ * `insideCode` (the caller's parity, which keeps a stray tick's lenient
+ * reading) or `codeSpanAt` says so.
+ */
+export function verifyTemplateRefused(text: string, at: number, insideCode: (at: number) => boolean = () => false): boolean {
+  const lineEnd = text.indexOf("\n", at);
+  const end = lineEnd < 0 ? text.length : lineEnd;
+  VERIFY_NEXT_STATEMENT_RE.lastIndex = at + 1;
+  const next = VERIFY_NEXT_STATEMENT_RE.exec(text);
+  const stop = next && next.index < end ? next.index : end;
+  const open = (i: number) => !insideCode(i) && !codeSpanAt(text, i);
+  const anyIn = (re: RegExp, from: number, to: number) => {
+    const segment = text.slice(0, to);
+    re.lastIndex = from;
+    for (let t = re.exec(segment); t; t = re.exec(segment)) if (open(t.index)) return true;
+    return false;
+  };
+  const placeholder = (from: number) => {
+    const p = VERIFY_TEMPLATE_PLACEHOLDER_RE.exec(text.slice(from, stop));
+    return !!p && open(from + p[0].indexOf(p[1]!));
+  };
+  // The head: its first terminator (a `:` that does not open `://`, or a dash).
+  let term = -1;
+  for (let i = at; i < stop; i++) {
+    const c = text[i];
+    if (c === "—" || c === "–" || (c === ":" && text.slice(i, i + 3) !== "://")) {
+      term = i;
+      break;
+    }
+  }
+  if (anyIn(VERIFY_TEMPLATE_SLOT_RE, at, term < 0 ? stop : term)) return true;
+  if (term < 0) return false;
+  const v = term + 1;
+  // A skip: its reason is free text.
+  if (VERIFY_TEMPLATE_SKIP_HEAD_RE.test(text.slice(at, term))) return placeholder(v);
+  VERIFY_TEMPLATE_SKIP_VALUE_RE.lastIndex = v;
+  const skipValue = VERIFY_TEMPLATE_SKIP_VALUE_RE.exec(text);
+  if (skipValue && v + skipValue[0].length <= stop) return placeholder(v + skipValue[0].length);
+  // A pass: the tally runs to its first dash or `;`, or to a red→green clause.
+  let tallyEnd = stop;
+  for (let i = v; i < stop; i++) {
+    if (text[i] === "—" || text[i] === "–" || text[i] === ";") {
+      tallyEnd = i;
+      break;
+    }
+  }
+  VERIFY_TEMPLATE_RED_GREEN_RE.lastIndex = v;
+  const rg = VERIFY_TEMPLATE_RED_GREEN_RE.exec(text.slice(0, stop));
+  const rgHere = !!rg && (rg.index < tallyEnd || VERIFY_TEMPLATE_CLAUSE_GAP_RE.test(text.slice(tallyEnd, rg.index)));
+  if (anyIn(VERIFY_TEMPLATE_TALLY_RE, v, rgHere ? Math.min(tallyEnd, rg!.index) : tallyEnd)) return true;
+  if (!rgHere) return tallyEnd < stop && placeholder(tallyEnd + 1);
+  const yAt = rg!.index + rg![0].length;
+  VERIFY_TEMPLATE_Y_RE.lastIndex = yAt;
+  if (VERIFY_TEMPLATE_Y_RE.test(text.slice(0, stop)) && open(yAt)) return true;
+  // The disposition follows the red→green clause's separator.
+  for (let i = yAt; i < stop; i++) {
+    if (text[i] === "—" || text[i] === "–" || text[i] === ";" || text[i] === ",") return placeholder(i + 1);
+  }
+  return false;
+}
+
+/**
  * Is the verify statement whose `verify` word sits at `at` refused for its
  * batch? A pass is read after its bracket's round word; a skip after every
  * round word in its head and every round bracket opening within 80 characters
@@ -4255,6 +4395,14 @@ export const VERIFY_PARSER_SOURCES = {
   skipScope: VERIFY_SKIP_SCOPE_RE.source,
 } as const;
 
+/** Is `at` inside a backtick code span, counting backticks from its line's start? */
+function backtickOpenAt(text: string, at: number): boolean {
+  const from = text.lastIndexOf("\n", at - 1) + 1;
+  let n = 0;
+  for (let i = from; i < at; i++) if (text[i] === "`") n++;
+  return n % 2 === 1;
+}
+
 export function parseVerifyStatements(quote: string): VerifyStatement[] {
   const out: VerifyStatement[] = [];
   VERIFY_STATEMENT_RE.lastIndex = 0;
@@ -4265,6 +4413,12 @@ export function parseVerifyStatements(quote: string): VerifyStatement[] {
     // scanner the extractor calls too; the scan resumes where a refused
     // regex position would have.
     if (verifyBatchRefused(quote, m.index)) {
+      VERIFY_STATEMENT_RE.lastIndex = m.index + 1;
+      continue;
+    }
+    // ...and so does an unfilled template slot (v40, fix round 1 batch 2),
+    // outside a code span on the statement's own line.
+    if (verifyTemplateRefused(quote, m.index, (t) => backtickOpenAt(quote, t))) {
       VERIFY_STATEMENT_RE.lastIndex = m.index + 1;
       continue;
     }

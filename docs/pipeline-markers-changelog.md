@@ -739,3 +739,99 @@ launches, and a refused command's `# gate:` line from gates
 `SqliteStore.hookRefusals` reads the events by `tool_use_id` or session (P4).
 (b) needs `--force --rebuild` on stored rows. `PIPELINE_MARKERS_SOURCE` moves
 2aee800 → 1c01ecd (claude-skills #49's squash commit).
+
+v40 (round-20 P1, E3 and E8). (a) A `# verify: <line>` comment at the top of
+an `opus-implementer` launch's prompt is a statement: each leading one whose
+text `gatesInLine` reads as a verify line mints `gate-verify`, keyed on the
+launch's `tool_use_id` (`VERIFY_COMMENT_RE`, `leadingVerifyComments`,
+`verifyCommentStatements`). The channel rule in claude-skills changes in the
+same sitting; on any other agent type the line mints nothing. (b) A shared case
+table, `test/fixtures/verify-answer-cases.json`, pins claude-skills
+`hooks/verify-gate-deny.sh`'s answer-matcher to exactly what the ledger mints
+as `gate-verify` (prose, a `# gate:` line, `# verify:` on an implementer and on
+a reviewer launch); the hook's harness reads it through `CLAUDE_USAGE_DIR`.
+No existing row changes: implementer launches minted nothing before, so a
+rebuild only adds rows for launches that carry the comment.
+Fix round 1 batch 1 adds table rows, no extractor change: an
+`implementer-refused` channel (a refused launch's `# verify:` row reaches
+`verifyEvents`, unlike a refused command's `# gate:` line; the hook counts it
+too), and the two-PR scope the
+hook's refusal now suggests (`<url>, <url> fix round N`; space-joined mints
+nothing).
+Fix round 1 batch 2 changes what v40 mints, with no further bump (v40 is
+unmerged): a verify statement holding one of the verify templates' own
+unfilled slots outside a code span (`<why>`, `<scope>`, `<scope of the pass>`,
+`<disposition>`, `K items`, `round N`/`round R`, `batch B`, `X findings`,
+`D defects`, `(I injected)`, `Y/Y`, `N/M`) mints no `gate-verify` and
+`parseVerifyStatements` drops it (`verifyTemplateRefused`). Before it,
+`verify pass skipped: <why>` and the bracketed skip template minted skips;
+review-floor's Verify gate bullet shows the plain one. Only those tokens: the
+merge gate's generic `<lowercase>` slot refused an HTML tag and `mcp__<x>` in
+real lines (#298), and the table pins both as still minting. A second table,
+`test/fixtures/verify-fanout-cases.json`, pins the hook's 120 s fan-out fold to
+`silenceFlags`' millisecond `>` rule (120.8 s and 120.001 s split, 120.000 s
+folds, a UTC pair across the Oslo DST change folds).
+Fix round 1 batch 3 changes rule text and docs only, no extractor change.
+Fix round 2 batch 1 changes no extractor or ledger code. Which stated lines are
+one statement is `dedupVerifyStatements`' answer, and the hook now ports it
+(`parseVerifyStatements`, `verifyRoundScopes`, `verifyStatementKey`,
+`restatesVerifyTally`, the 5-minute round-less skip window and the merge
+split), in prose and `# verify:` alike. Batch 1's fold was an approximation
+that differed both ways: it kept a retry that only reworded its disposition as
+two lines where the ledger keeps one round, and it folded two round-less skips
+10 minutes apart that the ledger counts as two. A third table,
+`test/fixtures/verify-statement-cases.json` (14 rows), gives the rounds a
+sequence of lines makes; the ledger's test and the hook's harness both run it.
+Fix round 2 batch 3 narrows batch 2's refusal, with no further bump: a slot
+token refuses only in a slot POSITION of the statement's grammar — anywhere in
+the head before its terminator (scope bracket included), `X findings`,
+`D defects` or `(I injected)` in the tally, `Y/Y` right after `red→green`, and
+a skip reason or disposition that is exactly one angle-bracket placeholder.
+Before it, a filled line whose disposition said "see fix round N's rule" or
+"ratio 3 N/M", and skips such as `verify pass skipped: rewording of round N.`,
+minted nothing. A code span is now read as CommonMark (a run of N backticks
+closed by the next run of N, `codeSpanAt`), OR'd with the caller's parity, so
+``` ``<why>`` ``` is quoted; a stray odd tick still reads the rest of the line
+as code. The corpus count of stored quotes whose reading changes is in #325's
+batch 3 note. The answer table grows 53 → 86 rows.
+Fix round 2 batch 4 changes rule text only. The slot positions batch 3 reads
+are not every place a slot can sit: batch 3's verify pass found slots that
+still mint behind a `;`-split tally, a comma inside the red→green value, an
+ASCII hyphen before `<disposition>`, `red→green (Y/Y)` and `red-green Y/Y`.
+These gaps are deferred to #329, and review-floor's Verify gate bullet now
+says the guard does not read every position.
+Fix round 3 (the class check's channel fact sweep) changes rule text only:
+a verify-pass line or its skip may open an opus-implementer launch as a
+leading `# verify:` line, a `# verify:` line on any other agent type states
+nothing, and a verify clause inside a `# gate:` line is a copy. Ten anchors
+are re-pinned and two clauses pin the copy rule's exception; no count moves.
+What v40 adds, in the v39 convention:
+- `PIPELINE_MARKERS_SOURCE` moves 1c01ecd → cf06045, claude-skills #50's
+  squash commit.
+- Counts: `verify pass skipped:` 5 → 6 (the Verify gate bullet) and
+  `Review target:` 9 → 12 (the Verify gate bullet's held launch and verify
+  launch, and the channel rule's brief exclusion). Batch 3 moves no count,
+  nor does fix round 2 batch 3, which re-pins two review-floor anchors (the
+  template sentence, now naming the slot positions, and "what answers it",
+  now saying the bracketed skip's item count is filled).
+- Clauses 52 → 58: three for the `# verify:` channel and what answers a
+  hand-back, then in batch 3 the global rule that a review or verify brief
+  never carries `# verify:`, review-floor's rule that a template with an
+  unfilled slot is not a statement, and fable-orchestrate's channel
+  paragraph naming the `# verify:` exception. Batch 3 also re-pins five
+  anchors whose sentences now name that exception or stop claiming the user
+  sees the line rendered: both `verify pass (stated)` anchors, both
+  `# verify:` channel clauses and review-floor's "what answers it" clause.
+- `test/fixtures/hook-refusal-cases.json` gains one row: the verify gate's
+  real refusal, as Claude Code 2.1.333 wrapped it, read as `verify`.
+- New tables: `test/fixtures/verify-answer-cases.json` (86 rows),
+  `test/fixtures/verify-fanout-cases.json` (5 rows) and
+  `test/fixtures/verify-statement-cases.json` (14 rows), each read by the
+  ledger's tests and by the hook's harness through `CLAUDE_USAGE_DIR`.
+- Stored rows: a `--force` re-walk adds the `# verify:` rows, since they are
+  new keys on launches that minted nothing before. The template refusal
+  needs neither flag to count right: `parseVerifyStatements` drops a stored
+  template row when it reads it. `--force --rebuild` only clears those rows
+  from `pipeline_event`.
+- Landing order: P4's PR is being rebuilt. If it lands first, #325
+  merges after it and moves this entry below P4's.

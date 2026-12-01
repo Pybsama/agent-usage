@@ -1,0 +1,231 @@
+[
+  {
+    "note": "a refused launch's line and a retry that rewords only the disposition are one statement",
+    "lines": [
+      {
+        "channel": "implementer-refused",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "implementer",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching now"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "a refused launch's line and a retry that writes `1 finding` for `1 findings` are one statement",
+    "lines": [
+      {
+        "channel": "implementer-refused",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "implementer",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 finding, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "two round-less skips 10 minutes apart, prose then # verify:, are two statements",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass skipped: comments only"
+      },
+      {
+        "channel": "implementer",
+        "sec": 600,
+        "text": "verify pass skipped: comments only"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "two round-less skips 10 minutes apart, both # verify:, are two statements",
+    "lines": [
+      {
+        "channel": "implementer",
+        "sec": 0,
+        "text": "verify pass skipped: comments only"
+      },
+      {
+        "channel": "implementer",
+        "sec": 600,
+        "text": "verify pass skipped: comments only"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "two round-less skips 10 minutes apart, both prose, are two statements",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass skipped: comments only"
+      },
+      {
+        "channel": "prose",
+        "sec": 600,
+        "text": "verify pass skipped: comments only"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "two round-less skips 2 minutes apart, prose then # verify:, are one statement",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass skipped: comments only"
+      },
+      {
+        "channel": "implementer",
+        "sec": 120,
+        "text": "verify pass skipped: comments only"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "two round-less skips 2 minutes apart, both prose, are one statement",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass skipped: comments only"
+      },
+      {
+        "channel": "prose",
+        "sec": 120,
+        "text": "verify pass skipped: comments only"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "branches `fix_a` and `fixa` are two scopes, so two statements",
+    "lines": [
+      {
+        "channel": "implementer",
+        "sec": 0,
+        "text": "verify pass (RuneLind/muninn@fix_a fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "implementer",
+        "sec": 20,
+        "text": "verify pass (RuneLind/muninn@fixa fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "a prose line and the identical # verify: line are one statement",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "implementer",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "two identical # verify: lines on two launches are one statement",
+    "lines": [
+      {
+        "channel": "implementer",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "implementer",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "two identical prose lines are one statement",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "prose",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 1
+  },
+  {
+    "note": "one scope and round with two tallies are two statements (a re-run)",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass (P3 fix round 1, 1 items): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "prose",
+        "sec": 20,
+        "text": "verify pass (P3 fix round 1, 1 items): 0 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "two identical unscoped lines with a landed merge between are two statements",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass (fix round 1): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "merge",
+        "sec": 10,
+        "text": "gh pr merge 5 --squash"
+      },
+      {
+        "channel": "prose",
+        "sec": 20,
+        "text": "verify pass (fix round 1): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 2
+  },
+  {
+    "note": "two identical unscoped lines with no merge between are one statement",
+    "lines": [
+      {
+        "channel": "prose",
+        "sec": 0,
+        "text": "verify pass (fix round 1): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      },
+      {
+        "channel": "prose",
+        "sec": 20,
+        "text": "verify pass (fix round 1): 1 findings, 0 defects (0 injected) — red→green 1/1 — patching"
+      }
+    ],
+    "rounds": 1
+  }
+]

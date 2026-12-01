@@ -358,5 +358,11 @@
     "opencode": true,
     "want": null,
     "note": "quotes the fail-closed refusal mid-text"
+  },
+  {
+    "text": "PreToolUse:Agent hook error: [/tmp/r20p1/live/verify-gate-deny-timed.sh]: Launch DENIED — a verify pass handed back with no verify line stated since: https://github.com/RuneLind/muninn/pull/912 fix round 1.\nState one verify line per pass, then launch again. Two ways:\n1. In prose, in a message before this launch: verify pass (https://github.com/RuneLind/muninn/pull/912 fix round 1, K items): X findings, D defects (I injected) — red→green Y/Y — <disposition> (a skipped pass: `verify pass skipped (https://github.com/RuneLind/muninn/pull/912 fix round 1, K items): ` and the reason).\n2. On an opus-implementer launch only: that line as the prompt's first line, `# verify: <line>`.\nA line written in the same message as this launch is not on disk while this hook runs, so if you stated it there, retry the same launch now: it then stands in an earlier message.\n",
+    "opencode": false,
+    "want": "verify",
+    "note": "verify gate, the hook's real refusal as Claude Code 2.1.333 wrote it (P1 live run, scratch wrapper path)"
   }
 ]
