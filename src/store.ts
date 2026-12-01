@@ -50,6 +50,9 @@ import {
   type LedgerVerifyEvent,
   type PrHeadRef,
   PIPELINE_ASSOC_WINDOW_SEC,
+  NUMBERLESS_MERGE_REACH_BEFORE_MS,
+  e11Bases,
+  e11Refuses,
   PIPELINE_REVIEW_CROSS_SESSION_DAYS,
   buildConfirmIndex,
   canonRepoKey,
@@ -890,6 +893,14 @@ CREATE TABLE IF NOT EXISTS review_run (
 -- history) or 'gh' (GitHub's record of the PR, for a repo with no checkout on
 -- this host; migration 15, round-12 R12-2) or 'remote-gh' (the same record,
 -- read from another machine's pushed export -- src/confirm-export.ts).
+--
+-- merged_at: when the PR MERGED, where confirmed_at is when the scrape ran
+-- (migration 21, round-20 P4 E10): GitHub's mergedAt wherever it was had (a
+-- gh or remote-gh row, the refresh's dating half, the backfill), else the
+-- confirming commit's committer date with merged_at_approx = 1 -- -67 to +61
+-- min off in a merge-queue repo, measured. NULL until a refresh or
+-- scripts/backfill-merged-at.ts fills it; the ledger windows a confirmed row
+-- by it.
 CREATE TABLE IF NOT EXISTS merge_confirm (
   project      TEXT    NOT NULL,
   pr_number    INTEGER NOT NULL,
@@ -897,6 +908,8 @@ CREATE TABLE IF NOT EXISTS merge_confirm (
   subject      TEXT    NOT NULL,
   confirmed_at TEXT    NOT NULL,
   source       TEXT,
+  merged_at    TEXT,
+  merged_at_approx INTEGER,
   PRIMARY KEY (project, pr_number)
 );
 
@@ -2218,6 +2231,14 @@ export interface CheckpointResult {
 }
 
 /**
+ * The upper window end `pipelineLedgerInput` binds when a caller gave none
+ * (round-20 P4): sorts after every ISO timestamp, `MAX_SORTABLE_ISO` included.
+ */
+const NO_UNTIL_ISO = "9999-12-31T23:59:59.999Z~";
+/** The first instant `toISOString` spells with an expanded year (`+010000-…`). */
+const NO_UNTIL_MS = Date.parse("9999-12-31T23:59:59.999Z") + 1;
+
+/**
  * SQL: the row aliased `alias` is not a call a gate hook refused (markers v39,
  * `hook-refused`): no refusal of its `tool_use_id` in its own session. A
  * refused launch never ran, so it is no review and no verify launch, and a
@@ -2323,6 +2344,7 @@ export class SqliteStore
   private readonly deleteReviewRunStmt;
   private readonly fillReviewRunMetaStmt;
   private readonly upsertMergeConfirmStmt;
+  private readonly setMergedAtStmt;
   private readonly getCursorStmt;
   private readonly setCursorStmt;
   private readonly getOpencodeWatermarkStmt;
@@ -2752,17 +2774,47 @@ export class SqliteStore
     // identical re-read writes nothing (v15 fix round 1) — so `confirmed_at`
     // stays the first time this commit was seen, and `changes` tells the serve
     // log what was new.
+    //
+    // `merged_at` (migration 21) ranks GitHub's time (2) over a committer date
+    // (`merged_at_approx`, 1) over none (0). A scrape replaces the stored time
+    // with a better one, or with another GitHub time; a scrape of ANOTHER sha
+    // also replaces a committer date or none (that commit's own date), but
+    // NEVER a GitHub time (round-20 P4, review finding f): the merge time is
+    // the PR's, whichever commit a re-read names, and a git re-read of
+    // meadow-console's rewritten history, or of a repo that gained a
+    // checkout, otherwise swapped GitHub's time for a committer date or NULL
+    // and flip-flopped with the dating half. A better time alone does not
+    // move `confirmed_at`, which the queued-row guard reads as "first seen".
+    const rank = (t: string) =>
+      `(CASE WHEN ${t}.merged_at IS NULL THEN 0 WHEN COALESCE(${t}.merged_at_approx, 0) = 1 THEN 1 ELSE 2 END)`;
+    const takeTime =
+      `((${rank("excluded")} = 2 AND excluded.merged_at IS NOT merge_confirm.merged_at)` +
+      ` OR ${rank("excluded")} > ${rank("merge_confirm")}` +
+      ` OR (excluded.sha IS NOT merge_confirm.sha AND ${rank("merge_confirm")} < 2))`;
     this.upsertMergeConfirmStmt = this.own(this.db.query(
-      `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at, source)
-       VALUES ($project, $pr_number, $sha, $subject, $confirmed_at, $source)
+      `INSERT INTO merge_confirm (project, pr_number, sha, subject, confirmed_at, source, merged_at, merged_at_approx)
+       VALUES ($project, $pr_number, $sha, $subject, $confirmed_at, $source, $merged_at, $merged_at_approx)
        ON CONFLICT(project, pr_number) DO UPDATE SET
+         confirmed_at = CASE
+           WHEN excluded.sha IS NOT merge_confirm.sha
+             OR excluded.subject IS NOT merge_confirm.subject
+             OR excluded.source IS NOT merge_confirm.source
+           THEN excluded.confirmed_at ELSE merge_confirm.confirmed_at END,
+         merged_at = CASE WHEN ${takeTime} THEN excluded.merged_at ELSE merge_confirm.merged_at END,
+         merged_at_approx = CASE WHEN ${takeTime} THEN excluded.merged_at_approx ELSE merge_confirm.merged_at_approx END,
          sha = excluded.sha,
          subject = excluded.subject,
-         confirmed_at = excluded.confirmed_at,
          source = excluded.source
        WHERE excluded.sha IS NOT merge_confirm.sha
           OR excluded.subject IS NOT merge_confirm.subject
-          OR excluded.source IS NOT merge_confirm.source`,
+          OR excluded.source IS NOT merge_confirm.source
+          OR ${takeTime}`,
+    ));
+    // ...and GitHub's time onto a stored commit (the dating half, round-20 P4).
+    this.setMergedAtStmt = this.own(this.db.query(
+      `UPDATE merge_confirm SET merged_at = $merged_at, merged_at_approx = 0
+        WHERE project = $project AND pr_number = $pr_number AND sha = $sha
+          AND (merged_at IS NOT $merged_at OR COALESCE(merged_at_approx, 0) = 1)`,
     ));
     this.getCursorStmt = this.own(this.db.query(
       "SELECT offset, size, mtime_ms, open_skills FROM cursors WHERE file = ?",
@@ -2945,6 +2997,12 @@ export class SqliteStore
       name: "opencode-v2-aware",
       phase: "post-schema",
       run: (s) => s.migrateOpencodeV2Aware(),
+    },
+    {
+      version: 21,
+      name: "merge-confirm-merged-at",
+      phase: "post-schema",
+      run: (s) => s.migrateMergeConfirmMergedAt(),
     },
   ];
 
@@ -3299,6 +3357,32 @@ export class SqliteStore
     try {
       if (!this.hasColumn("merge_confirm", "source")) {
         this.db.exec("ALTER TABLE merge_confirm ADD COLUMN source TEXT");
+      }
+      this.db.exec("COMMIT");
+    } catch (e) {
+      this.db.exec("ROLLBACK");
+      throw e;
+    }
+    return true;
+  }
+
+  /**
+   * Twenty-first upgrade: `merge_confirm.merged_at` and `merged_at_approx`
+   * (round-20 P4, E10) — when the PR merged, which `confirmed_at` (the
+   * scrape's time) is not, and whether that is only a committer date.
+   * Additive: NULL on every existing row until a refresh rewrites the row or
+   * `scripts/backfill-merged-at.ts` fills it, and a NULL row is windowed by
+   * its merge event's own timestamp, as before.
+   */
+  private migrateMergeConfirmMergedAt(): boolean {
+    if (this.hasColumn("merge_confirm", "merged_at") && this.hasColumn("merge_confirm", "merged_at_approx")) return true;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (!this.hasColumn("merge_confirm", "merged_at")) {
+        this.db.exec("ALTER TABLE merge_confirm ADD COLUMN merged_at TEXT");
+      }
+      if (!this.hasColumn("merge_confirm", "merged_at_approx")) {
+        this.db.exec("ALTER TABLE merge_confirm ADD COLUMN merged_at_approx INTEGER");
       }
       this.db.exec("COMMIT");
     } catch (e) {
@@ -5212,6 +5296,7 @@ export class SqliteStore
                 e.timestamp AS mergedAt, e.uuid AS uuid, e.seq AS seq,
                 e.tool_use_id AS toolUseId, e.merge_ok AS mergeOk,
                 e.merge_queued AS mergeQueued, e.kind AS kind, e.quote AS quote,
+                CASE WHEN ${notHookRefused("e")} THEN 0 ELSE 1 END AS hookRefused,
                 ${NUMBERLESS_FLAGS_COL}
            FROM pipeline_merge_event e
           WHERE e.session_id IN (${holes})
@@ -5230,6 +5315,7 @@ export class SqliteStore
       mergeQueued: number;
       kind: string;
       quote: string;
+      hookRefused: number;
       flags: string | null;
     }>;
     if (!raw.length) return [];
@@ -5253,10 +5339,14 @@ export class SqliteStore
       ? (this.db
           .query(
             `SELECT project, pr_number AS prNumber, sha, subject,
-                    confirmed_at AS confirmedAt, source FROM merge_confirm
+                    confirmed_at AS confirmedAt, source, merged_at AS mergedAt,
+                    merged_at_approx AS mergedAtApproxInt FROM merge_confirm
               WHERE pr_number IN (${prs.map(() => "?").join(", ")})`,
           )
-          .all(...(prs as never[])) as LedgerConfirm[])
+          .all(...(prs as never[])) as any[]).map(({ mergedAtApproxInt, ...c }) => ({
+          ...c,
+          ...(mergedAtApproxInt ? { mergedAtApprox: true } : {}),
+        })) as LedgerConfirm[]
       : [];
     const index = buildConfirmIndex(confirms, canon, [], aliases);
     // The repository keys `confirmFor`'s rule 2 reads, WHOLE as the ledger's
@@ -5339,6 +5429,11 @@ export class SqliteStore
       // first — see `SessionMergeRow.via`.
       if (r.kind === "merge-cmd") prev.via = "merge-cmd";
     }
+    // E11: the ledger's `e11Refuses` on the same (session, PR number) basis
+    // (`e11Bases`), never this group's own events: `reconcileRepos` joins repo
+    // keys `canon` keeps apart (round-20 P4, fix round 3, the class check).
+    const e11 = e11Bases(rows.map((r) => ({ ...r, timestamp: r.mergedAt })));
+    const olderThanRow = (row: SessionMergeRow, c: LedgerConfirm) => e11Refuses(e11(row.sessionId, row.prNumber), c);
     for (const [key, row] of byKey) {
       // An outright merge of the same PR outranks a queue (the ledger's rule).
       if (row.mergeOk) row.queued = false;
@@ -5366,15 +5461,14 @@ export class SqliteStore
       // that disagrees confirms nothing, as `confirmFor` returns for it.
       const own = index.byKey.get(`${row.repo}\x1f${row.prNumber}`);
       if (own) {
-        if (prTitleAgrees(own, subject)) row.subject = own.subject;
+        if (prTitleAgrees(own, subject) && !olderThanRow(row, own)) row.subject = own.subject;
         continue;
       }
       if (!subject) continue;
       const sole = soleRepo.has(solePrKey(row.sessionId, row.prNumber));
       if (!sole) continue;
-      row.subject =
-        confirmFor(fallbackIndex(), { repo: row.repo, prNumber: row.prNumber, subject }, sole)
-          ?.subject ?? null;
+      const c = confirmFor(fallbackIndex(), { repo: row.repo, prNumber: row.prNumber, subject }, sole);
+      row.subject = c && !olderThanRow(row, c) ? c.subject : null;
     }
     // ...and a resolved row nothing above confirmed takes the export's merge.
     if (resolvedMs.size && exported?.merges.length) {
@@ -5382,7 +5476,8 @@ export class SqliteStore
       for (const [key, row] of byKey) {
         const at = resolvedMs.get(key);
         if (row.subject === null && row.prNumber !== null && at !== undefined) {
-          row.subject = lookup(row.repo, row.prNumber, at)?.subject ?? null;
+          const c = lookup(row.repo, row.prNumber, at);
+          row.subject = c && !olderThanRow(row, c) ? c.subject : null;
         }
       }
     }
@@ -6311,117 +6406,233 @@ export class SqliteStore
       headRefs?: PrHeadRef[];
       /** The pushed export's PR node ids (`indexPrNodeIds`, v31). */
       prNodeIds?: LedgerPrNodeId[];
+      /**
+       * The window's other end (round-20 P4), exclusive. Absent, the window
+       * runs to the newest row, as before.
+       */
+      untilIso?: string;
     } = {},
   ): LedgerInput {
     const windowMs = PIPELINE_ASSOC_WINDOW_SEC * 1000;
-    const contextFrom = new Date(Date.parse(sinceIso) - windowMs).toISOString();
+    const sinceMs = Date.parse(sinceIso);
+    const untilMs = opts.untilIso !== undefined ? Date.parse(opts.untilIso) : NaN;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const contextFrom = iso(sinceMs - windowMs);
+    // The SQL bounds below are CANDIDATE bounds, padded by a day where the
+    // ledger cuts again on parsed times (round-20 P4, review finding 6): a
+    // stored time spelled without milliseconds misorders as a string at a
+    // sub-second bound. `NO_UNTIL_ISO` sorts after every timestamp.
+    const DAY = 86_400_000;
+    // ...and a padded upper bound past year 9999 (an `until` that
+    // `parsePipelineSince` clamped to `MAX_SORTABLE_ISO`, or one within a day
+    // of it) is no bound at all: `toISOString` spells it `+010000-…`, which
+    // sorts below every stored timestamp, and silently emptied the window
+    // (round-20 P4, review finding h).
+    const untilSql = (afterMs: number) => {
+      const ms = untilMs + afterMs;
+      if (Number.isNaN(ms) || ms >= NO_UNTIL_MS) return NO_UNTIL_ISO;
+      return iso(ms);
+    };
 
-    // The sessions that merged something in the window. Everything the session
-    // half reads is read by membership of THIS list and nothing else — see the
-    // note above. Bound as literal `?` holes rather than interpolated, because
-    // the list comes out of the DB but the SQL is still SQL.
+    // THE SESSIONS, four sources, and a session added needlessly is harmless:
+    // its rows are windowed like any other's (by `windowAt`), and the more of
+    // the corpus a window loads the closer it is to the open-ended run it must
+    // equal on the rows it reports (round-20 P4).
     //
-    // The bound worth knowing: one hole per session, against the 65,535 holes
-    // this build binds (Bun's 16-bit arity, not SQLite's `MAX_VARIABLE_NUMBER`,
-    // which is 500,000 here — measured 2026-09-06, see `SESSIONS_LIMIT_MAX`).
-    // A busy week of the real corpus produces 43
-    // sessions with a merge, so a decade would still be inside it; a window that
-    // somehow was not would fail loudly on the prepare rather than quietly
-    // return a subset.
-    const sessionIds = (
-      this.db
-        .query(
-          `SELECT DISTINCT session_id AS s FROM pipeline_merge_event
-            WHERE timestamp >= ?1 AND session_id IS NOT NULL ORDER BY s`,
-        )
-        .all(contextFrom) as { s: string }[]
-    ).map((r) => r.s);
+    // Everything the session half reads is read by membership of THIS list —
+    // see the note above. Bound as literal `?` holes rather than interpolated,
+    // because the list comes out of the DB but the SQL is still SQL. The bound
+    // worth knowing: one hole per session, against the 65,535 holes this build
+    // binds (Bun's 16-bit arity, not SQLite's `MAX_VARIABLE_NUMBER`, which is
+    // 500,000 here — measured 2026-09-06, see `SESSIONS_LIMIT_MAX`); the whole
+    // corpus is under 1,000 sessions with a merge.
+    //
+    // 1. A merge event in the window, with the association window's margin on
+    //    BOTH ends (round-20 P4, review finding 4): a merge command up to
+    //    `NUMBERLESS_MERGE_REACH_AFTER_MS` after an in-window `mergedAt` is
+    //    that merge.
+    const sessionsOf = (sql: string, ...args: unknown[]) =>
+      (this.db.query(sql).all(...(args as never[])) as { s: string }[]).map((r) => r.s);
+    const byEvent = sessionsOf(
+      `SELECT DISTINCT session_id AS s FROM pipeline_merge_event
+        WHERE timestamp >= ?1 AND timestamp < ?2 AND session_id IS NOT NULL`,
+      contextFrom,
+      untilSql(windowMs),
+    );
+    // 2. A merge event of a PR NUMBER whose confirmed merge — `merge_confirm.
+    //    merged_at`, or the pushed export's `mergedAt` — is in the window, in
+    //    ANY repo key (review finding 3): the ledger confirms a row under
+    //    another key than its own (E5's cwd move, the subject fallback, the
+    //    export by node id), so no repo join here can be its join.
+    const inWin = (t: string | null | undefined) => {
+      const ms = t ? Date.parse(t) : NaN;
+      return !Number.isNaN(ms) && ms >= sinceMs && !(ms >= untilMs);
+    };
+    const confirmedPrs = new Set<number>();
+    for (const c of this.db
+      .query(
+        `SELECT pr_number AS n, merged_at AS t FROM merge_confirm
+          WHERE merged_at >= ?1 AND merged_at < ?2`,
+      )
+      .all(iso(sinceMs - DAY), untilSql(DAY)) as { n: number; t: string }[]) {
+      if (inWin(c.t)) confirmedPrs.add(c.n);
+    }
+    for (const x of opts.exportedMerges ?? []) if (inWin(x.mergedAt)) confirmedPrs.add(x.prNumber);
+    const byPr = (prs: Iterable<number>) => {
+      const list = [...prs];
+      return list.length
+        ? sessionsOf(
+            `SELECT DISTINCT session_id AS s FROM pipeline_merge_event
+              WHERE session_id IS NOT NULL AND pr_number IN (${list.map(() => "?").join(", ")})`,
+            ...list,
+          )
+        : [];
+    };
+    const byConfirm = byPr(confirmedPrs);
+    // 3. A NUMBERLESS merge command (stored `pr_number` NULL) that may be an
+    //    in-window merge: the export holds one up to
+    //    `NUMBERLESS_MERGE_REACH_BEFORE_MS` before it, and a node-id-resolved
+    //    one is confirmed by a merge up to `ABSORB`'s 14 days after it.
+    const numberless = sessionsOf(
+      `SELECT DISTINCT session_id AS s FROM pipeline_merge_event
+        WHERE pr_number IS NULL AND session_id IS NOT NULL AND timestamp >= ?1 AND timestamp < ?2`,
+      iso(sinceMs - 14 * DAY),
+      untilSql(NUMBERLESS_MERGE_REACH_BEFORE_MS + windowMs),
+    );
+    // 4. ...and every session holding a merge event of a PR number those
+    //    sessions name: the cross-session absorb reads one PR across
+    //    sessions, so a window must load the PR's other sessions to give a
+    //    row the state, gates and reviews the open-ended run gives it.
+    const first = [...new Set([...byEvent, ...byConfirm, ...numberless])];
+    const firstPrs = first.length
+      ? (this.db
+          .query(
+            `SELECT DISTINCT pr_number AS n FROM pipeline_merge_event
+              WHERE pr_number IS NOT NULL AND session_id IN (${first.map(() => "?").join(", ")})`,
+          )
+          .all(...(first as never[])) as { n: number }[]).map((r) => r.n)
+      : [];
+    const sessionIds = [...new Set([...first, ...byPr(firstPrs)])].sort();
 
-    // The fix-round VERIFY statements, read straight off `pipeline_event` and
-    // bounded by the REPORTED window alone — see `LedgerInput.verifyEvents`.
-    // Neither of the session-half's two scopes applies: `gate-verify` is not in
-    // `pipeline_gate_event` (it is never associated with a merge), and session
-    // membership would drop every fix round whose PR lands in the NEXT session,
-    // which is the PR-per-session campaign's ordinary shape. `sinceIso` and not
-    // `contextFrom`, because nothing here is context for an association: the
-    // count is of statements made inside the window the report is about.
+    const base = this.ledgerInputForSessions(sessionIds, {
+      ...opts,
+      ...(opts.exportedMerges?.length
+        ? { landedSince: { exportedMerges: opts.exportedMerges, sinceIso, ...(opts.untilIso ? { untilIso: opts.untilIso } : {}) } }
+        : {}),
+    });
+
+    // THE EVIDENCE — verify statements, fix-loop checks, verify launches — is
+    // read WHOLE for every EVIDENCE SESSION, plus every row inside the window
+    // for the counts (round-20 P4, review findings 2 and 4). The ledger
+    // computes the silences over all of it and only then keeps the window's:
+    // a row moved to its merge's window keeps a verify line stated before its
+    // compose, and a launch just before `until` sees a statement just after
+    // it. A silence is a fact about one session's launches, statements and
+    // merges (`silenceFlags`), so a session read whole is read exactly as the
+    // open-ended run reads it. The evidence sessions are the loaded ones, the
+    // sessions of every review launch loaded, and every session with a verify
+    // launch in the window. The counts (`verifyRounds`, the class and rebuild
+    // checks) stay the window's own statements: the ledger cuts them.
     //
-    // A SCAN, and deliberately not a new index: `pipeline_event` is one row per
-    // marker in a main transcript and holds 2,310 rows in production
-    // (2026-09-10), where this query reads 276 of them in **0.67 ms** — the
-    // whole-table scan is cheaper than the index it would need on
-    // `(kind, timestamp)`, against a table that grows by a handful of rows a
-    // day. `ORDER BY` WAS for the reader alone; since markers v13 it is
-    // load-bearing (round-10 R10-5): the dedup takes the LAST statement of a
-    // key, so which one is last is this ordering, and dropping the clause would
-    // make the counts depend on SQLite's row order.
-    //
-    // A TOTAL ORDER, and not `timestamp` alone (fix round 1): a recap restates
-    // several rounds inside ONE assistant turn, so the duplicate and the
-    // statement it supersedes routinely share a timestamp to the second. `seq`
-    // separates two markers of one entry and `rowid` separates two entries of
-    // one instant, so the tie-break never falls through to the row order the
-    // clause exists to stop depending on.
+    // `gate-verify` is not in `pipeline_gate_event` (it is never associated
+    // with a merge), and the fix round of a PR-per-session campaign lands in
+    // the NEXT session, which is why these were never read by merge-session
+    // membership alone. A scan: `pipeline_event` grows by a handful of rows a
+    // day. THE ORDER IS A TOTAL ORDER and load-bearing (round-10 R10-5, fix
+    // round 1): the dedup takes the LAST statement of a key, and a recap
+    // restates several rounds inside one turn, so `seq` and `rowid` break the
+    // ties `timestamp` leaves.
+    const winFrom = iso(sinceMs - DAY);
+    const winTo = untilSql(DAY);
+    const evidence = [
+      ...new Set([
+        ...sessionIds,
+        ...base.reviews.map((r) => r.sessionId).filter((x): x is string => !!x),
+        ...sessionsOf(
+          `SELECT DISTINCT session_id AS s FROM pipeline_event
+            WHERE kind = 'review-launch' AND session_id IS NOT NULL AND timestamp >= ?1 AND timestamp < ?2
+              AND quote LIKE '%verif%'`,
+          winFrom,
+          winTo,
+        ),
+      ]),
+    ];
+    const evHoles = evidence.map(() => "?").join(", ");
+    const scoped = (alias: string) =>
+      evidence.length
+        ? `((${alias}.timestamp >= ?1 AND ${alias}.timestamp < ?2) OR ${alias}.session_id IN (${evHoles}))`
+        : `(${alias}.timestamp >= ?1 AND ${alias}.timestamp < ?2)`;
+    const evArgs = [winFrom, winTo, ...evidence] as never[];
     const verifyEvents = this.db
       .query(
-        `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event
-          WHERE kind = 'gate-verify' AND timestamp >= ?1
+        `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event e
+          WHERE kind = 'gate-verify' AND ${scoped("e")}
           ORDER BY timestamp, seq, rowid`,
       )
-      .all(sinceIso) as LedgerVerifyEvent[];
+      .all(...evArgs) as LedgerVerifyEvent[];
     // The fix loop's class and rebuild checks (v21), on the verify read's scope.
     const fixLoopEvents = this.db
       .query(
-        `SELECT session_id AS sessionId, kind, quote, timestamp FROM pipeline_event
-          WHERE kind IN ('class-check', 'rebuild-check') AND timestamp >= ?1
+        `SELECT session_id AS sessionId, kind, quote, timestamp FROM pipeline_event e
+          WHERE kind IN ('class-check', 'rebuild-check') AND ${scoped("e")}
           ORDER BY timestamp, seq, rowid`,
       )
-      .all(sinceIso) as LedgerFixLoopEvent[];
-    // ...and the window's re-check lines (v33), counted only: the earlier rows
-    // this read also took answered the `recheck-unstated` flag, retired in v39
-    // (round-20 D1).
+      .all(...evArgs) as LedgerFixLoopEvent[];
+    // ...and the window's re-check lines (v33), counted only (the ledger cuts
+    // them to the window): the `recheck-unstated` flag they answered is
+    // retired since v39 (round-20 D1).
     const recheckEvents = this.db
       .query(
         `SELECT session_id AS sessionId, quote, timestamp FROM pipeline_event
-          WHERE kind = 'fix-recheck' AND timestamp >= ?1
+          WHERE kind = 'fix-recheck' AND timestamp >= ?1 AND timestamp < ?2
           ORDER BY timestamp, seq, rowid`,
       )
-      .all(sinceIso) as LedgerRecheckEvent[];
-    // ...and the verify-brief launches of EVERY session (v31) — see
-    // `LedgerInput.verifyLaunches`. Prefiltered on the word; `silenceFlags`
-    // applies the template itself.
+      .all(winFrom, winTo) as LedgerRecheckEvent[];
+    // ...and the verify-brief launches (v31) — see `LedgerInput.verifyLaunches`.
+    // Prefiltered on the word; `silenceFlags` applies the template itself.
     const verifyLaunches = this.db
       .query(
         `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp, p.quote FROM pipeline_event p
-          WHERE p.kind = 'review-launch' AND p.timestamp >= ?1 AND p.quote LIKE '%verif%'
+          WHERE p.kind = 'review-launch' AND ${scoped("p")} AND p.quote LIKE '%verif%'
             AND ${notHookRefused("p")}
           ORDER BY p.timestamp, p.seq, p.rowid`,
       )
-      .all(sinceIso) as NonNullable<LedgerInput["verifyLaunches"]>;
+      .all(...evArgs) as NonNullable<LedgerInput["verifyLaunches"]>;
 
     // The age of the rows this report is about to be built from — see
-    // `MarkersVersionSpread`. Over the WINDOW rather than the whole table: a
-    // 2026-06 row extracted by v1 says nothing about whether the audited week
-    // needs a rebuild, and a caveat that never clears is a caveat nobody reads.
-    // COALESCE, because a row written before the column existed is stale by
-    // definition and MIN would otherwise skip it.
-    const floor = (table: string): number | null =>
-      (
-        this.db
+    // `MarkersVersionSpread`: each loaded session's floor over ALL its rows,
+    // and the ledger takes the lowest over the sessions holding a REPORTED
+    // row (round-20 P4, review finding a). Not every session loaded: a session
+    // loaded only as context (the same-PR closure, a review's or a verify
+    // launch's session) built no row the report shows, and its October rows
+    // dropped round 20's caveat to v26 against main's v37. Not the whole
+    // table: a 2026-06 row extracted by v1 says nothing about whether the
+    // audited week needs a rebuild. COALESCE, because a row written before the
+    // column existed is stale by definition and MIN would otherwise skip it.
+    const markersVersionBySession = new Map<string, { events: number | null; runs: number | null }>();
+    if (sessionIds.length) {
+      const holes = sessionIds.map(() => "?").join(", ");
+      for (const [table, key] of [["pipeline_event", "events"], ["review_run", "runs"]] as const) {
+        for (const r of this.db
           .query(
-            `SELECT MIN(COALESCE(markers_version, 0)) AS v FROM ${table}
-              WHERE timestamp >= ?1`,
+            `SELECT session_id AS s, MIN(COALESCE(markers_version, 0)) AS v FROM ${table}
+              WHERE session_id IN (${holes}) GROUP BY session_id`,
           )
-          .get(contextFrom) as { v: number | null }
-      ).v;
+          .all(...(sessionIds as never[])) as { s: string; v: number }[]) {
+          const f = markersVersionBySession.get(r.s) ?? { events: null, runs: null };
+          f[key] = r.v;
+          markersVersionBySession.set(r.s, f);
+        }
+      }
+    }
 
     // Every (repo, PR) a merge event names, for the `landed-unledgered` check
     // (R13-3) — read only when there is an export to check, and whole, so a
     // merge composed in a session outside the window's set still counts as
     // ledgered. Keyed by `repo`, the `project` only when `repo` is null (fix
     // round 1). Numberless merge commands are not read here: one near an
-    // in-window export merge is in a loaded session (see
-    // `NUMBERLESS_MERGE_REACH_BEFORE_MS`), so the ledger's own rows carry it.
+    // in-window export merge is in a loaded session (source 3 above), so the
+    // ledger's own rows carry it.
     const ledgeredPrs = opts.exportedMerges?.length
       ? (this.db
           .query(
@@ -6432,21 +6643,16 @@ export class SqliteStore
           .all() as { repo: string; prNumber: number }[])
       : [];
     return {
-      ...this.ledgerInputForSessions(sessionIds, {
-        ...opts,
-        ...(opts.exportedMerges?.length ? { landedSince: { exportedMerges: opts.exportedMerges, sinceIso } } : {}),
-      }),
+      ...base,
       ...(opts.exportedMerges?.length ? { exportedMerges: opts.exportedMerges, ledgeredPrs } : {}),
       verifyEvents,
       fixLoopEvents,
       recheckEvents,
       verifyLaunches,
-      markersVersion: {
-        events: floor("pipeline_event"),
-        runs: floor("review_run"),
-        current: PIPELINE_MARKERS_VERSION,
-      },
+      markersVersion: { events: null, runs: null, current: PIPELINE_MARKERS_VERSION },
+      markersVersionBySession,
       sinceIso,
+      ...(opts.untilIso ? { untilIso: opts.untilIso } : {}),
     };
   }
 
@@ -6489,7 +6695,7 @@ export class SqliteStore
        * loaded from any session (round-16 R16-2) — `pipelineLedgerInput`'s
        * window. Absent, none are.
        */
-      landedSince?: { exportedMerges: readonly LedgerExportedMerge[]; sinceIso: string };
+      landedSince?: { exportedMerges: readonly LedgerExportedMerge[]; sinceIso: string; untilIso?: string };
     } = {},
   ): LedgerInput {
     const evCols =
@@ -6502,7 +6708,8 @@ export class SqliteStore
         : [];
 
     const merges = bySession<LedgerEvent>(
-      `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued, ${NUMBERLESS_FLAGS_COL}
+      `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued,
+              CASE WHEN ${notHookRefused("e")} THEN 0 ELSE 1 END AS hookRefused, ${NUMBERLESS_FLAGS_COL}
          FROM pipeline_merge_event e
         WHERE session_id IN (${holes}) ORDER BY timestamp`,
     );
@@ -6632,13 +6839,22 @@ export class SqliteStore
     // its `landed-unledgered` row. Same reach, and a launch loaded above is
     // not loaded twice.
     const since = opts.landedSince;
-    const exported = since ? since.exportedMerges.filter((x) => x.mergedAt >= since.sinceIso) : [];
+    // Parsed, never string-compared (round-20 P4, review finding 6): an
+    // export's `…T10:00:00Z` sorts after a window end's `…T10:00:00.000Z`.
+    const sinceMs = since ? Date.parse(since.sinceIso) : NaN;
+    const untilMs = since?.untilIso ? Date.parse(since.untilIso) : NaN;
+    const exported = since
+      ? since.exportedMerges.filter((x) => {
+          const ms = Date.parse(x.mergedAt);
+          return ms >= sinceMs && !(ms >= untilMs);
+        })
+      : [];
     if (exported.length) {
       const prs = [...new Set(exported.map((x) => x.prNumber))];
       const landedPrs = new Set(prs);
       const heads = [...new Set(headRefs.filter((h) => h.mergedAt && landedPrs.has(h.prNumber)).map((h) => h.headRef))];
-      const firstMerged = exported.reduce((m, x) => (x.mergedAt < m ? x.mergedAt : m), exported[0]!.mergedAt);
-      const reachFrom = new Date(Date.parse(firstMerged) - reachMs).toISOString();
+      const firstMerged = Math.min(...exported.map((x) => Date.parse(x.mergedAt)));
+      const reachFrom = new Date(firstMerged - reachMs).toISOString();
       const loaded = new Set(launches.map((l) => l.toolUseId));
       const headClause = heads.length
         ? `OR (q.pr_number IS NULL AND q.repo LIKE '=%@%'
@@ -6861,9 +7077,11 @@ export class SqliteStore
     const confirms = this.db
       .query(
         `SELECT project, pr_number AS prNumber, sha, subject,
-                confirmed_at AS confirmedAt, source FROM merge_confirm`,
+                confirmed_at AS confirmedAt, source, merged_at AS mergedAt,
+                merged_at_approx AS mergedAtApproxInt FROM merge_confirm`,
       )
-      .all() as LedgerConfirm[];
+      .all()
+      .map(({ mergedAtApproxInt, ...c }: any) => ({ ...c, ...(mergedAtApproxInt ? { mergedAtApprox: true } : {}) })) as LedgerConfirm[];
 
     // The campaign FALLBACK, from BOTH sources, unioned. A `fable-orchestrate`
     // skill span closes at the next real user turn while a campaign runs for
@@ -8031,7 +8249,65 @@ export class SqliteStore
       $subject: c.subject,
       $confirmed_at: c.confirmedAt,
       $source: c.source ?? null,
+      $merged_at: c.mergedAt ?? null,
+      $merged_at_approx: c.mergedAt ? (c.mergedAtApprox ? 1 : 0) : null,
     }).changes > 0;
+  }
+
+  /** GitHub's `mergedAt` onto a stored confirmation of that sha (round-20 P4). */
+  setMergedAt(d: { project: string; prNumber: number; sha: string; mergedAt: string }): boolean {
+    return this.setMergedAtStmt.run({
+      $project: d.project,
+      $pr_number: d.prNumber,
+      $sha: d.sha,
+      $merged_at: d.mergedAt,
+    }).changes > 0;
+  }
+
+  /**
+   * The confirmations confirmed since `sinceIso` whose `merged_at` is missing
+   * or a committer date, of a PR number some session merged (round-20 P4):
+   * what the refresh's dating half asks `gh` about, newest first, one page of
+   * `limit`. `after` is the last row of the previous page (keyset, so a row
+   * dated in between never shifts the next page): the dating half's holds
+   * and skips live in memory, so it pages past them rather than let 200
+   * newer held rows starve an older one (fix round 1 batch 3). `IN`, not a
+   * correlated `EXISTS` over the view: same rows, one view scan per page
+   * instead of one per row (3.2 s to 13 ms on 2,058 undated rows). The
+   * stored history is the backfill's.
+   */
+  /**
+   * Every `merge_confirm` project, the dating half's sibling-fold set
+   * (`RefreshOptions.confirmProjects`, fix round 2 batch 1) — the set
+   * `backfill-merged-at.ts` reads.
+   */
+  mergeConfirmProjects(): string[] {
+    return (this.db.query("SELECT DISTINCT project AS p FROM merge_confirm").all() as { p: string }[]).map((r) => r.p);
+  }
+
+  undatedMergeConfirms(
+    sinceIso: string,
+    limit = 200,
+    after?: { confirmedAt?: string; project: string; prNumber: number },
+  ): { project: string; prNumber: number; sha: string; approxAt: string | null; confirmedAt: string }[] {
+    return this.db
+      .query(
+        `SELECT c.project, c.pr_number AS prNumber, c.sha,
+                CASE WHEN c.merged_at_approx = 1 THEN c.merged_at END AS approxAt,
+                c.confirmed_at AS confirmedAt FROM merge_confirm c
+          WHERE (c.merged_at IS NULL OR c.merged_at_approx = 1) AND c.confirmed_at >= ?1
+            AND c.pr_number IN (SELECT e.pr_number FROM pipeline_merge_event e)
+            AND (?3 IS NULL OR c.confirmed_at < ?3
+                 OR (c.confirmed_at = ?3 AND (c.project > ?4 OR (c.project = ?4 AND c.pr_number > ?5))))
+          ORDER BY c.confirmed_at DESC, c.project, c.pr_number LIMIT ?2`,
+      )
+      .all(sinceIso, limit, after?.confirmedAt ?? null, after?.project ?? null, after?.prNumber ?? null) as {
+      project: string;
+      prNumber: number;
+      sha: string;
+      approxAt: string | null;
+      confirmedAt: string;
+    }[];
   }
 
 

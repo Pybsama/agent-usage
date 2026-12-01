@@ -731,6 +731,20 @@ backfill-pipeline: ## Populate pipeline_event + review_run from the transcript t
 	$(require-bun)
 	@$(BUN) run $(REPO)/scripts/backfill-pipeline.ts --config $(REPO)/claude-usage.json $(ARGS)
 
+# The one-shot `merge_confirm.merged_at` backfill (round-20 P4): dates the
+# confirmations stored before migration 21 by GitHub's mergedAt (the pushed
+# export, stored head asks, then `gh api graphql` batched per repo), the
+# committer date only as an approximate fallback. Run AFTER serve has
+# restarted on the code that migrates (the script refuses a database without
+# the columns) and AFTER `make rebuild-pipeline` (it asks gh only for PR
+# numbers already in pipeline_merge_event), `make backup` first. Idempotent:
+# it writes only a better time than a row holds; a rate limit stops its gh
+# path. ARGS="--dry-run" counts, ARGS="--no-gh" skips GitHub.
+.PHONY: backfill-merged-at
+backfill-merged-at: ## Fill merge_confirm.merged_at for stored rows (after serve restarted on migration 21 and after rebuild-pipeline; `make backup` first; ARGS=--dry-run)
+	$(require-bun)
+	@$(BUN) run $(REPO)/scripts/backfill-merged-at.ts --config $(REPO)/claude-usage.json $(ARGS)
+
 # `--rebuild` refuses while any serve may be writing the DB (review 5 D5: a
 # registered pidfile, the port, or the loaded job), so this is the sequence a
 # marker-rule change runs. A `make preview` or a serve ensure-serve.sh started

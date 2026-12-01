@@ -42,7 +42,7 @@ import {
   SqliteStore,
   type SqliteStoreOptions,
 } from "./store";
-import { formatConfirmLine, formatHeadFailures, MergeConfirmRefresher } from "./merge-confirm";
+import { formatConfirmLine, formatDatingLine, formatHeadFailures, MergeConfirmRefresher } from "./merge-confirm";
 import {
   CONFIRM_EXPORT_DEFAULT_OWNERS,
   defaultExportSince,
@@ -61,6 +61,7 @@ import { withDerivedRepoPaths } from "./repo-derive";
 import {
   buildPipelineLedger,
   parsePipelineSince,
+  parsePipelineUntil,
   renderPipelineMarkdown,
   repoAliasMap,
   repoKeyResolver,
@@ -133,6 +134,8 @@ export function parseArgs(argv: string[]): {
   pipeline: boolean;
   /** `--since <ISO instant or YYYY-MM-DD>`. Only `--pipeline` reads it. */
   since: string | undefined;
+  /** `--until <ISO instant or YYYY-MM-DD>`, the window's exclusive end (round-20 P4). */
+  until: string | undefined;
   /**
    * `report --pipeline --no-refresh`: read the confirmations already stored
    * instead of scraping `git log` and WRITING to the database. `report` reads
@@ -147,6 +150,7 @@ export function parseArgs(argv: string[]): {
   let noConfig = false;
   let pipeline = false;
   let since: string | undefined;
+  let until: string | undefined;
   let noRefresh = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -178,11 +182,14 @@ export function parseArgs(argv: string[]): {
       // the default window while looking like it covered the one that was asked
       // for. An empty value reaches the shared parser, which rejects it.
       since = next && !next.startsWith("--") ? argv[++i] : "";
+    } else if (argv[i] === "--until") {
+      const next = argv[i + 1];
+      until = next && !next.startsWith("--") ? argv[++i] : "";
     } else {
       rest.push(argv[i]!);
     }
   }
-  return { db, dbExplicit, config, noConfig, pipeline, since, noRefresh, rest };
+  return { db, dbExplicit, config, noConfig, pipeline, since, until, noRefresh, rest };
 }
 
 /**
@@ -863,8 +870,13 @@ async function pipelineReport(
   configPath: string | null,
   since: string | undefined,
   noRefresh: boolean,
+  until?: string,
 ): Promise<void> {
   const sinceIso = parsePipelineSince(since, Date.now());
+  const untilIso = parsePipelineUntil(until, Date.now());
+  if (untilIso !== undefined && Date.parse(untilIso) <= Date.parse(sinceIso)) {
+    throw new RangeError(`until ${untilIso} is not after since ${sinceIso}`);
+  }
   let refresh: { ranAt: string; caveat: string; lines: string[] } | null = null;
   // Read once: the refresh confirms from it, and the ledger reads its merges
   // for `landed-unledgered` rows (R13-3) — with or without `--no-refresh`.
@@ -893,6 +905,12 @@ async function pipelineReport(
         knownHeads: store.answeredHeadAsks(),
         // Stored open heads, re-asked whatever the 90-day lists hold (fix round 1).
         openHeads: store.openHeadAsks(),
+        // Git-dated confirmations asked of gh for `mergedAt` (round-20 P4).
+        undated: store.undatedMergeConfirms(sinceIso),
+        // Its later pages, past rows held or unaskable here (fix round 1 batch 3).
+        moreUndated: (after) => store.undatedMergeConfirms(sinceIso, undefined, after),
+        // One sibling-fold set for every page (fix round 2 batch 1, finding 2).
+        confirmProjects: store.mergeConfirmProjects(),
         sinceIso,
         // The confirm exports pushed into the remote trees, and the
         // owners `gh` may ask — the serve tick's inputs, read the same way.
@@ -911,6 +929,8 @@ async function pipelineReport(
       );
       if (report.heads.failed) lines.push(formatHeadFailures(report.heads));
     }
+    // The dating half (round-20 P4), as the serve log prints it.
+    if (report.dated) lines.push(formatDatingLine(report.dated));
     for (const err of exports.errors) lines.push(`remote export unreadable: ${err}`);
     const nowMs = Date.parse(report.ranAt);
     for (const e of exports.exports) if (exportIsStale(e, nowMs)) lines.push(staleExportLine(e, nowMs));
@@ -923,12 +943,14 @@ async function pipelineReport(
       exportedMerges: exportedMergesByUser(exports),
       headRefs: indexHeadRefs(exports),
       prNodeIds: indexPrNodeIds(exports),
+      ...(untilIso ? { untilIso } : {}),
     }),
   );
   console.log(
     renderPipelineMarkdown(ledger, {
       generatedAt: new Date().toISOString(),
       sinceIso,
+      ...(untilIso ? { untilIso } : {}),
       configPath,
       dbPath,
       refresh,
@@ -987,7 +1009,7 @@ async function confirmExport(argv: string[]): Promise<void> {
 }
 
 async function report(argv: string[]): Promise<void> {
-  const { db, dbExplicit, config, noConfig, pipeline, since, noRefresh } = parseArgs(argv);
+  const { db, dbExplicit, config, noConfig, pipeline, since, until, noRefresh } = parseArgs(argv);
   // A named config is required; an unnamed one falls back to the default path if
   // it exists — see `defaultConfigIfPresent` for the ledger this silently broke.
   // `--no-config` is honoured here too: see `configForReads`.
@@ -1006,7 +1028,7 @@ async function report(argv: string[]): Promise<void> {
 
   if (pipeline) {
     try {
-      await pipelineReport(store, cfg, dbPath, configPath, since, noRefresh);
+      await pipelineReport(store, cfg, dbPath, configPath, since, noRefresh, until);
     } finally {
       store.close();
     }

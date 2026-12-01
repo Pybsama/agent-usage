@@ -186,6 +186,7 @@ import {
   buildPipelineLedger,
   markersVersionCaveat,
   parsePipelineSince,
+  parsePipelineUntil,
   type LedgerExportedMerge,
   type LedgerPrNodeId,
   type PrHeadRef,
@@ -3503,6 +3504,18 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         const days = clampInt(q.get("days"), PIPELINE_DEFAULT_DAYS, 1, PIPELINE_MAX_DAYS);
         sinceIso = new Date(Date.now() - days * 86_400_000).toISOString();
       }
+      // ...and the window's other end (round-20 P4), `?until=`, exclusive, by
+      // the same parser. An until at or before since is a 400: an empty
+      // window reported as zero merges reads like a quiet fortnight.
+      let untilIso: string | undefined;
+      try {
+        untilIso = parsePipelineUntil(q.get("until") ?? undefined, Date.now());
+      } catch (e) {
+        return json({ error: (e as Error).message }, 400);
+      }
+      if (untilIso !== undefined && Date.parse(untilIso) <= Date.parse(sinceIso)) {
+        return json({ error: `until ${untilIso} is not after since ${sinceIso}` }, 400);
+      }
       // NO `merge_confirm` refresh here, deliberately. Scraping `git log` across
       // every audited repo is seconds of work that a request must never wait
       // for; the serve process runs it off the ingest tick (`refreshFromServe`,
@@ -3514,6 +3527,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
           repoPaths: ctx.repoPaths,
           repoUrls: ctx.repoUrls,
           ...(ctx.pipelineExports?.() ?? {}),
+          ...(untilIso ? { untilIso } : {}),
         }),
       );
       // The campaign cards' spend half. STILL BUILT AND STILL SERVED, though the
@@ -3535,6 +3549,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       return json({
         generatedAt: new Date().toISOString(),
         since: sinceIso,
+        until: untilIso ?? null,
         windowSec: ledger.windowSec,
         afterPenalty: ledger.afterPenalty,
         confirmCaveat: MERGE_CONFIRM_STALE_CAVEAT,

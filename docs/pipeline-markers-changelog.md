@@ -835,3 +835,22 @@ What v40 adds, in the v39 convention:
   from `pipeline_event`.
 - Landing order: P4's PR is being rebuilt. If it lands first, #325
   merges after it and moves this entry below P4's.
+
+Round-20 P4, claude-usage #328 (ledger-side, no marker change, so no version
+bump: stored rows extracted at v40 are current). It merges AFTER claude-usage
+#325 (round-20 P1, v40), so this note follows #325's v40 entry.
+`merge_confirm.merged_at` (migration 21) dates a confirmation by
+GitHub's `mergedAt`, the committer date only as an approximate fallback
+(`merged_at_approx`); a confirmed row is windowed by it
+(`PipelineMerge.windowAt`), a window has an exclusive `until` (`?until=`,
+`--until`), and a closed window reports the open-ended run's rows and silences
+restricted to it. When every merge command of a PR number in a session was
+refused by a gate hook, its rows refuse a confirmation older than the PR's
+earliest merge event in that session, compositions included (E11; 60 s margin
+on GitHub's time, 2 h on a committer date); any command that ran disarms it.
+One function, `e11Refuses`, on one (session, PR) basis, `e11Bases`, serves
+the ledger and `/api/merges` alike. A git confirmation matches any subject a
+row carries. The markers floor reads only the sessions holding a reported row.
+No cross-session fold (claude-usage #327). Needs migration 21 (applied by
+serve on restart), then `make rebuild-pipeline`, then `make
+backfill-merged-at`.

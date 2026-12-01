@@ -1693,7 +1693,7 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
     ).toEqual({ markers_version: 3 });
 
     const input = store.pipelineLedgerInput(at(-3600));
-    expect(input.markersVersion).toEqual({
+    expect(buildPipelineLedger(input).markersVersion).toEqual({
       events: 2,
       runs: 3,
       current: PIPELINE_MARKERS_VERSION,
@@ -8833,6 +8833,7 @@ describe("v19: merge confirmation through gh, for a repo with no checkout", () =
       subject: "8307 Avvist vedtaksfatting (#3523)",
       confirmedAt: "now",
       source: "gh",
+      mergedAt: "2026-10-01T13:53:11.000Z",
     });
     const open = JSON.stringify({ state: "OPEN", mergedAt: null, mergeCommit: null, title: "x" });
     expect(confirmationFromGh("a/b", 1, open, "now")).toBeNull();

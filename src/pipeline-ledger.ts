@@ -444,6 +444,12 @@ export interface LedgerEvent {
   /** `pipeline_merge_event.merge_queued` (markers v27) — 0/1. */
   mergeQueued?: number;
   /**
+   * A gate hook refused this event's call (markers v39, a `hook-refused` row
+   * on its `tool_use_id` in its session) — 0/1, on merge events only. E11
+   * reads it (fix round 2 batch 1, finding 3). Absent reads as not refused.
+   */
+  hookRefused?: number;
+  /**
    * A numberless `merge-cmd`'s `verb-flags` quote, whose first line since v31
    * carries the PR node ids an API verb's whole command named
    * (`resolveNodeIdMerges`). Absent on
@@ -528,6 +534,16 @@ export interface LedgerConfirm {
    * for an owner this host's `gh` may not ask — and is read exactly like `gh`.
    */
   source?: "git" | "gh" | "remote-gh";
+  /**
+   * When the PR MERGED (round-20 P4, E10; `merge_confirm.merged_at`):
+   * GitHub's `mergedAt` wherever it was had (the export, `gh`, the backfill),
+   * else the confirming commit's committer date, flagged `mergedAtApprox`
+   * (−67 to +61 min off in a merge-queue repo, measured). Null or absent for a row no
+   * refresh or backfill has dated. `confirmedAt` is when the scrape ran.
+   */
+  mergedAt?: string | null;
+  /** `mergedAt` is a committer date, not GitHub's (round-20 P4). */
+  mergedAtApprox?: boolean;
 }
 
 /**
@@ -655,6 +671,15 @@ export interface LedgerInput {
   /** See `MarkersVersionSpread` — the age of the rows, carried to every surface. */
   markersVersion?: MarkersVersionSpread;
   /**
+   * Each loaded session's own floor, every row of the session (round-20 P4,
+   * review finding a). When present, the ledger's `markersVersion` is the
+   * lowest over the sessions holding a REPORTED row, and `markersVersion`
+   * above supplies only `current`: a session loaded as context (the same-PR
+   * closure, a review's session, a verify launch) builds no reported row, and
+   * its October rows held round 20's caveat at v26 against main's v37.
+   */
+  markersVersionBySession?: ReadonlyMap<string, { events: number | null; runs: number | null }>;
+  /**
    * The window's `gate-verify` rows — the fix-round verify statements.
    *
    * NOT A GATE, and read on a different scope from everything above it. It is
@@ -695,6 +720,12 @@ export interface LedgerInput {
   prNodeIds?: LedgerPrNodeId[];
   /** Merges before this instant are context only and are not reported. */
   sinceIso?: string;
+  /**
+   * ...and merges at or after this one (round-20 P4): a window has two ends.
+   * Absent, the window runs to the newest row, as before. A row is placed in
+   * the window by `PipelineMerge.windowAt`.
+   */
+  untilIso?: string;
   /**
    * Merge events of the PRs the loaded launches name, from ANY session within
    * reach (markers v16, fix round 1) — association targets only, never
@@ -844,7 +875,15 @@ export function exportConfirmLookup(
   return (repo, prNumber, atMs) => {
     const x = byKey.get(`${repo.toLowerCase()}\x1f${prNumber}`);
     if (!x || !(Date.parse(x.mergedAt) >= atMs - NUMBERLESS_MERGE_REACH_AFTER_MS)) return null;
-    return { project: repo, prNumber, sha: x.sha, subject: x.subject, confirmedAt: x.listedAt, source: "remote-gh" };
+    return {
+      project: repo,
+      prNumber,
+      sha: x.sha,
+      subject: x.subject,
+      confirmedAt: x.listedAt,
+      source: "remote-gh",
+      mergedAt: x.mergedAt,
+    };
   };
 }
 
@@ -878,6 +917,8 @@ export function landedUnledgeredRows(
   canon: (repo: string) => string,
   opts: {
     sinceIso?: string;
+    /** The window's other end (round-20 P4): a merge at or after it is not reported. */
+    untilIso?: string;
     repoUrls?: Record<string, string>;
     repoAliases?: Map<string, string>;
     /** `exportRepoResolver`: also look the merge up under the slug's resolved repo. */
@@ -915,7 +956,9 @@ export function landedUnledgeredRows(
     const atMs = Date.parse(x.mergedAt);
     if (Number.isNaN(atMs)) continue;
     const timestamp = new Date(atMs).toISOString();
-    if (opts.sinceIso && timestamp < opts.sinceIso) continue;
+    // Parsed, never string-compared (round-20 P4, review finding 6).
+    if (opts.sinceIso && atMs < Date.parse(opts.sinceIso)) continue;
+    if (opts.untilIso && atMs >= Date.parse(opts.untilIso)) continue;
     const keys = [x.slug, ...(urlKeys.get(x.slug.toLowerCase()) ?? [])];
     if (opts.repoOf) keys.push(opts.repoOf(x.slug, x.prNumber, x.sha));
     if (keys.some((k) => have.has(keyOf(k, x.prNumber)) || numberlessNear(k, atMs))) continue;
@@ -933,6 +976,7 @@ export function landedUnledgeredRows(
       provider: "unknown",
       project: repo,
       timestamp,
+      windowAt: timestamp,
       via: "export",
       state: "landed-unledgered",
       confirm: {
@@ -1159,6 +1203,17 @@ export interface PipelineMerge {
   provider: string;
   project: string;
   timestamp: string;
+  /**
+   * The instant that places this row in a window (round-20 P4): its
+   * confirmation's `mergedAt` when it has one, else `timestamp`. A compose
+   * made on the 16th for a PR merged on the 21st is reported in the window
+   * holding the 21st. `timestamp` still orders the session (review reach,
+   * split counts, rebuild checks); this is window membership only. The
+   * display surfaces still read `timestamp` too: the newest-first sort of
+   * `merges`, the CLI table's date column, the `/pipeline` When column,
+   * campaign cards' `startedAt`/`endedAt`, and plans' `PlanPr.mergedAt`.
+   */
+  windowAt: string;
   /** Which marker kind this row was built from (the precedence winner); `export` for `landed-unledgered`. */
   via: "merge-cmd" | "squash-composed" | "export";
   state: MergeState;
@@ -1704,6 +1759,12 @@ export interface SilenceFlag {
   sessionId: string | null;
   /** The verify launch's or the merge's. */
   timestamp: string;
+  /**
+   * A merge-keyed flag's row `windowAt` (round-20 P4), present only where it
+   * differs from `timestamp`: the flag is windowed by it, so a row reported
+   * in its merge's window keeps its flags.
+   */
+  windowAt?: string;
   /** The verify brief's `Review target:` refs, or the merge's `#N`. */
   target: string;
 }
@@ -2039,6 +2100,11 @@ function endsTheStage(text: string, from: number, to: number): boolean {
  * then renders as `NaN s` in the report.
  */
 const msOf = (iso: string) => Date.parse(iso);
+/** `iso` as `toISOString()` spells it, or null (round-20 P4): one spelling for `windowAt`. */
+const isoOrNull = (iso: string): string | null => {
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
+};
 /** The earliest of some ms values, ignoring nulls (and NaN), or null. */
 const minMs = (xs: readonly (number | null)[]): number | null => {
   const ok = xs.filter((x): x is number => x !== null && !Number.isNaN(x));
@@ -5307,6 +5373,7 @@ function placeOnUnledgered(
   exported: readonly LedgerExportedMerge[],
   canon: (repo: string) => string,
   sinceIso: string | undefined,
+  untilIso?: string,
 ): number {
   const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
   // A slug the brief wrote must BE the export's slug, case aside; a ref with
@@ -5349,9 +5416,13 @@ function placeOnUnledgered(
     rv.placedBy[m.how] = (rv.placedBy[m.how] ?? 0) + 1;
     row.reviewed = rv.verdicts > 0;
   }
-  return [...landedMissed].filter(
-    (g) => !track.credited.has(g) && (!sinceIso || (track.launches.get(g) ?? "") >= sinceIso),
-  ).length;
+  const sinceMs = sinceIso ? Date.parse(sinceIso) : NaN;
+  const untilMs = untilIso ? Date.parse(untilIso) : NaN;
+  return [...landedMissed].filter((g) => {
+    if (track.credited.has(g)) return false;
+    const at = Date.parse(track.launches.get(g) ?? "");
+    return (!sinceIso || at >= sinceMs) && (!untilIso || at < untilMs);
+  }).length;
 }
 
 /**
@@ -5850,8 +5921,20 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     repoUrls,
     sessionTitles,
     sinceIso,
+    untilIso,
   } = input;
   const mergeEvents = resolveNodeIdMerges(input.merges, input.prNodeIds);
+  // Inside the reported window, both ends (round-20 P4), on PARSED times: an
+  // export's `…T10:00:00Z` and a window end's `…T10:00:00.000Z` misorder as
+  // strings at a sub-second bound (review finding 6).
+  const sinceMs = sinceIso !== undefined ? msOf(sinceIso) : NaN;
+  const untilMs = untilIso !== undefined ? msOf(untilIso) : NaN;
+  const windowed = sinceIso !== undefined || untilIso !== undefined;
+  const inWindow = (t: string | null | undefined): boolean => {
+    if (!windowed) return true;
+    const ms = t ? msOf(t) : NaN;
+    return !Number.isNaN(ms) && !(ms < sinceMs) && !(ms >= untilMs);
+  };
 
   // The canonical repo key — `canonRepoKey`: a `/.claude/worktrees/<id>` copy
   // folded onto the checkout it belongs to (the same rule project attribution
@@ -5904,13 +5987,25 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     if (at === null || row.prNumber === null || !exportConfirm) return null;
     return exportConfirm(row.repo, row.prNumber, at);
   };
-  const confirmOf = (row: MergeRow) =>
+  // A CONFIRMATION OLDER THAN THE ROW (round-20 P4, E11): `e11Refuses`, on
+  // the row's (session, PR number) basis, which `store.mergesForSessions`
+  // builds from the same events (fix round 3, the class check: the state
+  // table is at `e11Refuses`).
+  const e11 = e11Bases(mergeEvents);
+  const olderThanCommand = (row: MergeRow, c: LedgerConfirm | null): boolean =>
+    e11Refuses(e11(row.ev.sessionId, row.prNumber), c);
+  const rawConfirmOf = (row: MergeRow) =>
     row.landedBy ??
     confirmFor(
       confirmIndex,
       row,
       row.prNumber !== null && soleRepo.has(solePrKey(row.ev.sessionId, row.prNumber)),
-    ) ?? exportConfirmOf(row);
+    ) ??
+    exportConfirmOf(row);
+  const confirmOf = (row: MergeRow) => {
+    const c = rawConfirmOf(row);
+    return olderThanCommand(row, c) ? null : c;
+  };
   // ...and a resolved row the export did not confirm holds no exported merge:
   // without the id that merge read as `landed-unledgered`, and must still.
   const unheld = new Set<PipelineMerge>();
@@ -7035,7 +7130,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
             : channels.has("command")
               ? "command"
               : "prose";
-      out.push({
+      const pm: PipelineMerge = {
         repo: row.repo,
         repoKeyUnresolved:
           parentOfKnownRepo(row.repo, e.project, knownCheckouts) ||
@@ -7047,6 +7142,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         provider: e.provider ?? "claude",
         project: e.project,
         timestamp: e.timestamp,
+        windowAt: (confirm?.mergedAt && isoOrNull(confirm.mergedAt)) || e.timestamp,
         via: row.via,
         state,
         confirm,
@@ -7065,19 +7161,28 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         rebuildCheckMissing: false,
         rebuildUnmatched: false,
         indexInSession: i + 1,
-      });
-      if (state !== "merged" && resolvedMsOf(row) !== null) unheld.add(out[out.length - 1]!);
+      };
+      out.push(pm);
+      if (state !== "merged" && resolvedMsOf(row) !== null) unheld.add(pm);
     }
   }
 
   out.sort((a, b) => b.timestamp.localeCompare(a.timestamp));
-  const reported = sinceIso ? out.filter((m) => m.timestamp >= sinceIso) : out;
+  // WINDOWED BY `windowAt` (round-20 P4): a confirmed row by its merge time.
+  const reported = windowed ? out.filter((m) => inWindow(m.windowAt)) : out;
+  // THE SILENCES ARE COMPUTED OVER EVERYTHING LOADED and only then restricted
+  // to the window, by the launch's time or the row's `windowAt` (review
+  // findings 2 and 4). A row moved to a later window keeps evidence stated
+  // before its compose, and a launch just before `until` sees a statement just
+  // after it: the store loads every evidence session's verify, fix-loop and
+  // launch rows whole (`SqliteStore.pipelineLedgerInput`), so a closed window
+  // reports the open-ended run's silences restricted to it.
   const silences = silenceFlags(
     out,
-    [...input.reviews, ...(input.verifyLaunches ?? [])].filter((r) => !sinceIso || r.timestamp >= sinceIso),
+    [...input.reviews, ...(input.verifyLaunches ?? [])],
     input.verifyEvents ?? [],
     input.fixLoopEvents ?? [],
-  ).filter((f) => !sinceIso || f.timestamp >= sinceIso);
+  ).filter((f) => inWindow(f.windowAt ?? f.timestamp));
   const flagged = (m: PipelineMerge, kind: SilenceFlag["kind"]) =>
     silences.some(
       (f) =>
@@ -7096,15 +7201,20 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     input.exportedMerges ?? [],
     [...out.filter((m) => !unheld.has(m)), ...(input.ledgeredPrs ?? [])],
     canon,
-    { sinceIso, repoUrls, repoAliases, repoOf: exportRepoResolver(confirmIndex, canon, repoUrls) },
+    { sinceIso, untilIso, repoUrls, repoAliases, repoOf: exportRepoResolver(confirmIndex, canon, repoUrls) },
   );
   // `merges` stays the ledger's own count (fix round 1): the rows sit BESIDE
   // it, so `landed / merges` and every share over `merges` keep their series.
   // The re-check counts are the window's own.
-  const windowRechecks = (input.recheckEvents ?? []).filter(
-    (e) => !sinceIso || (!!e.timestamp && e.timestamp >= sinceIso),
-  );
-  const compliance = complianceOf(reported, splitCompliance, input.verifyEvents ?? [], input.fixLoopEvents ?? [], silences, windowRechecks);
+  // The verify and fix-loop COUNTS are the window's own statements, as they
+  // were when the store read only those (round-20 P4).
+  const windowRechecks = (input.recheckEvents ?? []).filter((e) => inWindow(e.timestamp));
+  const windowVerify = windowed ? (input.verifyEvents ?? []).filter((e) => inWindow(e.timestamp)) : (input.verifyEvents ?? []);
+  const windowFixLoop = windowed ? (input.fixLoopEvents ?? []).filter((e) => inWindow(e.timestamp)) : (input.fixLoopEvents ?? []);
+  // ...but the merges that split one verify or class-check key are every
+  // LOADED row (fix round 1 batch 2, finding 3): a compose inside the window
+  // whose merge lands after `until` still separates two statements in it.
+  const compliance = complianceOf(reported, splitCompliance, windowVerify, windowFixLoop, silences, windowRechecks, out);
   compliance.landedUnledgered = unledgered.length;
   // ...and the review launches that reached no row, placed on those rows
   // (round-16 R16-2). The rows sit beside `merges`, so no count above moves.
@@ -7114,6 +7224,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     input.exportedMerges ?? [],
     canon,
     sinceIso,
+    untilIso,
   );
   return {
     merges: unledgered.length
@@ -7123,9 +7234,131 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     compliance,
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
     afterPenalty: PIPELINE_AFTER_PENALTY,
-    markersVersion: input.markersVersion ?? null,
+    markersVersion: reportedMarkersFloor(input, reported),
     silences,
   };
+}
+
+/** `LedgerInput.markersVersionBySession` over the reported rows' sessions. */
+function reportedMarkersFloor(input: LedgerInput, reported: readonly PipelineMerge[]): MarkersVersionSpread | null {
+  const by = input.markersVersionBySession;
+  // `current` comes from the store's spread: this module may not import
+  // `pipeline-markers.ts`, which imports it.
+  if (!by || !input.markersVersion) return input.markersVersion ?? null;
+  const low = (a: number | null, b: number | null) => (a === null ? b : b === null ? a : Math.min(a, b));
+  let events: number | null = null;
+  let runs: number | null = null;
+  for (const id of new Set(reported.map((m) => m.sessionId))) {
+    const f = id ? by.get(id) : undefined;
+    if (!f) continue;
+    events = low(events, f.events);
+    runs = low(runs, f.runs);
+  }
+  return { events, runs, current: input.markersVersion.current };
+}
+
+/**
+ * E11's margin for an APPROXIMATE merge time (round-20 P4, review finding c):
+ * a committer date is −67 to +61 min off GitHub's `mergedAt` in a merge-queue
+ * repo (measured), so it refuses only a merge more than two hours older than
+ * the row. An exact GitHub time keeps the 60 s clock-skew margin. The
+ * phantom it exists for (claude-usage #1, merged in July, against a November
+ * command) is refused under either.
+ */
+export const E11_APPROX_MARGIN_MS = 2 * 3_600_000;
+
+/**
+ * E11 (round-20 P4): a confirmation whose merge landed before `firstMs` by
+ * more than its margin — `NUMBERLESS_MERGE_REACH_AFTER_MS` (60 s) for
+ * GitHub's time, `E11_APPROX_MARGIN_MS` for a committer date. `e11Refuses`
+ * applies it, with `firstMs` from `e11Bases`. A confirmation with no merge
+ * time is never refused: nothing says it is older.
+ */
+export function confirmOlderThanRow(
+  c: Pick<LedgerConfirm, "mergedAt" | "mergedAtApprox"> | null | undefined,
+  firstMs: number | null,
+): boolean {
+  const merged = c?.mergedAt ? Date.parse(c.mergedAt) : NaN;
+  const margin = c?.mergedAtApprox ? E11_APPROX_MARGIN_MS : NUMBERLESS_MERGE_REACH_AFTER_MS;
+  return firstMs !== null && !Number.isNaN(merged) && merged < firstMs - margin;
+}
+
+/** One merge event as E11 reads it: a `pipeline_merge_event` row. */
+export interface E11Event {
+  sessionId: string | null;
+  prNumber: number | null;
+  timestamp: string;
+  kind: string;
+  toolUseId: string | null;
+  uuid: string;
+  seq: number;
+  hookRefused?: number | boolean;
+  mergeOk?: number | boolean;
+  mergeQueued?: number | boolean;
+}
+
+/** E11's evidence for one (session, PR number): every merge event of it, under any repo key. */
+export interface E11Basis {
+  /** The earliest event's time, ms: commands and compositions, refused or not. */
+  firstMs: number;
+  /** The `merge-cmd` blocks (tool_use_id, else uuid+seq). */
+  cmds: Set<string>;
+  /** Those of them a gate hook refused. */
+  refused: Set<string>;
+  /** Some event merged (`merge-ok`) or enqueued. */
+  ran: boolean;
+}
+
+/**
+ * E11's basis, built once per surface from the same events (round-20 P4, fix
+ * round 3): keyed per (session, PR number), never per row, because the
+ * ledger's `reconcileRepos` joins repo keys `/api/merges`' groups keep apart
+ * (a cwd-keyed command and a `-R owner/repo` retry). A null session or PR
+ * number has no basis, and E11 never applies to it.
+ */
+export function e11Bases(events: readonly E11Event[]): (sessionId: string | null, prNumber: number | null) => E11Basis | null {
+  const by = new Map<string, E11Basis>();
+  for (const e of events) {
+    if (e.sessionId === null || e.prNumber === null) continue;
+    const ms = Date.parse(e.timestamp);
+    if (Number.isNaN(ms)) continue;
+    const k = `${e.sessionId}\x1f${e.prNumber}`;
+    let b = by.get(k);
+    if (!b) by.set(k, (b = { firstMs: ms, cmds: new Set(), refused: new Set(), ran: false }));
+    b.firstMs = Math.min(b.firstMs, ms);
+    if (e.mergeOk || e.mergeQueued) b.ran = true;
+    if (e.kind !== "merge-cmd") continue;
+    const block = e.toolUseId ? `id\x1f${e.toolUseId}` : `uuid\x1f${e.uuid}\x1f${e.seq}`;
+    b.cmds.add(block);
+    if (e.hookRefused && e.toolUseId) b.refused.add(block);
+  }
+  return (sessionId, prNumber) =>
+    sessionId === null || prNumber === null ? null : (by.get(`${sessionId}\x1f${prNumber}`) ?? null);
+}
+
+/**
+ * E11, the one rule both surfaces apply (round-20 P4, fix round 3's class
+ * check). The state table, per (session, PR number):
+ * - no `merge-cmd` (compositions only): unchanged, never refused;
+ * - some command not refused (ran: merged, enqueued, "already merged", any
+ *   other failure, or id-less): unchanged — a command that ran disarms E11;
+ * - a merge-ok or merge-queued event: unchanged;
+ * - EVERY command refused by a gate hook, and the confirmation's merge older
+ *   than the EARLIEST event (a composition, refused or not, included: one made
+ *   before the merge explains a UI merge, D6) by more than the margin (60 s
+ *   GitHub, 2 h a committer date): merge-unconfirmed. Older than the latest
+ *   event only, or inside the margin: merged;
+ * - no confirmation, or one with no merge time: unchanged.
+ * Phantom: eaab8321's refused stub-gh `gh pr merge 1` vs claude-usage #1 (July).
+ */
+export function e11Refuses(basis: E11Basis | null, c: Pick<LedgerConfirm, "mergedAt" | "mergedAtApprox"> | null | undefined): boolean {
+  return (
+    !!basis &&
+    basis.cmds.size > 0 &&
+    basis.refused.size === basis.cmds.size &&
+    !basis.ran &&
+    confirmOlderThanRow(c, basis.firstMs)
+  );
 }
 
 /**
@@ -7211,8 +7444,12 @@ export function confirmFor(
     // #244). Fix round 2 waved through a key the command named
     // (`repoExplicit`), which accepted a wrong explicit key with another PR's sha.
     if (confirmIsPrTitle(own)) return prTitleAgrees(own, row.subject) ? own : null;
+    // ANY subject the row carries (round-20 P4): a re-composition that fixed
+    // the subject is the same row, and git holds the fixed one (meadow-api
+    // #3626: composed `8420 Skill ut …`, re-composed `8420 G4P Skill ut …`).
     if (row.subject && normalizeSubject(own.subject) !== normalizeSubject(row.subject)) {
-      return null;
+      const want = normalizeSubject(own.subject);
+      if (!(row.subjects ?? []).some((s) => normalizeSubject(s) === want)) return null;
     }
     return own;
   }
@@ -7353,6 +7590,7 @@ export function landedPrIndex(
       subject: x.subject,
       confirmedAt: x.listedAt,
       source: "remote-gh",
+      mergedAt: x.mergedAt,
     };
     add(confirm, ms, false);
   }
@@ -7629,6 +7867,8 @@ function complianceOf(
   fixLoopEvents: LedgerFixLoopEvent[] = [],
   silences: readonly SilenceFlag[] = [],
   recheckEvents: readonly LedgerRecheckEvent[] = [],
+  /** The rows whose merges split a verify or fix-loop key: every loaded row. */
+  boundaries: readonly PipelineMerge[] = merges,
 ): PipelineCompliance {
   // The verify numbers, deduplicated ONCE so all five are counted over the same
   // population — see `PipelineCompliance.verifyRounds`. A restated line is the
@@ -7637,7 +7877,7 @@ function complianceOf(
   // LAST-WINS, so the map is filled first and counted after: two statements
   // that agree in every keyed field are one statement said twice, and the
   // later one is the one that stands.
-  const { statements: verifyStatements, rounds: byStatement } = dedupVerifyStatements(verifyEvents, merges);
+  const { statements: verifyStatements, rounds: byStatement } = dedupVerifyStatements(verifyEvents, boundaries);
   let verifyRounds = 0;
   let verifySkips = 0;
   let verifyWithDefectSlot = 0;
@@ -7765,8 +8005,8 @@ function complianceOf(
     verifyPageCorrectionInjected,
     verifyByBatch: [...byBatch.values()],
     verifyByItems: [...byItems.values()],
-    classChecks: countFixLoopDecisions(fixLoopEvents, "class-check", merges),
-    rebuildChecks: countFixLoopDecisions(fixLoopEvents, "rebuild-check", merges),
+    classChecks: countFixLoopDecisions(fixLoopEvents, "class-check", boundaries),
+    rebuildChecks: countFixLoopDecisions(fixLoopEvents, "rebuild-check", boundaries),
     verifyScoped,
     verifyWithItems,
     verifyUnstated: silences.filter((f) => f.kind === "verify-unstated").length,
@@ -7925,7 +8165,9 @@ export function countFixLoopDecisions(
  * opened reads as missing for a merge just inside it.
  */
 export function silenceFlags(
-  merges: readonly Pick<PipelineMerge, "sessionId" | "timestamp" | "prNumber" | "campaignIndex" | "gates">[],
+  merges: readonly (Pick<PipelineMerge, "sessionId" | "timestamp" | "prNumber" | "campaignIndex" | "gates"> & {
+    windowAt?: string;
+  })[],
   reviews: readonly Pick<LedgerReview, "toolUseId" | "sessionId" | "timestamp" | "quote">[],
   verifyEvents: readonly LedgerVerifyEvent[],
   fixLoopEvents: readonly LedgerFixLoopEvent[],
@@ -8169,6 +8411,7 @@ export function silenceFlags(
         kind: fixRound && !stray ? "rebuild-check-missing" : "rebuild-unmatched",
         sessionId: m.sessionId,
         timestamp: m.timestamp,
+        ...(m.windowAt && m.windowAt !== m.timestamp ? { windowAt: m.windowAt } : {}),
         target: m.prNumber !== null ? `#${m.prNumber}` : "",
       });
   }
@@ -8640,6 +8883,8 @@ export function renderPipelineMarkdown(
   opts: {
     generatedAt: string;
     sinceIso: string;
+    /** The window's exclusive end (round-20 P4), when the report has one. */
+    untilIso?: string;
     /**
      * The config this report was built with, or null for none. Echoed in the
      * header because every number below depends on it — the repo ALIASES come
@@ -8673,7 +8918,7 @@ export function renderPipelineMarkdown(
   const met = PIPELINE_PRECISION_BAR_MET;
   const win = coverageWindowGates(opts.sinceIso);
   const out: string[] = [];
-  out.push(`# Shipping-pipeline ledger — since ${opts.sinceIso}`);
+  out.push(`# Shipping-pipeline ledger — since ${opts.sinceIso}${opts.untilIso ? `, until ${opts.untilIso}` : ""}`);
   out.push("");
   // WHAT THIS REPORT WAS BUILT FROM, before anything it says: the config decides
   // the database and the repo aliases, and the same command run in two
@@ -9144,6 +9389,21 @@ export function parsePipelineSince(raw: string | undefined, nowMs: number): stri
   // negative year renders as `-000900-…`, which sorts below every stored row,
   // and "older than everything" is what an ancient `since` should mean.
   return iso.startsWith("+") ? MAX_SORTABLE_ISO : iso;
+}
+
+/**
+ * `--until` / `?until=` (round-20 P4): `parsePipelineSince`'s grammar for the
+ * window's exclusive end, undefined when not given. A bare date is the start
+ * of that local day, so `--since 2026-11-16 --until 2026-11-30` covers the
+ * 16th through the 29th.
+ */
+export function parsePipelineUntil(raw: string | undefined, nowMs: number): string | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    return parsePipelineSince(raw, nowMs);
+  } catch (e) {
+    throw new RangeError((e as Error).message.replace(/^since\b/, "until"));
+  }
 }
 
 /**

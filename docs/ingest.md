@@ -445,8 +445,10 @@ bun run src/main.ts report
 # a merges table, campaign cards and the compliance counts, preceded by a
 # merge_confirm refresh. --since takes YYYY-MM-DD (local midnight) or an ISO
 # instant; without it, a trailing 14 days. A bare, unparseable or rolled-over
-# --since is an ERROR, not a quietly different window.
+# --since is an ERROR, not a quietly different window. --until (same grammar,
+# exclusive) closes the window; without it the window runs to the newest row.
 bun run src/main.ts report --pipeline --since 2026-07-30 --config claude-usage.json
+bun run src/main.ts report --pipeline --since 2026-11-16 --until 2026-11-30 --config claude-usage.json
 
 # ...and the same report WITHOUT the git scrape. `report` is read-only
 # everywhere else; --pipeline upserts merge_confirm unless told not to, and says
@@ -2374,7 +2376,70 @@ What the events MEAN together is derived, not stored — see
 - **`merge_confirm`** (table) — the one materialized piece, because a SQLite view
   cannot shell out to `git log`. One row per `(project, pr_number)` confirming
   that a commit with that squash subject is in the repo's history. Its ABSENCE
-  means *composed, unconfirmed* and never *merged*.
+  means *composed, unconfirmed* and never *merged*. `merged_at` (migration 21,
+  round-20 P4) is when the PR merged: GitHub's `mergedAt` wherever it was
+  had (a `gh` or `remote-gh` row, the refresh's dating half, the backfill),
+  else the confirming commit's committer date with `merged_at_approx = 1`.
+  The committer date is a fallback only: in a merge-queue repo it is when the
+  queue built the commit, −67 to +61 min off the merge (measured). A refresh
+  dates the approximate rows of PRs a session merged (`RefreshOptions.undated`)
+  after the head-ref half, on its own budget (`MERGE_CONFIRM_GH_DATE_MAX_CALLS`):
+  from the pushed export when it lists the slug, else from `gh`, taking
+  GitHub's time when its merge commit is the row's sha or corroborates the
+  committer date within 2 h (`ghDateTakes`). A row GitHub answered but cannot
+  date is held a week; a rate limit, auth or network failure stops the half
+  at once. No re-read, of any sha, replaces GitHub's time with a committer
+  date or NULL.
+  `confirmed_at` is when the scrape ran. Rows stored before the migration
+  are dated by `make backfill-merged-at` (`scripts/backfill-merged-at.ts`:
+  the export, the committer date, stored head asks that corroborate it, then
+  `gh api graphql` batched per repo; idempotent; a missing `gh` or `git`
+  skips that path, and a rate limit stops the gh path). Run it AFTER
+  `make rebuild-pipeline`: it asks `gh` only for PR numbers already in
+  `pipeline_merge_event`, and the serve refresh's dating half catches up any
+  row a later rebuild adds.
+
+**A window has two ends, and a confirmed row sits in its merge's** (round-20
+P4). `GET /api/pipeline?since=&until=` and `report --pipeline --since --until`
+report a row when its `windowAt` is in `[since, until)`: its confirmation's
+`merged_at` when it has one, else its own `timestamp`. A PR composed on the
+16th and merged on the 21st is in the window holding the 21st; the row's
+`timestamp` still orders its session (review reach, split counts, rebuild
+checks), and every display surface still reads it: the newest-first sort of
+`merges`, the CLI table's date column, the `/pipeline` When column, campaign
+cards' `startedAt`/`endedAt` and plans' `PlanPr.mergedAt`, so a row moved to
+its merge's window shows its compose time there. The CLI's `--until
+YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
+`review-findings.ts` and `escape-rate.ts` read `--until D` as including UTC
+day D: same flag name, different end. A closed window reports what the open-ended run reports for the
+rows and flags inside it: `SqliteStore.pipelineLedgerInput` loads the
+sessions with a merge event in the window (both ends padded), the sessions
+holding any merge event of a PR number confirmed in it (any repo key: E5's
+move, the subject fallback and the export confirm under another key), the
+numberless merge commands that may be its merges, and every other session
+holding one of those sessions' PR numbers (the cross-session absorb).
+The evidence (verify lines, fix-loop checks, verify launches) is read whole
+for every evidence session, and the ledger computes the silences over all of
+it before keeping the window's, so a row moved to a later window keeps its
+`rebuild-check-missing` flag in exactly one window. The markers floor reads
+only the sessions holding a reported row, each read whole: a session loaded
+as context builds no row the report shows. Window comparisons are on parsed
+times, and an `until` at the sortable ceiling (year 9999) is no upper bound.
+
+Two more P4 rules. E11 (`e11Refuses`): when EVERY merge command of a PR
+number in a session, under any repo key, was refused by a gate hook
+(`hook-refused`), its rows are not confirmed by a merge older than that PR's
+earliest merge event in the session, compositions included (one made before
+the merge explains a UI merge). Any command that ran (merged, enqueued,
+"already merged", another failure) disarms it. The phantom it exists for is
+session eaab8321's refused stub `gh pr merge 1` against claude-usage #1,
+merged in July. The margin is 60 s on GitHub's time and 2 h on a committer
+date (`E11_APPROX_MARGIN_MS`), and `/api/merges` applies the same function on
+the same (session, PR) basis (`e11Bases`); the state table is at
+`e11Refuses`. And a git confirmation matches ANY subject a row
+carries, so a re-composition that fixed the subject confirms (meadow-api
+#3626). One PR composed in several sessions still has one row per session:
+the cross-session fold is claude-usage #327.
 
 The two **views are dropped and re-created on every open**, unlike
 `day_totals`/`project_totals`: `CREATE VIEW IF NOT EXISTS` never updates an

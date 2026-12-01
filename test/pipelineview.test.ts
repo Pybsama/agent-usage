@@ -85,6 +85,7 @@ function merge(over: Partial<PipelineMerge> = {}): PipelineMerge {
     provider: "claude",
     project: "/Users/rune/source/private/muninn",
     timestamp: T,
+    windowAt: T,
     via: "merge-cmd",
     state: "merged",
     confirm: null,

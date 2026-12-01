@@ -40,11 +40,11 @@
 // a FRESH export speaks for (`CONFIRM_EXPORT_COVERAGE_MAX_MS`) is never asked
 // of `gh`. `ghOwners` narrows the `gh` path further, by config.
 
-import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { existsSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { SQUASH_SUBJECT_RE } from "./pipeline-markers";
 import { GH_FALLBACK_PATHS, resolveGhBinary } from "./gh";
-import { PIPELINE_MAX_DAYS, canonRepoKey, repoAliasMap, type LedgerConfirm } from "./pipeline-ledger";
+import { PIPELINE_MAX_DAYS, canonRepoKey, repoAliasMap, repoFoldRoots, type LedgerConfirm } from "./pipeline-ledger";
 import {
   exportCoversOwner,
   exportIsStale,
@@ -79,6 +79,24 @@ export const MERGE_CONFIRM_GH_MAX_CALLS = 10;
  * common case and stays open for days.
  */
 export const MERGE_CONFIRM_GH_RETRY_MS = 60 * 60_000;
+
+/**
+ * The dating half's own `gh` calls per refresh (round-20 P4, review finding
+ * b), apart from `MERGE_CONFIRM_GH_MAX_CALLS`: run after the head half, so it
+ * never takes a head ask's call, and with its own share, so the head backlog
+ * never starves it either.
+ */
+export const MERGE_CONFIRM_GH_DATE_MAX_CALLS = 5;
+
+/**
+ * How long a confirmation GitHub answered but cannot date waits before it is
+ * asked again (round-20 P4, review finding b): not MERGED, a PR GitHub cannot
+ * find, or a merge `ghDateTakes` refuses. On the laptop DB 46 of the 65
+ * undated rows are of that kind (41 mimir commits citing a muninn `(#N)` that
+ * RuneLind/mimir does not have), and a one-hour hold re-asked them all every
+ * hour. In memory, so a restart asks each once more.
+ */
+export const MERGE_CONFIRM_GH_UNDATABLE_HOLD_MS = 7 * 24 * 60 * 60_000;
 
 /**
  * The longest a head ask waits after failures (fix round 1): a transient
@@ -263,6 +281,28 @@ export interface MergeConfirmReport {
    * wanted.
    */
   heads?: HeadAskReport;
+  /**
+   * The dating half (round-20 P4): undated confirmations asked of `gh`, and
+   * how many took its `mergedAt`. Absent when none was asked.
+   */
+  dated?: DatingReport;
+}
+
+/**
+ * The dating half of a refresh (round-20 P4): `asked` counts `gh` calls,
+ * `dated` the rows that took a time (from `gh` or from a pushed export),
+ * `deferred` the rows left for a later refresh by its own budget, and
+ * `stopped` the host-wide failure (`rate-limit`, `auth`, `network`,
+ * `gh-missing`) that ended it early, and `noSlug` the rows whose project
+ * resolves to no GitHub repo (`confirmSlugFor`), which keep the time they
+ * hold. The optional fields are absent when zero.
+ */
+export interface DatingReport {
+  asked: number;
+  dated: number;
+  deferred?: number;
+  stopped?: HeadAskFailure;
+  noSlug?: number;
 }
 
 /**
@@ -301,12 +341,29 @@ export function classifyGhFailure(res: { notFound?: boolean; error?: string }): 
   if (res.notFound) return "gh-missing";
   const e = res.error ?? "";
   if (/Could not resolve to a PullRequest/i.test(e)) return "not-found";
-  if (/rate limit/i.test(e)) return "rate-limit";
-  if (/gh auth login|HTTP 401|Bad credentials|authenticat|not logged in/i.test(e)) return "auth";
+  // GitHub's abuse-detection 403 is a secondary rate limit under an older name.
+  if (/rate limit|abuse detection/i.test(e)) return "rate-limit";
+  // Missing scopes (GraphQL INSUFFICIENT_SCOPES) and an org's SAML enforcement
+  // refuse the token itself; SAML only for that org (`ghFailureOwnerScoped`).
+  if (/gh auth login|HTTP 401|Bad credentials|authenticat|not logged in|required scopes|SAML enforcement/i.test(e)) return "auth";
   if (/error connecting|dial tcp|timed? ?out|TLS|connection (reset|refused)|no such host|network/i.test(e)) return "network";
   return "other";
 }
 
+
+/**
+ * An `auth` failure that refuses one org, not the token (fix round 2 batch 2):
+ * SAML enforcement. Callers hold that owner's asks, not the host's, so one
+ * unauthorized org cannot starve every other owner.
+ */
+export function ghFailureOwnerScoped(error: string | undefined): boolean {
+  return /SAML enforcement/i.test(error ?? "");
+}
+
+/** The hold key for every PR of a slug's owner: `<owner>/*`, never a `slug#N`. */
+function ownerHoldKey(slug: string): string {
+  return `${slug.split("/")[0]!.toLowerCase()}/*`;
+}
 
 /** Where a repo key's checkout is, as configured. */
 export type RepoPaths = Record<string, string> | undefined;
@@ -379,6 +436,67 @@ export function ghSlugFor(repo: string, repoPaths: RepoPaths, repoUrls: RepoUrls
     }
   }
   return !repo.startsWith("/") && SLUG_RE.test(repo) ? repo : null;
+}
+
+const isDir = (p: string) => {
+  try {
+    return statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/**
+ * The checkouts a confirmation's project may be read in, best first: the
+ * project itself, its configured path, its canonical checkout (worktree and
+ * `<checkout>-<suffix>` folds, as the ledger keys it), and any configured
+ * checkout or stored project in the same directory whose name the project's
+ * name extends (`meadow-api-8359` → `meadow-api`, a removed worktree whose
+ * objects live in the main checkout).
+ */
+export function checkoutCandidates(
+  project: string,
+  repoPaths: Record<string, string> | undefined,
+  projects: readonly string[],
+): string[] {
+  const aliases = repoAliasMap(repoPaths);
+  const roots = repoFoldRoots(aliases, projects);
+  const out: string[] = [];
+  const add = (p: string | undefined) => {
+    if (p && isAbsolute(p) && !out.includes(p) && isDir(p)) out.push(p);
+  };
+  add(project);
+  const configured = repoPaths?.[project];
+  if (typeof configured === "string") add(configured);
+  add(canonRepoKey(project, aliases, roots));
+  // A sibling only (fix round 1 batch 2): `/acme/meadow-kode-wiki` is no
+  // suffix of `/private/muninn/bots/meadow`, which it matched by name alone.
+  const leaf = basename(project);
+  for (const p of [...Object.values(repoPaths ?? {}), ...projects]) {
+    if (typeof p === "string" && p !== project && dirname(p) === dirname(project) && leaf.startsWith(`${basename(p)}-`)) add(p);
+  }
+  return out;
+}
+
+/**
+ * The `owner/repo` a `merge_confirm` project dates under: `ghSlugFor`, else
+ * the first of its `checkoutCandidates` that has one. A `<checkout>-<suffix>`
+ * key (`meadow-api-8359`) has no slug of its own, only its checkout's. The
+ * backfill and the serve dating half share it (fix round 1 batch 2, finding 1).
+ */
+export function confirmSlugFor(
+  project: string,
+  repoPaths: RepoPaths,
+  repoUrls: RepoUrls,
+  projects: readonly string[],
+): string | null {
+  return (
+    ghSlugFor(project, repoPaths, repoUrls) ??
+    checkoutCandidates(project, repoPaths, projects)
+      .map((p) => ghSlugFor(p, repoPaths, repoUrls))
+      .find((x): x is string => !!x) ??
+    null
+  );
 }
 
 /**
@@ -502,7 +620,19 @@ export function confirmationFromGh(
     subject: `${title} (#${prNumber})`,
     confirmedAt: nowIso,
     source: "gh",
+    mergedAt: isoInstant(j.mergedAt),
   };
+}
+
+/**
+ * A timestamp as `toISOString()` spells it, or null (round-20 P4): GitHub
+ * answers `2026-11-17T11:42:39Z` and git `%cI` answers `…+01:00`; one
+ * spelling in `merge_confirm.merged_at`, though every reader parses it.
+ */
+export function isoInstant(t: unknown): string | null {
+  if (typeof t !== "string" || !t) return null;
+  const ms = Date.parse(t);
+  return Number.isNaN(ms) ? null : new Date(ms).toISOString();
 }
 
 /**
@@ -562,6 +692,12 @@ export function headRefFromGh(slug: string, prNumber: number, out: string): PrHe
 export interface GitCommit {
   sha: string;
   subject: string;
+  /**
+   * The committer date (`%cI`, round-20 P4): APPROXIMATELY the merge time. In
+   * a merge-queue repo it is when the queue built the commit, −67 to +61 min
+   * off GitHub's `mergedAt` (E10, measured).
+   */
+  committedAt?: string;
 }
 
 /**
@@ -625,7 +761,9 @@ export const spawnGitLog: GitRunner = async (path, sinceIso) => {
         "--no-notes",
         `--since=${sinceIso}`,
         `--max-count=${MERGE_CONFIRM_MAX_COMMITS}`,
-        "--format=%H%x1f%s%x1e",
+        // The committer date between the two (round-20 P4, E10): the merge
+        // time's fallback, approximate until `gh` dates the row.
+        "--format=%H%x1f%cI%x1f%s%x1e",
         ...MERGE_CONFIRM_REFS,
         // The rev/path separator, with no paths after it: without it a repo
         // holding a FILE called `main` makes the whole invocation ambiguous.
@@ -653,9 +791,13 @@ export function parseGitLog(out: string): GitCommit[] {
   for (const record of out.split("\x1e")) {
     const line = record.replace(/^\n+/, "");
     if (!line) continue;
-    const sep = line.indexOf("\x1f");
-    if (sep < 0) continue;
-    commits.push({ sha: line.slice(0, sep), subject: line.slice(sep + 1) });
+    const parts = line.split("\x1f");
+    if (parts.length < 2) continue;
+    // `sha␟date␟subject`, or the pre-P4 `sha␟subject`. A subject holds no ␟.
+    if (parts.length >= 3) {
+      const at = isoInstant(parts[1]);
+      commits.push({ sha: parts[0]!, subject: parts.slice(2).join("\x1f"), ...(at ? { committedAt: at } : {}) });
+    } else commits.push({ sha: parts[0]!, subject: parts[1]! });
   }
   return commits;
 }
@@ -683,7 +825,14 @@ export function confirmationsFrom(
     // by a force-pushed history keeps the commit that is currently reachable.
     if (seen.has(prNumber)) continue;
     seen.add(prNumber);
-    out.push({ project: repo, prNumber, sha: c.sha, subject: c.subject, confirmedAt: nowIso });
+    out.push({
+      project: repo,
+      prNumber,
+      sha: c.sha,
+      subject: c.subject,
+      confirmedAt: nowIso,
+      ...(c.committedAt ? { mergedAt: c.committedAt, mergedAtApprox: true } : {}),
+    });
   }
   return out;
 }
@@ -698,6 +847,42 @@ export interface ConfirmSink {
   upsertPrHeadMiss?(m: { repo: string; prNumber: number; state: string }): boolean | void;
   /** Record an OPEN PR's head (round 15); absent, open heads are not kept. */
   upsertPrHeadOpen?(h: { repo: string; prNumber: number; headRef: string }): boolean | void;
+  /**
+   * Replace a confirmation's approximate or missing `merged_at` with GitHub's
+   * `mergedAt` (round-20 P4, E10), for that sha only. Absent, nothing is dated.
+   */
+  setMergedAt?(d: UndatedConfirm & { mergedAt: string }): boolean | void;
+}
+
+/** A confirmation whose merge time `gh` has not given (round-20 P4). */
+export interface UndatedConfirm {
+  project: string;
+  prNumber: number;
+  sha: string;
+  /** The committer date it holds, when it holds one (`merged_at_approx = 1`). */
+  approxAt?: string | null;
+  /** Its `confirmed_at`: the page cursor for `RefreshOptions.moreUndated`. */
+  confirmedAt?: string;
+}
+
+/**
+ * How far GitHub's `mergedAt` may sit from a stored committer date and still
+ * date the row when the shas differ (round-20 P4): the measured merge-queue
+ * offsets are −67 to +61 min, and a history rewritten with its dates kept
+ * (meadow-console: every sha differs, every committer date equals
+ * `mergedAt`) is the case it lets through.
+ */
+export const GH_DATE_CORROBORATION_MS = 2 * 3_600_000;
+
+/**
+ * Whether GitHub's answer dates this confirmation: its merge commit is the
+ * row's sha, or its `mergedAt` corroborates the committer date the row holds.
+ * A row with no time at all needs the sha.
+ */
+export function ghDateTakes(got: { mergedAt: string; sha: string }, row: Pick<UndatedConfirm, "sha" | "approxAt">): boolean {
+  if (got.sha === row.sha) return true;
+  const a = row.approxAt ? Date.parse(row.approxAt) : NaN;
+  return Math.abs(Date.parse(got.mergedAt) - a) <= GH_DATE_CORROBORATION_MS;
 }
 
 export interface RefreshOptions {
@@ -749,6 +934,45 @@ export interface RefreshOptions {
    * past the 90-day window loses its open head.
    */
   openHeads?: readonly { repo: string; prNumber: number }[];
+  /**
+   * The confirmations of PRs a session merged whose `merged_at` is missing or
+   * only a committer date (`SqliteStore.undatedMergeConfirms`, round-20 P4),
+   * newest first: each is dated from the pushed export when one lists its
+   * slug, else asked of `gh` for its `mergedAt` on the dating half's own
+   * budget (`MERGE_CONFIRM_GH_DATE_MAX_CALLS`), after the head half. Absent,
+   * none.
+   */
+  undated?: readonly UndatedConfirm[];
+  /**
+   * The next page of `undated` after a row (fix round 1 batch 3): the store's
+   * query is limited, and the holds and skips that decide what is asked live
+   * here, so the dating half pages past held and unaskable rows while it has
+   * budget. Absent, `undated` is all there is.
+   */
+  moreUndated?: (after: UndatedConfirm) => readonly UndatedConfirm[];
+  /**
+   * Every `merge_confirm` project (`SqliteStore.mergeConfirmProjects`, fix
+   * round 2 batch 1): with `repos` and `undated`'s projects, the one sibling
+   * set `confirmSlugFor` folds a `<checkout>-<suffix>` key against on every
+   * page, as `backfill-merged-at.ts` reads it.
+   */
+  confirmProjects?: readonly string[];
+}
+
+/**
+ * GitHub's `mergedAt` for one `gh pr view` answer, with the merge commit it
+ * names, or null when the PR is not merged.
+ */
+export function mergedAtFromGh(out: string): { mergedAt: string; sha: string } | null {
+  let j: any;
+  try {
+    j = JSON.parse(out);
+  } catch {
+    return null;
+  }
+  const at = isoInstant(j?.mergedAt);
+  const sha = j?.mergeCommit?.oid;
+  return j?.state === "MERGED" && at && typeof sha === "string" && sha ? { mergedAt: at, sha } : null;
 }
 
 /**
@@ -802,6 +1026,11 @@ export class MergeConfirmRefresher {
    * again in this process, whether or not the sink stored the row.
    */
   private readonly headAnswered = new Set<string>();
+  /**
+   * The dating half's holds (round-20 P4), `slug#N` → until when; `*` holds
+   * every row after a host-wide failure.
+   */
+  private readonly dateHold = new Map<string, number>();
   /** Export host → whether it was past the coverage limit when last seen. */
   private readonly exportStale = new Map<string, boolean>();
 
@@ -1000,13 +1229,138 @@ export class MergeConfirmRefresher {
     ) {
       await this.askHeads(opts, nowMs, budget, heads, new Set(ghRepos.keys()));
     }
+    // The dating half LAST, on its own share (round-20 P4, review finding b):
+    // it ran first on the shared budget in #326, and 30 undatable rows left a
+    // merged head ask `{asked: 0, deferred: 1}`.
+    const dated: DatingReport = { asked: 0, dated: 0 };
+    if (opts.undated?.length && opts.sink.setMergedAt) await this.askMergedAt(opts, nowMs, dated);
     return {
       ranAt,
       repos,
       throttled: null,
       caveat: MERGE_CONFIRM_STALE_CAVEAT,
       ...(heads.asked || heads.recorded || heads.deferred || heads.notMerged || heads.open || heads.failed ? { heads } : {}),
+      ...(dated.asked || dated.dated || dated.deferred || dated.stopped || dated.noSlug ? { dated } : {}),
     };
+  }
+
+  /**
+   * The dating half (round-20 P4, E10): a git confirmation's committer date
+   * is −67 to +61 min off GitHub's merge time in a merge-queue repo
+   * (measured), so each undated confirmation, newest first, takes GitHub's
+   * `mergedAt` when GitHub's merge commit is the row's sha or corroborates
+   * its committer date (`ghDateTakes`).
+   *
+   * THE EXPORT FIRST, as the confirm half does (review finding e): a slug a
+   * pushed export lists is dated from the export's `mergedAt` and never asked
+   * of `gh`; an owner an export covers is not asked at all
+   * (`ghNotAllowedReason`). The rest is asked of `gh` on
+   * `MERGE_CONFIRM_GH_DATE_MAX_CALLS`. An answer that cannot date the row is
+   * held `MERGE_CONFIRM_GH_UNDATABLE_HOLD_MS`; a transient failure of that
+   * PR `MERGE_CONFIRM_GH_RETRY_MS`; a host-wide failure (a rate limit, auth,
+   * the network, no `gh`) stops the half at once and holds every row
+   * `MERGE_CONFIRM_GH_RETRY_MS`, as the head half's `classifyGhFailure` does.
+   * The head half's own host-wide hold stops it too.
+   */
+  private async askMergedAt(opts: RefreshOptions, nowMs: number, dated: DatingReport): Promise<void> {
+    const runGh = opts.runGh ?? spawnGhPrView;
+    let budget = MERGE_CONFIRM_GH_DATE_MAX_CALLS;
+    // Expired holds go (fix round 1, finding 3): a stale `*` hid every later
+    // head-half host hold, and the map otherwise only grew. The head half's
+    // own map keeps its expired `*`: its backoff doubles on the count there.
+    for (const [k, until] of this.dateHold) if (nowMs >= until) this.dateHold.delete(k);
+    // Either half's live host-wide hold stops this half.
+    const hostHeld = () => {
+      const head = this.headHold.get("*")?.untilMs;
+      return (this.dateHold.get("*") ?? 0) > nowMs || (head ?? 0) > nowMs;
+    };
+    // Either half's live owner hold (an org's SAML enforcement) skips that owner.
+    const ownerHeld = (ownerKey: string) =>
+      (this.dateHold.get(ownerKey) ?? 0) > nowMs || (this.headHold.get(ownerKey)?.untilMs ?? 0) > nowMs;
+    const take = (u: UndatedConfirm, got: { mergedAt: string; sha: string }): boolean | null => {
+      if (!ghDateTakes(got, u)) return false;
+      try {
+        if (opts.sink.setMergedAt!({ ...u, mergedAt: got.mergedAt }) !== false) dated.dated++;
+        return true;
+      } catch {
+        return null;
+      }
+    };
+    // The backfill's resolution (fix round 1 batch 2, finding 1): a
+    // `<checkout>-<suffix>` key dates under its checkout's slug. A row that
+    // still has none is counted, never dropped silently. ONE project set for
+    // every page (fix round 2 batch 1, finding 2): built per page, a row's
+    // slug depended on whether its checkout's row shared its page.
+    const projects = [...new Set([...opts.repos, ...(opts.confirmProjects ?? []), ...(opts.undated ?? []).map((u) => u.project)])];
+    // Page by page (fix round 1 batch 3): 200+ newer rows held or unaskable
+    // here starved every older row when only the first page was read.
+    const seen = new Set<string>();
+    for (let page = opts.undated ?? []; page.length; ) {
+      for (const u of page) {
+        const slug = confirmSlugFor(u.project, opts.repoPaths, opts.repoUrls, projects);
+        if (!slug) {
+          dated.noSlug = (dated.noSlug ?? 0) + 1;
+          continue;
+        }
+        const remote = opts.remoteExports?.bySlug.get(slug.toLowerCase());
+        if (remote) {
+          const p = remote.prs.get(u.prNumber);
+          const at = p ? isoInstant(p.mergedAt) : null;
+          if (p && at && take(u, { mergedAt: at, sha: p.sha }) === null) return;
+          continue;
+        }
+        if (ghNotAllowedReason(slug, opts.remoteExports, opts.ghOwners, nowMs)) continue;
+        const k = `${slug.toLowerCase()}#${u.prNumber}`;
+        const ownerKey = ownerHoldKey(slug);
+        const until = this.dateHold.get(k);
+        if ((until !== undefined && nowMs < until) || ownerHeld(ownerKey)) continue;
+        if (hostHeld() || budget <= 0) {
+          dated.deferred = (dated.deferred ?? 0) + 1;
+          continue;
+        }
+        const res = await runGh(slug, u.prNumber);
+        if (!res.ok && res.notFound) {
+          // No binary: no call was made.
+          this.dateHold.set("*", nowMs + MERGE_CONFIRM_GH_RETRY_MS);
+          dated.stopped = "gh-missing";
+          dated.deferred = (dated.deferred ?? 0) + 1;
+          continue;
+        }
+        budget--;
+        dated.asked++;
+        if (!res.ok) {
+          const failure = classifyGhFailure(res);
+          if (failure === "not-found") this.dateHold.set(k, nowMs + MERGE_CONFIRM_GH_UNDATABLE_HOLD_MS);
+          else if (failure === "other") this.dateHold.set(k, nowMs + MERGE_CONFIRM_GH_RETRY_MS);
+          else if (failure === "auth" && ghFailureOwnerScoped(res.error)) this.dateHold.set(ownerKey, nowMs + MERGE_CONFIRM_GH_RETRY_MS);
+          else {
+            this.dateHold.set("*", nowMs + MERGE_CONFIRM_GH_RETRY_MS);
+            dated.stopped = failure;
+          }
+          continue;
+        }
+        const got = mergedAtFromGh(res.out);
+        const took = got ? take(u, got) : false;
+        if (took === null) return;
+        if (took) this.dateHold.delete(k);
+        else this.dateHold.set(k, nowMs + MERGE_CONFIRM_GH_UNDATABLE_HOLD_MS);
+      }
+      // A spent budget or a host hold stops the gh asks, not the paging, while
+      // an export may date a later row with no call (fix round 2 batch 1,
+      // finding 1); with no export, later rows could only be counted deferred.
+      // No cursor, or a page that repeats a row, ends it too: held rows spend
+      // no budget, so a cursor that fails to advance would loop.
+      const last = page[page.length - 1]!;
+      for (const u of page) seen.add(`${u.project}#${u.prNumber}`);
+      if (!opts.moreUndated || !last.confirmedAt) break;
+      if ((budget <= 0 || hostHeld()) && !opts.remoteExports?.bySlug.size) break;
+      try {
+        page = opts.moreUndated(last);
+      } catch {
+        break;
+      }
+      if (page.length && seen.has(`${page[0]!.project}#${page[0]!.prNumber}`)) break;
+    }
   }
 
   /**
@@ -1138,6 +1492,8 @@ export class MergeConfirmRefresher {
       const h = this.headHold.get(k);
       return h !== undefined && nowMs < h.untilMs;
     };
+    // Either half's live owner hold (an org's SAML enforcement) skips that owner.
+    const ownerHeld = (slug: string) => held(ownerHoldKey(slug)) || (this.dateHold.get(ownerHoldKey(slug)) ?? 0) > nowMs;
     const known = new Set((opts.knownHeads ?? []).map((h) => `${h.repo.toLowerCase()}#${h.prNumber}`));
     const seen = new Set<string>();
     const todo: { slug: string; pr: number; key: string }[] = [];
@@ -1156,7 +1512,7 @@ export class MergeConfirmRefresher {
       // Two repo keys of one repository name its PRs twice: asked, and counted, once.
       if (seen.has(key)) return;
       seen.add(key);
-      if (known.has(key) || this.headAnswered.has(key) || held(key)) return;
+      if (known.has(key) || this.headAnswered.has(key) || held(key) || ownerHeld(slug)) return;
       todo.push({ slug, pr, key });
     };
     for (const { repo, prNumber: pr } of [...(opts.merged ?? []), ...open]) {
@@ -1167,7 +1523,10 @@ export class MergeConfirmRefresher {
     for (const { repo: slug, prNumber: pr } of opts.openHeads ?? []) {
       if (!confirmHalf.has(`${slug.toLowerCase()}#${pr}`)) consider(slug, pr);
     }
-    if (held("*")) {
+    // Either half's live host hold (fix round 2 batch 2, finding 3): the
+    // dating half's `*` too, read only, so this half's backoff count on its
+    // own `*` is untouched.
+    if (held("*") || (this.dateHold.get("*") ?? 0) > nowMs) {
       heads.deferred += todo.length;
       return;
     }
@@ -1189,7 +1548,7 @@ export class MergeConfirmRefresher {
       const stop = (unasked: number) => {
         heads.deferred += todo.length - i - 1 + unasked;
       };
-      if (budget <= 0) {
+      if (budget <= 0 || ownerHeld(slug)) {
         heads.deferred++;
         continue;
       }
@@ -1203,8 +1562,11 @@ export class MergeConfirmRefresher {
       heads.asked++;
       const answer = res.ok ? headAnswerFromGh(slug, pr, res.out) : null;
       const failure = res.ok ? null : classifyGhFailure(res);
-      // GitHub answered: whatever held every ask is over.
-      if (failure === null || failure === "not-found" || failure === "other") this.headHold.delete("*");
+      const ownerRefused = failure === "auth" && ghFailureOwnerScoped(res.error);
+      // GitHub answered: whatever held every ask is over, and this owner's
+      // hold too unless the answer is that owner's refusal.
+      if (failure === null || failure === "not-found" || failure === "other" || ownerRefused) this.headHold.delete("*");
+      if (failure === null || failure === "not-found" || failure === "other") this.headHold.delete(ownerHoldKey(slug));
       let miss: string | null = null;
       if (answer && "headRef" in answer) {
         this.headHold.delete(key);
@@ -1242,6 +1604,7 @@ export class MergeConfirmRefresher {
       const kind = (failure ?? "other") as HeadAskFailure;
       const error = res.ok ? "gh answered MERGED with no head" : res.error;
       if (kind === "other") fail(kind, key, error);
+      else if (ownerRefused) fail(kind, ownerHoldKey(slug), error);
       else {
         fail(kind, "*", error);
         return stop(0);
@@ -1290,6 +1653,7 @@ function fromRemote(
         subject: p.subject,
         confirmedAt: remote.listedAt,
         source: "remote-gh",
+        mergedAt: isoInstant(p.mergedAt),
       });
       if (changed !== false) result.changed++;
       result.confirmed++;
@@ -1311,6 +1675,9 @@ export interface ServeConfirmStore extends ConfirmSink {
   answeredHeadAsks?(): { repo: string; prNumber: number }[];
   /** Stored `OPEN` head rows (fix round 1) — see `RefreshOptions.openHeads`. */
   openHeadAsks?(): { repo: string; prNumber: number }[];
+  /** Confirmations `gh` has not dated (round-20 P4) — see `RefreshOptions.undated`. */
+  undatedMergeConfirms?(sinceIso: string, limit?: number, after?: UndatedConfirm): UndatedConfirm[];
+  mergeConfirmProjects?(): string[];
 }
 
 /**
@@ -1354,6 +1721,8 @@ export function refreshFromServe(
   let merged: UnconfirmedPr[];
   let knownHeads: { repo: string; prNumber: number }[];
   let openHeads: { repo: string; prNumber: number }[];
+  let undated: UndatedConfirm[];
+  let confirmProjects: string[];
   let remoteExports: RemoteConfirmIndex | undefined;
   try {
     const aliases = repoAliasMap(opts.repoPaths);
@@ -1362,6 +1731,8 @@ export function refreshFromServe(
     merged = opts.store.pipelineMergedPrs?.(sinceIso, aliases) ?? [];
     knownHeads = opts.store.answeredHeadAsks?.() ?? [];
     openHeads = opts.store.openHeadAsks?.() ?? [];
+    undated = opts.store.undatedMergeConfirms?.(sinceIso) ?? [];
+    confirmProjects = opts.store.mergeConfirmProjects?.() ?? [];
     remoteExports = opts.loadRemoteExports?.();
     for (const err of remoteExports?.errors ?? []) log(`[merge-confirm] remote export unreadable: ${err}`);
     for (const line of refresher.noteExportAges(remoteExports, nowMs)) log(line);
@@ -1379,6 +1750,11 @@ export function refreshFromServe(
       merged,
       knownHeads,
       openHeads,
+      undated,
+      confirmProjects,
+      ...(opts.store.undatedMergeConfirms
+        ? { moreUndated: (after: UndatedConfirm) => opts.store.undatedMergeConfirms!(sinceIso, undefined, after) }
+        : {}),
       sinceIso,
       ...(opts.nowMs !== undefined ? { now: () => nowMs } : {}),
       ...(remoteExports ? { remoteExports } : {}),
@@ -1403,6 +1779,7 @@ export function refreshFromServe(
         log(`[merge-confirm] ${report.heads.open} open PR head ref${report.heads.open === 1 ? "" : "s"} recorded from gh`);
       }
       if (report.heads?.failed) log(`[merge-confirm] ${formatHeadFailures(report.heads)}`);
+      if (report.dated?.dated || report.dated?.stopped) log(`[merge-confirm] ${formatDatingLine(report.dated)}`);
       if (report.throttled || changed === 0) return report;
       const skipped = report.repos.filter((r) => r.skipped).length;
       log(
@@ -1412,6 +1789,15 @@ export function refreshFromServe(
       );
       return report;
     });
+}
+
+/** One line for a refresh's dating half (round-20 P4): the serve log's and the CLI's. */
+export function formatDatingLine(d: DatingReport): string {
+  return (
+    `merge times (gh or export): ${d.asked} asked, ${d.dated} dated, ${d.deferred ?? 0} deferred to a later refresh` +
+    (d.noSlug ? `, ${d.noSlug} with no GitHub repo (skipped)` : "") +
+    (d.stopped ? ` (stopped: ${d.stopped})` : "")
+  );
 }
 
 /** One line for a refresh's failed head asks, by kind, with the last error. */
