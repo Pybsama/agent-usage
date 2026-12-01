@@ -795,12 +795,12 @@
     {
       "name": "what a target credits (global, v37, branchTargetPr and the extractor)",
       "file": "global/CLAUDE.md",
-      "text": "The ledger credits a branch form only through a PR head it names, so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
+      "text": "The ledger credits a branch form only through a PR head it names, or one a rename in the same session gave it (markers v41), so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
     },
     {
       "name": "what a target credits (review-floor, v37, branchTargetPr and the extractor)",
       "file": "review-floor/SKILL.md",
-      "text": "The ledger credits a branch form only through a PR head it names, so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
+      "text": "The ledger credits a branch form only through a PR head it names, or one a rename in the same session gave it (markers v41), so `@<sha>`, `@uncommitted` and a base branch no head names take no merge, `local/` takes none on any ref, and a target line in the brief's leading block that it cannot read credits nothing and opens no other reading of the brief (markers v37)."
     },
     {
       "name": "the # verify: channel is a statement the ledger parses and the hook reads, not shown rendered (global, v40, E8; VERIFY_COMMENT_RE)",
@@ -851,6 +851,21 @@
       "name": "the copy rule: every other tool call is a copy except a leading # verify: line on an opus-implementer launch, and a verify clause in a # gate: line is a copy (review-floor, v40 fix round 3 channel sweep; VERIFY_COMMENT_RE, IMPLEMENTER_AGENT_TYPES)",
       "file": "review-floor/SKILL.md",
       "text": "Writing the line into a wiki-log entry, a squash-message body, or any other tool call is a copy, not the statement, with one exception: a leading `# verify:` line on an opus-implementer launch states a verify-pass line or its skip. A verify clause written inside a `# gate:` line on a merge command is a copy too."
+    },
+    {
+      "name": "a branch renamed before its review; the ledger follows only a same-session, same-repo git branch -m/-M/--move that ran (global, v41, renamedBranches and the branch-rename kind)",
+      "file": "global/CLAUDE.md",
+      "text": "Rename a branch before its review, so the target names the head the push will use: the ledger follows a later rename only when it ran and succeeded in the same session and repo as `git branch -m`, `-M` or `--move` (markers v41)."
+    },
+    {
+      "name": "a branch renamed before its review; the ledger follows only a same-session, same-repo git branch -m/-M/--move that ran (review-floor, v41, renamedBranches and the branch-rename kind)",
+      "file": "review-floor/SKILL.md",
+      "text": "Rename a branch before its review, so the target names the head the push will use: the ledger follows a later rename only when it ran and succeeded in the same session and repo as `git branch -m`, `-M` or `--move` (markers v41)."
+    },
+    {
+      "name": "a branch renamed before its review; the ledger follows only a same-session, same-repo git branch -m/-M/--move that ran (opencode, v41, renamedBranches and the branch-rename kind)",
+      "file": "opencode/review-floor.md",
+      "text": "Rename a branch before its review, so the target names the head the push will use: the ledger follows a later rename only when it ran and succeeded in the same session and repo as `git branch -m`, `-M` or `--move` (markers v41)."
     }
   ]
 }

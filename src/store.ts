@@ -32,6 +32,7 @@ import {
 import {
   PIPELINE_MARKERS_VERSION,
   type PendingMergeCommand,
+  type PendingRenameRow,
   type PipelineEvent,
   type ReviewRun,
   type SubagentMeta,
@@ -54,13 +55,18 @@ import {
   e11Bases,
   e11Refuses,
   PIPELINE_REVIEW_CROSS_SESSION_DAYS,
+  BRANCH_RENAME_MAX_HOPS,
   buildConfirmIndex,
   canonRepoKey,
   confirmFor,
   exportConfirmLookup,
   mergeSubjectArg,
   prTitleAgrees,
+  launchRepoResolver,
+  ledgerRepoCanon,
+  parseLaunchRepoToken,
   repoAliasMap,
+  targetRenameChain,
   repoFoldRoots,
   resolveNodeIdMerges,
   slugRepoKey,
@@ -2245,6 +2251,18 @@ const NO_UNTIL_MS = Date.parse("9999-12-31T23:59:59.999Z") + 1;
  * refused command's `# gate:` line is no gate. A row with no tool_use_id
  * (prose) is never refused. The `tool_use_id` index carries the lookup.
  */
+/**
+ * SQL: the `branch-rename` row aliased `alias` renamed something (v41 fix
+ * round 1 F1): its result minted `branch-rename-ok` in its own session, and
+ * no gate hook refused it. A denied or failed `git branch -m` is never
+ * followed, by the store's reach or by the ledger.
+ */
+export const renameRan = (alias: string): string =>
+  `EXISTS (SELECT 1 FROM pipeline_event k
+            WHERE k.kind = 'branch-rename-ok' AND k.tool_use_id = ${alias}.tool_use_id
+              AND ${alias}.tool_use_id <> '' AND k.session_id IS ${alias}.session_id)
+   AND ${notHookRefused(alias)}`;
+
 export const notHookRefused = (alias: string): string =>
   `NOT EXISTS (SELECT 1 FROM pipeline_event h
                 WHERE h.kind = 'hook-refused' AND h.tool_use_id = ${alias}.tool_use_id
@@ -5617,6 +5635,18 @@ export class SqliteStore
     return this.pendingMergeCommandsStmt.all(sessionId) as PendingMergeCommand[];
   }
 
+  pendingBranchRenames(sessionId: string): PendingRenameRow[] {
+    return this.db
+      .query(
+        `SELECT p.tool_use_id AS toolUseId, p.repo AS repo, p.quote AS quote FROM pipeline_event p
+          WHERE p.session_id = ? AND p.kind = 'branch-rename' AND p.tool_use_id <> ''
+            AND NOT EXISTS (SELECT 1 FROM pipeline_event ok
+                             WHERE ok.kind = 'branch-rename-ok' AND ok.tool_use_id = p.tool_use_id)
+          ORDER BY p.seq`,
+      )
+      .all(sessionId) as PendingRenameRow[];
+  }
+
   /** See `PipelineEventStore.knownRepoKeys`. */
   knownRepoKeys(): string[] {
     return (
@@ -6813,7 +6843,8 @@ export class SqliteStore
             WHERE pr_number IS NOT NULL AND session_id IN (${holes})`,
         ).map((r) => r.n),
       );
-      const branches = [...new Set(headRefs.filter((h) => mergedPrs.has(h.prNumber)).map((h) => h.headRef))];
+      // ...and any name a rename turned into one of those heads (v41).
+      const branches = this.renamedInto([...new Set(headRefs.filter((h) => mergedPrs.has(h.prNumber)).map((h) => h.headRef))]);
       if (branches.length) {
         const reachFrom = new Date(Date.parse(earliest) - reachMs).toISOString();
         launches.push(
@@ -6852,7 +6883,7 @@ export class SqliteStore
     if (exported.length) {
       const prs = [...new Set(exported.map((x) => x.prNumber))];
       const landedPrs = new Set(prs);
-      const heads = [...new Set(headRefs.filter((h) => h.mergedAt && landedPrs.has(h.prNumber)).map((h) => h.headRef))];
+      const heads = this.renamedInto([...new Set(headRefs.filter((h) => h.mergedAt && landedPrs.has(h.prNumber)).map((h) => h.headRef))]);
       const firstMerged = Math.min(...exported.map((x) => Date.parse(x.mergedAt)));
       const reachFrom = new Date(firstMerged - reachMs).toISOString();
       const loaded = new Set(launches.map((l) => l.toolUseId));
@@ -6876,15 +6907,57 @@ export class SqliteStore
         ).filter((l) => !loaded.has(l.toolUseId)),
       );
     }
-    // ...and the PR heads every loaded branch target names: the ledger credits
-    // a branch only when ONE merged PR had it.
-    const branchTargets = [
-      ...new Set(
-        launches
-          .filter((l) => l.prNumber === null && !!l.repo?.startsWith("=") && l.repo.includes("@"))
-          .map((l) => l.repo!.slice(l.repo!.indexOf("@") + 1)),
-      ),
+    // ...and the branch renames of every session a loaded branch target was
+    // launched in (v41): the ledger follows a target through its own session's
+    // renames made at or after the launch (`renamedBranches`).
+    const branchLaunches = launches.filter((l) => l.prNumber === null && !!l.repo?.startsWith("=") && l.repo.includes("@"));
+    const renameSessions = [...new Set(branchLaunches.map((l) => l.sessionId).filter((x): x is string => !!x))];
+    const branchRenames = renameSessions.length
+      ? (this.db
+          .query(
+            `SELECT ${evCols} FROM pipeline_event p
+              WHERE p.kind = 'branch-rename' AND p.session_id IN (${renameSessions.map(() => "?").join(", ")})
+                AND ${renameRan("p")}
+              ORDER BY p.timestamp`,
+          )
+          .all(...(renameSessions as never[])) as LedgerEvent[])
+      : [];
+    // ...and every repo the merge table has ever named, for resolving the repo
+    // word a launch writes (`huginn #5`) the same way on every route.
+    // `repoProjects` is the project half, read once and reused.
+    const repoProjects = this.mergeProjects();
+    const knownRepos = [
+      ...new Set([
+        ...(
+          this.db
+            .query(`SELECT DISTINCT repo AS r FROM pipeline_merge_event WHERE repo IS NOT NULL`)
+            .all() as { r: string }[]
+        ).map((r) => r.r),
+        ...repoProjects,
+      ]),
     ];
+    // The ledger's repo resolution, built from the same inputs (fix round 2
+    // batch 2 F3): the rename walk below is the ledger's `targetRenameChain`,
+    // so a rename in another repo derails neither. Every project the ledger
+    // folds by is in `repoProjects`, a subset of `knownRepos`.
+    const renameAliases = opts.repoAliases ?? repoAliasMap(opts.repoPaths);
+    const renameCanon = ledgerRepoCanon(renameAliases, merges.map((e) => e.project), knownRepos, repoProjects);
+    const resolveRenameRepo = launchRepoResolver(
+      new Set([...knownRepos, ...merges.flatMap((e) => (e.repo ? [e.repo] : []))].map(renameCanon)),
+      renameCanon,
+      renameAliases,
+      opts.repoUrls,
+    );
+    /** A branch launch's branch, then the names its session's renames gave it. */
+    const launchBranches = (l: (typeof launches)[number]): string[] => {
+      const word = parseLaunchRepoToken(l.repo!).word ?? "";
+      const branch = l.repo!.slice(l.repo!.indexOf("@") + 1);
+      const chain = targetRenameChain(word, l.sessionId, Date.parse(l.timestamp), branchRenames, resolveRenameRepo, renameCanon);
+      return [branch, ...chain.map((r) => r.name)];
+    };
+    // ...and the PR heads every loaded branch target names, or was renamed to:
+    // the ledger credits a branch only when ONE merged PR had it.
+    const branchTargets = [...new Set(branchLaunches.flatMap(launchBranches))];
     const prHeads = this.prHeadRefs(branchTargets, headRefs, {
       repoAliases: opts.repoAliases ?? repoAliasMap(opts.repoPaths),
       repoUrls: opts.repoUrls,
@@ -6980,8 +7053,8 @@ export class SqliteStore
       ...reviewSkillTargets,
       // A branch target's candidate PRs, from the launch's time (v26).
       ...prHeads.flatMap((h) => {
-        const at = launches
-          .filter((l) => l.prNumber === null && l.repo?.endsWith(`@${h.headRef}`))
+        const at = branchLaunches
+          .filter((l) => launchBranches(l).includes(h.headRef))
           .reduce<string | null>((t, l) => (t === null || l.timestamp < t ? l.timestamp : t), null);
         return at ? [{ prNumber: h.prNumber, timestamp: at }] : [];
       }),
@@ -6999,20 +7072,6 @@ export class SqliteStore
         )
         .all(...([firstLaunch, ...namedPrs] as never[])) as LedgerEvent[];
     }
-    // ...and every repo the merge table has ever named, for resolving the repo
-    // word a launch writes (`huginn #5`) the same way on every route.
-    // `repoProjects` is the project half, read once and reused.
-    const repoProjects = this.mergeProjects();
-    const knownRepos = [
-      ...new Set([
-        ...(
-          this.db
-            .query(`SELECT DISTINCT repo AS r FROM pipeline_merge_event WHERE repo IS NOT NULL`)
-            .all() as { r: string }[]
-        ).map((r) => r.r),
-        ...repoProjects,
-      ]),
-    ];
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because
     // losing one understates the alarm rather than overstating it.
@@ -7133,6 +7192,7 @@ export class SqliteStore
       reviewSkillTargets,
       reviewForks,
       prHeads,
+      branchRenames,
       reviews,
       confirms,
       campaignSessions: new Set([
@@ -8189,6 +8249,36 @@ export class SqliteStore
       .query(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'pr_head_ref'`)
       .get();
     return this.prHeadRefTable;
+  }
+
+  /**
+   * `heads` plus every name a stored `branch-rename` (`<old>:<new>`, v41)
+   * turned into one of them, through a chain of at most
+   * `BRANCH_RENAME_MAX_HOPS`: the branch reaches load a launch reviewed under
+   * an old name. Only renames that ran (`renameRan`, fix round 1 F1), any
+   * session's and any repo's: which one counts (the launch's own, in the
+   * target's repo, at or after it) is the ledger's call (`renamedBranches`).
+   */
+  private renamedInto(heads: string[]): string[] {
+    const out = new Set(heads);
+    let frontier = heads;
+    for (let hop = 0; hop < BRANCH_RENAME_MAX_HOPS && frontier.length; hop++) {
+      // `<old>:<new>` or `<old>:<new> <repo key>` (fix round 1 F2): `<new>`
+      // ends at the first space, since a ref name holds no space or `:`.
+      const rows = this.db
+        .query(
+          `SELECT DISTINCT substr(p.repo, 1, instr(p.repo, ':') - 1) AS old FROM pipeline_event p
+            WHERE p.kind = 'branch-rename' AND instr(p.repo, ':') > 1 AND ${renameRan("p")}
+              AND (CASE WHEN instr(p.repo, ' ') > 0
+                        THEN substr(p.repo, instr(p.repo, ':') + 1, instr(p.repo, ' ') - instr(p.repo, ':') - 1)
+                        ELSE substr(p.repo, instr(p.repo, ':') + 1) END)
+                  IN (${frontier.map(() => "?").join(", ")})`,
+        )
+        .all(...(frontier as never[])) as { old: string }[];
+      frontier = rows.map((r) => r.old).filter((o) => !out.has(o));
+      for (const o of frontier) out.add(o);
+    }
+    return [...out];
   }
 
   /**

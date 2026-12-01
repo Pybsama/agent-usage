@@ -854,3 +854,60 @@ row carries. The markers floor reads only the sessions holding a reported row.
 No cross-session fold (claude-usage #327). Needs migration 21 (applied by
 serve on restart), then `make rebuild-pipeline`, then `make
 backfill-merged-at`.
+
+41 — round-20 P5, review credit. Two extraction changes and the ledger rule
+that reads the second:
+- **Mixed target blocks.** A review launch whose target block names PRs and
+  branches stores one event per PR line, then one per branch line, under the
+  launch's `tool_use_id`. Before, `declared.prs.length ? prs : branches`
+  dropped every branch line of a block that named a PR: example-org/meadow-e2e-tests
+  #417's opencode reviewer named meadow-docker-compose #170 first and
+  `@8430-kosovo-fnr` (#417's head) second, and credited only #170.
+- **The `branch-rename` kind.** `git [-C <dir>] branch -m|-M|--move <old>
+  <new>` at command position, both names literal, stores `repo = <old>:<new>`
+  (`branchRenames`). The ledger follows a branch target that matches no head
+  through the renames of its launch's own session made at or after the launch
+  (`renamedBranches`, at most 8 hops) and credits the PR whose head a renamed
+  name is, head match or nothing as in v37. The store loads those renames per
+  launch session, asks for the renamed names' heads, and the cross-session and
+  landed-unledgered branch reaches also match a launch whose old name renames
+  into a merged PR's head (`renamedInto`). example-org/meadow-api #3626 and
+  example-org/meadow-web #3339 were reviewed under names `git branch -m` changed
+  before the push.
+- `PIPELINE_MARKERS_SOURCE` moves cf06045 → b38b1b5, claude-skills #52's
+  squash commit (through branch commits 865e354 and eedd687). Clauses
+  62 → 65: the rename sentence in `global/CLAUDE.md`, `review-floor/SKILL.md`
+  and `opencode/review-floor.md`. No anchor or count moves.
+- Fix round 1 batch 1: the rename row's `repo` becomes `<old>:<new> <repo
+  key>` (the repo it ran in, `-C` or the shell's directory; no key when that
+  cannot be read, and then it is never followed), and a new kind
+  `branch-rename-ok`, minted from the result, says the rename ran, by rule C
+  since fix round 2 (`renameResultRan`: no veto, and git did not complain
+  with stderr visible and the exit its own or unguarded, or the output shows
+  the new branch checked out; #3626's rename ran in a block a later command
+  exited 1; open cases in claude-usage #333), never a denial, an opencode part in `error`, a kill or a background start (6 of 16
+  real rows renamed nothing: 3 opencode permission denials, 3 `fatal: no
+  branch named`). The ledger follows only renames that ran, in the target's
+  repo, and credits a merged PR by the name the branch carried at its merge
+  time (fix round 2 batch 3; the chain's end until then), so a name renamed
+  away no longer credits a later PR that reuses it.
+- Stored rows: `make rebuild-pipeline` (a rename row stored before fix round 1
+  keeps its old `repo` under `--force`, and is not followed).
+- Fix round 2 batch 2: the rename's repo key resolves a literal relative `cd`
+  against where the shell stood, and is absent (never followed) after a
+  directory change it cannot read (`pushd`, `popd`, `cd -`, `cd $VAR`, a bare
+  or nested `cd`, `builtin cd`, `eval`), and an opencode workdir in no known
+  repo keys as its own path; before, those fell back to the entry's project. The ledger
+  follows a rename only when its key canonicalises to exactly the target's
+  repo (`repoPaths` aliases and the worktree folds); the last-segment match is
+  gone. The store's walk is the ledger's (`targetRenameChain`).
+- Fix round 2 batch 3: a merged PR credits when its head is the name the
+  branch carried at that PR's merge time (`mergedAt`), an open PR by the
+  chain's end. Before, only the chain's end credited, so a housekeeping
+  rename after the merge took the credit away; a name renamed away before
+  the merge still credits nothing. `branchMoveArgs` reads `git branch`'s
+  options as git 2.54 does: the batch-2 parser stored nothing for 11
+  spellings git renames on (`-r -m a b`, `-a -m a b`, `--no-move -m`,
+  `--no-force -m` and the other `--no-` forms, `--set-upstream -m`, `-m
+  --end-of-options a b`). A table of 176 spellings is checked against real
+  git and the extractor.

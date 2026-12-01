@@ -1,0 +1,265 @@
+// Round-20 P5: review credit (markers v41).
+//
+// 1. A target block naming a PR AND a branch stores both (example-org/meadow-e2e-tests
+//    #417: its branch line `@8430-kosovo-fnr`, #417's head, was dropped because
+//    the same block named meadow-docker-compose #170 first).
+// 2. A branch renamed with `git branch -m` after its review credits the PR whose
+//    head the new name became (example-org/meadow-api #3626, example-org/meadow-web #3339),
+//    when the rename ran in the launch's own session at or after the launch.
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as ledgerModule from "../src/pipeline-ledger";
+import { buildPipelineLedger, type LedgerEvent } from "../src/pipeline-ledger";
+import {
+  PIPELINE_MARKERS_VERSION,
+  newPipelineScanState,
+  pipelineEventsFromEntry,
+  type PipelineEvent,
+} from "../src/pipeline-markers";
+import { SqliteStore } from "../src/store";
+
+const E2E = "example-org/meadow-e2e-tests";
+const COMPOSE = "example-org/meadow-docker-compose";
+const API = "example-org/meadow-api";
+const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/Users/rune/source/acme/meadow-api", host: "h" };
+const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r20p5-"));
+
+/** One tool_use block through the real extractor. */
+function extract(
+  block: { name: string; input: Record<string, unknown> },
+  opts: { sessionId?: string; timestamp?: string; uuid?: string; id?: string } = {},
+): PipelineEvent[] {
+  return pipelineEventsFromEntry(
+    {
+      type: "assistant",
+      uuid: opts.uuid ?? "u1",
+      sessionId: opts.sessionId ?? "s1",
+      timestamp: opts.timestamp ?? "2026-11-20T10:16:26.841Z",
+      message: { role: "assistant", content: [{ type: "tool_use", id: opts.id ?? "tu1", ...block }] },
+    },
+    ctx,
+    newPipelineScanState(),
+  );
+}
+const launch = (prompt: string, opts: Parameters<typeof extract>[1] = {}) =>
+  extract({ name: "Agent", input: { subagent_type: "code-reviewer", prompt } }, opts).filter((e) => e.kind === "review-launch");
+const bash = (command: string, opts: Parameters<typeof extract>[1] = {}) =>
+  extract({ name: "Bash", input: { command } }, opts).filter((e) => e.kind === "branch-rename");
+
+/**
+ * A rename command and its clean result through one scan state: the result
+ * mints the `branch-rename-ok` the store requires before it follows the
+ * rename (fix round 1 F1).
+ */
+function ranRename(command: string, opts: Parameters<typeof extract>[1] = {}): PipelineEvent[] {
+  const state = newPipelineScanState();
+  const sessionId = opts.sessionId ?? "s1";
+  const timestamp = opts.timestamp ?? "2026-11-20T10:16:26.841Z";
+  const id = opts.id ?? "tu1";
+  return [
+    ...pipelineEventsFromEntry(
+      { type: "assistant", uuid: opts.uuid ?? "u1", sessionId, timestamp, message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } },
+      ctx,
+      state,
+    ),
+    ...pipelineEventsFromEntry(
+      { type: "user", uuid: `${opts.uuid ?? "u1"}r`, sessionId, timestamp, message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: "" }] } },
+      ctx,
+      state,
+    ),
+  ].filter((e) => e.kind === "branch-rename" || e.kind === "branch-rename-ok");
+}
+
+// #417's brief, as its leading block reads (the body trimmed).
+const BRIEF_417 =
+  "Review target: https://github.com/example-org/meadow-docker-compose/pull/170\n" +
+  "Review target: example-org/meadow-e2e-tests@8430-kosovo-fnr\n\n" +
+  "Two linked changes for Jira MEADOW-8430. Read-only: never edit, commit or push in the shared trees.";
+
+describe("a target block naming a PR and a branch (#417)", () => {
+  test("stores the PR line and the branch line, PRs first, under the launch's tool_use_id", () => {
+    const events = launch(BRIEF_417);
+    expect(events.map((e) => [e.prNumber, e.repo])).toEqual([
+      [170, `=${COMPOSE}`],
+      [null, `=${E2E}@8430-kosovo-fnr`],
+    ]);
+    expect(new Set(events.map((e) => e.toolUseId))).toEqual(new Set(["tu1"]));
+    expect(new Set(events.map((e) => e.seq)).size).toBe(2);
+    expect(events.every((e) => e.markersVersion === PIPELINE_MARKERS_VERSION)).toBe(true);
+  });
+
+  test("a branch line before the PR line is stored too", () => {
+    const events = launch(
+      "Review target: example-org/meadow-e2e-tests@8430-kosovo-fnr\nReview target: https://github.com/example-org/meadow-docker-compose/pull/170\n\nReview both.",
+    );
+    expect(events.map((e) => [e.prNumber, e.repo])).toEqual([
+      [170, `=${COMPOSE}`],
+      [null, `=${E2E}@8430-kosovo-fnr`],
+    ]);
+  });
+});
+
+/** A store with merges, a reviewer's launch events and its verdict. */
+function seedStore(
+  store: SqliteStore,
+  merges: { pr: number; repo: string; at: string; session?: string }[],
+  launchEvents: PipelineEvent[],
+) {
+  const pipe = (over: Partial<PipelineEvent> & { uuid: string; kind: PipelineEvent["kind"] }) =>
+    store.upsertPipelineEvent({
+      host: "macpro",
+      sessionId: "s1",
+      toolUseId: "",
+      seq: 0,
+      timestamp: "2026-11-20T12:00:00.000Z",
+      project: "/Users/rune/source/acme/meadow-api",
+      prNumber: null,
+      repo: null,
+      quote: "q",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+      ...over,
+    });
+  merges.forEach(({ pr, repo, at, session }) => {
+    const sessionId = session ?? "s1";
+    pipe({ uuid: `m${pr}`, kind: "merge-cmd", sessionId, toolUseId: `tm${pr}`, prNumber: pr, repo, timestamp: at, quote: `gh pr merge ${pr} -R ${repo}` });
+    pipe({ uuid: `ok${pr}`, kind: "merge-ok", sessionId, toolUseId: `tm${pr}`, prNumber: pr, repo, timestamp: at });
+  });
+  for (const e of launchEvents) store.upsertPipelineEvent({ ...e, host: "macpro" });
+  const ids = [...new Set(launchEvents.filter((e) => e.kind === "review-launch").map((e) => e.toolUseId))];
+  for (const id of ids) {
+    const first = launchEvents.find((e) => e.toolUseId === id)!;
+    store.upsertLink({ toolUseId: id, agentId: `ag_${id}` });
+    store.upsertReviewRun({
+      agentId: `ag_${id}`,
+      sessionId: first.sessionId,
+      timestamp: first.timestamp,
+      findingsCount: 1,
+      empirical: true,
+      verdictQuote: "Verdict: 1 findings",
+      source: "handback",
+      markersVersion: PIPELINE_MARKERS_VERSION,
+    });
+  }
+}
+const reviewedOf = (store: SqliteStore, since = "2026-11-15T00:00:00.000Z") =>
+  buildPipelineLedger(store.pipelineLedgerInput(since, { repoPaths: { "example-org/meadow-api": "/Users/rune/source/acme/meadow-api", "example-org/meadow-web": "/Users/rune/source/acme/meadow-web" } }))
+    .merges.filter((m) => m.reviewed)
+    .map((m) => [m.prNumber, m.review.placedBy])
+    .sort((a, b) => (a[0] as number) - (b[0] as number));
+
+describe("#417 end to end: extractor, store and ledger", () => {
+  test("the branch line credits #417 through its GitHub head; the PR line still credits #170", () => {
+    const dir = scratch();
+    try {
+      const store = new SqliteStore(join(dir, "s.db"), { host: "macpro" });
+      seedStore(
+        store,
+        [
+          { pr: 170, repo: COMPOSE, at: "2026-11-20T11:00:00.000Z" },
+          { pr: 417, repo: E2E, at: "2026-11-20T18:37:20.000Z" },
+        ],
+        launch(BRIEF_417),
+      );
+      store.upsertPrHeadRef({ repo: E2E, prNumber: 417, headRef: "8430-kosovo-fnr", mergedAt: "2026-11-20T18:37:20Z" });
+      expect(reviewedOf(store)).toEqual([
+        [170, { url: 1 }],
+        [417, { head: 1 }],
+      ]);
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("the branch-rename kind", () => {
+  test("`git branch -m <old> <new>` stores old:new, in every spelling of the move flag", () => {
+    const cmd = "git branch -m utstedt-a1-admin-hoppet-over MEADOW-8420-a1-admin-hoppet-over && git status --short";
+    const [e] = bash(cmd);
+    // ...then the repo it ran in (fix round 1 F2): here the session's project.
+    expect(e).toMatchObject({
+      kind: "branch-rename",
+      repo: "utstedt-a1-admin-hoppet-over:MEADOW-8420-a1-admin-hoppet-over /Users/rune/source/acme/meadow-api",
+      toolUseId: "tu1",
+    });
+    expect(e!.quote).toContain("git branch -m utstedt-a1-admin-hoppet-over");
+    for (const c of ["git branch -M a b", "git branch --move a b", "cd /x && git -C /y/z branch -m a b", "git branch -m -f a b"]) {
+      expect(bash(c).map((x) => x.repo!.split(" ")[0])).toEqual(["a:b"]);
+    }
+    // Two renames in one block: both, each its own seq.
+    const two = bash("git branch -m a b; git branch -m b c");
+    expect(two.map((x) => x.repo!.split(" ")[0])).toEqual(["a:b", "b:c"]);
+    expect(new Set(two.map((x) => x.seq)).size).toBe(2);
+  });
+
+  test("no rename: the one-argument form, a quoted mention, an expansion, other branch verbs", () => {
+    for (const c of [
+      "git branch -m MEADOW-1-new",
+      'echo "git branch -m a b"',
+      "git branch -m $OLD b",
+      "git branch -d a b",
+      "git branch a b",
+      "git log --oneline -1 # git branch -m a b",
+      "gh pr view 1 && git checkout -b a b",
+    ]) {
+      expect(bash(c)).toEqual([]);
+    }
+  });
+});
+
+describe("renamedBranches: the chain a reviewed branch was renamed through", () => {
+  const ev = (sessionId: string, timestamp: string, repo: string): LedgerEvent =>
+    ({ sessionId, timestamp, repo, uuid: `${sessionId}${timestamp}`, toolUseId: "", seq: 0, prNumber: null, quote: "", project: "p" }) as LedgerEvent;
+  const at = Date.parse("2026-11-16T11:16:00.000Z");
+  test("same session, at or after the launch, followed through a chain", () => {
+    // Read off the namespace, so the rest of this file runs on a build without it.
+    const renamedBranches = (ledgerModule as unknown as Record<string, typeof import("../src/pipeline-ledger").renamedBranches>).renamedBranches!;
+    const renames = [ev("s1", "2026-11-16T11:30:00.000Z", "a:b"), ev("s1", "2026-11-16T11:40:00.000Z", "b:c")];
+    const names = (...args: Parameters<typeof renamedBranches>) => renamedBranches(...args).map((r) => r.name);
+    expect(names("a", "s1", at, renames)).toEqual(["b", "c"]);
+    // A rename before the launch, or in another session, is not this review's branch.
+    expect(names("a", "s1", at, [ev("s1", "2026-11-16T11:00:00.000Z", "a:b")])).toEqual([]);
+    expect(names("a", "s1", at, [ev("s2", "2026-11-16T11:30:00.000Z", "a:b")])).toEqual([]);
+    expect(names("a", null, at, renames)).toEqual([]);
+    // Renamed away and back: the walk ends on the name the branch carries now
+    // (fix round 1 batch 2 F1; it used to stop at `b`).
+    expect(names("a", "s1", at, [ev("s1", "2026-11-16T11:30:00.000Z", "a:b"), ev("s1", "2026-11-16T11:31:00.000Z", "b:a")])).toEqual(["b", "a"]);
+  });
+});
+
+describe("#3626 end to end: a branch renamed after its review", () => {
+  const REVIEW = "Review target: example-org/meadow-api@utstedt-a1-admin-hoppet-over\n\nReview the single commit `adbc3cd6d9` on branch `utstedt-a1-admin-hoppet-over`.";
+  const RENAME = "git branch -m utstedt-a1-admin-hoppet-over MEADOW-8420-a1-admin-hoppet-over && git status --short";
+  const HEAD = { repo: API, prNumber: 3626, headRef: "MEADOW-8420-a1-admin-hoppet-over", mergedAt: "2026-11-21T15:43:53Z" };
+  const run = (renameOpts: Parameters<typeof extract>[1] | null, mergeSession = "s1") => {
+    const dir = scratch();
+    try {
+      const store = new SqliteStore(join(dir, "s.db"), { host: "macpro" });
+      const events = [
+        ...launch(REVIEW, { timestamp: "2026-11-16T11:16:31.063Z", id: "tl", uuid: "ul" }),
+        ...(renameOpts ? ranRename(RENAME, { id: "tr", uuid: "ur", ...renameOpts }) : []),
+      ];
+      seedStore(store, [{ pr: 3626, repo: API, at: "2026-11-21T15:43:53.000Z", session: mergeSession }], events);
+      store.upsertPrHeadRef(HEAD);
+      return reviewedOf(store);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+
+  test("the rename in the launch's session after it: #3626 reviewed, placed by head", () => {
+    expect(run({ timestamp: "2026-11-16T11:32:55.000Z" })).toEqual([[3626, { head: 1 }]]);
+  });
+
+  test("...and when another session merged it (the cross-session branch reach)", () => {
+    expect(run({ timestamp: "2026-11-16T11:32:55.000Z" }, "s_other")).toEqual([[3626, { head: 1 }]]);
+  });
+
+  test("no rename, a rename before the launch, or one in another session: nothing", () => {
+    expect(run(null)).toEqual([]);
+    expect(run({ timestamp: "2026-11-16T11:00:00.000Z" })).toEqual([]);
+    expect(run({ timestamp: "2026-11-16T11:32:55.000Z", sessionId: "s2" })).toEqual([]);
+  });
+});

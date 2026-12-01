@@ -599,6 +599,14 @@ export function readOpencodePipeline(
           type: "user",
           uuid: `${r.id}/result`,
           timestamp: iso(end),
+          // A completed part's numeric exit, so a non-zero one reads as "ran"
+          // (a `branch-rename` result, v41 fix round 1 F1); a killed part
+          // (`KILLED_TRAILER`) and a part in `error` carry none.
+          ...(state.status === "completed" &&
+          typeof state?.metadata?.exit === "number" &&
+          !(typeof state.output === "string" && KILLED_TRAILER.test(state.output))
+            ? { opencodeExit: state.metadata.exit }
+            : {}),
           message: {
             role: "user",
             content: [

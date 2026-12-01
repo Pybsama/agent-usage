@@ -93,7 +93,7 @@ import { dirname, join } from "node:path";
  * current one — is in `docs/pipeline-markers-changelog.md`. A bump adds its
  * entry there.
  */
-export const PIPELINE_MARKERS_VERSION = 40;
+export const PIPELINE_MARKERS_VERSION = 41;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -316,9 +316,23 @@ export const PIPELINE_MARKERS_VERSION = 40;
  * batch 3 re-pins two review-floor anchors (the template sentence names the
  * slot positions; "what answers it" names the skip's item count); no count
  * moves.
+ *
+ * cf06045 → 865e354 (v41, round-20 P5, branch `r20-p5-rename-rule` on
+ * cf06045): one sentence after the target rule in both mandate files and in
+ * `opencode/review-floor.md` (rename a branch before its review; the ledger
+ * follows only a same-session `git branch -m`), pinned by three clauses. No
+ * anchor or pinned count moves. Re-pin to the squash commit when it lands.
+ *
+ * 865e354 → eedd687 (v41 fix round 1 batch 2 F3, same branch): the rename
+ * sentence says what the follow reads (ran and succeeded, same session and
+ * repo, `-m`/`-M`/`--move`), three clauses re-pinned; the v37 "what a target
+ * credits" sentence adds "or one a rename in the same session gave it", two
+ * anchors re-pinned. No count moves.
+ *
+ * eedd687 → b38b1b5 (v41): claude-skills #52's squash commit; no text change.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ cf06045";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ b38b1b5";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
@@ -649,6 +663,29 @@ export type PipelineEventKind =
    * by its parseable target lines or, with none, by the prose rules.
    */
   | "review-target-malformed"
+  /**
+   * A Bash block that renamed a branch (v41, round-20 P5): `git [-C <dir>]
+   * branch -m|-M|--move <old> <new>` at command position, both names literal.
+   * `repo` holds `<old>:<new> <repo key>` (a ref name cannot contain `:` or a
+   * space; the key is where it ran, `renameRepo`, fix round 1 F2), or
+   * `<old>:<new>` when that cannot be read; `pr_number` is null. The quote
+   * starts with the command context (`renameContextTag`, fix round 2). Followed only
+   * once its result mints `branch-rename-ok` (fix round 1 F1). The ledger follows it from a branch target of a launch in the SAME
+   * session, made at or after the launch (`renamedBranches`): example-org/meadow-api
+   * #3626 and example-org/meadow-web #3339 were reviewed under a name `git branch -m`
+   * changed before the push. See `branchRenames`.
+   */
+  | "branch-rename"
+  /**
+   * A `branch-rename` command's RESULT said it ran (v41 fix round 1 F1), on
+   * the same `tool_use_id`, by rule C (fix round 2, `renameResultRan`). The
+   * ledger follows only a rename with one (and no `hook-refused`): a denied
+   * or failed `git branch -m` renamed nothing. Minted at result time because
+   * rows are insert-only and the command row exists before any result; an
+   * append-resume read seeds the commands still waiting
+   * (`PipelineEventStore.pendingBranchRenames`).
+   */
+  | "branch-rename-ok"
   /**
    * A tool call a gate hook REFUSED (markers v39, round-20 P3), keyed on the
    * call's `tool_use_id` (an opencode part id), quoting the refusal. Minted
@@ -2849,6 +2886,326 @@ export function mergeVerbs(reading: Pick<ShellReading, "view" | "code" | "outsid
   return out;
 }
 
+/** git's global options that take the next word as their value. */
+const GIT_VALUE_OPTIONS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"]);
+/**
+ * What a `git branch` option does to the parse of a move (v41 fix round 2
+ * batch 3 F2: `builtin/branch.c` of git 2.54, every spelling in
+ * test/review-credit-r20p5-fix2b3.test.ts run through real git). `act`: the
+ * state it sets, which its `--no-` form clears; a move needs `move` set and
+ * every other act clear when parsing ends (git's `noncreate_actions > 1`).
+ * `arg`: `none` (a value is an error), `opt` (a value only after `=`, or the
+ * bundle's rest for a short one), `req` (the next word otherwise). `ok`: the
+ * values git accepts for `opt`. `noneg`: no `--no-` form.
+ */
+type GitBranchOpt = { act?: string; arg: "none" | "opt" | "req"; ok?: (v: string) => boolean; noneg?: true };
+const GIT_COLUMN_WORDS = new Set(["always", "never", "auto", "plain", "column", "row", "dense", "nodense"]);
+const GIT_BRANCH_OPTS: Record<string, GitBranchOpt> = {
+  verbose: { arg: "none" },
+  quiet: { arg: "none" },
+  track: { arg: "opt", ok: (v) => v === "direct" || v === "inherit" },
+  "set-upstream": { arg: "none" },
+  "set-upstream-to": { act: "upstream", arg: "req" },
+  "unset-upstream": { act: "unset-upstream", arg: "none" },
+  color: { arg: "opt", ok: (v) => ["always", "never", "auto"].includes(v.toLowerCase()) },
+  // `-r`/`-a` choose what a LISTING shows: `git branch -r -m a b` renames the local `a`.
+  remotes: { arg: "none", noneg: true },
+  all: { arg: "none", noneg: true },
+  // The filters force a listing (`list = 1`), which conflicts with a move.
+  contains: { act: "filter", arg: "opt", noneg: true },
+  "no-contains": { act: "filter", arg: "opt", noneg: true },
+  with: { act: "filter", arg: "opt", noneg: true },
+  without: { act: "filter", arg: "opt", noneg: true },
+  merged: { act: "filter", arg: "opt", noneg: true },
+  "no-merged": { act: "filter", arg: "opt", noneg: true },
+  "points-at": { act: "filter", arg: "req" },
+  abbrev: { arg: "opt", ok: (v) => /^\s*[+-]?\d+$/.test(v) },
+  delete: { act: "delete", arg: "none" },
+  move: { act: "move", arg: "none" },
+  copy: { act: "copy", arg: "none" },
+  list: { act: "list", arg: "none" },
+  "show-current": { act: "show-current", arg: "none" },
+  "create-reflog": { arg: "none" },
+  "edit-description": { act: "edit-description", arg: "none" },
+  force: { arg: "none" },
+  column: { arg: "opt", ok: (v) => v.split(/[ ,]+/).every((w) => !w || GIT_COLUMN_WORDS.has(w)) },
+  sort: { arg: "req" },
+  "ignore-case": { arg: "none" },
+  // git refuses `--recurse-submodules` beside any non-create action (exit 128).
+  "recurse-submodules": { act: "recurse", arg: "none" },
+  format: { arg: "req" },
+  "omit-empty": { arg: "none" },
+};
+/** Short options, by their long twin. */
+const GIT_BRANCH_SHORT: Record<string, string> = {
+  v: "verbose", q: "quiet", t: "track", u: "set-upstream-to", r: "remotes", a: "all",
+  d: "delete", D: "delete", m: "move", M: "move", c: "copy", C: "copy", l: "list", f: "force", i: "ignore-case",
+};
+
+/**
+ * A long option's spelling (`--mov`, `--no-mo`) as git's parse-options reads
+ * it: an exact name or `no-`name first, else the ONE option whose name or
+ * negated name it is a prefix of; none, or several (`--no-m`: `no-move` and
+ * `no-merged`), is null (git exits 129).
+ */
+function gitBranchLong(spelled: string): { name: string; unset: boolean } | null {
+  const forms: { form: string; name: string; unset: boolean }[] = [];
+  for (const [name, o] of Object.entries(GIT_BRANCH_OPTS)) {
+    forms.push({ form: name, name, unset: false });
+    if (!o.noneg) forms.push({ form: `no-${name}`, name, unset: true });
+  }
+  const exact = forms.find((f) => f.form === spelled);
+  if (exact) return exact;
+  const hits = forms.filter((f) => f.form.startsWith(spelled));
+  return spelled && hits.length && hits.every((h) => h.name === hits[0]!.name && h.unset === hits[0]!.unset) ? hits[0]! : null;
+}
+
+/**
+ * The `<old> <new>` of a `git branch` argument list that moves a branch, or
+ * null. Options are read the way git 2.54 reads them (`GIT_BRANCH_OPTS`):
+ * anywhere in the list until `--` or `--end-of-options`, a long one by its
+ * unique prefix, short ones bundled (`-mf`), a value never a name, and a
+ * `--no-` form clearing what its option set (`-d --no-delete -m a b` renames).
+ * A move left beside another action, an unknown option, a value git refuses,
+ * or any count of names but two is null: the one-name form renames the current
+ * branch, which the command does not name, and three names is a git error.
+ */
+function branchMoveArgs(rest: readonly string[]): [string, string] | null {
+  const acts = new Set<string>();
+  const names: string[] = [];
+  const apply = (name: string, unset: boolean) => {
+    const act = GIT_BRANCH_OPTS[name]!.act;
+    if (act) unset ? acts.delete(act) : acts.add(act);
+  };
+  for (let i = 0; i < rest.length; i++) {
+    const w = rest[i]!;
+    if (!w.startsWith("-") || w === "-") {
+      names.push(w);
+      continue;
+    }
+    if (w === "--" || w === "--end-of-options") {
+      names.push(...rest.slice(i + 1));
+      break;
+    }
+    if (w.startsWith("--")) {
+      const eq = w.indexOf("=");
+      const hit = gitBranchLong(eq < 0 ? w.slice(2) : w.slice(2, eq));
+      if (!hit) return null;
+      const o = GIT_BRANCH_OPTS[hit.name]!;
+      if (eq >= 0 && (hit.unset || o.arg === "none")) return null;
+      if (!hit.unset && o.arg === "opt" && eq >= 0 && o.ok && !o.ok(w.slice(eq + 1))) return null;
+      if (!hit.unset && o.arg === "req" && eq < 0 && ++i >= rest.length) return null;
+      apply(hit.name, hit.unset);
+      continue;
+    }
+    for (let k = 1; k < w.length; k++) {
+      const name = GIT_BRANCH_SHORT[w[k]!];
+      if (!name) return null;
+      const o = GIT_BRANCH_OPTS[name]!;
+      // `-D`/`-M`/`-C` set a second bit, which `--no-delete` & co. leave set
+      // (`OPT_BIT`): `-M --no-move a b` renames.
+      if (w[k] === "D" || w[k] === "M" || w[k] === "C") acts.add(`${o.act}!`);
+      else apply(name, false);
+      if (o.arg === "none") continue;
+      const value = w.slice(k + 1);
+      if (o.arg === "req" && !value && ++i >= rest.length) return null;
+      if (o.arg === "opt" && value && o.ok && !o.ok(value)) return null;
+      break;
+    }
+  }
+  const moves = ["move", "move!"].filter((a) => acts.has(a)).length;
+  if (!moves || acts.size !== moves || names.length !== 2) return null;
+  return [names[0]!, names[1]!];
+}
+
+/**
+ * The branch renames one lexed command runs (v41, the `branch-rename` kind):
+ * `git branch -m|-M|--move <old> <new>` at command position, git's global
+ * options (`-C <dir>`) allowed before `branch` and the arguments parsed as git
+ * parses them (`branchMoveArgs`). Every word must be literal. Found the way the merge verb is (`commandStarts` on the lexer's
+ * view), so a rename quoted in an `echo` or a commit message is none.
+ */
+export function branchRenames(
+  reading: Pick<ShellReading, "view" | "code" | "quotedNl">,
+): { from: string; to: string; at: number; dirs: string[] | null }[] {
+  const out: { from: string; to: string; at: number; dirs: string[] | null }[] = [];
+  const { view, code, quotedNl } = reading;
+  for (const p of commandStarts(view, code, quotedNl)) {
+    const q = scanWordEnd(code, p);
+    if ((literalWord(code.slice(p, q)) ?? "").split("/").pop() !== "git") continue;
+    const words = codeWords(code, q).map(literalWord);
+    let i = 0;
+    // The `-C` directories in order (fix round 1 F2), or null when an option
+    // moves the repository some other way (`--git-dir`, `--work-tree`) or a
+    // `-C` value is not literal: that rename's repo is unresolved.
+    let dirs: string[] | null = [];
+    while (i < words.length && words[i]?.startsWith("-")) {
+      const w = words[i]!;
+      if (w === "-C") {
+        const d = words[i + 1];
+        if (dirs && d) dirs.push(d);
+        else dirs = null;
+      } else if (w === "--git-dir" || w === "--work-tree" || w.startsWith("--git-dir=") || w.startsWith("--work-tree=")) {
+        dirs = null;
+      }
+      i += GIT_VALUE_OPTIONS.has(w) ? 2 : 1;
+    }
+    if (words[i] !== "branch") continue;
+    const rest = words.slice(i + 1);
+    if (rest.some((w) => w === null)) continue;
+    const pair = branchMoveArgs(rest as string[]);
+    if (!pair) continue;
+    const [from, to] = pair;
+    if (!from || !to || from.startsWith("-") || to.startsWith("-") || from.includes(":") || to.includes(":") || from === to) continue;
+    out.push({ from, to, at: p, dirs });
+  }
+  return out;
+}
+
+/**
+ * Where a branch rename sits in its command (v41 fix round 2, rule C), read at
+ * COMMAND time so a result in a later scan increment needs no re-lexing:
+ * - `guarded`: a `&&`/`||` runs before it in its and-or list, it sits in an
+ *   `if`/`while`/`until`/`elif` condition, or it is nested in a subshell, a
+ *   `$(…)`, a backtick or a `{ …; }` group (nested is also never `exitMine`);
+ * - `stderrHidden`: its own stderr is redirected (`2>…` other than `2>&1`,
+ *   `&>…`, `>&<file>`) or sent to stdout that is redirected or piped (`2>&1`
+ *   with `>`/`|`, or `|&`);
+ * - `exitMine`: the block's exit is the rename's own or a later `&&`
+ *   command's: it is not piped, not right after a `||`, and every top-level
+ *   operator after it is `&&` (a trailing `;` or newline with nothing after
+ *   is allowed).
+ */
+export interface RenameContext {
+  guarded: boolean;
+  stderrHidden: boolean;
+  exitMine: boolean;
+}
+
+/** The control operators of a view, with their nesting depth, and the depth at `at`. */
+function shellOps(view: string, code: string, quotedNl: Set<number>, at: number) {
+  const ops: { i: number; end: number; op: string; depth: number }[] = [];
+  let depth = 0;
+  let depthAt = 0;
+  let tick = false;
+  const n = view.length;
+  const push = (i: number, len: number, op: string) => ops.push({ i, end: i + len, op, depth });
+  for (let i = 0; i < n; i++) {
+    if (i === at) depthAt = depth;
+    const c = view[i]!;
+    if (c === "`") {
+      depth += tick ? -1 : 1;
+      tick = !tick;
+    } else if (c === "(") depth++;
+    else if (c === ")") depth = Math.max(0, depth - 1);
+    else if (c === "{" && (i === 0 || /[\s;&|(]/.test(view[i - 1]!)) && /\s/.test(view[i + 1] ?? "")) depth++;
+    else if (c === "}" && /[\s;]/.test(view[i - 1] ?? "") && /^[\s;&|)]?$/.test(view[i + 1] ?? "")) depth = Math.max(0, depth - 1);
+    else if (c === "\n") {
+      if (quotedNl.has(i) || code[i - 1] === "\\") continue;
+      // A line ending in `&&`, `||` or `|` continues on the next.
+      const last = ops.at(-1);
+      if (last && /^(?:&&|\|\||\||\|&)$/.test(last.op) && !view.slice(last.end, i).trim()) continue;
+      push(i, 1, "\n");
+    } else if (c === "&") {
+      if (view[i - 1] === ">" || view[i - 1] === "<") continue; // `2>&1`, `<&3`
+      if (view[i + 1] === ">") i++; // `&>`, a redirect
+      else if (view[i + 1] === "&") push(i++, 2, "&&");
+      else push(i, 1, "&");
+    } else if (c === "|") {
+      if (view[i - 1] === ">") continue; // `>|`
+      if (view[i + 1] === "|") push(i++, 2, "||");
+      else if (view[i + 1] === "&") push(i++, 2, "|&");
+      else push(i, 1, "|");
+    } else if (c === ";") {
+      push(i, view[i + 1] === ";" ? 2 : 1, ";");
+      if (view[i + 1] === ";") i++;
+    }
+  }
+  if (at >= n) depthAt = depth;
+  return { ops, depthAt };
+}
+
+export function renameContext(reading: Pick<ShellReading, "view" | "code" | "quotedNl">, at: number): RenameContext {
+  const { view, code, quotedNl } = reading;
+  const { ops, depthAt } = shellOps(view, code, quotedNl, at);
+  const nested = depthAt > 0;
+  const top = ops.filter((o) => o.depth === 0);
+  const before = top.filter((o) => o.i < at);
+  const startOp = [...before].reverse().find((o) => o.op === ";" || o.op === "\n" || o.op === "&");
+  const start = startOp ? startOp.end : 0;
+  const andOr = before.some((o) => o.i >= start && (o.op === "&&" || o.op === "||"));
+  const cond = /(?:^|[\s;&|(])(?:if|while|until|elif)\s/.test(view.slice(start, at));
+  const next = top.find((o) => o.i >= at);
+  const own = view.slice(at, next ? next.i : view.length);
+  const piped = next?.op === "|" || next?.op === "|&";
+  const stdoutRedirected = /(?:^|\s)1?>>?(?![&>])/.test(own) || /(?:^|\s)1?>&\s*[^\s\d-]/.test(own);
+  const stderrHidden =
+    next?.op === "|&" ||
+    /(?:^|\s)2>>?(?!&1(?!\d))/.test(own) ||
+    /&>/.test(own) ||
+    /(?:^|\s)>&\s*[^\s\d]/.test(own) ||
+    (/(?:^|\s)2>&1(?!\d)/.test(own) && (stdoutRedirected || piped));
+  const after = next ? top.filter((o) => o.i >= next.i) : [];
+  // `x || git branch -m …` exits clean when `x` succeeds and the rename never ran.
+  const lastBefore = before.at(-1);
+  const exitMine =
+    !nested &&
+    !(lastBefore && lastBefore.i >= start && lastBefore.op === "||") &&
+    after.every((o) => o.op === "&&" || ((o.op === ";" || o.op === "\n") && !view.slice(o.end).trim()));
+  return { guarded: nested || andOr || cond, stderrHidden, exitMine };
+}
+
+/** The context's stable prefix on a `branch-rename` row's quote (fix round 2). */
+export function renameContextTag(c: RenameContext): string {
+  return `[rename guarded=${+c.guarded} stderr-hidden=${+c.stderrHidden} exit-mine=${+c.exitMine}] `;
+}
+
+const RENAME_CONTEXT_TAG_RE = /^\[rename guarded=([01]) stderr-hidden=([01]) exit-mine=([01])\] /;
+
+/** A stored quote's context, or null on a row from before fix round 2. */
+export function renameContextFromQuote(q: string | null | undefined): RenameContext | null {
+  const m = q ? RENAME_CONTEXT_TAG_RE.exec(q) : null;
+  return m ? { guarded: m[1] === "1", stderrHidden: m[2] === "1", exitMine: m[3] === "1" } : null;
+}
+
+/** What a rename's result is judged with: its names and its command context. */
+export interface PendingRename {
+  from: string;
+  to: string;
+  ctx: RenameContext | null;
+}
+
+const escapeRename = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Rule C (v41 fix round 2): did the rename run? `veto` is a denial, kill,
+ * interrupt or background start; `clean` is a result with no error and no
+ * non-zero exit. Path 1 (it ran and git did not complain): no veto, stderr
+ * visible, the result not truncated, no `fatal:` line but git's own
+ * config-file one, and unguarded, or guarded with a clean exit that is the
+ * rename's own (`exitMine`). Path 2 (positive evidence): `On branch <new>`,
+ * `* <new>` or `## <new>` in the output, and no `fatal:` line naming either
+ * branch. A row from before fix round 2 (`ctx` null) is read as unguarded
+ * with stderr visible.
+ */
+export function renameResultRan(p: PendingRename, text: string, veto: boolean, clean: boolean): boolean {
+  const ctx = p.ctx ?? { guarded: false, stderrHidden: false, exitMine: true };
+  const fatals = text.split("\n").filter((l) => /^fatal:/.test(l));
+  const truncated = /<persisted-output>|Preview \(first/.test(text);
+  const path1 =
+    !veto &&
+    !ctx.stderrHidden &&
+    !truncated &&
+    fatals.every((l) => l.trim() === "fatal: branch is renamed, but update of config-file failed") &&
+    (!ctx.guarded || (clean && ctx.exitMine));
+  if (path1) return true;
+  const to = escapeRename(p.to);
+  const evidence = new RegExp(`^[ \\t]*(?:On branch ${to}[ \\t]*$|\\* ${to}(?:[ \\t]|$)|## ${to}(?:\\.\\.\\.|[ \\t]|$))`, "m");
+  const names = (l: string) =>
+    [p.from, p.to].some((b) => new RegExp(`(?:^|[\\s'"/])${escapeRename(b)}(?:$|[\\s'".,:])`).test(l));
+  return evidence.test(text) && !fatals.some(names);
+}
+
 /**
  * `gh pr create`, at COMMAND POSITION — the same anchor the merge verb uses, for
  * the same reason (this repo composes PR bodies that name the command). It is
@@ -3805,6 +4162,12 @@ export interface PipelineScanState {
    */
   createCalls: Set<string>;
   /**
+   * `git branch -m` calls whose result has not been read yet, by tool_use id
+   * (v41 fix round 1 F1): their result mints `branch-rename-ok` when every
+   * rename in the call ran (`renameResultRan`, fix round 2).
+   */
+  pendingRenames: Map<string, PendingRename[]>;
+  /**
    * On an append-resume read whose head is still unread: `created` hints of
    * results whose call this read has not seen, by tool_use id (v38). A
    * `gh pr create` whose command and result fall on either side of the
@@ -3909,12 +4272,38 @@ function landedFromQuote(q: string, legacy: boolean): LandedExpectation | null {
 }
 
 /**
+ * A stored `branch-rename` row still waiting for its result (fix round 2):
+ * its `repo` (`<old>:<new>…`) and its quote, which carries the command
+ * context (`renameContextTag`).
+ */
+export interface PendingRenameRow {
+  toolUseId: string;
+  repo: string | null;
+  quote: string | null;
+}
+
+function seedRenames(rows: Iterable<PendingRenameRow>): Map<string, PendingRename[]> {
+  const out = new Map<string, PendingRename[]>();
+  for (const r of rows) {
+    const colon = r.repo ? r.repo.indexOf(":") : -1;
+    if (!r.repo || colon < 1) continue;
+    const space = r.repo.indexOf(" ", colon);
+    const to = space < 0 ? r.repo.slice(colon + 1) : r.repo.slice(colon + 1, space);
+    const list = out.get(r.toolUseId) ?? [];
+    list.push({ from: r.repo.slice(0, colon), to, ctx: renameContextFromQuote(r.quote) });
+    out.set(r.toolUseId, list);
+  }
+  return out;
+}
+
+/**
  * A fresh per-file state, one per read — seeded with the merge commands an
  * earlier increment stored unpaired, when the read resumes mid-file.
  */
 export function newPipelineScanState(
   seed: Iterable<PendingMergeCommand> = [],
   priorText?: () => string,
+  renameSeed: Iterable<PendingRenameRow> = [],
 ): PipelineScanState {
   const pendingMerges: PipelineScanState["pendingMerges"] = new Map();
   const backgroundMerges: PipelineScanState["backgroundMerges"] = new Map();
@@ -3953,6 +4342,7 @@ export function newPipelineScanState(
     ...(prior ? { priorText: prior } : {}),
     createCalls: new Set(),
     orphanCreated: new Map(),
+    pendingRenames: seedRenames(renameSeed),
   };
   if (prior && backgroundMerges.size) {
     state.seedOutputReads = () => seedOutputReads(prior(), [...backgroundMerges.keys()], outputReads);
@@ -4841,6 +5231,121 @@ function cdRepo(
 ): string | null {
   const target = cdTarget(command, at, fallback, workdir);
   return target ? targetRepo(target, ctx, fallback) : null;
+}
+
+/**
+ * The repo a `git branch -m` ran in (v41 fix round 1 F2), as `cdRepo` keys
+ * one: its `-C` directories applied in order from where the shell stood
+ * (`renameShellDir`), else where the shell stood, else the entry's project.
+ * Null when that cannot be read: a directory change `renameShellDir` cannot
+ * resolve, a `-C` that is not literal or resolves against nothing,
+ * `--git-dir`/`--work-tree` (fix round 2 batch 2 F1). A workdir in no repo
+ * this host knows, outside the entry's project, keys as its own path. The
+ * ledger follows no unread rename.
+ */
+function renameRepo(
+  r: { at: number; dirs: string[] | null },
+  reading: Pick<ShellReading, "view" | "code" | "quotedNl" | "workdir">,
+  ctx: ParseContext,
+  cwd: unknown,
+  fallback: string,
+): string | null {
+  if (r.dirs === null || !fallback) return null;
+  const stood = renameShellDir(reading, r.at, typeof cwd === "string" && cwd.startsWith("/") ? cwd : undefined, fallback);
+  if (stood === null) return null;
+  if (!r.dirs.length) {
+    if (!stood) return fallback;
+    if (!stood.viaWorkdir) return pathRepo(stood.path, ctx, fallback);
+    // A workdir (or a relative `cd` from one) keys as `workdirRepo` keys it;
+    // its null means "the session's own repo" only when the directory lies in
+    // the entry's project or walks to it. Else it is a directory this host
+    // does not know, keyed as the path itself: the ledger's exact canonical
+    // match decides (`targetRenameChain`), so `/tmp/meadow-api` follows
+    // nothing while #3626's `meadow-api-a1-telling` folds onto meadow-api.
+    const repo = workdirRepo(stood.path, ctx, fallback);
+    if (repo !== null) return repo;
+    const p = stripWorktree(stood.path);
+    return p === fallback || p.startsWith(`${fallback}/`) || workdirInRepo(p, ctx, fallback) ? fallback : p;
+  }
+  const home = HOME_PREFIX_RE.exec(fallback)?.[0];
+  let dir = stood?.path ?? (typeof cwd === "string" && cwd.startsWith("/") ? cwd : undefined);
+  for (const d of r.dirs) {
+    if (d.startsWith("/")) dir = d;
+    else if (d === "~" || d.startsWith("~/")) {
+      if (!home) return null;
+      dir = home + d.slice(1);
+    } else if (d.startsWith("~") || dir === undefined) return null;
+    else dir = resolveAbsolute(dir, d);
+  }
+  return dir === undefined ? null : pathRepo(dir, ctx, fallback);
+}
+
+/** Whether `workdirRepo`'s walk from `path` reaches a known repo that is the entry's own. */
+function workdirInRepo(path: string, ctx: ParseContext, fallback: string): boolean {
+  for (let cur = path; cur && cur !== "/"; cur = cur.slice(0, cur.lastIndexOf("/"))) {
+    if (isHomeContainer(cur)) return false;
+    const fold = SIBLING_WORKTREE_RE.exec(cur)?.[1] ?? WORKTREES_DIR_RE.exec(cur)?.[1];
+    const repo = ctx.isKnownRepo?.(cur) ? cur : fold !== undefined && ctx.isKnownRepo?.(fold) ? fold : undefined;
+    if (repo === undefined) continue;
+    return repo === fallback || (ctx.repoKeyOf !== undefined && ctx.repoKeyOf(repo) === ctx.repoKeyOf(fallback));
+  }
+  return false;
+}
+
+const DIR_COMMANDS = new Set(["cd", "pushd", "popd"]);
+
+/**
+ * Where the shell stood at `at`, for a rename (v41 fix round 2 batch 2 F1):
+ * every directory change before it, walked in order as commands
+ * (`commandStarts`), from the call's `workdir`. `undefined` when there is no
+ * workdir and no change; null when one change cannot be resolved, so the
+ * rename's repo is unread rather than the entry's project. Resolved: a `cd`
+ * with ONE literal argument, absolute, `~`/`~/…` (unquoted, against the
+ * entry's home), or relative against where the shell stood (the workdir, an
+ * earlier `cd`, else the entry's cwd). Unresolved: `pushd`, `popd`, `cd -`,
+ * `cd` with no argument, an option or an expansion, a `cd` nested in a
+ * subshell, `$(…)` or `{ …; }` group, and `builtin cd` or `eval` running one.
+ */
+function renameShellDir(
+  reading: Pick<ShellReading, "view" | "code" | "quotedNl" | "workdir">,
+  at: number,
+  cwd: string | undefined,
+  fallback: string,
+): { path: string; viaWorkdir: boolean } | null | undefined {
+  const { view, code, quotedNl, workdir } = reading;
+  const home = HOME_PREFIX_RE.exec(fallback)?.[0];
+  let path: string | undefined = workdir;
+  let viaWorkdir = workdir !== undefined;
+  for (const p of commandStarts(view, code, quotedNl)) {
+    if (p >= at) break;
+    const raw = codeWords(code, p);
+    const words = raw.map(literalWord);
+    if (words[0] === "eval") {
+      if (raw.slice(1).some((x) => /(?:^|[^\w-])(?:cd|pushd|popd)(?![\w-])/.test(x))) return null;
+      continue;
+    }
+    if (words[0] === "builtin" && words[1] != null && DIR_COMMANDS.has(words[1])) return null;
+    if (words[0] == null || !DIR_COMMANDS.has(words[0])) continue;
+    if (words[0] !== "cd" || shellOps(view, code, quotedNl, p).depthAt > 0) return null;
+    if (words.length !== 2) return null;
+    const d = words[1];
+    if (!d || d.startsWith("-")) return null;
+    if (d.startsWith("~")) {
+      // Bash expands only an unquoted `~` or `~/…`.
+      if (!home || raw[1] !== d || !(d === "~" || d.startsWith("~/"))) return null;
+      path = home + d.slice(1);
+      viaWorkdir = false;
+    } else if (d.startsWith("/")) {
+      path = d;
+      viaWorkdir = false;
+    } else {
+      const base = path ?? cwd;
+      if (base === undefined) return null;
+      if (path === undefined) viaWorkdir = false;
+      path = resolveAbsolute(base, d);
+    }
+  }
+  return path === undefined ? undefined : { path, viaWorkdir };
 }
 
 /** A `cdTarget` directory as a repo key, or null — `cdRepo`'s second half. */
@@ -5903,6 +6408,36 @@ export function pipelineEventsFromEntry(
     }
   }
 
+  // A branch rename's result: `branch-rename-ok` only when every rename in
+  // the call ran by rule C (`renameResultRan`, fix round 2), judged with the
+  // context stored at command time. A veto: an interrupt, a background start,
+  // or an error that is not the block's non-zero exit (a permission denial,
+  // a hook refusal, an opencode part in `error`, a killed command).
+  if (Array.isArray(content) && state.pendingRenames.size) {
+    let seq = -1;
+    for (const block of content) {
+      seq++;
+      if (block?.type !== "tool_result") continue;
+      const id = block.tool_use_id;
+      const renames = typeof id === "string" ? state.pendingRenames.get(id) : undefined;
+      if (!renames) continue;
+      state.pendingRenames.delete(id);
+      const text = messageContentText(block.content, false) ?? "";
+      const tur = obj.toolUseResult;
+      const exited =
+        /^Exit code [1-9]\d*\b/.test(text) ||
+        (typeof obj.opencodeExit === "number" && obj.opencodeExit !== 0);
+      const errored = block.is_error === true || (typeof tur === "string" && /^Error\b/i.test(tur));
+      const veto =
+        (tur && typeof tur === "object" && tur.interrupted === true) ||
+        (errored && !exited) ||
+        BACKGROUND_RESULT_RE.test(text.trimStart());
+      const clean = !errored && !exited;
+      if (!renames.every((r) => renameResultRan(r, text, veto, clean))) continue;
+      push("branch-rename-ok", seq, quote(text || "(no output)"), { toolUseId: id });
+    }
+  }
+
   // A call a gate hook refused (v39) — see `hook-refused` and `hookRefusal`.
   // opencode: only the entry `refused()` builds from a part in `error` (fix
   // round 1 F1) — a completed shell part with a non-zero exit is an errored
@@ -6109,20 +6644,24 @@ export function pipelineEventsFromEntry(
       //
       // A brief with `Review target:` lines (v22) is stored by those lines
       // ALONE, each repo token declared (`declaredRepoToken`), and none of the
-      // prose rules run on it; one declaring only branches is one event per
-      // branch with its declared token and no PR, which the ledger credits to
-      // the PR whose head that branch was (v26, `PrHeadRef`).
+      // prose rules run on it; each branch line is one event with its declared
+      // token and no PR, which the ledger credits to the PR whose head that
+      // branch was (v26, `PrHeadRef`), or became by a rename (v41).
       const launchQuote = quote(text || type);
       // A target block whose lines ALL fail to parse declares nothing (v37): it
       // reaches neither the clock nor the prose rules, which read an owner-less
       // `meadow-kode-wiki@main` brief as #799, #788, #291 and #2267.
       const declared = reviewTargetLines(text) ?? (leadingTargetBlock(text).refs.length ? { prs: [], branches: [] } : null);
+      // A block naming PRs AND branches stores both, PRs first (v41): before,
+      // its branch lines were dropped, and example-org/meadow-e2e-tests #417's
+      // reviewer, whose second line named #417's head, credited only #170.
       const events: [number | null, string | null][] = declared
-        ? declared.prs.length
-          ? declared.prs.map((t) => [t.pr, declaredRepoToken(t.repo)])
-          : declared.branches.length
-            ? declared.branches.map((b) => [null, declaredRepoToken(b)])
-            : [[null, declaredRepoToken(null)]]
+        ? declared.prs.length || declared.branches.length
+          ? [
+              ...declared.prs.map((t): [number, string] => [t.pr, declaredRepoToken(t.repo)]),
+              ...declared.branches.map((b): [null, string] => [null, declaredRepoToken(b)]),
+            ]
+          : [[null, declaredRepoToken(null)]]
         : // A joined ref is stored with a `+` in front (`+muninn`, `+` alone
           // for no word): the column is the only place the list survives.
           launchPrRefs(text).map((ref) => [ref.pr, ref.joined ? `+${ref.repo ?? ""}` : ref.repo]);
@@ -6233,6 +6772,25 @@ export function pipelineEventsFromEntry(
         const ciGate = CI_PAUSED_RE.exec(gateComment);
         if (ciGate) push("ci-paused", seq, quoteAround(gateComment, ciGate.index), { toolUseId: id });
       }
+    }
+
+    // A branch rename (v41): what a branch target reviewed under the old name
+    // is followed through (`renamedBranches` in the ledger). `repo` is
+    // `<old>:<new> <repo key>`, or `<old>:<new>` when the repo cannot be read
+    // (fix round 1 F2, `renameRepo`); the command is remembered so its result
+    // can say it ran (`branch-rename-ok`, fix round 1 F1).
+    if (id) {
+      branchRenames(reading).forEach((r, k) => {
+        const key = renameRepo(r, reading, ctx, obj.cwd, project());
+        const rc = renameContext(reading, r.at);
+        push("branch-rename", seq + k * LAUNCH_REF_SEQ_STRIDE, renameContextTag(rc) + quoteAround(outside, r.at), {
+          toolUseId: id,
+          repo: `${r.from}:${r.to}${key ? ` ${key}` : ""}`,
+        });
+        const list = state.pendingRenames.get(id) ?? [];
+        list.push({ from: r.from, to: r.to, ctx: rc });
+        state.pendingRenames.set(id, list);
+      });
     }
 
     // A composed squash message: BOTH rules, and each rejects a different real

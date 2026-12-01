@@ -49,6 +49,7 @@ import {
   mayChangeReviewRow,
   reviewRunFromTranscript,
   type PendingMergeCommand,
+  type PendingRenameRow,
   reviewRunSupersedes,
   subagentMeta,
   NO_SUBAGENT_META,
@@ -254,6 +255,14 @@ export interface PipelineEventStore {
    * without it the pairing is per read, as it was through v14.
    */
   pendingMergeCommands?(sessionId: string): PendingMergeCommand[];
+  /**
+   * One session's stored `branch-rename` tool_use ids with no
+   * `branch-rename-ok` yet (v41 fix round 1 F1), with the repo and quote that
+   * carry their names and command context (fix round 2): an append-resume read
+   * seeds `PipelineScanState.pendingRenames` with them, so a result in a later
+   * increment still says its rename ran.
+   */
+  pendingBranchRenames?(sessionId: string): PendingRenameRow[];
   /**
    * The repo PATHS a `merge_confirm` row is filed under — keys the confirm
    * refresher resolved, so repositories (`knownRepoTest`). Optional; without
@@ -540,6 +549,17 @@ class MapPipelineEventStore implements PipelineEventStore {
         flags: flags.get(e.toolUseId) ?? null,
         markersVersion: e.markersVersion,
       });
+    }
+    return out;
+  }
+  pendingBranchRenames(sessionId: string): PendingRenameRow[] {
+    const ok = new Set<string>();
+    for (const e of this.map.values()) if (e.kind === "branch-rename-ok") ok.add(e.toolUseId);
+    const out: PendingRenameRow[] = [];
+    for (const e of this.map.values()) {
+      if (e.kind === "branch-rename" && e.sessionId === sessionId && e.toolUseId && !ok.has(e.toolUseId)) {
+        out.push({ toolUseId: e.toolUseId, repo: e.repo, quote: e.quote });
+      }
     }
     return out;
   }
@@ -890,6 +910,9 @@ export class UsageScanner {
         ? (this.pipelineEventStore.pendingMergeCommands?.(basename(file, ".jsonl")) ?? [])
         : [],
       start > 0 && !subagentFile ? () => buf.subarray(0, start).toString("utf8") : undefined,
+      start > 0 && !subagentFile
+        ? (this.pipelineEventStore.pendingBranchRenames?.(basename(file, ".jsonl")) ?? [])
+        : [],
     );
 
     // The structured file-touch and Jira-key rows for THIS read, folded here and

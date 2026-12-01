@@ -632,6 +632,15 @@ export interface LedgerInput {
    */
   prHeads?: PrHeadRef[];
   /**
+   * `branch-rename` events (v41) that RAN (a `branch-rename-ok`, no
+   * `hook-refused`; the store filters): `repo` is `<old>:<new> <repo key>`
+   * (`parseBranchRename`). A branch target is followed through the renames
+   * its launch's session made in the target's repo at or after the launch,
+   * to the chain's end (`renamedBranches`). Optional: a caller that predates
+   * the kind reads as "none".
+   */
+  branchRenames?: LedgerEvent[];
+  /**
    * When the ledger is generated (round 15, fix round 1): an OPEN head's
    * stand-in merge time for the reach rule, and the clock its staleness is read
    * against. Absent, `ledgerNowMs(input)`: the newest timestamp of the input
@@ -5489,7 +5498,7 @@ function associateReviews(
   landed: (row: MergeRow) => boolean,
   inherited: Map<string, InheritedPlacement> = new Map(),
   checkoutOf: (path: string) => string | undefined = () => undefined,
-  branchPr: (target: string, at: number) => BranchTargetHit | undefined = () => undefined,
+  branchPr: (target: string, at: number, sessionId?: string | null) => BranchTargetHit | undefined = () => undefined,
   track?: ReviewTrack,
 ): Map<string, Map<number, LedgerReview[]>> {
   const out = new Map<string, Map<number, LedgerReview[]>>();
@@ -5664,7 +5673,7 @@ function associateReviews(
         if (t.r.prNumber === null) {
           // A BRANCH target (v26, ruling C3): the PR whose head that ref was, or
           // nothing (v37, `branchTargetPr`). A bare `=` declares no ref at all.
-          const hit = t.word?.includes("@") ? branchPr(t.word, at) : undefined;
+          const hit = t.word?.includes("@") ? branchPr(t.word, at, t.r.sessionId) : undefined;
           if (hit) placeOrMiss({ ...t.r, prNumber: hit.prNumber }, hit.repo, at, group, "head");
           continue;
         }
@@ -5825,20 +5834,25 @@ export function branchTargetPr(
   resolveRepo: (token: string) => string | undefined,
   canon: (repo: string) => string,
   nowMs: number = Date.now(),
-): (target: string, at: number) => BranchTargetHit | undefined {
+): (target: string, at: number, renamed?: readonly { name: string; since: number }[]) => BranchTargetHit | undefined {
   const reachMs = PIPELINE_REVIEW_CROSS_SESSION_DAYS * 86_400_000;
   const maxAgeMs = PIPELINE_OPEN_HEAD_MAX_AGE_DAYS * 86_400_000;
   const inReach = (ms: number, at: number) => ms >= at && ms - at <= reachMs;
-  return (target, at) => {
+  return (target, at, renamed = []) => {
     if (/^local\//i.test(target)) return undefined;
     const cut = target.indexOf("@");
     const repo = resolveRepo(target.slice(0, cut));
     const branch = target.slice(cut + 1);
     if (repo === undefined || !branch) return undefined;
+    // The name the branch carried at `ms` (v41 fix round 2 batch 3 F1): the
+    // last rename at or before it (`renamedBranches`, in time order). A merged
+    // head is read at its merge time, since GitHub's head does not move when
+    // the local branch is renamed later; an open one at now, the chain's end.
+    const nameAt = (ms: number) => renamed.reduce((n, r) => (r.since <= ms ? r.name : n), branch);
     const merged = new Set<number>();
     const open = new Set<number>();
     for (const h of heads) {
-      if (!h.repo || h.headRef !== branch) continue;
+      if (!h.repo || h.headRef !== nameAt(h.mergedAt !== null ? msOf(h.mergedAt) : Infinity)) continue;
       const head = canon(h.repo);
       if (head !== repo && repoLeaf(head) !== repoLeaf(repo)) continue;
       if (h.mergedAt !== null) {
@@ -5849,6 +5863,159 @@ export function branchTargetPr(
     }
     const pick = merged.size ? merged : open;
     return pick.size === 1 ? { prNumber: [...pick][0]!, repo } : undefined;
+  };
+}
+
+/**
+ * A `branch-rename` row's `repo`: `<old>:<new>`, then ` <repo key>` when the
+ * extractor could read the repo the rename ran in (v41 fix round 1 F2). A
+ * ref name holds neither `:` nor a space, so the first of each splits it.
+ */
+export function parseBranchRename(
+  repo: string | null | undefined,
+): { from: string; to: string; repo: string | undefined } | null {
+  const colon = repo ? repo.indexOf(":") : -1;
+  if (!repo || colon < 1) return null;
+  const space = repo.indexOf(" ", colon);
+  const to = space < 0 ? repo.slice(colon + 1) : repo.slice(colon + 1, space);
+  if (!to) return null;
+  return { from: repo.slice(0, colon), to, repo: space < 0 ? undefined : repo.slice(space + 1) || undefined };
+}
+
+/** How many hops the store's reverse load (`renamedInto`) follows from one head. */
+export const BRANCH_RENAME_MAX_HOPS = 8;
+
+/**
+ * The names a reviewed branch carried after its launch (v41, round-20 P5),
+ * each with the time (ms) it started carrying it, in order: the
+ * `branch-rename` events (`<old>:<new>`) of the launch's OWN session, made at
+ * or after the launch (`at`, ms), walked in time order while tracking the
+ * branch's current name. A rename whose `from` is the current name moves it to
+ * `to`; any other rename is another branch's (fix round 1 batch 2 F1: `foo→tmp`,
+ * `tmp→foo`, `foo→X` ends at `X`; `old→A` then a recreated `old→B` stays at
+ * `A`). A cycle cannot arise: each rename is read once. A rename in another
+ * session, or before the launch, is not that review's branch; a launch with no
+ * session follows none. example-org/meadow-api #3626 was reviewed as
+ * `@utstedt-a1-admin-hoppet-over` and pushed after `git branch -m
+ * utstedt-a1-admin-hoppet-over MEADOW-8420-a1-admin-hoppet-over`.
+ */
+export function renamedBranches(
+  branch: string,
+  sessionId: string | null | undefined,
+  at: number,
+  renames: readonly Pick<LedgerEvent, "sessionId" | "timestamp" | "repo">[],
+  inRepo?: (repo: string | undefined) => boolean,
+): { name: string; since: number }[] {
+  if (!sessionId || Number.isNaN(at)) return [];
+  const steps = renames
+    .filter((r) => r.sessionId === sessionId)
+    .flatMap((r) => {
+      const p = parseBranchRename(r.repo);
+      const ms = msOf(r.timestamp);
+      return p && ms >= at && (!inRepo || inRepo(p.repo)) ? [{ ms, ...p }] : [];
+    })
+    .sort((a, b) => a.ms - b.ms);
+  const out: { name: string; since: number }[] = [];
+  let name = branch;
+  for (const r of steps) {
+    if (r.from !== name) continue;
+    name = r.to;
+    out.push({ name, since: r.ms });
+  }
+  return out;
+}
+
+/**
+ * The rename walk of one branch target (`<repo word>@<branch>`), run by BOTH
+ * the ledger (`branchPr`) and the store (`launchBranches`) so the two cannot
+ * diverge (v41 fix round 2 batch 2 F3): `renamedBranches` over only the
+ * renames whose stored key canonicalises (`canon`) to exactly the repo the
+ * word resolves to (`resolve`). No last-segment match (F2): a checkout of
+ * another owner's `meadow-api`, or `/tmp/meadow-api`, is not example-org's. A
+ * word that resolves to no repo, and a rename with no key, follow none.
+ */
+export function targetRenameChain(
+  target: string,
+  sessionId: string | null | undefined,
+  at: number,
+  renames: readonly Pick<LedgerEvent, "sessionId" | "timestamp" | "repo">[],
+  resolve: (word: string) => string | undefined,
+  canon: (repo: string) => string,
+): { name: string; since: number }[] {
+  const cut = target.indexOf("@");
+  if (cut < 0 || !renames.length) return [];
+  const repo = resolve(target.slice(0, cut));
+  if (repo === undefined) return [];
+  return renamedBranches(target.slice(cut + 1), sessionId, at, renames, (key) => key !== undefined && canon(key) === repo);
+}
+
+/**
+ * The ledger's canonical repo key function (`canonRepoKey` with its fold
+ * roots), built from the ledger's inputs: `sessionProjects` are the loaded
+ * merges' projects. Shared with the store's rename walk (fix round 2 batch 2
+ * F3).
+ */
+export function ledgerRepoCanon(
+  repoAliases: Map<string, string> | undefined,
+  sessionProjects: readonly string[],
+  knownRepos: readonly string[] = [],
+  repoProjects: readonly string[] = [],
+): (repo: string) => string {
+  const foldRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...knownRepos]);
+  // ...and the checkouts a `<known>-<suffix>` key may fold onto: the same
+  // minus the `repo` keys `knownRepos` adds (`foldSuffixedCheckout`).
+  const checkoutRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...repoProjects]);
+  return (repo: string) => canonRepoKey(repo, repoAliases, foldRoots, checkoutRoots);
+}
+
+/**
+ * The repo a launch's repo word names (`resolveLaunchRepo`): a canonical key
+ * in `knownRepos`, else a configured slug, else a last segment that names one
+ * known repo — a SLUG by last segment only onto a repo that has no configured
+ * slug, so `anthropics/muninn` is not RuneLind's. An ambiguous name resolves
+ * to nothing. Shared with the store's rename walk (fix round 2 batch 2 F3).
+ */
+export function launchRepoResolver(
+  knownRepos: ReadonlySet<string>,
+  canon: (repo: string) => string,
+  repoAliases: Map<string, string> | undefined,
+  repoUrls: Record<string, string> | undefined,
+): (token: string) => string | undefined {
+  const byLeaf = new Map<string, string | null>();
+  const bySlug = new Map<string, string | null>();
+  const slugged = new Set<string>();
+  const learn = (m: Map<string, string | null>, name: string, repo: string) => {
+    const k = name.toLowerCase();
+    if (!k) return;
+    const prior = m.get(k);
+    m.set(k, prior === undefined || prior === repo ? repo : null);
+  };
+  for (const repo of knownRepos) {
+    learn(bySlug, repo, repo);
+    learn(byLeaf, repo.slice(repo.lastIndexOf("/") + 1), repo);
+  }
+  const learnSlug = (spelling: string, canonical: string) => {
+    if (!knownRepos.has(canonical) || spelling.startsWith("/")) return;
+    learn(bySlug, spelling, canonical);
+    if (spelling.includes("/")) slugged.add(canonical);
+    else learn(byLeaf, spelling, canonical);
+  };
+  for (const [spelling, canonical] of repoAliases ?? []) {
+    learnSlug(
+      spelling.startsWith(FOLDED_ALIAS_PREFIX) ? spelling.slice(FOLDED_ALIAS_PREFIX.length) : spelling,
+      canonical,
+    );
+  }
+  for (const [key, slug] of Object.entries(repoUrls ?? {})) learnSlug(slug, canon(key));
+  return (token: string): string | undefined => {
+    const direct = canon(token);
+    if (knownRepos.has(direct)) return direct;
+    const exact = bySlug.get(token.toLowerCase());
+    if (exact !== undefined) return exact ?? undefined;
+    const leaf = byLeaf.get(token.slice(token.lastIndexOf("/") + 1).toLowerCase());
+    if (!leaf) return undefined;
+    if (token.includes("/") && slugged.has(leaf)) return undefined;
+    return leaf;
   };
 }
 
@@ -5953,11 +6120,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     ...mergeEvents.map((e) => e.project),
     ...(input.reachMerges ?? []).map((e) => e.project),
   ];
-  const foldRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...(input.knownRepos ?? [])]);
-  // ...and the checkouts a `<known>-<suffix>` key may fold onto: the same
-  // minus the `repo` keys `knownRepos` adds (`foldSuffixedCheckout`).
-  const checkoutRoots = repoFoldRoots(repoAliases, [...sessionProjects, ...(input.repoProjects ?? [])]);
-  const canon = (repo: string) => canonRepoKey(repo, repoAliases, foldRoots, checkoutRoots);
+  const canon = ledgerRepoCanon(repoAliases, sessionProjects, input.knownRepos, input.repoProjects);
   const anchored = (repo: string) => repoAnchored(repo, repoAliases);
   const confirmIndex = buildConfirmIndex(
     confirms,
@@ -6273,42 +6436,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   for (const rows of [...rowsBySession.values(), ...reachRows.values()]) {
     for (const r of rows) knownRepos.add(r.repo);
   }
-  const byLeaf = new Map<string, string | null>();
-  const bySlug = new Map<string, string | null>();
-  const slugged = new Set<string>();
-  const learn = (m: Map<string, string | null>, name: string, repo: string) => {
-    const k = name.toLowerCase();
-    if (!k) return;
-    const prior = m.get(k);
-    m.set(k, prior === undefined || prior === repo ? repo : null);
-  };
-  for (const repo of knownRepos) {
-    learn(bySlug, repo, repo);
-    learn(byLeaf, repo.slice(repo.lastIndexOf("/") + 1), repo);
-  }
-  const learnSlug = (spelling: string, canonical: string) => {
-    if (!knownRepos.has(canonical) || spelling.startsWith("/")) return;
-    learn(bySlug, spelling, canonical);
-    if (spelling.includes("/")) slugged.add(canonical);
-    else learn(byLeaf, spelling, canonical);
-  };
-  for (const [spelling, canonical] of repoAliases ?? []) {
-    learnSlug(
-      spelling.startsWith(FOLDED_ALIAS_PREFIX) ? spelling.slice(FOLDED_ALIAS_PREFIX.length) : spelling,
-      canonical,
-    );
-  }
-  for (const [key, slug] of Object.entries(repoUrls ?? {})) learnSlug(slug, canon(key));
-  const resolveLaunchRepo = (token: string): string | undefined => {
-    const direct = canon(token);
-    if (knownRepos.has(direct)) return direct;
-    const exact = bySlug.get(token.toLowerCase());
-    if (exact !== undefined) return exact ?? undefined;
-    const leaf = byLeaf.get(token.slice(token.lastIndexOf("/") + 1).toLowerCase());
-    if (!leaf) return undefined;
-    if (token.includes("/") && slugged.has(leaf)) return undefined;
-    return leaf;
-  };
+  const resolveLaunchRepo = launchRepoResolver(knownRepos, canon, repoAliases, repoUrls);
   const landed = (row: MergeRow) => row.mergeOk || confirmOf(row) !== null;
 
   // THE CLOCK POOLS' picks, per session, computed BEFORE the review join so a
@@ -6352,12 +6480,25 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     );
   }
   const checkoutOf = (path: string) => checkoutOfPath(path, canon, knownRepos);
-  const branchPr = branchTargetPr(
+  const headPr = branchTargetPr(
     input.prHeads ?? [],
     resolveLaunchRepo,
     canon,
     input.nowIso !== undefined ? msOf(input.nowIso) : ledgerNowMs(input),
   );
+  // A branch target's head (v41). When the launch's own session renamed the
+  // reviewed branch at or after the launch, in the target's repo (fix round 1
+  // F2: a rename whose repo is unread is followed by none), a merged PR
+  // credits only when its head is the name the branch carried at that PR's
+  // merge time (fix round 2 batch 3 F1: a housekeeping rename after the merge
+  // took the credit away), so a name renamed away before the merge no longer
+  // credits (fix round 1 F3); an open PR, the chain's end. With no such
+  // rename, the exact head match on the target's own name. The walk is
+  // `targetRenameChain`, the store's too (fix round 2 batch 2 F3): a rename
+  // follows only when its key is exactly the target's canonical repo (F2).
+  const renames = input.branchRenames ?? [];
+  const branchPr = (target: string, at: number, sessionId?: string | null): BranchTargetHit | undefined =>
+    headPr(target, at, targetRenameChain(target, sessionId, at, renames, resolveLaunchRepo, canon));
   const associate = (runs: LedgerReview[], from?: Map<string, InheritedPlacement>, track?: ReviewTrack) =>
     associateReviews(runs, rowsBySession, reachRows, resolveLaunchRepo, canon, landed, from, checkoutOf, branchPr, track);
   const reviewTrack: ReviewTrack = { launches: new Map(), credited: new Set(), missed: [] };
