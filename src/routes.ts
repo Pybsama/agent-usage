@@ -96,7 +96,7 @@ import {
   type Provider,
 } from "./providers";
 import type { RootConfig } from "./scan";
-import { JIRA_KEY_PREFIXES } from "./session-files";
+import { jiraKeyPrefixesInUse } from "./session-files";
 import { monthStartStr, todayStr, weekStartStr } from "./format";
 import {
   type AgentTypeRecord,
@@ -1507,7 +1507,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
    */
   const jiraKey = (raw: string | null): string | null => {
     const key = (raw ?? "").trim().toUpperCase();
-    return /^[A-Z][A-Z0-9]*-[0-9]+$/.test(key) ? key : null;
+    return /^[A-Z][A-Z0-9_]*-[0-9]+$/.test(key) ? key : null;
   };
 
   /**
@@ -1946,7 +1946,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         for (const [k, f] of store.sessionFacts(chunk)) facts.set(k, f);
         for (const [k, n] of store.jiraKeysNamed(chunk)) keysNamed.set(k, n);
       }
-      const prefixes: readonly string[] = JIRA_KEY_PREFIXES;
+      const prefixes: readonly string[] = jiraKeyPrefixesInUse();
       return json({
         // One row per key, in request order. No total across keys: `totalCost`
         // counts a session in full under every key it names, so its sum

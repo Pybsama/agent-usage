@@ -915,7 +915,14 @@ and every string in a `tool_use` input — a `git checkout -b MEADOW-8045-fix` i
 often a session's only mention of its ticket. **Not from `message_text`**, which
 would have been cheaper: that table starts on 2026-03-18 and covers a quarter of
 the corpus, so the join would answer "this issue cost nothing" for every older
-session. Keys are restricted to a pinned prefix constant (`JIRA_KEY_PREFIXES`)
+session. Keys are restricted to a pinned prefix list — config's
+`jiraKeyPrefixes`, else the `JIRA_KEY_PREFIXES` default; `loadConfig` applies it
+process-wide, so every entry point scans with the same list. Changing the
+list changes only what later ingests store: `make backup && make
+backfill-session-files` re-reads history under it (`ARGS=--replace` also drops a
+removed prefix's rows). A backfill run with `--root --host` and no `--config`
+still takes the list from the default config, and refuses to run if that file
+is invalid —
 because the generic `[A-Z][A-Z0-9]+-[0-9]+` shape matches `UTF-8`, `SHA-1`,
 `GPT-4` and every uppercase constant a transcript quotes. Matching is
 **case-insensitive with alphanumeric boundaries on both sides** and every key is

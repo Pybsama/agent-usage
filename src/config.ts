@@ -15,6 +15,7 @@ import { repoKeyResolver } from "./pipeline-ledger";
 import { DEFAULT_PROVIDER, isProvider, PROVIDERS } from "./providers";
 import type { RootConfig } from "./scan";
 import { shortHostname } from "./store";
+import { JIRA_KEY_PREFIXES, setJiraKeyPrefixes } from "./session-files";
 
 /**
  * Default config path: `claude-usage.json` beside THIS CHECKOUT, never beside
@@ -376,9 +377,15 @@ export interface SyncConfig {
   ghConfirmOwners?: string[];
   /**
    * Merge confirmation, on the machine that EXPORTS: the owners whose
-   * `repoPaths`/`repoUrls` repos `confirm-export` lists. Default `["example-org"]`.
+   * `repoPaths`/`repoUrls` repos `confirm-export` lists. Default
+   * `CONFIRM_EXPORT_DEFAULT_OWNERS`; set it, so the live owner list is config.
    */
   confirmExportOwners?: string[];
+  /**
+   * The Jira project keys a session's `KEY-123` must carry to count (uppercase).
+   * Default `JIRA_KEY_PREFIXES` in `session-files.ts`; `loadConfig` applies it.
+   */
+  jiraKeyPrefixes?: string[];
   /**
    * Merge confirmation, on the machine that EXPORTS: extra `owner/repo` slugs
    * `confirm-export` lists whatever their owner, for a repo the dashboard's
@@ -848,6 +855,15 @@ export function parseConfig(text: string): SyncConfig {
     confirmExportRepos = [...(v as string[])];
   }
 
+  let jiraKeyPrefixes: string[] | undefined;
+  if (o.jiraKeyPrefixes !== undefined) {
+    const v = o.jiraKeyPrefixes;
+    if (!Array.isArray(v) || !v.length || !v.every((x) => typeof x === "string" && /^[A-Z][A-Z0-9_]+$/.test(x))) {
+      throw new Error(`config.jiraKeyPrefixes must be a non-empty array of uppercase Jira project keys (e.g. ["PROJ"])`);
+    }
+    jiraKeyPrefixes = [...(v as string[])];
+  }
+
   const remotes: RemoteConfig[] = ((o.remotes as unknown[]) ?? []).map((r, i) => {
     if (!r || typeof r !== "object") {
       throw new Error(`config.remotes[${i}] must be an object`);
@@ -923,6 +939,7 @@ export function parseConfig(text: string): SyncConfig {
     ...(ghConfirmOwners ? { ghConfirmOwners } : {}),
     ...(confirmExportOwners ? { confirmExportOwners } : {}),
     ...(confirmExportRepos ? { confirmExportRepos } : {}),
+    ...(jiraKeyPrefixes ? { jiraKeyPrefixes } : {}),
     planDir: o.planDir as string | undefined,
     ...(o.plansEveryNTicks !== undefined
       ? { plansEveryNTicks: o.plansEveryNTicks as number }
@@ -988,10 +1005,31 @@ export function absolutizeConfig(cfg: SyncConfig, baseDir: string): SyncConfig {
  */
 export function loadConfig(path = DEFAULT_CONFIG_PATH): SyncConfig | null {
   if (!existsSync(path)) return null;
-  return absolutizeConfig(
-    parseConfig(readFileSync(path, "utf8")),
-    dirname(resolve(path)),
-  );
+  const cfg = absolutizeConfig(parseConfig(readFileSync(path, "utf8")), dirname(resolve(path)));
+  // Process-wide, and here rather than in `parseConfig`, which stays pure. A
+  // config without the key puts the default back, so the list in force is
+  // always the one the last config read says.
+  setJiraKeyPrefixes(cfg.jiraKeyPrefixes ?? JIRA_KEY_PREFIXES);
+  return cfg;
+}
+
+/**
+ * For an entry point that runs without `--config` but still extracts Jira keys
+ * (the backfills' `--root --host` form): apply the default config's
+ * `jiraKeyPrefixes`, and use nothing else from it, so the database and roots
+ * stay what the flags or code defaults say. The whole file is still loaded, so
+ * its warnings print and any invalid key in it refuses the run. No default
+ * config leaves the list as it is.
+ */
+export function applyDefaultJiraKeyPrefixes(env: Record<string, string | undefined> = process.env): void {
+  const path = defaultConfigPath(env);
+  try {
+    loadConfig(path);
+  } catch (e) {
+    // Refuse rather than fall back to the code default: a `--replace` run under
+    // the wrong list deletes real keys.
+    throw new Error(`invalid default config ${path}: ${(e as Error).message} (fix it, or pass --config)`);
+  }
 }
 
 /**

@@ -57,7 +57,7 @@ export interface SessionJiraTouch {
 }
 
 /**
- * The issue-key prefixes a `[A-Z][A-Z0-9]+-[0-9]+` token has to carry to count.
+ * The issue-key prefixes a `[A-Z][A-Z0-9_]+-[0-9]+` token has to carry to count.
  *
  * A PINNED LIST, not a general shape, and that is the whole design. The generic
  * pattern matches `UTF-8`, `SHA-1`, `GPT-4`, `PR-3`, `HTTP-2` and every
@@ -67,10 +67,13 @@ export interface SessionJiraTouch {
  * `jira-issues` collection holds, which is the set this join has anything to say
  * about.
  *
- * Exported so the test asserts the constant rather than restating it, and so a
- * fourth project is one edit in one place.
+ * Exported so the test asserts the constant rather than restating it. This is
+ * the DEFAULT: config's `jiraKeyPrefixes` replaces it through
+ * `setJiraKeyPrefixes`, so the live list lives in the config, not in the code.
  */
 export const JIRA_KEY_PREFIXES = ["MEADOW", "TESTLOOP", "SMOKE"] as const;
+
+let jiraKeyPrefixes: readonly string[] = JIRA_KEY_PREFIXES;
 
 /**
  * `PREFIX-123`, bounded by a non-alphanumeric character on BOTH sides and
@@ -87,11 +90,33 @@ export const JIRA_KEY_PREFIXES = ["MEADOW", "TESTLOOP", "SMOKE"] as const;
  * a branch name and the key inside it is the point (see `jiraKeysFromEntry`).
  * Every match is STORED uppercase, so one issue is one key whatever a session
  * typed.
+ *
+ * `_` counts as a separator on both sides, deliberately: file names carry keys
+ * (`PR_REVIEW_PROJ-7580_v2.md`). Measured 2026-12-06 with the real extractor
+ * over the laptop's transcripts, that decides one real session's key — small,
+ * but against zero false matches found. The cost: a prefix also matches
+ * after another key's underscore (`AB_CD-1` yields `CD-1` under a `CD` prefix).
  */
-const JIRA_KEY_RE = new RegExp(
-  `(?<![A-Za-z0-9])((?:${JIRA_KEY_PREFIXES.join("|")})-[0-9]+)(?![A-Za-z0-9])`,
-  "gi",
-);
+function jiraKeyRe(prefixes: readonly string[]): RegExp {
+  return new RegExp(`(?<![A-Za-z0-9])((?:${prefixes.join("|")})-[0-9]+)(?![A-Za-z0-9])`, "gi");
+}
+let JIRA_KEY_RE = jiraKeyRe(jiraKeyPrefixes);
+
+/** The prefixes in force: config's `jiraKeyPrefixes` when one was loaded, else the default. */
+export function jiraKeyPrefixesInUse(): readonly string[] {
+  return jiraKeyPrefixes;
+}
+
+/**
+ * Replace the prefix list for this process. `loadConfig` calls it, so every
+ * entry point that reads a config (main and the scripts) scans with the same
+ * list. Empty is refused: an empty alternation would match a bare `-123`.
+ */
+export function setJiraKeyPrefixes(prefixes: readonly string[]): void {
+  if (!prefixes.length) throw new Error("setJiraKeyPrefixes: the list must not be empty");
+  jiraKeyPrefixes = [...prefixes];
+  JIRA_KEY_RE = jiraKeyRe(jiraKeyPrefixes);
+}
 
 /**
  * Longest text scanned for Jira keys, in characters.

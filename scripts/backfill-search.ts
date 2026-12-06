@@ -78,7 +78,7 @@ import {
 import { collectStartCwds, knownRepoTest, projectDirName, walkJsonl, type RootConfig } from "../src/scan";
 import { remoteProjectRoot, type IsProjectRoot } from "../src/project";
 import { gitProjectRoot } from "../src/projectroot";
-import { loadConfig, type SyncConfig } from "../src/config";
+import { applyDefaultJiraKeyPrefixes, loadConfig, type SyncConfig } from "../src/config";
 import { withDerivedRepoPaths } from "../src/repo-derive";
 import { openStore, resolveDb, resolveRoots } from "../src/main";
 import { SqliteStore } from "../src/store";
@@ -710,6 +710,10 @@ export function prepareBackfill(argv: string[]): PreparedBackfill {
   const args = parseArgs(argv);
   const loaded = args.config ? loadConfig(args.config) : null;
   if (args.config && !loaded) throw new Error(`config not found: ${args.config}`);
+  // Without --config the roots and db come from the flags (or code defaults),
+  // but the Jira prefix list must still be the configured one, or a
+  // `--replace` drops real keys.
+  if (!args.config) applyDefaultJiraKeyPrefixes();
   // The derived repo keys, as `ingest` reads them (#247 fix round 1): the
   // roots' `knownRepos` come from `repoPaths`, so a `--force --rebuild` with
   // the configured map alone re-keyed history the live scanner keys right.

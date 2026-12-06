@@ -220,7 +220,19 @@ cp claude-usage.example.json claude-usage.json
   always fails.
 - `confirmExportOwners` (optional, **exporting machine only**) — the owners
   whose `repoPaths`/`repoUrls` repos `confirm-export` lists. Default
-  `["example-org"]`.
+  `CONFIRM_EXPORT_DEFAULT_OWNERS` in `src/confirm-export.ts`; set it
+  explicitly, so the live owner list lives in the config rather than in the
+  code.
+- `jiraKeyPrefixes` (optional, **every host whose serve or ingest extracts
+  Jira keys** — today the mini, which ingests the laptop's pushed roots too) —
+  the Jira project keys a session's `KEY-123` must carry to be stored, uppercase
+  letters, digits and `_`. Default `JIRA_KEY_PREFIXES` in
+  `src/session-files.ts`. Set it on each such host, and to the same list:
+  `session_jira` holds what was extracted under the list in force at ingest
+  time, so a prefix added later reads `tracked: true` with no sessions until
+  `make backup && make backfill-session-files` re-reads the history, and a
+  prefix removed keeps its old rows, reading `tracked: false`, until the same
+  target runs with `ARGS=--replace`.
 - `confirmExportRepos` (optional, **exporting machine only**) — extra
   `owner/repo` slugs `confirm-export` lists whatever their owner, for a repo the
   dashboard's ledger holds that this machine's `repoPaths`/`repoUrls` do not

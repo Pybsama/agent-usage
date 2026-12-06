@@ -26,6 +26,8 @@
   "planDir": "/Users/rune/source/private/mimir/plans",
   "plansEveryNTicks": 5,
   "ghConfirmOwners": ["RuneLind"],
+  "confirmExportOwners": ["acme-org"],
+  "jiraKeyPrefixes": ["PROJ", "TESTLOOP", "SMOKE"],
   "muninnUrl": "https://example-mini.tailnet0000.ts.net",
   "remotes": [
     {
