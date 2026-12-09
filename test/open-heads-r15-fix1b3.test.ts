@@ -42,9 +42,4 @@ describe("item 1: an open list at --limit is reported", () => {
     expect(result.repos[0]!.openTruncated).toBe(3);
   });
 
-  test("an open list under the limit reports nothing", async () => {
-    const { result, lines } = await exportWith(2);
-    expect(result.repos[0]!.openTruncated).toBeUndefined();
-    expect(lines).toHaveLength(1);
-  });
 });

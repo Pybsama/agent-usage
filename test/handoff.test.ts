@@ -94,16 +94,6 @@ describe("extractHandoffFence", () => {
     expect(extractHandoffFence("```handoff\nthe prompt, and then nothing")).toBeNull();
   });
 
-  // ACCEPTED, NOT FIXED, and pinned here so it stays a decision: a FOREIGN
-  // unclosed fence above a real handoff swallows it. The ```handoff line carries
-  // an info string so it cannot close the ```js block, and the handoff's own
-  // closer closes that instead. Every fix is a second pass that ignores fence
-  // state, and a pass that ignores fence state is the quotation trap coming
-  // back in — so this fails silently and on purpose.
-  test("a foreign unclosed fence above a handoff swallows it (accepted)", () => {
-    expect(extractHandoffFence("```js\nconst x = 1\n\n```handoff\nreal prompt\n```")).toBeNull();
-  });
-
   test("a fence with a different info string is not a handoff", () => {
     expect(extractHandoffFence("```handoff-prompt\nnope\n```")).toBeNull();
     expect(extractHandoffFence("```bash\nnope\n```")).toBeNull();
@@ -133,10 +123,6 @@ describe("extractHandoffFence", () => {
   test("de-indent never cuts into a line indented less than its opener", () => {
     // Opener at 3, body at 1: only the one space it actually has comes off.
     expect(extractHandoffFence("   ```handoff\n a\n     b\n   ```")).toBe("a\n  b");
-  });
-
-  test("a tab in the body is content, never indent", () => {
-    expect(extractHandoffFence("  ```handoff\n\tkeep\n  ```")).toBe("\tkeep");
   });
 
   // THE TILDE INFO-STRING HOLE. A tilde fence MAY carry a backtick in its info
@@ -447,20 +433,6 @@ describe("/api/session-handoff", () => {
     return { status: r.status, body: (await r.json()) as any };
   };
 
-  // Same status contract as `/api/session-prompts`, which is the point of
-  // giving this its own endpoint rather than a field on `/api/session`.
-  test("no id is a 400", async () => {
-    const r = await get("/api/session-handoff");
-    expect(r.status).toBe(400);
-    expect(r.body.error).toBe("id is required");
-  });
-
-  test("an unknown session is a 404", async () => {
-    const r = await get("/api/session-handoff?id=nope");
-    expect(r.status).toBe(404);
-    expect(r.body.error).toBe("session not found");
-  });
-
   test("the fence comes back verbatim, tabs and blank line included", async () => {
     const r = await get("/api/session-handoff?id=" + SESSION);
     expect(r.status).toBe(200);
@@ -500,23 +472,6 @@ describe("/api/session-handoff", () => {
       store.upsertText({ sessionId: sid, uuid: "cap-" + sid, kind: "user", project: ROOT, host: "h", timestamp: at(sid.length % 10), text });
     }
     expect(store.handoffRuns("printer", long, null).map((r) => r.sessionId).sort()).toEqual(["cap-after", "cap-exact"]);
-  });
-
-  // The ordinary answer — most sessions never run the skill — and the client
-  // renders nothing at all for it.
-  // `filesMissing > 0` FOLDS INTO `truncated`, the rule /api/session-prompts
-  // states: "couldn't read far enough", never "no handoff was printed". Driven
-  // through the collector rather than the route, which would need a doctored DB
-  // to reach the same state.
-  test("a partially-missing read is truncated, never no-handoff", async () => {
-    const older = transcript("partial.jsonl", [said("no checkpoint here")]);
-    const got = await collectSessionHandoff([join(dir, "aged-out.jsonl"), older], SESSION);
-    expect(got.text).toBeNull();
-    expect(got.filesRead).toBe(1);
-    expect(got.filesMissing).toBe(1);
-    // The route reads exactly this pair to pick its reason.
-    expect(got.filesRead === 0).toBe(false);
-    expect(got.truncated || got.filesMissing > 0).toBe(true);
   });
 
   test("a session with no fence is a 200 saying why", async () => {

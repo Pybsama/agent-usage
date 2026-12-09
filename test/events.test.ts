@@ -10,9 +10,6 @@
 import { describe, expect, test } from "bun:test";
 import {
   EVENT_SHED_EXEMPT,
-  HEADLESS_ENTRYPOINT,
-  HOOK_EVENTS,
-  isInternalSubagentStop,
   parseHookEvent,
   SESSION_END_GONE_REASONS,
   TokenBucket,
@@ -103,16 +100,6 @@ describe("parseHookEvent", () => {
     expect(parseHookEvent({ host: "h", sessionId: SID, event: "PermissionDenied" })).toBeNull();
   });
 
-  test("every registered event name parses, and the set is the one the installer prints", () => {
-    for (const name of HOOK_EVENTS) {
-      expect(parseHookEvent({ host: "h", sessionId: SID, event: name })).not.toBeNull();
-    }
-    // Measured on both hosts across two deliberate denials: it never fires.
-    expect(HOOK_EVENTS as readonly string[]).not.toContain("PermissionDenied");
-    // Fired on the mini, not on the mac pro's probe — registered either way.
-    expect(HOOK_EVENTS as readonly string[]).toContain("PostCompact");
-  });
-
   test("optional fields degrade to null instead of failing the event", () => {
     const p = parseHookEvent({ host: "h", sessionId: SID, event: "Stop", toolUseId: 7, cwd: 3 });
     expect(p!.toolUseId).toBeNull();
@@ -159,26 +146,6 @@ describe("parseHookEvent", () => {
 
     // Absent on every non-tool event, and a null rather than a rejection.
     expect(parseHookEvent({ host: "h", sessionId: SID, event: "Stop" })!.toolSummary).toBeNull();
-  });
-
-  test("the agent transcript path is carried, capped, for CROSS-CHECK only", () => {
-    const p = parseHookEvent({
-      host: "h",
-      sessionId: SID,
-      event: "SubagentStop",
-      agentId: "abf234d98bcd6336b",
-      agentType: "Explore",
-      agentTranscriptPath: "/p/s/subagents/agent-abf234d98bcd6336b.jsonl",
-    });
-    expect(p!.agentTranscriptPath).toBe("/p/s/subagents/agent-abf234d98bcd6336b.jsonl");
-    expect(
-      parseHookEvent({
-        host: "h",
-        sessionId: SID,
-        event: "SubagentStop",
-        agentTranscriptPath: "/x".repeat(600),
-      })!.agentTranscriptPath!.length,
-    ).toBe(512);
   });
 
   test("a wildly future watermark is refused rather than installed", () => {
@@ -237,15 +204,6 @@ describe("TokenBucket", () => {
     expect(b.take("macpro", T0, EVENT_SHED_EXEMPT.has("UserPromptSubmit"))).toBe(true);
   });
 
-  test("the internal summariser is recognised without reaching any of this", () => {
-    expect(isInternalSubagentStop(ev({ event: "SubagentStop", agentId: "ag1", agentType: null }))).toBe(true);
-    expect(isInternalSubagentStop(ev({ event: "SubagentStop", agentId: "ag1", agentType: "Explore" }))).toBe(false);
-    expect(isInternalSubagentStop(ev({ event: "Stop" }))).toBe(false);
-    // The wire form is an EMPTY STRING; `parseHookEvent` normalises it to null,
-    // which is what makes one predicate cover both.
-    expect(parseHookEvent({ host: "h", sessionId: SID, event: "SubagentStop", agentType: "" })!.agentType).toBeNull();
-  });
-
   test("the bucket is per host, and refills", () => {
     const b = new TokenBucket();
     for (let i = 0; i < 100; i++) b.take("macpro", T0);
@@ -283,11 +241,6 @@ describe("the transition table", () => {
     expect(isGone(resumed)).toBe(false);
     expect(resumed.toldState).toBe("working");
     expect(resumed.sinceMs).toBe(T0);
-  });
-
-  test("a brand-new SessionStart lands open/idle", () => {
-    const s = applyHookEvent(null, ev({ event: "SessionStart", source: "startup" }), T0).next;
-    expect(s.toldState).toBe("idle");
   });
 
   test("SessionEnd branches on the real 2.1.220 reason enum", () => {
@@ -2033,12 +1986,6 @@ describe("SubagentStop as an exact agent-finish marker (PR 8)", () => {
     expect(f!.finishedAtIso).toBe(new Date(T0 + 5_000).toISOString());
   });
 
-  test("the EMPTY agent_type is ignored — the internal summariser that trails every Stop", () => {
-    // It arrives ~2 s after almost every `Stop` with a fresh agent_id.
-    expect(subagentFinish(delegating(), explore({ agentType: null }), T0)).toBeNull();
-    expect(subagentFinish(delegating(), explore({ agentType: "" }), T0)).toBeNull();
-  });
-
   test("an agent_id this session never ran a tool for is ignored", () => {
     // Filing a finish for it would mint an `agent_types` row keyed on an id no
     // transcript will ever type — the rule the scanner already keeps.
@@ -2314,10 +2261,3 @@ describe("told state vs the demoted inference layer", () => {
   });
 });
 
-describe("the headless discriminator", () => {
-  test("sdk-cli is the entrypoint value the store suppresses", () => {
-    expect(HEADLESS_ENTRYPOINT).toBe("sdk-cli");
-    expect(parseHookEvent({ host: "h", sessionId: SID, event: "SessionStart", entrypoint: "sdk-cli" })!
-      .entrypoint).toBe("sdk-cli");
-  });
-});

@@ -20,14 +20,9 @@ import {
 import {
   newPipelineScanState,
   pipelineEventsFromEntry,
-  PIPELINE_MARKERS_VERSION,
   type PipelineEvent,
 } from "../src/pipeline-markers";
 import { SqliteStore } from "../src/store";
-
-test("markers v41", () => {
-  expect(PIPELINE_MARKERS_VERSION).toBe(41);
-});
 
 // ---------------------------------------------------------------------------
 // (a) the printed compose

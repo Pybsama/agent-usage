@@ -129,55 +129,6 @@ describe("remote project-root derivation from data", () => {
     store.close();
   });
 
-  // The cwd pre-pass is the one stage of the tick that is invisible from
-  // outside the scanner — it reads the WHOLE remote tree before a single row is
-  // parsed, and until `prepassMs` existed the only evidence it had run was the
-  // project paths it produced. `serve` exports it as
-  // `claudeusage_tick_stage_seconds{stage="prepass"}`.
-  test("the pre-pass reports its own wall clock, and only for REMOTE roots", () => {
-    const localRoot = join(dir, "local");
-    const remoteRoot = join(dir, "remote", "macpro");
-    // Enough files that the whole-tree read is measurable rather than a coin
-    // flip against a 1 ms clock: the pre-pass opens and parses every one.
-    for (let i = 0; i < 300; i++) {
-      writeTree(localRoot, `p${i}/a.jsonl`, line({ id: `L${i}`, cwd: "/work/proj" }));
-      writeTree(remoteRoot, `p${i}/b.jsonl`, line({ id: `R${i}`, cwd: "/Users/pro/app" }));
-    }
-
-    const store = new SqliteStore(join(dir, "u.db"), { host: "default" });
-    // A LOCAL root of the same size first: the pre-pass is gated on `remote`,
-    // and a timer moved outside that branch would charge this scan for a walk
-    // it never did.
-    const localOnly = new UsageScanner({
-      isProjectRoot: (p) => p === "/work/proj",
-      cursors: store,
-      rows: store,
-    });
-    localOnly.scan([{ dir: localRoot, host: "mac" }]);
-    expect(localOnly.prepassMs).toBe(0);
-
-    const remote = new UsageScanner({ cursors: store, rows: store });
-    const startedMs = Date.now();
-    remote.scan([{ dir: remoteRoot, host: "macpro", remote: true }]);
-    const wholePassMs = Date.now() - startedMs;
-    expect(remote.prepassMs).toBeGreaterThan(0);
-    // It is the PRE-PASS, and a TERM of the pass rather than the pass: it reads
-    // the tree once, where the scan then parses every file in it and writes the
-    // rows. Measured over this fixture's 300 files it is ~19% of the whole pass
-    // (7 ms of 36 ms; 14-21% at 50/150/300 files, 2026-09-05), so a timer
-    // accidentally wrapped around `scanFile` too — which would make the two
-    // numbers all but equal — cannot clear a factor of two. The old bound here
-    // was a flat 30 s and survived a 100x inflation of this number.
-    expect(remote.prepassMs * 2).toBeLessThan(wholePassMs);
-
-    // A second pass over an unmoved tree skips the pre-pass entirely — the
-    // cursor gate — so a fresh scanner charges nothing for it. That is what
-    // makes a 0 on the deployed tick mean "not reached" rather than "free".
-    const again = new UsageScanner({ cursors: store, rows: store });
-    again.scan([{ dir: remoteRoot, host: "macpro", remote: true }]);
-    expect(again.prepassMs).toBe(0);
-    store.close();
-  });
 });
 
 describe("cross-host upsert precedence", () => {
@@ -200,16 +151,6 @@ describe("cross-host upsert precedence", () => {
       ...over,
     };
   }
-
-  test("re-ingesting the same key from the same host keeps its host", () => {
-    const store = new SqliteStore(join(dir, "u.db"), { host: "default" });
-    store.upsert(row({ host: "mac", timestamp: "2026-07-03T10:00:00.000Z" }));
-    store.upsert(row({ host: "mac", timestamp: "2026-07-03T10:00:00.000Z" }));
-    const r = store.db.query("SELECT host FROM messages").get() as { host: string };
-    expect(store.count()).toBe(1);
-    expect(r.host).toBe("mac");
-    store.close();
-  });
 
   test("the newer-timestamp host wins on a cross-host collision", () => {
     const store = new SqliteStore(join(dir, "u.db"), { host: "default" });

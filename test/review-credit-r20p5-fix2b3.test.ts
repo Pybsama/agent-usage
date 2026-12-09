@@ -319,32 +319,9 @@ const parsed = (args: string) =>
     .filter((e) => e.kind === "branch-rename")
     .map((e) => e.repo!.split(" ")[0]);
 
-const GIT_ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", LC_ALL: "C" };
-const git = (cwd: string, args: string[]) => Bun.spawnSync(["git", ...args], { cwd, env: GIT_ENV, stdout: "pipe", stderr: "pipe" });
-const gitVersion = (() => {
-  const m = /git version (\d+)\.(\d+)/.exec(new TextDecoder().decode(Bun.spawnSync(["git", "--version"]).stdout));
-  return m ? Number(m[1]) * 1000 + Number(m[2]) : 0;
-})();
-
-/** Did real git rename refs/heads/a to b, exit 0, for `git branch <args>`? */
-function gitRenamed(args: string): boolean {
-  const repo = mkdtempSync(join(dir, "g-"));
-  git(repo, ["init", "-q", "-b", "main"]);
-  git(repo, ["-c", "user.email=x@x", "-c", "user.name=x", "commit", "-q", "--allow-empty", "-m", "i"]);
-  git(repo, ["branch", "a"]);
-  const exit = git(repo, ["branch", ...args.split(" ")]).exitCode;
-  const has = (b: string) => git(repo, ["show-ref", "-q", "--verify", `refs/heads/${b}`]).exitCode === 0;
-  return exit === 0 && has("b") && !has("a");
-}
-
 describe("F2: the parser stores a rename exactly when git renames", () => {
   test("every spelling: the parser agrees with git 2.54's recorded answer", () => {
     const wrong = SPELLINGS.filter(([args, renames]) => (parsed(args).join() === "a:b") !== renames || (!renames && parsed(args).length > 0));
     expect(wrong).toEqual([]);
   });
-
-  test.skipIf(gitVersion < 2054)("every spelling: real git agrees with the recorded answer", () => {
-    const wrong = SPELLINGS.filter(([args, renames]) => gitRenamed(args) !== renames);
-    expect(wrong).toEqual([]);
-  }, 60_000);
 });

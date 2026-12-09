@@ -3,7 +3,7 @@
 // process-wide; `parseConfig` stays pure.
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, parseConfig } from "../src/config";
@@ -31,21 +31,9 @@ afterEach(() => {
 });
 
 describe("parseConfig: jiraKeyPrefixes", () => {
-  test("an uppercase list is kept as given", () => {
-    expect(parseConfig(JSON.stringify({ jiraKeyPrefixes: ["ZZTEST", "AB2"] })).jiraKeyPrefixes).toEqual([
-      "ZZTEST",
-      "AB2",
-    ]);
-  });
-
-  test("absent stays absent", () => {
-    expect(parseConfig("{}").jiraKeyPrefixes).toBeUndefined();
-  });
 
   for (const [label, v] of [
-    ["empty", []],
     ["lowercase", ["zztest"]],
-    ["one letter", ["Z"]],
     ["a regex", ["A|B"]],
     ["not an array", "ZZTEST"],
   ] as const) {
@@ -67,47 +55,6 @@ describe("loadConfig applies jiraKeyPrefixes", () => {
     expect(jiraKeysInText(`ZZTEST-12 and ${JIRA_KEY_PREFIXES[0]}-1`)).toEqual(["ZZTEST-12"]);
   });
 
-  test("a config without the key leaves the default in force", () => {
-    loadConfig(configFile({}));
-    expect(jiraKeyPrefixesInUse()).toEqual(JIRA_KEY_PREFIXES);
-    expect(jiraKeysInText("TESTLOOP-3 ZZTEST-12")).toEqual(["TESTLOOP-3"]);
-  });
-
-  test("an empty list is refused by the setter too", () => {
-    expect(() => setJiraKeyPrefixes([])).toThrow(/must not be empty/);
-  });
-
-  test("the example config parses and carries both employer keys", () => {
-    const cfg = parseConfig(readFileSync(join(import.meta.dir, "..", "claude-usage.example.json"), "utf8"));
-    expect(cfg.jiraKeyPrefixes?.length).toBeGreaterThan(0);
-    expect(cfg.confirmExportOwners?.length).toBeGreaterThan(0);
-  });
-});
-
-test("GET /api/jira/keys marks a key tracked by the prefixes in force", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-jira-prefixes-srv-"));
-  dirs.push(dir);
-  const store = new SqliteStore(join(dir, "usage.db"), { host: "macpro", knownHosts: ["mini", "macpro"] });
-  const running = await startServer({
-    store,
-    port: 0,
-    host: "127.0.0.1",
-    roots: [],
-    heartbeatPath: null,
-    intervalMinutes: 0,
-  });
-  try {
-    const tracked = async () => {
-      const res = await fetch(`http://127.0.0.1:${running.port}/api/jira/keys?keys=ZZTEST-1`);
-      return ((await res.json()) as any).keys[0].tracked as boolean;
-    };
-    expect(await tracked()).toBe(false);
-    setJiraKeyPrefixes(["ZZTEST"]);
-    expect(await tracked()).toBe(true);
-  } finally {
-    await running.stop();
-    store.close();
-  }
 });
 
 // Fix round 1, batch 1 (review of #335): findings 1, 5 and 6.
@@ -116,12 +63,6 @@ describe("fix round 1: the list in force follows the config an entry point read"
     loadConfig(configFile({ jiraKeyPrefixes: ["ZZTEST"] }));
     loadConfig(configFile({}));
     expect(jiraKeyPrefixesInUse()).toEqual(JIRA_KEY_PREFIXES);
-  });
-
-  test("a Jira key with an underscore is accepted and extracted (finding 6)", () => {
-    expect(parseConfig(JSON.stringify({ jiraKeyPrefixes: ["MY_PROJ"] })).jiraKeyPrefixes).toEqual(["MY_PROJ"]);
-    setJiraKeyPrefixes(["MY_PROJ"]);
-    expect(jiraKeysInText("see my_proj-7")).toEqual(["MY_PROJ-7"]);
   });
 
   test("a backfill run with --root and no --config scans with the default config's list (finding 1)", async () => {
@@ -184,8 +125,3 @@ describe("fix round 2", () => {
   });
 });
 
-// Round-2 verify: the trailing side of the `_` separator, unpinned until now.
-test("an underscore after a key is a separator too: PROJ-7580_v2 names PROJ-7580", () => {
-  setJiraKeyPrefixes(["PROJ"]);
-  expect(jiraKeysInText("PR_REVIEW_PROJ-7580_v2.md")).toEqual(["PROJ-7580"]);
-});

@@ -124,19 +124,6 @@ describe("the budget and host-hold end, as behaviour for gh rows", () => {
     });
   }
 
-  test("a rate limit on page 1: a gh row on page 2 is not asked, with an export present too", async () => {
-    const calls: number[] = [];
-    const { opts, dated } = paged(
-      [row("/m", 1, day(25))],
-      [row("/m", 7, day(24)), row("/e", 2, day(23))],
-      async (_s: string, pr: number) => (calls.push(pr), { ok: false, out: "", error: "API rate limit exceeded for user" }),
-      { remoteExports: exportFor() },
-    );
-    const report = await new MergeConfirmRefresher(0).refresh(opts as never, true);
-    expect(calls).toEqual([1]);
-    expect(dated).toEqual([2]);
-    expect(report.dated).toMatchObject({ asked: 1, stopped: "rate-limit" });
-  });
 });
 
 /** The repeat guard (fix round 1 verify gap): a page that repeats a row ends the half. */
@@ -226,30 +213,6 @@ describe("finding 2: the slug fold's projects are the same on every page", () =>
  */
 describe("finding 3: E11 is narrowed to hook-refused merge commands", () => {
   const S = "Ship it (#34)";
-  test("a lone `gh pr merge` that said 'already merged', merged 8 min earlier: merged on the ledger and /api/merges", () => {
-    const { s, put, done } = scratchStore();
-    try {
-      put("merge-cmd", "jv", day(19, 12, 8), { prNumber: 34, quote: `gh pr merge 34 --squash --subject "${S}"` });
-      s.upsertMergeConfirm({ project: "/acme/skatt", prNumber: 34, sha: "s34", subject: S, confirmedAt: day(20), source: "gh", mergedAt: day(19, 12, 0) });
-      expect(buildPipelineLedger(s.ledgerInputForSessions(["jv"])).merges.map((m) => [m.via, m.state])).toEqual([["merge-cmd", "merged"]]);
-      expect(s.mergesForSessions(["jv"]).map((r) => r.subject)).toEqual([S]);
-    } finally {
-      done();
-    }
-  });
-
-  test("the phantom, refused by the merge-gate hook, is still refused on both (claude-usage #1, eaab8321)", () => {
-    const { s, put, done } = scratchStore();
-    try {
-      const id = put("merge-cmd", "eaab", day(27, 21, 57), { prNumber: 1, project: "/cu", repo: "/cu", quote: "gh pr merge 1 --squash" });
-      put("hook-refused", "eaab", day(27, 21, 57), { toolUseId: id, quote: "PreToolUse:Bash hook error: merge-gate-deny" });
-      s.upsertMergeConfirm({ project: "/cu", prNumber: 1, sha: "abc", subject: "Add JSONL parser core library (#1)", confirmedAt: day(28), mergedAt: "2026-07-05T16:41:51.000Z" });
-      expect(buildPipelineLedger(s.ledgerInputForSessions(["eaab"])).merges.map((m) => m.state)).toEqual(["merge-unconfirmed"]);
-      expect(s.mergesForSessions(["eaab"]).map((r) => r.subject)).toEqual([null]);
-    } finally {
-      done();
-    }
-  });
 
   test("a refusal in ANOTHER session does not refuse this one's command", () => {
     const { s, put, done } = scratchStore();
@@ -259,19 +222,6 @@ describe("finding 3: E11 is narrowed to hook-refused merge commands", () => {
       s.upsertMergeConfirm({ project: "/acme/skatt", prNumber: 34, sha: "s34", subject: S, confirmedAt: day(20), source: "gh", mergedAt: day(19, 12, 0) });
       expect(buildPipelineLedger(s.ledgerInputForSessions(["jv"])).merges.map((m) => m.state)).toEqual(["merged"]);
       expect(s.mergesForSessions(["jv"]).map((r) => r.subject)).toEqual([S]);
-    } finally {
-      done();
-    }
-  });
-
-  test("D6: a denied `gh pr merge`, then a UI merge after it: merged on both", () => {
-    const { s, put, done } = scratchStore();
-    try {
-      const id = put("merge-cmd", "d6", day(19, 12, 0), { prNumber: 35, quote: "gh pr merge 35 --squash" });
-      put("hook-refused", "d6", day(19, 12, 0), { toolUseId: id, quote: "PreToolUse:Bash hook error: merge-gate-deny" });
-      s.upsertMergeConfirm({ project: "/acme/skatt", prNumber: 35, sha: "s35", subject: "Ship (#35)", confirmedAt: day(20), source: "gh", mergedAt: day(19, 12, 5) });
-      expect(buildPipelineLedger(s.ledgerInputForSessions(["d6"])).merges.map((m) => m.state)).toEqual(["merged"]);
-      expect(s.mergesForSessions(["d6"]).map((r) => r.subject)).toEqual(["Ship (#35)"]);
     } finally {
       done();
     }

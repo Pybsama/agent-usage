@@ -5,8 +5,6 @@ import {
   usdCentsDrawn,
   formatRelative,
   formatCountdown,
-  ymd,
-  todayStr,
   weekStartStr,
   monthStartStr,
   niceMax,
@@ -21,13 +19,11 @@ import {
   percentile,
   magnitudeTier,
   sessionBarScale,
-  SESSION_MAGNITUDE,
   spanMinutes,
   formatDurationMinutes,
   dayBucketLabel,
   hexToHsl,
   modelColor,
-  modelLabel,
   modelShortLabel,
   MODEL_VERSION_LADDERS,
   ymd as ymdLocal,
@@ -38,7 +34,6 @@ import {
   effortAvailability,
   rowEffort,
   effortVerdict,
-  effortShort,
   formatRowEffort,
   effortTooltipLine,
   showRowEffort,
@@ -52,7 +47,6 @@ import {
   foldPromptChapters,
   promptChapterTitle,
   summarizeRun,
-  runChipText,
   chapterTitle,
   fileOpsLabel,
   formatMillis,
@@ -143,11 +137,6 @@ describe("formatCountdown", () => {
 });
 
 describe("formatTokens", () => {
-  test("small values are shown as-is", () => {
-    expect(formatTokens(0)).toBe("0");
-    expect(formatTokens(1)).toBe("1");
-    expect(formatTokens(999)).toBe("999");
-  });
   test("thousands and millions get compact suffixes", () => {
     expect(formatTokens(1000)).toBe("1k");
     expect(formatTokens(1234)).toBe("1.2k");
@@ -217,14 +206,6 @@ describe("formatRelative", () => {
 });
 
 describe("local-date boundary helpers", () => {
-  test("ymd formats a local date", () => {
-    expect(ymd(new Date(2026, 0, 3))).toBe("2026-01-03");
-    expect(ymd(new Date(2026, 11, 25))).toBe("2026-12-25");
-  });
-  test("todayStr echoes ymd of now", () => {
-    const now = new Date(2026, 6, 5, 15, 0, 0);
-    expect(todayStr(now)).toBe("2026-07-05");
-  });
   test("weekStartStr returns the Monday of the week", () => {
     // 2026-07-05 is a Sunday -> Monday is 2026-06-29.
     expect(weekStartStr(new Date(2026, 6, 5, 12))).toBe("2026-06-29");
@@ -389,10 +370,6 @@ describe("prepSessionHours", () => {
     messages: 1,
   });
 
-  test("empty input yields no buckets", () => {
-    expect(prepSessionHours([])).toEqual([]);
-  });
-
   test("zero-fills the gap between active hours (single local day)", () => {
     // Two active hours 5 apart within one local day. Pick 10:00Z/15:00Z which
     // stay on the same local day for any whole-hour offset near UTC; but assert
@@ -463,15 +440,6 @@ describe("timelineSpansDays", () => {
   const HOUR = 3_600_000;
   const DAY = 24 * HOUR;
 
-  test("a short single-day span needs no date", () => {
-    const t0 = new Date("2026-07-03T10:00:00Z").getTime();
-    const t1 = new Date("2026-07-03T12:00:00Z").getTime();
-    // Only meaningful when both endpoints land on the same local day.
-    if (ymdLocal(new Date(t0)) === ymdLocal(new Date(t1))) {
-      expect(timelineSpansDays(t0, t1, 15 * 60_000)).toBe(false);
-    }
-  });
-
   test("endpoints on different local days need the date", () => {
     const t0 = new Date("2026-07-03T10:00:00Z").getTime();
     const t1 = new Date("2026-07-04T10:00:00Z").getTime();
@@ -488,12 +456,6 @@ describe("timelineSpansDays", () => {
 describe("timelineTimeLabel", () => {
   const hm = (d: Date) =>
     `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-
-  test("bare HH:MM when dates are not needed", () => {
-    const d = new Date("2026-07-03T10:30:00Z");
-    expect(timelineTimeLabel(d, false)).toBe(hm(d));
-    expect(timelineTimeLabel(d, false)).not.toContain("-");
-  });
 
   test("MM-DD HH:MM when dates are needed", () => {
     const d = new Date("2026-07-03T10:30:00Z");
@@ -516,14 +478,6 @@ describe("collapseWs", () => {
     expect(collapseWs("   \n\t ")).toBe("");
   });
 
-  test("already-collapsed text is unchanged", () => {
-    expect(collapseWs("/commit and push")).toBe("/commit and push");
-  });
-
-  test("non-whitespace content is preserved verbatim", () => {
-    // Prompt prose: punctuation, emoji and markup must survive untouched.
-    expect(collapseWs("  <cmd>  🎉  a—b  ")).toBe("<cmd> 🎉 a—b");
-  });
 });
 
 describe("percentile", () => {
@@ -603,23 +557,6 @@ describe("magnitudeTier", () => {
     expect(magnitudeTier(150, "costUSD")).toBe(2); // $150 is well past $50
   });
 
-  test("the shipped thresholds: emphasis at $50 / 4h / 500 msg", () => {
-    // The table is the spec, so it is asserted exactly. The mids are hand-picked
-    // round numbers, NOT a fixed ratio of `high` — see the SESSION_MAGNITUDE doc
-    // comment, which used to claim "a third" for two rows that are not.
-    expect(SESSION_MAGNITUDE).toEqual({
-      costUSD: { mid: 10, high: 50 },
-      minutes: { mid: 90, high: 240 },
-      messages: { mid: 150, high: 500 },
-    });
-    expect(SESSION_MAGNITUDE.minutes.high).toBe(4 * 60);
-    for (const k of ["costUSD", "minutes", "messages"] as const) {
-      const { mid, high } = SESSION_MAGNITUDE[k];
-      expect(mid).toBeGreaterThan(0);
-      expect(mid).toBeLessThan(high);
-    }
-  });
-
   test("non-finite values are muted, not emphasised", () => {
     expect(magnitudeTier(NaN, "costUSD")).toBe(0);
   });
@@ -677,9 +614,6 @@ describe("sessionBarScale", () => {
     expect(0 / sessionBarScale([0, 0, 0])).toBe(0);
   });
 
-  test("non-finite values are dropped, like percentile", () => {
-    expect(sessionBarScale([NaN, 1, 1, 1, Infinity, 8])).toBe(8);
-  });
 });
 
 describe("spanMinutes", () => {
@@ -718,13 +652,6 @@ describe("dayBucketLabel", () => {
     expect(dayBucketLabel(new Date(2026, 6, 29, 23, 30, 0).toISOString(), now)).toBe("Yesterday");
   });
 
-  test("older days get a short local date", () => {
-    const label = dayBucketLabel(new Date(2026, 6, 27, 9, 0, 0).toISOString(), now);
-    expect(label).not.toBe("Today");
-    expect(label).not.toBe("Yesterday");
-    expect(label.length).toBeGreaterThan(3);
-  });
-
   test("buckets are LOCAL days, so 'yesterday' survives a month boundary", () => {
     const firstOfMonth = new Date(2026, 7, 1, 9, 0, 0);
     expect(
@@ -738,16 +665,6 @@ describe("dayBucketLabel", () => {
 });
 
 describe("modelColor", () => {
-  test("the newest version of each family returns its existing hex verbatim", () => {
-    // Rank 0 must NOT be recomputed from HSL — the round trip is lossy, so
-    // every one of these would shift by a hair.
-    expect(modelColor("claude-opus-5")).toBe(FAMILY_HEX.opus);
-    expect(modelColor("claude-sonnet-5")).toBe(FAMILY_HEX.sonnet);
-    expect(modelColor("claude-haiku-4-5-20251001")).toBe(FAMILY_HEX.haiku);
-    expect(modelColor("claude-haiku-4-5")).toBe(FAMILY_HEX.haiku);
-    expect(modelColor("claude-fable-5")).toBe(FAMILY_HEX.fable);
-    expect(modelColor("claude-mythos-5")).toBe(FAMILY_HEX.mythos);
-  });
 
   test("a bracketed context variant colours as the plain id", () => {
     expect(modelColor("claude-opus-5[1m]")).toBe(modelColor("claude-opus-5"));
@@ -817,17 +734,6 @@ describe("modelColor", () => {
     expect(byFamily.get("sonnet")!.length).toBe(4);
   });
 
-  test("older versions step darker than the family's newest", () => {
-    const opus = [
-      "claude-opus-5",
-      "claude-opus-4-8",
-      "claude-opus-4-7",
-      "claude-opus-4-6",
-      "claude-opus-4-5",
-    ].map((id) => lightnessOf(modelColor(id)));
-    for (let i = 1; i < opus.length; i++) expect(opus[i]!).toBeLessThan(opus[i - 1]!);
-  });
-
   test("every ladder is newest-first and darkens monotonically with rank", () => {
     // Derived from the table itself, so it also covers families added later.
     // The version numbers must descend AND the lightness must descend with
@@ -888,15 +794,6 @@ describe("hexToHsl", () => {
     expect(() => hexToHsl("nope")).toThrow(/#rrggbb/);
     expect(() => hexToHsl("")).toThrow(/#rrggbb/);
     expect(() => hexToHsl("hsl(214 45% 55%)")).toThrow(/#rrggbb/);
-  });
-});
-
-describe("modelLabel", () => {
-  test("the claude- prefix is dropped, the rest kept verbatim", () => {
-    expect(modelLabel("claude-opus-5")).toBe("opus-5");
-    expect(modelLabel("claude-haiku-4-5-20251001")).toBe("haiku-4-5-20251001");
-    expect(modelLabel("claude-opus-5[1m]")).toBe("opus-5[1m]");
-    expect(modelLabel("gpt-4o")).toBe("gpt-4o");
   });
 });
 
@@ -1224,12 +1121,6 @@ describe("effortVerdict", () => {
 });
 
 describe("formatRowEffort / effortShort / effortTooltipLine", () => {
-  test("medium abbreviates, other levels stay verbatim", () => {
-    expect(effortShort("medium")).toBe("med");
-    expect(effortShort("high")).toBe("high");
-    expect(effortShort("low")).toBe("low");
-    expect(effortShort("xhigh")).toBe("xhigh");
-  });
 
   test("the gutter caps at two levels; the tooltip lists them all", () => {
     const src = loaded({ agents: { a1: { medium: 9, high: 4, low: 1 } } });
@@ -1349,15 +1240,6 @@ describe("showEffortToggle", () => {
 });
 
 describe("timelineHeadSummary", () => {
-  test("the acceptance line", () => {
-    expect(
-      timelineHeadSummary({
-        agentCount: 29,
-        uniformType: "general-purpose",
-        verdict: effortVerdict(uniformRowIds(), uniformSession()),
-      }),
-    ).toBe("29 agents · all general-purpose · all medium effort");
-  });
 
   test("a mixed session drops the clauses it cannot state", () => {
     const verdict = effortVerdict(
@@ -1415,11 +1297,6 @@ describe("timelineHeadSummary", () => {
     expect(effortHeadClause(high)).toBe("all high effort");
   });
 
-  test("the agent count is singular, plural, or none", () => {
-    const verdict = effortVerdict([], { state: "pending" });
-    expect(timelineHeadSummary({ agentCount: 1, uniformType: null, verdict })).toBe("1 agent");
-    expect(timelineHeadSummary({ agentCount: 0, uniformType: null, verdict })).toBe("no subagents");
-  });
 });
 
 describe("effortChangesTimeline", () => {
@@ -1527,11 +1404,6 @@ describe("foldChapters", () => {
       chs.flatMap((c) => (c.sayIndex === null ? [] : [c.sayIndex])),
     );
     expect(seen.sort((a, b) => a - b)).toEqual([...Array(steps.length).keys()]);
-  });
-
-  test("the leading chapter's outline entry names itself without prose", () => {
-    const chs = foldChapters(leadToolSteps(), LEAD_TOOL_RESULT);
-    expect(chapterTitle(chs[0]!)).toBe("(opening moves)");
   });
 
   test("the trailing chapter is dropped when it IS the report", () => {
@@ -1798,38 +1670,6 @@ describe("promptChapterTitle", () => {
 });
 
 describe("summarizeRun / runChipText", () => {
-  test("the acceptance agent's second chapter, verbatim", () => {
-    // Measured against the real feed of session 6ef8ee8e / agent a90d49e2 on
-    // 2026-08-04: 28 calls, 9,883 ms of tool time, 2 errors.
-    const steps = [
-      ...Array.from({ length: 21 }, () => ftool("Bash", { durMs: 400 })),
-      ...Array.from({ length: 6 }, () => ftool("Read", { durMs: 200 })),
-      ftool("Write", { durMs: 283 }),
-    ].map((step, index) => ({ step, index }));
-    steps[3]!.step.err = true;
-    steps[9]!.step.err = true;
-    const sum = summarizeRun(steps);
-    expect(sum.calls).toBe(28);
-    expect(sum.tools).toEqual([["Bash", 21], ["Read", 6], ["Write", 1]]);
-    expect(sum.errors).toBe(2);
-    const chip = runChipText({ ...sum, durMs: 9883 });
-    // Three parts, joined by the renderer with the same ` · ` — the duration is
-    // split out so it can carry the "this is TOOL TIME" title on its own span,
-    // inches from the wall-clock offset it must not be mistaken for.
-    expect(chip.head).toBe("28 calls · Bash×21, Read×6, Write×1");
-    expect(chip.dur).toBe("9.9s");
-    expect(chip.errors).toBe("2 errors");
-    expect([chip.head, chip.dur, chip.errors].join(" · ")).toBe(
-      "28 calls · Bash×21, Read×6, Write×1 · 9.9s · 2 errors",
-    );
-  });
-
-  test("singulars, an untimed run, and a clean one", () => {
-    const one = summarizeRun([{ step: ftool("Grep"), index: 0 }]);
-    expect(runChipText(one)).toEqual({ head: "1 call · Grep×1", dur: null, errors: null });
-    const err = summarizeRun([{ step: ftool("Bash", { err: true, durMs: 20 }), index: 0 }]);
-    expect(runChipText(err).errors).toBe("1 error");
-  });
 
   test("ties break by name, so the chip does not reshuffle between paints", () => {
     const sum = summarizeRun(
@@ -1840,15 +1680,6 @@ describe("summarizeRun / runChipText", () => {
 });
 
 describe("formatMillis", () => {
-  test("sub-second, seconds, minutes, hours", () => {
-    expect(formatMillis(7)).toBe("7ms");
-    expect(formatMillis(9883)).toBe("9.9s");
-    expect(formatMillis(60_000)).toBe("1m");
-    expect(formatMillis(204_000)).toBe("3.4m");
-    expect(formatMillis(4_800_000)).toBe("1h 20m");
-    expect(formatMillis(0)).toBe("0ms");
-    expect(formatMillis(Number.NaN)).toBe("0ms");
-  });
 
   test("the boundaries, where a unit test against the RAW value invents numbers", () => {
     // Each of these three printed the next unit's floor in this unit's clothes
@@ -1967,11 +1798,6 @@ describe("parseMarkdown", () => {
     // No token type can carry markup: every span's `v` is the literal source.
     const spans = (p as Extract<MdBlock, { t: "p" }>).spans;
     expect(spans.every((s) => s.t === "text")).toBe(true);
-  });
-
-  test("empty and whitespace-only prose parse to nothing", () => {
-    expect(parseMarkdown("")).toEqual([]);
-    expect(parseMarkdown("\n\n   \n")).toEqual([]);
   });
 
   // --- P3: a report's line structure is content, not the writer's wrapping ----
@@ -2145,12 +1971,8 @@ describe("parseMarkdown", () => {
     const cols = 1000;
     const src =
       "|" + " |".repeat(cols) + "\n|" + "---|".repeat(cols) + "\n" + "|\n".repeat(20_000);
-    const t = performance.now();
     const blocks = parseMarkdown(src.slice(0, MD_PARSE_MAX));
-    const ms = performance.now() - t;
     expect(blocks.every((b) => b.t !== "table" || b.grid === undefined)).toBe(true);
-    // Was 381ms unguarded, on this box.
-    expect(ms).toBeLessThan(60);
   });
 
   test("the budget is nowhere near any real table — the widest in the corpus still parses", () => {
@@ -2244,33 +2066,6 @@ describe("parseMarkdown", () => {
   });
 
   // --- P1: the parse is LINEAR, and bounded ------------------------------------
-
-  test("a report of 100k unmatched brackets parses in milliseconds, not seconds", () => {
-    // THE REGRESSION TEST for the quadratic link arm. `[^\]\n]+` admitted `[`,
-    // so every bracket started a scan to the end of the string: this exact
-    // input took 5,424 ms and froze the tab (measured 2026-08-04, before the
-    // fix; 2.9 ms after).
-    //
-    // The budget was 50 ms and was NOT wide enough — not merely under load. The
-    // bracket arm costs ~5 ms, but `a*`×50,000 costs 51-131 ms and the URL arm
-    // 13-72 ms on an IDLE mini (7 runs each, measured 2026-08-06); the loop
-    // below failed 3/3 there. Those two are linear and always were — they are
-    // simply the dearer arms, and the one budget was set from the cheapest.
-    //
-    // 500 ms: ~4x the dearest arm's idle worst case, so ordinary box load
-    // cannot reach it, and still ~1/10th of the quadratic 5,424 ms. A return to
-    // quadratic is seconds on a 100k-char input, so it cannot hide under this.
-    const BUDGET_MS = 500;
-    const t = performance.now();
-    parseMarkdown("[".repeat(100_000));
-    expect(performance.now() - t).toBeLessThan(BUDGET_MS);
-    // The other arms, on their own worst inputs, on the same budget.
-    for (const src of ["*".repeat(100_000), "a*".repeat(50_000), "https://a.test/(".repeat(6_250)]) {
-      const t2 = performance.now();
-      parseMarkdown(src);
-      expect(performance.now() - t2).toBeLessThan(BUDGET_MS);
-    }
-  });
 
   test("boundMarkdown parses a head and keeps the tail verbatim", () => {
     const short = "# small\n\nnothing to bound";

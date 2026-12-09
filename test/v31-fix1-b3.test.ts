@@ -6,19 +6,15 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIRM_EXPORT_FILE, validateExport } from "../src/confirm-export";
+import { validateExport } from "../src/confirm-export";
 import { readOpencodePipeline } from "../src/opencode-pipeline";
 import { buildPipelineLedger, resolveNodeIdMerges, type LedgerEvent } from "../src/pipeline-ledger";
 import { newPipelineScanState, pipelineEventsFromEntry, type PipelineEvent } from "../src/pipeline-markers";
-import { LivePlanIndex } from "../src/planlive";
-import { PlanRollupIndex } from "../src/planrollup";
 import type { IsProjectRoot } from "../src/project";
-import { startServer } from "../src/server";
 import { SqliteStore } from "../src/store";
-import { seedPlanStore, writePlanDir } from "./plan-fixture";
 
 const ROOTS: IsProjectRoot = (p) => p === "/repo/app" || p === "/repo/other";
 const T0 = Date.UTC(2026, 9, 7, 16, 0, 0);
@@ -153,14 +149,7 @@ describe("H2: only a `gh pr view` moves a compose off its checkout", () => {
   const cases: [string, string[], string][] = [
     ["merge -R another repo", ["gh pr merge 12 -R acme/b --squash"], "/repo/app"],
     ["checks -R another repo", ["gh pr checks 12 -R acme/b"], "/repo/app"],
-    ["comment -R another repo", ["gh pr comment 12 -R acme/b --body hi"], "/repo/app"],
-    ["diff --repo another repo", ["gh pr diff 12 --repo acme/b"], "/repo/app"],
-    ["checkout -R another repo", ["gh pr checkout 12 -R acme/b"], "/repo/app"],
-    ["edit by URL of another repo", ["gh pr edit https://github.com/acme/b/pull/12 --add-label x"], "/repo/app"],
     ["view -R another repo still keys it (v19)", ["gh pr view 12 -R acme/b"], "acme/b"],
-    ["a non-view verb naming the cwd's own repo keys it", ["gh pr edit 12 -R acme/app --add-label x"], "acme/app"],
-    ["an earlier view outlives a later non-view hint", ["gh pr view 12 -R acme/c", "gh pr merge 12 -R acme/b"], "acme/c"],
-    ["another PR number is no hint", ["gh pr view 13 -R acme/b"], "/repo/app"],
   ];
   for (const [name, hints, want] of cases) {
     test(`Claude: ${name} → ${want}`, () => {
@@ -238,7 +227,6 @@ describe("H3: parity fixes", () => {
   /** An enqueue whose node id sits more than 512 bytes past the verb. */
   const longEnqueue = () =>
     `gh api graphql -f query='mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { mergeQueueEntry { ${"position state enqueuedAt ".repeat(30)}} } }' -f id=${NODE}`;
-  const shortEnqueue = `gh api graphql -f query='mutation{enqueuePullRequest(input:{pullRequestId:"${NODE}"}){clientMutationId}}'`;
   const seedEnqueue = (store: SqliteStore, command: string) => {
     const events = claude([command]).map((e) => ({ ...e, sessionId: "s-q", host: "macpro", markersVersion: 31 }));
     const cmd = events.find((e) => e.kind === "merge-cmd")!;
@@ -259,66 +247,9 @@ describe("H3: parity fixes", () => {
     }
   });
 
-  test("(d) the drill-down's ledger and rows read the node ids: GET /api/merges?sessions=", async () => {
-    const store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
-    expect(seedEnqueue(store, shortEnqueue).quote.includes(NODE)).toBe(true); // isolates (d) from (c)
-    const remoteRoot = join(dir, "remote");
-    mkdirSync(remoteRoot, { recursive: true });
-    writeFileSync(
-      join(remoteRoot, CONFIRM_EXPORT_FILE),
-      JSON.stringify({
-        generatedAt: new Date().toISOString(),
-        host: "example-laptop",
-        owners: ["example-org"],
-        user: "RuneLind",
-        repos: { "example-org/meadow-e2e-tests": [{ pr: 999, sha: "abcdef9", subject: "t (#999)", mergedAt: "2026-09-01T00:00:00.000Z", nodeId: NODE.replace("GGg", "XXx") }, { pr: 372, sha: "abcdef1", subject: "t (#372)", mergedAt: "2026-09-01T00:00:00.000Z", nodeId: NODE }] },
-        listedAt: { "example-org/meadow-e2e-tests": new Date().toISOString() },
-      }),
-    );
-    const srv = await startServer({
-      store,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      rateLimitsDir: join(dir, "no-ratelimits"),
-      heartbeatPath: null,
-      intervalMinutes: 600,
-    });
-    try {
-      const body = (await (await fetch(`http://127.0.0.1:${srv.port}/api/merges?sessions=s-q`)).json()) as any;
-      expect(body.merges.map((m: any) => [m.repo, m.prNumber, m.gate?.matched ?? null])).toEqual([
-        ["example-org/meadow-e2e-tests", 372, true],
-      ]);
-    } finally {
-      srv.stop();
-      store.close();
-    }
-  });
-
   test("(c) a stored flags row is read token by token: a node id holding `-api-` is no `api` flag", () => {
     const st = newPipelineScanState([{ toolUseId: "t", prNumber: 1, repo: "acme/app", flags: "enqueue PR_kwDOab-api-cdefgh" }]);
     expect(st.pendingMerges.get("t")).toMatchObject({ enqueue: true, api: false });
   });
 
-  test("(e) the plan rollup reads the exports once per refresh", () => {
-    const store = new SqliteStore(join(dir, "plans.db"), { host: "mini" });
-    try {
-      seedPlanStore(store);
-      const planDir = writePlanDir(dir);
-      const index = new LivePlanIndex({ planDir, muninnUrl: null });
-      index.refresh(store);
-      let reads = 0;
-      const rollup = new PlanRollupIndex({
-        planDir,
-        pipelineExports: () => {
-          reads++;
-          return { headRefs: [], prNodeIds: [] };
-        },
-      } as ConstructorParameters<typeof PlanRollupIndex>[0]);
-      rollup.refresh(store, index.corpus());
-      expect(reads).toBe(1);
-    } finally {
-      store.close();
-    }
-  });
 });

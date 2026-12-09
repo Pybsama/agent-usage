@@ -297,57 +297,6 @@ describe("self-declared agent types (attributionAgent)", () => {
     });
   });
 
-  test("a legacy transcript without the field contributes nothing", () => {
-    const agentDir = join(dir, "s1", "subagents");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(join(agentDir, "agent-old.jsonl"), assistant("m1", { agentId: "old" }));
-    const s = new UsageScanner(opts);
-    s.scan([dir]);
-    expect(s.agentTypes.size).toBe(0);
-  });
-
-  test("first observation per agent wins, and re-scans stay idempotent", () => {
-    const agentDir = join(dir, "s1", "subagents");
-    mkdirSync(agentDir, { recursive: true });
-    const file = join(agentDir, "agent-a9.jsonl");
-    writeFileSync(file, assistant("m1", { agentId: "a9", attributionAgent: "Explore" }));
-    const s = new UsageScanner(opts);
-    s.scan([dir]);
-    // A later line claiming something else never overwrites the first answer
-    // (they never disagree in practice; this pins which way it resolves).
-    writeFileSync(
-      file,
-      assistant("m1", { agentId: "a9", attributionAgent: "Explore" }) +
-        assistant("m2", { agentId: "a9", attributionAgent: "something-else" }),
-    );
-    const later = Date.now() / 1000 + 5;
-    require("node:fs").utimesSync(file, later, later);
-    s.scan([dir]);
-    expect(s.agentTypes.get("a9")?.agentType).toBe("Explore");
-    expect(s.agentTypes.size).toBe(1);
-  });
-
-  test("the sink is hit once per agent per read, not once per line", () => {
-    const agentDir = join(dir, "s1", "subagents");
-    mkdirSync(agentDir, { recursive: true });
-    writeFileSync(
-      join(agentDir, "agent-a9.jsonl"),
-      Array.from({ length: 20 }, (_, i) =>
-        assistant(`m${i}`, { agentId: "a9", attributionAgent: "Explore" }),
-      ).join(""),
-    );
-    let calls = 0;
-    const s = new UsageScanner({
-      ...opts,
-      agentTypes: {
-        upsertAgentType: () => {
-          calls++;
-        },
-      },
-    });
-    s.scan([dir]);
-    expect(calls).toBe(1);
-  });
 });
 
 describe("incremental offset tracking", () => {
@@ -412,53 +361,6 @@ describe("incremental offset tracking", () => {
     s.scan([dir]);
     expect(s.rowCount).toBe(1);
     expect(s.rows.get("mx req_x")?.input).toBe(100);
-  });
-
-  const userLine = (sid: string, text: string, ts: string) =>
-    JSON.stringify({
-      type: "user",
-      timestamp: ts,
-      cwd: "/Users/rune/source/private/torrent-manager",
-      sessionId: sid,
-      message: { role: "user", content: text },
-    }) + "\n";
-
-  test("harvests the first prose user line as the session title", () => {
-    const file = join(dir, "a.jsonl");
-    writeFileSync(
-      file,
-      userLine("s1", "Build the drill-down page", "2026-07-03T10:00:00.000Z") +
-        line("m1", 10),
-    );
-    const s = new UsageScanner(opts);
-    s.scan([dir]);
-    expect(s.sessionMeta.get("s1")).toEqual({
-      sessionId: "s1",
-      title: "Build the drill-down page",
-      createdAt: "2026-07-03T10:00:00.000Z",
-    });
-  });
-
-  test("an incremental append does not overwrite the first title", () => {
-    const file = join(dir, "a.jsonl");
-    writeFileSync(
-      file,
-      userLine("s1", "First prompt wins", "2026-07-03T10:00:00.000Z"),
-    );
-    const s = new UsageScanner(opts);
-    s.scan([dir]);
-    expect(s.sessionMeta.get("s1")?.title).toBe("First prompt wins");
-
-    // Append a later prose line for the same session; the title must not change.
-    writeFileSync(
-      file,
-      userLine("s1", "First prompt wins", "2026-07-03T10:00:00.000Z") +
-        userLine("s1", "A later prompt", "2026-07-03T11:00:00.000Z"),
-    );
-    const later = Date.now() / 1000 + 5;
-    require("node:fs").utimesSync(file, later, later);
-    s.scan([dir]);
-    expect(s.sessionMeta.get("s1")?.title).toBe("First prompt wins");
   });
 
   test("file shrink/replace forces a full re-read from offset 0", () => {

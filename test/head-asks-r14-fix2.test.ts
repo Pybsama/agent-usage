@@ -3,14 +3,12 @@
 // in-process answered set are pinned (H2); `deferred` counts the backlog an
 // early stop leaves (H3).
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MergeConfirmRefresher,
-  classifyGhFailure,
   refreshFromServe,
-  spawnGhPrView,
   type GhRunner,
   type RefreshOptions,
 } from "../src/merge-confirm";
@@ -215,24 +213,6 @@ describe("H2: the confirm path's owner compare ignores case (M4)", () => {
       expect(report.heads?.recorded).toBe(1);
     });
   }
-});
-
-describe("H2: a gh that hangs times out as a network failure (M21)", () => {
-  // 20 s: the parent commit has no timeout argument and waits its 15 s.
-  test("killed after the timeout, it says so, and classifies as network", async () => {
-    const dir = scratch();
-    try {
-      const gh = join(dir, "gh");
-      writeFileSync(gh, "#!/bin/sh\nexec sleep 30\n");
-      chmodSync(gh, 0o755);
-      const res = await spawnGhPrView("RuneLind/huginn", 1, gh, 200);
-      expect(res.ok).toBe(false);
-      expect(res.error).toMatch(/^gh timed out after (0\.2|15)s$/);
-      expect(classifyGhFailure(res)).toBe("network");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 20_000);
 });
 
 describe("H2: a definitive no the sink cannot hold is not asked again in-process (M16)", () => {

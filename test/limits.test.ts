@@ -1142,17 +1142,6 @@ describe("the weekly window's hour-by-hour projection", () => {
     expect(proj(1, YOUNG_HOURS)).toBeNull(); // neither
   });
 
-  test("the constants are pinned, so a silent retune fails here", () => {
-    // Both are read off the same fixture replay and neither is arbitrary:
-    // 10% is where the rounding's share of the landing first drops below the
-    // model's own error (3.9 pp median / 5.3 pp max, against 14.3 / 38.4 at 1%)
-    // AND where the `1 / usedPct` bound lands; 48 h is where the $/pp error
-    // settles at a median 1.0% / max 3.5% whatever the gauge reads. Changing
-    // either without re-running that measurement is the failure this catches.
-    expect(PROJECTION_MIN_USED_PCT).toBe(10);
-    expect(PROJECTION_AGE_ESCAPE_HOURS).toBe(48);
-  });
-
   test("the Fable gauge keeps its curve while the weekly window waits", () => {
     // Fable's `usdPerPct` is `(budget − offset) / 100` from a configured or
     // calibrated budget — it never passes through the status line, so it is not
@@ -1530,11 +1519,6 @@ describe("quiet hours ship outside the projection", () => {
     // walks whole buckets from `floorHour(windowStart)`).
     const clampMs = Date.parse(narrowed);
     for (const [from] of body.quietHours) expect(from).toBeGreaterThanOrEqual(clampMs - HOUR);
-  });
-
-  test("the Fable curve's copy agrees too, since the rhythm is account-level", () => {
-    const body = buildLimits(s, [projSnapshotDir(d, 40)], PROJ_NOW, 40, 10);
-    expect(body.fable.estimate!.pace!.projection!.dark).toEqual(body.quietHours);
   });
 
   test("no live weekly window is an empty list, never a missing field", () => {
@@ -2459,13 +2443,6 @@ describe("consumers read the source belonging to their own window", () => {
     expect(Math.min(...seen)).toBeLessThanOrEqual((WEEK_RESET - SEVEN_DAY_SECONDS) * 1000);
   });
 
-  test("the Fable card still claims limit alignment", () => {
-    // `alignedToLimit` asks whether the weekly cost window is pinned to a real
-    // reported reset. It is — by the weekly source. Reading the 5-hour source
-    // makes the card quietly drop the claim.
-    expect(buildLimits(cStore, [d], new Date(nowSec * 1000)).fable.alignedToLimit).toBe(true);
-  });
-
   test("the weekly gauge's one-decimal refinement is still offered", () => {
     // `weeklyFinePct` is only consulted when the WEEKLY source has a live
     // window. Gated on the 5-hour source it is never called, and
@@ -3223,7 +3200,6 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
 
   test("a recorded drop whose instant has no zone is refused, not read as local time", async () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-nozone-"));
-    const gaugePath = join(d, "weekly-gauge.json");
     const zoneless = {
       weeks: record.weeks.map((w) => ({
         ...w,

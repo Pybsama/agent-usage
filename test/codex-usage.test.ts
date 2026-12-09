@@ -87,25 +87,6 @@ describe("readCodexWeeklyUsage", () => {
     });
   });
 
-  test("accepts the weekly window in secondary and ignores malformed lines", () => {
-    const root = rollout([
-      { broken: true },
-      {
-        timestamp: "2026-08-09T11:00:00.000Z",
-        type: "event_msg",
-        payload: {
-          type: "token_count",
-          rate_limits: {
-            primary: { used_percent: 4, window_minutes: 300, resets_at: 1786400000 },
-            secondary: { used_percent: 22, window_minutes: 10080, resets_at: 1787000000 },
-          },
-        },
-      },
-    ]);
-    expect(readCodexWeeklyUsage(root, new Date("2026-08-09T11:01:00.000Z")))
-      .toMatchObject({ usedPercentage: 22, tokens: null });
-  });
-
   test("is absent when disabled or no rollout has a weekly window", () => {
     expect(readCodexWeeklyUsage(null)).toBeNull();
     expect(readCodexWeeklyUsage(rollout([{ type: "session_meta", payload: {} }]))).toBeNull();

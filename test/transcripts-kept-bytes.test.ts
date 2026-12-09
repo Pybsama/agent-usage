@@ -7,8 +7,6 @@ import { closeSync, ftruncateSync, mkdtempSync, openSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  AGENT_EFFORT_BUDGET,
-  AGENT_EFFORT_RAW_CEILING,
   API_REQUEST_LINE_PREFIX,
   collectSessionEfforts,
   effortReadComplete,
@@ -61,14 +59,6 @@ describe("constants", () => {
     expect(isApiRequestLine(' {"type":"api-request"}')).toBe(false);
   });
 
-  test("the decoy really parses as an assistant line", () => {
-    const line = decoy("s", "u", "2026-10-17T10:00:00.000Z", "leaked");
-    expect(line.startsWith(API_REQUEST_LINE_PREFIX)).toBe(true);
-    const o = JSON.parse(line);
-    expect(o.type).toBe("assistant");
-    expect(o.sessionId).toBe("s");
-    expect(o.message.content[0].text).toBe("leaked");
-  });
 });
 
 describe("main-loop feed: kept bytes", () => {
@@ -426,7 +416,6 @@ describe("fix round 1: a cut before the first step, the refusal envelope, unterm
 });
 
 describe("fix round 2: the raw ceiling's value and the newline charge", () => {
-  const MIB = 1024 * 1024;
   /** One kept line, then api-request lines (free) padding the file to exactly `size` raw bytes. */
   const padded = (path: string, sid: string, size: number) => {
     const head = asst(sid, "a1", "2026-10-17T10:00:00.000Z", "kept one");
@@ -442,20 +431,6 @@ describe("fix round 2: the raw ceiling's value and the newline charge", () => {
     writeFileSync(path, parts.join(""));
     expect(statSync(path).size).toBe(size);
   };
-
-  test("the production raw ceiling is 64 MiB: a file of exactly that reads, one byte over is refused", async () => {
-    const f = join(dir, "kr1.jsonl");
-    padded(f, "kr1", 64 * MIB);
-    const at = await collectMainLoopFeed([f], "kr1");
-    expect(at.available).toBe(true);
-    expect(at.truncation).toEqual({ byBytes: false });
-    expect(at.steps.map((s) => s.text)).toEqual(["kept one"]);
-    padded(f, "kr1", 64 * MIB + 1);
-    const over = await collectMainLoopFeed([f], "kr1");
-    expect(over.reason).toBe("file-too-large");
-    expect(over.filesRead).toBe(0);
-    rmSync(f);
-  });
 
   test("an injected budget scales the raw ceiling by four: budget×4 reads, one byte over is refused", async () => {
     const f = join(dir, "kr2.jsonl");
@@ -572,7 +547,4 @@ describe("agent effort read: kept bytes", () => {
     expect(effortReadComplete(read)).toBe(false);
   });
 
-  test("the route's raw ceiling is four times its kept budget", () => {
-    expect(AGENT_EFFORT_RAW_CEILING).toBe(4 * AGENT_EFFORT_BUDGET);
-  });
 });

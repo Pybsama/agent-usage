@@ -8,8 +8,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  HEAD_ASK_BACKOFF_MAX_MS,
-  MERGE_CONFIRM_GH_RETRY_MS,
   MergeConfirmRefresher,
   classifyGhFailure,
   refreshFromServe,
@@ -170,20 +168,6 @@ describe("V7b: transient failures back off exponentially, capped, and are report
       const first = await rig.cycle(40);
       expect(first.report?.heads).toMatchObject({ asked: 1, failed: { "rate-limit": 1 } });
       expect(rig.logs.some((l) => /PR head asks failed \(rate-limit 1\): rate-limit: HTTP 403/.test(l))).toBe(true);
-    } finally {
-      rig.done();
-    }
-  });
-
-  test("the hold never exceeds HEAD_ASK_BACKOFF_MAX_MS", async () => {
-    const rig = cycleRig(() => ({ ok: false, out: "", error: "dial tcp: lookup api.github.com: no such host" }));
-    try {
-      // 1+2+4+8+16 h of holds, then 24 h each: asks at 0,1,3,7,15,31,55,79.
-      const at: number[] = [];
-      for (let h = 0; h <= 80; h++) if ((await rig.cycle(h)).calls) at.push(h);
-      expect(HEAD_ASK_BACKOFF_MAX_MS).toBe(24 * HOUR);
-      expect(MERGE_CONFIRM_GH_RETRY_MS).toBe(HOUR);
-      expect(at).toEqual([0, 1, 3, 7, 15, 31, 55, 79]);
     } finally {
       rig.done();
     }

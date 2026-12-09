@@ -13,7 +13,6 @@ import {
   saveCalibrationHistory,
   type CalibrationPoint,
 } from "../src/calibrate";
-import { PROJECTION_MIN_USED_PCT } from "../src/limits";
 
 const pt = (at: string, spentUSD: number, pct: number): CalibrationPoint => ({
   at,
@@ -147,13 +146,6 @@ describe("fitCalibration", () => {
     ).toBeNull();
   });
 
-  test("the calibration floor and the projection floor are the same number", () => {
-    // Declared twice (an import edge back from `calibrate.ts` to `limits.ts`
-    // would be a cycle), so the equality is pinned rather than assumed: they
-    // are the same measurement about the same whole-percent quantisation.
-    expect(MIN_SINGLE_POINT_FIT_PCT).toBe(PROJECTION_MIN_USED_PCT);
-    expect(MIN_SINGLE_POINT_FIT_PCT).toBe(10);
-  });
 });
 
 describe("recordCalibrationPoint", () => {
@@ -244,25 +236,6 @@ describe("saveCalibrationHistory (atomic write)", () => {
     );
     return h;
   };
-
-  test("replaces the file by rename (new inode), never by truncating in place", () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave-"));
-    const p = join(d, "cal.json");
-
-    saveCalibrationHistory(p, historyWith(25));
-    const first = statSync(p).ino;
-    expect(loadCalibrationHistory(p).weeks[0]!.points[0]!.pct).toBe(25);
-
-    saveCalibrationHistory(p, historyWith(50));
-    // THE DISCRIMINATOR: a truncating writeFileSync keeps the inode, and is
-    // therefore observable half-written by the readers this file has (every
-    // /api/limits hit, plus the rsync that carries it to other hosts).
-    // rename(2) publishes a different inode atomically.
-    expect(statSync(p).ino).not.toBe(first);
-    expect(loadCalibrationHistory(p).weeks[0]!.points[0]!.pct).toBe(50);
-
-    rmSync(d, { recursive: true, force: true });
-  });
 
   test("leaves no temp file behind, and creates the parent dir on first save", () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave2-"));

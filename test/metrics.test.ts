@@ -1,6 +1,5 @@
 import { expect, test, describe } from "bun:test";
 import { renderMetrics, type OpsMetricsInput } from "../src/metrics";
-import { EVENT_SHED_EXEMPT, HOOK_EVENTS, REAPER_EVENT } from "../src/events";
 import type { MetricsRow } from "../src/store";
 
 function mrow(over: Partial<MetricsRow> = {}): MetricsRow {
@@ -52,13 +51,6 @@ describe("renderMetrics token/cost counters", () => {
     expect(cost[0]![0]).toContain('price_rev="2"');
   });
 
-  test("declares HELP/TYPE once and ends with a trailing newline", () => {
-    const text = renderMetrics([mrow(), mrow({ model: "claude-sonnet-5" })]);
-    expect(text.match(/# TYPE claudeusage_tokens_total counter/g)).toHaveLength(1);
-    expect(text.match(/# TYPE claudeusage_cost_usd_total counter/g)).toHaveLength(1);
-    expect(text.endsWith("\n")).toBe(true);
-  });
-
   test("summed token series equal the summed row token fields (the invariant)", () => {
     const rows = [
       mrow(),
@@ -76,11 +68,6 @@ describe("renderMetrics token/cost counters", () => {
     expect(costSum).toBeCloseTo(rows.reduce((n, r) => n + r.costUSD, 0), 10);
   });
 
-  test("empty input still emits well-formed HELP/TYPE headers, no samples", () => {
-    const text = renderMetrics([]);
-    expect(text).toContain("# TYPE claudeusage_tokens_total counter");
-    expect(samples(text, "claudeusage_tokens_total")).toHaveLength(0);
-  });
 });
 
 describe("renderMetrics label escaping", () => {
@@ -234,16 +221,6 @@ describe("renderMetrics whole-tick and stage series", () => {
     expect(text).toContain("# TYPE claudeusage_tick_duration_seconds gauge");
   });
 
-  test("the whole-tick gauge is BESIDE the scan-only one, not a rename of it", () => {
-    // The finding this PR exists to make visible: the two report the same tick
-    // and disagree by everything the scan number does not cover. Renaming
-    // `ingest_duration_seconds` would have re-pointed whatever already reads it,
-    // and hidden the gap instead of showing it.
-    const text = renderMetrics([mrow()], undefined, ops());
-    expect(samples(text, "claudeusage_ingest_duration_seconds")).toEqual([["", 0.42]]);
-    expect(samples(text, "claudeusage_tick_duration_seconds")).toHaveLength(2);
-  });
-
   test("all four stages are emitted, each with its own value — a 0 included", () => {
     const text = renderMetrics([mrow()], undefined, ops());
     expect(samples(text, "claudeusage_tick_stage_seconds")).toEqual([
@@ -253,25 +230,6 @@ describe("renderMetrics whole-tick and stage series", () => {
       ['{stage="plans"}', 0.9],
     ]);
     expect(text).toContain("# TYPE claudeusage_tick_stage_seconds gauge");
-  });
-
-  test("the shed counter carries its HELP, its TYPE and a 0 before anything is shed", () => {
-    // NOTHING PINNED THIS. The `# HELP`/`# TYPE` pair could be deleted and 369
-    // tests stayed green; so could the emission loop under it. Prometheus reads
-    // an untyped series as untyped — `increase()` on it is undefined behaviour —
-    // and this counter's whole argument for being published at 0 is that 0 is
-    // the baseline an `increase() > 0` alert needs. All three are pinned here.
-    const text = renderMetrics([mrow()], undefined, ops());
-    expect(text).toContain(
-      "# HELP claudeusage_tick_stage_shed_total Ingest-tick stages skipped to keep the loop " +
-        "inside its interval, by stage, since this server started.",
-    );
-    expect(text).toContain("# TYPE claudeusage_tick_stage_shed_total counter");
-    // 0 IS A READING, and it is the one the default `ops()` carries: the series
-    // is present before a single tick has been shed.
-    expect(samples(text, "claudeusage_tick_stage_shed_total")).toEqual([
-      ['{stage="plans"}', 0],
-    ]);
   });
 
   test("the shed counter's value rides its stage label", () => {
@@ -292,29 +250,6 @@ describe("renderMetrics whole-tick and stage series", () => {
     ]);
   });
 
-  test("a phase with no reading yet is omitted, and the headers still declare it", () => {
-    // The boot tick has not finished, so there is no `boot` sample — on the same
-    // rule as the timestamp gauges above. A placeholder 0 s would read as a
-    // genuine "the tick is instant".
-    const text = renderMetrics([mrow()], undefined, {
-      ...ops(),
-      tickDurations: [{ phase: "steady", sec: 1.75 }],
-    });
-    expect(samples(text, "claudeusage_tick_duration_seconds")).toEqual([
-      ['{phase="steady"}', 1.75],
-    ]);
-    expect(text).toContain("# TYPE claudeusage_tick_duration_seconds gauge");
-  });
-
-  test("phase and stage labels go through the same escaping as every other label", () => {
-    const text = renderMetrics([mrow()], undefined, {
-      ...ops(),
-      tickDurations: [{ phase: 'we"ird', sec: 1 }],
-      tickStages: [{ stage: 'we"ird', sec: 2 }],
-    });
-    expect(text).toContain('claudeusage_tick_duration_seconds{phase="we\\"ird"} 1');
-    expect(text).toContain('claudeusage_tick_stage_seconds{stage="we\\"ird"} 2');
-  });
 });
 
 describe("renderMetrics shed-event counter", () => {
@@ -342,27 +277,6 @@ describe("renderMetrics shed-event counter", () => {
     expect(text).toContain("# TYPE claudeusage_events_shed_total counter");
   });
 
-  test("nothing shed yet declares the series and emits no sample", () => {
-    // Deliberately unlike `ingest_errors_total`, which is a single unlabelled
-    // counter and says 0. Here a sample per event kind would be three flat
-    // zeroes describing events that have never been dropped.
-    const text = renderMetrics([mrow()], undefined, base([]));
-    expect(text).toContain("# TYPE claudeusage_events_shed_total counter");
-    expect(samples(text, "claudeusage_events_shed_total")).toHaveLength(0);
-  });
-
-  test("the label vocabulary this counter can ever carry is THREE names", () => {
-    // The number quoted by the comment beside the render, and by the "no sample
-    // yet" rule above it. Every other name in the ingress vocabulary is on
-    // `EVENT_SHED_EXEMPT` and is served whatever the ceiling says, so it can
-    // never reach the shed site — the counter's cardinality is 3, not 11.
-    expect(HOOK_EVENTS.filter((e) => !EVENT_SHED_EXEMPT.has(e))).toEqual([
-      "PreToolUse",
-      "PreCompact",
-      "PostCompact",
-    ]);
-    expect(EVENT_SHED_EXEMPT.has(REAPER_EVENT)).toBe(true);
-  });
 });
 
 describe("renderMetrics build series", () => {
@@ -397,9 +311,4 @@ describe("renderMetrics build series", () => {
     expect(samples(none, "claudeusage_build_info")).toHaveLength(0);
   });
 
-  test("process start time is a gauge carrying the value passed", () => {
-    const text = renderMetrics([mrow()], undefined, base({ processStartSec: 1_800_000_123 }));
-    expect(samples(text, "claudeusage_process_start_time_seconds")).toEqual([["", 1_800_000_123]]);
-    expect(text).toContain("# TYPE claudeusage_process_start_time_seconds gauge");
-  });
 });

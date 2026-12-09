@@ -90,14 +90,6 @@ describe("item 1: an open head's reach and precedence", () => {
     expect(reviewed({ merges, prHeads: [open(20)], nowIso: at(20 * DAY) })).toEqual([]);
   });
 
-  test("(a) a merged #10 credited by head keeps it when an open #20 reuses the branch", () => {
-    expect(reviewed({ merges, prHeads: [merged(10, 2640)], nowIso: at(3 * DAY + 3600) })).toEqual([10]);
-    expect(reviewed({ merges, prHeads: [merged(10, 2640), open(20)], nowIso: at(3 * DAY + 3600) })).toEqual([10]);
-    // Even where the clock's pick is the open #20: a merged head in reach wins.
-    const m = [attempt(60, 20, false), attempt(2640, 10, true, "s2")];
-    expect(reviewed({ merges: m, prHeads: [merged(10, 2640), open(20)], nowIso: at(3 * DAY) })).toEqual([10]);
-  });
-
   test("(b) an open head credits only inside [launch, launch + 14 d] of the generation time, as a merge then would", () => {
     const m = [attempt(60, 30, false)];
     expect(reviewed({ merges: m, prHeads: [open(30)], nowIso: at(DAY) })).toEqual([30]);
@@ -133,16 +125,6 @@ describe("fix round 2 item 1: a known head on another branch takes no credit", (
     expect(reviewed({ merges: done, prHeads: [other(15, 2640), merged(20, 3600)], nowIso: at(DAY) })).toEqual([20]);
   });
 
-  test("no #20 row yet: #15 (head `other`) is not credited", () => {
-    const merges = [attempt(2640, 15, true)];
-    expect(reviewed({ merges, prHeads: [other(15, 2640), open(20)], nowIso: at(DAY) })).toEqual([]);
-  });
-
-  test("an OPEN head on another branch takes no credit either", () => {
-    const merges = [attempt(2640, 15, false), attempt(3600, 20, false)];
-    expect(reviewed({ merges, prHeads: [other(15, null), open(20)], nowIso: at(DAY) })).toEqual([20]);
-  });
-
   test("no head names the branch: nothing, whether the row's PR has a head on another branch or none (v37)", () => {
     const merges = [attempt(2640, 15, true)];
     expect(reviewed({ merges, prHeads: [other(15, 2640)], nowIso: at(DAY) })).toEqual([]);
@@ -168,10 +150,6 @@ describe("fix round 2 item 2: the ledger does not read the process clock", () =>
     }
   });
 
-  test("an explicit nowIso still overrides it", () => {
-    const input = { merges: [attempt(60, 40, false, "s2")], prHeads: [open(40, 0)] };
-    expect(reviewed({ ...input, nowIso: at(30 * DAY) })).toEqual([]);
-  });
 });
 
 const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r15-fix1-"));
@@ -220,15 +198,6 @@ const refresh = async (o: {
 };
 
 describe("item 2: stale OPEN rows have an exit", () => {
-  test("a stored OPEN row outside the 90-day lists is asked, after the landed backlog", async () => {
-    const r = await refresh({ checkout: true, answer: { ok: true, out: view("OPEN") }, merged: [8], openHeads: [7] });
-    expect(r.calls).toEqual([8, 7]);
-  });
-
-  test("a stored OPEN row the confirm half asks this refresh is not asked again by the head half", async () => {
-    const r = await refresh({ checkout: false, answer: { ok: true, out: view("OPEN") }, unconfirmed: [7], openHeads: [7] });
-    expect(r.calls).toEqual([7]);
-  });
 
   test("NOT_FOUND clears the OPEN row on the head half", async () => {
     const r = await refresh({ checkout: true, answer: NOT_FOUND, openHeads: [7] });

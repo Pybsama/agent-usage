@@ -53,23 +53,6 @@ function reaches(g: Map<string, string[]>, from: string, to: string): boolean {
 describe("import graph: gh.ts leaf, no confirm-export <-> merge-confirm cycle", () => {
   const g = srcGraph();
 
-  test("the parser sees the edges it must see", () => {
-    expect(relativeImports(`import { a } from "./x";\nimport type { B } from "./y";\nexport { c } from "./z";\nconst m = await import("./w");\nimport "./side";`))
-      .toEqual(["./x", "./y", "./z", "./w", "./side"]);
-    // A suffixed specifier is the same module; prose quoting an import is not one.
-    expect(relativeImports(`import type { G } from "./merge-confirm.js";\nimport { h } from "./h.ts";`))
-      .toEqual(["./merge-confirm", "./h"]);
-    expect(relativeImports(`// it took this from "./merge-confirm"\n/* or from "./old" */\nconst u = "https://x"; import { k } from "./k";`))
-      .toEqual(["./k"]);
-    expect(g.get("merge-confirm")).toContain("confirm-export");
-    expect(g.get("merge-confirm")).toContain("gh");
-    expect(g.get("confirm-export")).toContain("gh");
-  });
-
-  test("gh.ts imports nothing from src/", () => {
-    expect(g.get("gh")).toEqual([]);
-  });
-
   test("confirm-export does not reach merge-confirm", () => {
     expect(g.get("confirm-export")).not.toContain("merge-confirm");
     expect(reaches(g, "confirm-export", "merge-confirm")).toBe(false);

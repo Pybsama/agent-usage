@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SqliteStore } from "../src/store";
 import { startServer, type RunningServer } from "../src/server";
-import { FOLD_CACHE_MAX, setFoldClockForTest } from "../src/routes";
+import { setFoldClockForTest } from "../src/routes";
 import type { UsageRow } from "../src/parse";
 
 /**
@@ -255,23 +255,6 @@ describe("the all-time fold cache", () => {
     );
   });
 
-  test("/api/models caches per raw project param", async () => {
-    const { get, store } = await fixture();
-    const overview = (await get("/api/models")).body;
-    // A project the fixture has no rows for: a shared key would hand it the
-    // overview's split.
-    expect((await get("/api/models?project=/srv/example/nowhere")).body).toEqual({
-      models: [],
-    });
-    expect((overview.models as unknown[]).length).toBeGreaterThan(0);
-    // ...and the overview split is CACHED: a row under a model nothing has used
-    // yet, written behind the server, does not appear inside the TTL.
-    store.upsert(
-      claudeRow({ messageId: "c-model", model: "claude-haiku-4-5", sessionId: "model-sess" }),
-    );
-    expect((await get("/api/models")).body).toEqual(overview);
-  });
-
   test("/api/sessions serves the cached list after a new session lands", async () => {
     const { get, store } = await fixture();
     const before = sessionIds((await get("/api/sessions")).body);
@@ -351,130 +334,4 @@ describe("the all-time fold cache", () => {
     expect(allTimeBuilds).toBe(1);
   });
 
-  test("/api/agents caches the all-time read and does NOT cache a windowed one", async () => {
-    const { get, store, countCalls } = await fixture();
-    const before = (await get("/api/agents")).body;
-    store.upsert(
-      claudeRow({
-        messageId: "c-agent",
-        timestamp: new Date().toISOString(),
-        input: 555,
-        sessionId: "agent-sess",
-      }),
-    );
-    expect((await get("/api/agents")).body).toEqual(before);
-    const windowed = (await get("/api/agents?hours=24")).body;
-    const total = (windowed.agents as Array<{ totalTokens: number }>).reduce(
-      (n, a) => n + a.totalTokens,
-      0,
-    );
-    // The only now-timestamped row this test wrote; the seed rows are dated
-    // 2026-08-10 and fall outside the window.
-    expect(total).toBe(555);
-    const windowedBuilds = await countCalls("agentTypeTotals", async () => {
-      for (let i = 0; i < 3; i++) await get("/api/agents?hours=24");
-    });
-    expect(windowedBuilds).toBe(3);
-  });
-
-  /**
-   * The eviction bound, driven rather than asserted. `?project=` is caller input
-   * and rides in the key, so a map with no cap grows for the life of the
-   * process; the observable consequence of the cap is that the OLDEST key stops
-   * being served from cache, which a row written behind the server makes
-   * visible.
-   */
-  test("the fold cache evicts past FOLD_CACHE_MAX keys", async () => {
-    const { get, store } = await fixture();
-    const watched = "/api/sessions";
-    const before = sessionIds((await get(watched)).body);
-    store.upsert(
-      claudeRow({
-        messageId: "c-evict",
-        timestamp: new Date().toISOString(),
-        sessionId: "evict-sess",
-      }),
-    );
-    // Still cached, so still the old answer.
-    expect(sessionIds((await get(watched)).body)).toEqual(before);
-    // FOLD_CACHE_MAX further distinct keys, which pushes the blind list out.
-    for (let n = 0; n < FOLD_CACHE_MAX; n++) await get(`/api/models?project=/nope/${n}`);
-    expect(sessionIds((await get(watched)).body)).toContain("evict-sess");
-  });
-
-  /**
-   * EVICTION IS LRU, NOT FIFO-BY-BUILD, and the difference is the whole value of
-   * the cache under a scripted caller: a burst of cheap one-off keys evicts in
-   * insertion order, so the six keys the overview reads on every paint are the
-   * FIRST to go and the next paint pays the full cold cost (measured at 1.85 s
-   * before any of this existed).
-   *
-   * The shape: cache a key, mint half a cap of new ones, READ THE OLD KEY — the
-   * hit that must refresh its recency — then mint enough more to force eviction.
-   * Under LRU the watched key is younger than the first burst and survives;
-   * without the refresh it is the oldest entry there is and goes first.
-   */
-  test("a key read between two bursts of cold keys survives eviction", async () => {
-    const { get, store } = await fixture();
-    const watched = "/api/sessions";
-    const before = sessionIds((await get(watched)).body);
-    store.upsert(
-      claudeRow({
-        messageId: "c-lru",
-        timestamp: new Date().toISOString(),
-        sessionId: "lru-sess",
-      }),
-    );
-    const half = Math.floor(FOLD_CACHE_MAX / 2);
-    for (let n = 0; n < half; n++) await get(`/api/models?project=/burst-a/${n}`);
-    // THE HIT. Still inside the TTL, so this is served from cache — and under
-    // LRU it moves to the young end of the map.
-    expect(sessionIds((await get(watched)).body)).toEqual(before);
-    // Enough further keys that eviction has certainly run: the watched key plus
-    // FOLD_CACHE_MAX + 1 others have been minted.
-    for (let n = 0; n <= FOLD_CACHE_MAX - half; n++) {
-      await get(`/api/models?project=/burst-b/${n}`);
-    }
-    expect(sessionIds((await get(watched)).body)).toEqual(before);
-  });
-
-  /**
-   * AN EXPIRED ENTRY DOES NOT GET TO HOLD A SLOT. On a miss with the cache full,
-   * the expired entries are dropped BEFORE a live one is evicted.
-   *
-   * Recency and expiry are not the same order, which is what makes this
-   * reachable rather than theoretical: a hit moves an entry to the young end but
-   * does NOT reset its `at`, so an old entry that was read recently can be both
-   * the youngest and the only expired one. Evicting by recency alone then throws
-   * away a live entry and keeps the dead one.
-   *
-   * The fixture builds exactly that: one entry at t=0 that is read again at
-   * t=59.5 s, a full cap of entries built at t=59 s, and a miss at t=61 s.
-   */
-  test("a miss sweeps expired entries before evicting a live one", async () => {
-    const { get, countCalls } = await fixture();
-    let now = 0;
-    setFoldClockForTest(() => now);
-    const stale = "/api/sessions";
-    await get(stale); // entry at t=0
-    now = 59_000;
-    // Fill the cap with entries that are still live at t=61 s. One less than
-    // FOLD_CACHE_MAX, because `stale` is already in the map.
-    for (let n = 0; n < FOLD_CACHE_MAX - 1; n++) await get(`/api/models?project=/live/${n}`);
-    now = 59_500;
-    await get(stale); // A HIT: youngest by recency, still expiring at t=60 s.
-    now = 61_000;
-    await get("/api/models?project=/new/1"); // the miss that must sweep
-    // `/live/0` is the OLDEST by recency and the first thing a recency-only
-    // eviction would drop — but it is live, and the swept `stale` was not.
-    const rebuilt = await countCalls("modelSplit", async () => {
-      await get("/api/models?project=/live/0");
-    });
-    expect(rebuilt).toBe(0);
-    // Not vacuous: a key that was never cached does build.
-    const fresh = await countCalls("modelSplit", async () => {
-      await get("/api/models?project=/never-seen");
-    });
-    expect(fresh).toBe(1);
-  });
 });

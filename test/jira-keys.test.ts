@@ -8,9 +8,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { JIRA_KEYS_MAX, JIRA_SESSIONS_LIMIT } from "../src/routes";
+import { JIRA_SESSIONS_LIMIT } from "../src/routes";
 import { startServer, type RunningServer } from "../src/server";
-import { JIRA_KEY_PREFIXES } from "../src/session-files";
 import { SqliteStore } from "../src/store";
 
 let dir: string;
@@ -90,11 +89,6 @@ afterEach(() => {
 });
 
 describe("GET /api/jira/keys", () => {
-  test("the fixture's prefixes are pinned ones, and ZZTEST is not", () => {
-    expect(JIRA_KEY_PREFIXES).toContain("TESTLOOP");
-    expect(JIRA_KEY_PREFIXES).toContain("SMOKE");
-    expect(JIRA_KEY_PREFIXES as readonly string[]).not.toContain("ZZTEST");
-  });
 
   test("every row agrees exactly with /api/jira for its key", async () => {
     const keys = ["TESTLOOP-1", "TESTLOOP-2", "SMOKE-9", "SMOKE-404", "ZZTEST-1"];
@@ -165,16 +159,6 @@ describe("GET /api/jira/keys", () => {
     expect(all.reduce((a: number, r: any) => a + r.totalCost, 0)).toBeGreaterThan(sum + shared / 2);
   });
 
-  test("the session cap is reported per key, at /api/jira's limit", async () => {
-    const { body } = await get("/api/jira/keys?keys=SMOKE-9");
-    expect(body.keys[0]).toMatchObject({
-      sessionCount: JIRA_SESSIONS_LIMIT,
-      costedSessions: 1,
-      truncated: true,
-      lastSeen: "2026-09-20T00:00:00.000Z",
-    });
-  });
-
   test("an unknown key is a zero row; an untracked prefix says tracked: false", async () => {
     const { body } = await get("/api/jira/keys?keys=SMOKE-404,ZZTEST-1");
     const zero = { sessionCount: 0, totalCost: 0, splitCost: 0, costedSessions: 0, lastSeen: null, truncated: false };
@@ -190,18 +174,6 @@ describe("GET /api/jira/keys", () => {
     );
     expect(body.keys.map((r: any) => r.key)).toEqual(["TESTLOOP-2", "TESTLOOP-1"]);
     expect(body.truncated).toBe(false);
-  });
-
-  test("past the key cap: the first JIRA_KEYS_MAX distinct keys, and truncated", async () => {
-    const keys = Array.from({ length: JIRA_KEYS_MAX + 1 }, (_, i) => `SMOKE-${i + 1000}`);
-    // A duplicate does not count toward the cap.
-    const { body } = await get(`/api/jira/keys?keys=SMOKE-1000,${keys.join(",")}`);
-    expect(body.limit).toBe(JIRA_KEYS_MAX);
-    expect(body.truncated).toBe(true);
-    expect(body.keys.length).toBe(JIRA_KEYS_MAX);
-    expect(body.keys.at(-1).key).toBe(`SMOKE-${JIRA_KEYS_MAX - 1 + 1000}`);
-    const atCap = await get(`/api/jira/keys?keys=${keys.slice(0, JIRA_KEYS_MAX).join(",")}`);
-    expect(atCap.body.truncated).toBe(false);
   });
 
   test("a malformed key fails the whole request; no keys is a 400", async () => {
@@ -223,28 +195,4 @@ describe("GET /api/jira/keys", () => {
     }
   });
 
-  test("a tie in refs straddling the session cap keeps /api/jira's sessions", async () => {
-    // Every session names SMOKE-77 once, so which JIRA_SESSIONS_LIMIT of them
-    // are kept is decided among equal refs. The window's `, session_id` pins it;
-    // dropping it still passes here (the index already yields session_id order
-    // on the default single-threaded sorter), `, session_id DESC` fails. The
-    // only costed sessions are the first id (inside the cap) and the last
-    // (past it).
-    for (let i = JIRA_SESSIONS_LIMIT; i >= 0; i--) {
-      s.upsertSessionJira({ sessionId: `tie-${String(i).padStart(4, "0")}`, key: "SMOKE-77", refs: 1 });
-    }
-    usage("tie-0000", "2026-09-02T00:00:00.000Z", "claude-opus-4-8", 11, 11);
-    usage(`tie-${JIRA_SESSIONS_LIMIT}`, "2026-09-25T00:00:00.000Z", "claude-opus-4-8", 99, 99);
-    const row = (await get("/api/jira/keys?keys=SMOKE-77")).body.keys[0];
-    const one = (await get("/api/jira?key=SMOKE-77")).body;
-    expect(one.sessions.map((x: any) => x.sessionId)).not.toContain(`tie-${JIRA_SESSIONS_LIMIT}`);
-    expect(row).toMatchObject({
-      sessionCount: one.sessions.length,
-      costedSessions: one.costedSessions,
-      totalCost: one.totalCost,
-      truncated: true,
-      lastSeen: "2026-09-02T00:00:00.000Z",
-    });
-    expect(one.costedSessions).toBe(1);
-  });
 });

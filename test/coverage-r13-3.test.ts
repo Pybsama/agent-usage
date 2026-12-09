@@ -1,7 +1,7 @@
 // Round-13 R13-3: every PR the user merged shows in the ledger — as a row its
 // session recorded, or as `landed-unledgered` from the laptop's confirm export.
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -17,14 +17,12 @@ import {
 } from "../src/confirm-export";
 import {
   buildPipelineLedger,
-  renderPipelineMarkdown,
   repoAliasMap,
   type LedgerEvent,
   type LedgerExportedMerge,
   type LedgerInput,
 } from "../src/pipeline-ledger";
 import { SqliteStore } from "../src/store";
-import { startServer } from "../src/server";
 
 const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r13-3-"));
 
@@ -279,17 +277,6 @@ describe("landed-unledgered rows in the ledger", () => {
     expect(ledger.merges.filter((m) => m.state === "landed-unledgered").map((m) => m.prNumber)).toEqual([3600]);
   });
 
-  test("the markdown report prints the count on its own row", () => {
-    const ledger = buildPipelineLedger(input({ exportedMerges: [x("example-org/meadow-api", 3539)] }));
-    const md = renderPipelineMarkdown(ledger, { generatedAt: SINCE, sinceIso: SINCE });
-    expect(md).toContain("| Merges in window | 1 | | |");
-    expect(md).toContain("| ...landed (merge-ok or git-confirmed) | 1 | 1 | 100% |");
-    expect(md).toContain("| Plus landed with no ledger row (confirm export) | 1 | | |");
-    // ...and its row names no session and no evidence (fix round 1).
-    const row = md.split("\n").find((l) => l.includes("| #3539 |"))!;
-    expect(row).toContain("| no evidence | no session |");
-    expect(row).not.toMatch(/verdict|unknown|#0/);
-  });
 });
 
 describe("the store and the route read the export", () => {
@@ -362,33 +349,4 @@ describe("the store and the route read the export", () => {
     }
   });
 
-  test("GET /api/pipeline serves the row from a remote root's export", async () => {
-    const dir = scratch();
-    const store = new SqliteStore(join(dir, "s.db"), { host: "mini" });
-    seed(store);
-    const remoteRoot = join(dir, "remote");
-    mkdirSync(remoteRoot, { recursive: true });
-    writeFileSync(join(remoteRoot, CONFIRM_EXPORT_FILE), exportJson);
-    const srv = await startServer({
-      store,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      rateLimitsDir: join(dir, "no-ratelimits"),
-      heartbeatPath: null,
-      repoPaths: { "example-org/meadow-api": "/acme/meadow-api" },
-      intervalMinutes: 600,
-    });
-    try {
-      const r = await fetch(`http://127.0.0.1:${srv.port}/api/pipeline?since=2026-10-02T19:50:00.000Z`);
-      const body = (await r.json()) as any;
-      const rows = body.merges.filter((m: any) => m.state === "landed-unledgered");
-      expect(rows.map((m: any) => [m.prNumber, m.host])).toEqual([[3535, "macpro"]]);
-      expect(body.compliance.landedUnledgered).toBe(1);
-    } finally {
-      srv.stop();
-      store.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

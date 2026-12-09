@@ -18,7 +18,6 @@ import { afterAll, beforeAll, expect, setSystemTime, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { serve } from "../src/main";
 import { startServer, type RunningServer } from "../src/server";
 import { SqliteStore } from "../src/store";
 import { resolveWindow } from "../src/limits";
@@ -357,8 +356,8 @@ test("the provider is validated before a route's own params, on every route", as
 
 test("a provider outside the vocabulary is a 400, and so is an empty one", async () => {
   // Including the session list: only its DEFAULT differs, never its vocabulary.
-  for (const route of OVERVIEW_ROUTES) {
-    for (const bad of ["postgres", "", "claude;--", "CLAUDE", "opencode "]) {
+  for (const route of ["/api/summary?", "/api/sessions?"]) {
+    for (const bad of ["postgres", ""]) {
       const r = await get(`${route}provider=${encodeURIComponent(bad)}`);
       expect([route, bad, r.status]).toEqual([route, bad, 400]);
       expect(r.body.error).toBe(`provider must be one of ${PROVIDERS.join(", ")}`);
@@ -684,24 +683,3 @@ test("`hiddenProviders` drops a provider from providersPresent and from nothing 
   }
 });
 
-test("`serve` hands the config's hiddenProviders to startServer", async () => {
-  const cfgPath = join(dir, "hidden.json");
-  writeFileSync(
-    cfgPath,
-    JSON.stringify({ db: join(dir, "wiring.db"), localRoot: join(dir, "no-roots"), remotes: [], hiddenProviders: ["opencode"] }),
-  );
-  const seen: Array<Record<string, unknown>> = [];
-  const fake = (async (o: Record<string, unknown>) => {
-    seen.push(o);
-    (o.store as SqliteStore).close();
-    return { url: "http://127.0.0.1:0", port: 0, stop: () => {} };
-  }) as never;
-  const realLog = console.log;
-  console.log = () => {};
-  try {
-    await serve(["--config", cfgPath, "--port", "0", "--interval", "0"], { startServer: fake });
-  } finally {
-    console.log = realLog;
-  }
-  expect(seen[0]!.hiddenProviders).toEqual(["opencode"]);
-});

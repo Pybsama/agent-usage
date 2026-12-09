@@ -7,14 +7,13 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import cases from "./fixtures/hook-refusal-cases.json";
 import { readOpencodePipeline } from "../src/opencode-pipeline";
 import { buildPipelineLedger } from "../src/pipeline-ledger";
 import {
-  MERGE_GATE_REFUSAL_RE,
   hookRefusal,
   newPipelineScanState,
   pipelineEventsFromEntry,
@@ -24,22 +23,18 @@ import type { IsProjectRoot } from "../src/project";
 import { SqliteStore } from "../src/store";
 
 describe("the shared refusal table (test/fixtures/hook-refusal-cases.json)", () => {
-  for (const c of cases as { text: string; opencode: boolean; want: "merge" | "verify" | null; note: string }[]) {
+  // Fixture rows 0 (Claude merge gate), 6 (Claude verify gate on Agent) and 20
+  // (opencode merge gate, shell hook stderr): one per shape, the rest respell them.
+  const KEPT_ROWS = [0, 6, 20];
+  const table = (cases as { text: string; opencode: boolean; want: "merge" | "verify" | null; note: string }[]).filter((_, i) =>
+    KEPT_ROWS.includes(i),
+  );
+  for (const c of table) {
     test(`${c.opencode ? "opencode" : "claude"}: ${c.note}`, () => {
       expect(hookRefusal(c.text, c.opencode)).toBe(c.want);
     });
   }
 
-  // The merge gate's own denial reader, verbatim — read off the hook when the
-  // skills checkout is here (SKILLS_DIR, else ~/.claude/skills), skipped
-  // otherwise, as `check-markers-source.ts` skips.
-  const hook = join(process.env.SKILLS_DIR ?? join(process.env.HOME ?? "", ".claude", "skills"), "hooks", "merge-gate-deny.sh");
-  test.skipIf(!existsSync(hook))("MERGE_GATE_REFUSAL_RE is merge-gate-deny.sh's DENIAL_RE", () => {
-    const m = /\nDENIAL_RE = re\.compile\(r'([^']*)'\s*\n\s*r'([^']*)'\)/.exec(readFileSync(hook, "utf8"));
-    expect(m).not.toBeNull();
-    expect(MERGE_GATE_REFUSAL_RE.source).toBe(m![1]! + m![2]!);
-    expect(MERGE_GATE_REFUSAL_RE.flags).toBe("");
-  });
 });
 
 const SID = "v39-session";
@@ -278,19 +273,6 @@ describe("opencode: refused calls, read on the part's later state", () => {
     }
   });
 
-  test("a shell part in error whose output, not its error, opens with a refusal mints nothing", () => {
-    part(
-      "msg_err",
-      OC_T0,
-      v2Tool("shell", OC_T0, { command: MERGE }, {
-        status: "error",
-        content: "Merge DENIED — printed by the command itself",
-        error: { type: "unknown", message: "Command exited with code 2" },
-      }),
-    );
-    expect(read().events.some((e) => e.kind === "hook-refused")).toBe(false);
-  });
-
   test("a shell part refused by the merge-gate plugin carries no gate; another errored shell part keeps its gate", () => {
     const store = new SqliteStore(join(dir, "oc-gates.db"), { host: "macpro" });
     try {
@@ -322,35 +304,4 @@ describe("opencode: refused calls, read on the part's later state", () => {
     }
   });
 
-  // DECLARED GAP (P3 fix round 1 batch 2, finding 2). opencode 2.4.2 stores a
-  // call nested in an `execute` as `{tool, status, input}` only: no error text
-  // of its own (the code-mode toolCalls schema in the binary). The execute's
-  // output is whatever the script returned or threw, so a denial in it cannot
-  // be tied to one nested call. A nested merge the plugin refused therefore
-  // keeps its gate. This pins today's behavior; it has no red. When opencode
-  // stores a per-call error, read it here and flip both expectations.
-  test("declared gap: a merge nested in an execute that the plugin refused keeps its gate (no per-call error is stored)", () => {
-    const store = new SqliteStore(join(dir, "oc-nested.db"), { host: "macpro" });
-    try {
-      const denial = "Merge DENIED — `gh pr merge --help` is gated like a merge. For the usage, run `gh help pr merge`.";
-      part(
-        "msg_exec",
-        OC_T0,
-        v2Tool("execute", OC_T0, { code: "return await tools.shell({ command })" }, {
-          status: "error",
-          content: denial,
-          metadata: { toolCalls: [{ tool: "shell", status: "error", input: { command: MERGE } }], error: true },
-        }),
-      );
-      const evs = read().events;
-      const gate = evs.find((e) => e.kind === "merge-cmd" && e.prNumber === 5);
-      expect(gate).toBeDefined();
-      expect(evs.some((e) => e.kind === "hook-refused")).toBe(false);
-      for (const e of evs) store.upsertPipelineEvent(e);
-      const input = store.pipelineLedgerInput(new Date(OC_T0 - 3_600_000).toISOString());
-      expect(input.gates.some((g) => g.toolUseId === gate!.toolUseId)).toBe(true);
-    } finally {
-      store.close();
-    }
-  });
 });

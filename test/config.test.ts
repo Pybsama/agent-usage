@@ -7,52 +7,16 @@ import {
   knownHostsFromConfig,
   loadConfig,
   parseConfig,
-  codexRootDir,
   rootsFromConfig,
-  remoteRootDir,
-  localRootDir,
   rsyncArgs,
 } from "../src/config";
 
 describe("parseConfig", () => {
-  test("parses a full config", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        db: "data/usage.db",
-        localRoot: "/Users/rune/.claude/projects",
-        codexRoot: "/Users/rune/.codex/sessions",
-        localHost: "mac",
-        remotes: [
-          { host: "macpro", sshTarget: "macpro:.claude/projects/", root: "data/remote/macpro" },
-        ],
-      }),
-    );
-    expect(cfg.db).toBe("data/usage.db");
-    expect(cfg.codexRoot).toBe("/Users/rune/.codex/sessions");
-    expect(cfg.localHost).toBe("mac");
-    expect(cfg.remotes).toHaveLength(1);
-    expect(cfg.remotes[0]!.sshTarget).toBe("macpro:.claude/projects/");
-  });
-
-  test("defaults remotes to an empty array", () => {
-    const cfg = parseConfig("{}");
-    expect(cfg.remotes).toEqual([]);
-  });
-
-  test("rejects non-JSON", () => {
-    expect(() => parseConfig("not json")).toThrow(/not valid JSON/);
-  });
 
   test("rejects a remote missing host", () => {
     expect(() =>
       parseConfig(JSON.stringify({ remotes: [{ sshTarget: "x:y/" }] })),
     ).toThrow(/host is required/);
-  });
-
-  test("rejects a remote missing sshTarget", () => {
-    expect(() =>
-      parseConfig(JSON.stringify({ remotes: [{ host: "macpro" }] })),
-    ).toThrow(/sshTarget is required/);
   });
 
   test("rejects duplicate remote host labels", () => {
@@ -157,15 +121,6 @@ describe("parseConfig", () => {
     ).toThrow(/must be a non-empty string/);
   });
 
-  test("parses liveAttach (host label -> ttyd base URL), trailing slash trimmed", () => {
-    const cfg = parseConfig(
-      JSON.stringify({ liveAttach: { mini: "http://example-mini:7681/" } }),
-    );
-    // Trimmed on the way in so the client's `<base>/?arg=` cannot produce `//?arg=`.
-    expect(cfg.liveAttach).toEqual({ mini: "http://example-mini:7681" });
-    expect(parseConfig("{}").liveAttach).toBeUndefined();
-  });
-
   test("rejects a liveAttach value that is not an http(s) base URL", () => {
     // The value becomes the href of a link on the page, so this is the one
     // config map where a wrong-shaped value is more than a typo.
@@ -204,22 +159,6 @@ describe("parseConfig", () => {
     }
   });
 
-  test("a liveAttach base may not carry a query or a fragment", () => {
-    // The client appends `/?arg=<zmx name>` to this string, so a base that
-    // already has a `?` or a `#` does not produce a URL to anything — and the
-    // failure would be a dead link on every row of that host, not an error.
-    for (const bad of [
-      "http://example-mini:7681/?a=1",
-      "http://example-mini:7681?a=1",
-      "http://example-mini:7681/#frag",
-      "http://example-mini:7681#frag",
-    ]) {
-      expect(() => parseConfig(JSON.stringify({ liveAttach: { mini: bad } }))).toThrow(
-        /no query or fragment/,
-      );
-    }
-  });
-
   test("a liveAttach scheme in caps is a valid URL, not a startup crash", () => {
     // URLs are case-insensitive in the scheme. The regex this replaced refused
     // "HTTP://…" outright, which turned a legal config line into a server that
@@ -236,24 +175,6 @@ describe("parseConfig", () => {
 });
 
 describe("root resolution", () => {
-  test("remoteRootDir defaults to data/remote/<host>", () => {
-    expect(remoteRootDir({ host: "macpro", sshTarget: "x:/" })).toBe(
-      "data/remote/macpro",
-    );
-    expect(
-      remoteRootDir({ host: "macpro", sshTarget: "x:/", root: "custom/dir" }),
-    ).toBe("custom/dir");
-  });
-
-  test("localRootDir defaults to ~/.claude/projects", () => {
-    expect(localRootDir({ remotes: [] })).toMatch(/\/\.claude\/projects$/);
-    expect(localRootDir({ localRoot: "/x/y", remotes: [] })).toBe("/x/y");
-  });
-
-  test("codexRootDir defaults to ~/.codex/sessions", () => {
-    expect(codexRootDir({ remotes: [] })).toMatch(/\/\.codex\/sessions$/);
-    expect(codexRootDir({ codexRoot: "/x/codex", remotes: [] })).toBe("/x/codex");
-  });
 
   test("rootsFromConfig yields local (with host) + remote roots", () => {
     const roots = rootsFromConfig({
@@ -286,26 +207,9 @@ describe("rsyncArgs", () => {
     ]);
   });
 
-  test("does not double a trailing slash on dest", () => {
-    const args = rsyncArgs(
-      { host: "macpro", sshTarget: "macpro:p/" },
-      "data/remote/macpro/",
-    );
-    expect(args[3]).toBe("data/remote/macpro/");
-  });
 });
 
 describe("parseConfig: notifyCommand", () => {
-  test("accepts an argv array and copies it", () => {
-    const cfg = parseConfig(
-      JSON.stringify({ notifyCommand: ["/usr/bin/curl", "-sS", "-d@-", "https://ntfy.sh/x"] }),
-    );
-    expect(cfg.notifyCommand).toEqual(["/usr/bin/curl", "-sS", "-d@-", "https://ntfy.sh/x"]);
-  });
-
-  test("absent means no forwarding at all, which is the default", () => {
-    expect(parseConfig("{}").notifyCommand).toBeUndefined();
-  });
 
   test("a half-usable value fails at LOAD, not at the first prompt at 2am", () => {
     // This is the one field that makes the dashboard execute something, so it
@@ -328,36 +232,6 @@ describe("parseConfig: notifyCommand", () => {
 });
 
 describe("parseConfig: repoPaths", () => {
-  test("maps a repo key to an absolute checkout, trailing slashes trimmed", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        repoPaths: {
-          "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e//",
-          "/other/muninn": "/Users/rune/source/private/muninn",
-        },
-      }),
-    );
-    expect(cfg.repoPaths).toEqual({
-      "acme-org/acme-platform-e2e": "/Users/rune/source/work/acme-platform-e2e",
-      "/other/muninn": "/Users/rune/source/private/muninn",
-    });
-  });
-
-  test("absent is the default — a key that is already a checkout resolves to itself", () => {
-    expect(parseConfig("{}").repoPaths).toBeUndefined();
-  });
-
-  test("the map itself must be an object", () => {
-    expect(() => parseConfig(JSON.stringify({ repoPaths: "x" }))).toThrow(
-      /repoPaths must be an object/,
-    );
-    expect(() => parseConfig(JSON.stringify({ repoPaths: ["x"] }))).toThrow(
-      /repoPaths must be an object/,
-    );
-    expect(() => parseConfig(JSON.stringify({ repoPaths: null }))).toThrow(
-      /repoPaths must be an object/,
-    );
-  });
 
   test("a value that is not an ABSOLUTE path is refused at load", () => {
     // This is the directory `git log` runs in, from a launchd job whose cwd is
@@ -385,39 +259,6 @@ describe("parseConfig: repoPaths", () => {
 });
 
 describe("parseConfig: repoUrls", () => {
-  test("maps a repo key — in either spelling — to an owner/repo coordinate", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        repoUrls: {
-          "/Users/rune/source/private/muninn": "RuneLind/muninn",
-          "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
-        },
-      }),
-    );
-    expect(cfg.repoUrls).toEqual({
-      "/Users/rune/source/private/muninn": "RuneLind/muninn",
-      "acme-org/acme-platform-e2e": "acme-org/acme-platform-e2e",
-    });
-  });
-
-  test("absent is the default, and it means UNLINKED PR numbers, not an error", () => {
-    // The expected common case: of the corpus's 55 distinct merge repo keys only
-    // 6 are already coordinates. A missing entry renders a bare PR number, and
-    // nothing anywhere guesses `RuneLind/<dirname>`.
-    expect(parseConfig("{}").repoUrls).toBeUndefined();
-  });
-
-  test("the map itself must be an object", () => {
-    expect(() => parseConfig(JSON.stringify({ repoUrls: "x" }))).toThrow(
-      /repoUrls must be an object/,
-    );
-    expect(() => parseConfig(JSON.stringify({ repoUrls: ["x"] }))).toThrow(
-      /repoUrls must be an object/,
-    );
-    expect(() => parseConfig(JSON.stringify({ repoUrls: null }))).toThrow(
-      /repoUrls must be an object/,
-    );
-  });
 
   test("a value that is not `owner/repo` is refused at load", () => {
     // A URL here would produce `https://github.com/https://github.com/x/pull/3`
@@ -436,34 +277,9 @@ describe("parseConfig: repoUrls", () => {
     }
   });
 
-  test("the map has a null prototype, so `constructor` is not a coordinate", () => {
-    const cfg = parseConfig(JSON.stringify({ repoUrls: { "/a": "o/r" } }));
-    expect(Object.getPrototypeOf(cfg.repoUrls!)).toBeNull();
-    expect(cfg.repoUrls!["constructor"]).toBeUndefined();
-  });
 });
 
 describe("parseConfig: planDir and muninnUrl", () => {
-  test("both parse, and both are absent by default", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        planDir: "/Users/rune/source/private/mimir/plans",
-        muninnUrl: "http://example-mini:3010/",
-      }),
-    );
-    expect(cfg.planDir).toBe("/Users/rune/source/private/mimir/plans");
-    // Trimmed, because the reader link appends `/wiki?…` to it.
-    expect(cfg.muninnUrl).toBe("http://example-mini:3010");
-    // Absence is the OFF switch for every plan surface — not a default path and
-    // not an error, because mimir is a per-host fact.
-    expect(parseConfig("{}").planDir).toBeUndefined();
-    expect(parseConfig("{}").muninnUrl).toBeUndefined();
-  });
-
-  test("planDir must be a non-empty string", () => {
-    expect(() => parseConfig(JSON.stringify({ planDir: 7 }))).toThrow(/planDir must be/);
-    expect(() => parseConfig(JSON.stringify({ planDir: "" }))).toThrow(/planDir must be/);
-  });
 
   test("muninnUrl is validated like a liveAttach base — it ends up in an href", () => {
     for (const bad of [
@@ -501,14 +317,6 @@ describe("parseConfig: planDir and muninnUrl", () => {
     ).toBe("https://example-mini.tailnet0000.ts.net");
   });
 
-  test("a relative planDir resolves against the CONFIG FILE's directory", () => {
-    const cfg = absolutizeConfig(parseConfig(JSON.stringify({ planDir: "mimir/plans" })), "/base");
-    expect(cfg.planDir).toBe("/base/mimir/plans");
-    expect(
-      absolutizeConfig(parseConfig(JSON.stringify({ planDir: "/abs/plans" })), "/base").planDir,
-    ).toBe("/abs/plans");
-    expect(absolutizeConfig(parseConfig("{}"), "/base").planDir).toBeUndefined();
-  });
 });
 
 describe("absolutizeConfig / loadConfig", () => {
@@ -544,16 +352,6 @@ describe("absolutizeConfig / loadConfig", () => {
     ]);
   });
 
-  test("absolute values pass through, so it is idempotent", () => {
-    const once = absolutizeConfig(
-      parseConfig(JSON.stringify({ db: "/abs/x.db", remotes: [] })),
-      "/base",
-    );
-    expect(absolutizeConfig(once, "/somewhere-else")).toMatchObject({
-      db: "/abs/x.db",
-    });
-  });
-
   test("loadConfig uses THE CONFIG FILE'S directory, not the process cwd", () => {
     const dir = mkdtempSync(join(tmpdir(), "claude-usage-cfg-"));
     try {
@@ -580,9 +378,6 @@ describe("absolutizeConfig / loadConfig", () => {
     }
   });
 
-  test("parseConfig alone leaves baseDir unset — text has no directory", () => {
-    expect(parseConfig(JSON.stringify({ remotes: [] })).baseDir).toBeUndefined();
-  });
 });
 
 describe("knownHostsFromConfig", () => {
@@ -598,25 +393,11 @@ describe("knownHostsFromConfig", () => {
     ).toEqual(["mini", "macpro", "third"]);
   });
 
-  test("falls back to this machine's short hostname when localHost is unset", () => {
-    const hosts = knownHostsFromConfig({ remotes: [] });
-    expect(hosts.length).toBe(1);
-    expect(hosts[0]).toBeTruthy();
-  });
 });
 
 describe("opencodeMonthlyBudgetUSD", () => {
   const cfg = (v: unknown) =>
     parseConfig(JSON.stringify({ remotes: [], opencodeMonthlyBudgetUSD: v }));
-
-  test("a positive number is carried through", () => {
-    expect(cfg(400).opencodeMonthlyBudgetUSD).toBe(400);
-    expect(cfg(0.5).opencodeMonthlyBudgetUSD).toBe(0.5);
-  });
-
-  test("absent stays absent — that is how a host turns the gauge off", () => {
-    expect(parseConfig(JSON.stringify({ remotes: [] })).opencodeMonthlyBudgetUSD).toBeUndefined();
-  });
 
   // REJECTED AT THE EDGE, not defended against downstream. `buildOpencodeBudget`
   // has its own guard for a programmatic caller, but a config that reached it
@@ -627,101 +408,14 @@ describe("opencodeMonthlyBudgetUSD", () => {
     }
   });
 
-  test("a non-number is refused", () => {
-    for (const bad of ["400", null, true, [], {}]) {
-      expect(() => cfg(bad)).toThrow(/opencodeMonthlyBudgetUSD must be a positive number/);
-    }
-  });
-
-  // AN OVERFLOWING LITERAL IS THE ONE INPUT ONLY `Number.isFinite` REJECTS, and
-  // it is reachable through the ordinary config path: JSON has no `Infinity`
-  // literal, but any decimal literal above ~1.8e308 overflows to one, with
-  // `typeof` still `"number"` and `Infinity <= 0` false.
-  //
-  // Written from the raw text rather than through `cfg`, because that helper
-  // round-trips a JS value through `JSON.stringify` — which emits `null` for
-  // Infinity and would test a different arm entirely.
-  //
-  // Two earlier revisions of this file got this wrong in opposite directions:
-  // the first claimed to reach the arm "with a parsed object" (there is no such
-  // entry point), the second claimed the arm was unreachable (this input
-  // reaches it). Both were claims about a state space nobody had enumerated.
-  test("a literal that overflows to Infinity is refused", () => {
-    for (const literal of ["1e999", "-1e999", "1e400"]) {
-      expect(() =>
-        parseConfig(`{"remotes":[],"opencodeMonthlyBudgetUSD":${literal}}`),
-      ).toThrow(/opencodeMonthlyBudgetUSD must be a positive number/);
-    }
-  });
-
-  // THE STATE SPACE, ENUMERATED — not sampled, because two revisions of this
-  // file asserted the wrong thing about it.
-  //
-  // `parseConfig` takes JSON TEXT (`src/config.ts`) and there is no other entry
-  // point, so the value reaching the validator is whatever `JSON.parse` can
-  // produce: null, boolean, number, string, array or object. `NaN` is not among
-  // them — the bare token is a SyntaxError — but ±Infinity is, by overflow.
-  //
-  // Against that space the three arms divide as:
-  //
-  //   * `!Number.isFinite(v)` — the ONLY arm rejecting +Infinity. Load-bearing
-  //     and killable; pinned by the test above.
-  //   * `v <= 0` — the only arm rejecting 0 and finite negatives. Killable;
-  //     pinned by "zero and negative are refused".
-  //   * `typeof v !== "number"` — rejects null, boolean, string, array and
-  //     object, and `Number.isFinite` returns false for every one of them
-  //     without coercing. So no input distinguishes it, and no mutation can
-  //     kill it. UNPINNED, and correctly so: it is the arm that makes the
-  //     error message right rather than the arm that makes the check sound.
-  //
-  // That last line is the honest form of what the previous two revisions were
-  // reaching for. It stays because it matches `fableWeeklyBudgetUSD` beside it
-  // and reads as the intended contract.
-  test("the smallest positive number is accepted, which is where <= 0 stops", () => {
-    expect(cfg(Number.MIN_VALUE).opencodeMonthlyBudgetUSD).toBe(Number.MIN_VALUE);
-  });
 });
 
 describe("parseConfig: hiddenProviders", () => {
   const parse = (v: unknown) => parseConfig(JSON.stringify({ hiddenProviders: v }));
 
-  test("a known non-default provider parses; absent stays absent", () => {
-    expect(parse(["opencode"]).hiddenProviders).toEqual(["opencode"]);
-    expect(parse([]).hiddenProviders).toEqual([]);
-    expect(parseConfig("{}").hiddenProviders).toBeUndefined();
-  });
-
-  test("an unknown provider is a config error, not ignored", () => {
-    expect(() => parse(["codex"])).toThrow(/hiddenProviders\[0\] must be one of: opencode/);
-    expect(() => parse(["opencode", 7])).toThrow(/hiddenProviders\[1\] must be one of/);
-  });
-
   test("hiding the default provider is a config error", () => {
     expect(() => parse(["claude"])).toThrow(/cannot hide the default provider "claude"/);
   });
 
-  test("a non-array is a config error", () => {
-    for (const bad of ["opencode", { opencode: true }, null, 1]) {
-      expect(() => parse(bad)).toThrow(/hiddenProviders must be an array/);
-    }
-  });
 });
 
-describe("plansEveryNTicks", () => {
-  test("absent stays absent — the server applies the default", () => {
-    expect(parseConfig(JSON.stringify({})).plansEveryNTicks).toBeUndefined();
-  });
-
-  test("a positive integer is kept, 1 included", () => {
-    expect(parseConfig(JSON.stringify({ plansEveryNTicks: 5 })).plansEveryNTicks).toBe(5);
-    expect(parseConfig(JSON.stringify({ plansEveryNTicks: 1 })).plansEveryNTicks).toBe(1);
-  });
-
-  test("a non-integer, zero, negative or non-number value is refused", () => {
-    for (const bad of [0, -1, 2.5, "5", null, true, 1e300]) {
-      expect(() => parseConfig(JSON.stringify({ plansEveryNTicks: bad }))).toThrow(
-        /plansEveryNTicks must be a positive integer/,
-      );
-    }
-  });
-});

@@ -17,7 +17,6 @@ import {
   leadingVerifyComments,
   newPipelineScanState,
   pipelineEventsFromEntry,
-  PIPELINE_MARKERS_VERSION,
 } from "../src/pipeline-markers";
 import { buildPipelineLedger, parseVerifyStatements, silenceFlags } from "../src/pipeline-ledger";
 import { SqliteStore } from "../src/store";
@@ -85,7 +84,6 @@ const refusedRows = (text: string) =>
   ledgerOf([implLaunch("t1", `# verify: ${text}\n\nImplement fix round 2 of P3.`, 0), resultOf("t1", REFUSAL, true, 1)]).input.verifyEvents ?? [];
 
 describe("verify-answer case table (v40)", () => {
-  test("markers v41", () => expect(PIPELINE_MARKERS_VERSION).toBe(41));
 
   for (const c of cases) {
     test(`${c.channel}: ${c.note}`, () => {

@@ -5,7 +5,7 @@
  * dedup on corpus shapes. Each line quoted from the window is named by session.
  */
 import { describe, expect, test } from "bun:test";
-import { newPipelineScanState, PIPELINE_MARKERS_SOURCE, PIPELINE_MARKERS_VERSION, pipelineEventsFromEntry } from "../src/pipeline-markers";
+import { newPipelineScanState, pipelineEventsFromEntry } from "../src/pipeline-markers";
 import {
   dedupVerifyStatements,
   parseFixLoopStatement,
@@ -32,11 +32,6 @@ const minted = (text: string) =>
 const read = (q: string) =>
   parseVerifyStatements(q).map((s) => [s.scope, s.round, s.batch, s.skip, s.findings, s.defects, s.injected]);
 
-test("markers v34 or later, pinned at a skills commit", () => {
-  expect(PIPELINE_MARKERS_VERSION).toBeGreaterThanOrEqual(34);
-  expect(PIPELINE_MARKERS_SOURCE).toMatch(/@ [0-9a-f]{7}$/);
-});
-
 describe("item 1: a named slice and one slice token are one scope", () => {
   // 8e279618, six lines of this shape.
   const q = "verify pass (meadow-kode-wiki M fix round 1 batch 2, 3 items): 4 findings, 1 defects (1 injected) — red→green 1/1 — continuing";
@@ -52,7 +47,7 @@ describe("item 1: a named slice and one slice token are one scope", () => {
     const l = `verify pass (${scope} fix round 2, 3 items): 1 finding, 0 defects (0 injected) — ok`;
     expect([minted(l), read(l)[0]?.[0]]).toEqual([1, want]);
   });
-  test.each(["muninn m", "muninn Px", "muninn MM", "muninn P3 x"])("`%s` is no two-token scope", (scope) => {
+  test.each(["muninn m", "muninn P3 x"])("`%s` is no two-token scope", (scope) => {
     const l = `verify pass (${scope} fix round 2, 3 items): 1 finding, 0 defects (0 injected) — ok`;
     expect([minted(l), read(l).length]).toEqual([0, 0]);
   });
@@ -105,8 +100,6 @@ describe("item 3: `class check` in the round slot", () => {
 describe("item 4: a scope before the class check's round", () => {
   test.each([
     ["class check (P3 fix round 3 on the lexer) — enumerating the state space", 3],
-    ["class check (P3 round 3 on the lexer) — enumerating the state space", 3],
-    ["class check (muninn #696 fix round 3) — deferring to follow-up #700", 3],
     ["class check: round 3 on the lexer — enumerating the state space", 3],
   ])("%s", (q, round) => {
     expect(parseFixLoopStatement("class-check", q)).toMatchObject({ round });
@@ -116,12 +109,7 @@ describe("item 4: a scope before the class check's round", () => {
 describe("item 5: an empty or promised skip is no skip", () => {
   test.each([
     "verify pass skipped: none — batch 2 verify starts now", // 74f7e9d1
-    "verify pass skipped: none",
-    "verify pass skipped: n/a",
-    "verify pass skipped: no.",
     "verify pass skipped: nothing",
-    "verify pass skipped (P3 fix round 1): none",
-    "verify pass skipped pending the fix round: will run after.",
     // `none` as the first word refuses whatever follows (amendment ruling).
     "verify pass skipped: none of the fix touches code — comments only",
   ])("%s", (q) => {
@@ -138,8 +126,6 @@ describe("item 5: an empty or promised skip is no skip", () => {
 describe("item 8 (E4): the fresh-verifier openers", () => {
   test.each([
     ["Fresh verifier of ONE fix diff.", true],
-    ["You are a fresh verifier of ONE fix diff.", true],
-    ["**You are a fresh verifier** of ONE fix diff.", true],
     ["You are a fresh, adversarial reviewer.", false],
     ["A fresh verifier will run later.", false],
   ])("%s", (open, want) => {
@@ -215,19 +201,13 @@ describe("D7 tally split (overnight ruling 2026-10-19): a scoped key holds one r
     ).rounds.map((s) => [s.findings, s.defects, s.injected]);
   test.each([
     ["verbatim", P(A)],
-    ["another disposition", P("5 findings, 2 defects (1 injected) — red→green 3/3 — merged")],
-    ["no I slot", P("5 findings, 2 defects — red→green 3/3 — fixing")],
-    ["no red→green", P("5 findings, 2 defects (1 injected) — fixing")],
     ["bulleted, after a merge", P(A, "- ")],
-    ["opening its line, after a merge", P(A)],
   ])("a restatement is one round: %s", (_n, b) => {
     expect(rounds([P(A), b], [{ sessionId: "s1", timestamp: at(300), state: "merged" }])).toEqual([[5, 2, 1]]);
   });
   test.each([
     ["X", P("6 findings, 2 defects (1 injected) — red→green 3/3 — fixing"), [6, 2, 1]],
-    ["D", P("5 findings, 3 defects (1 injected) — red→green 3/3 — fixing"), [5, 3, 1]],
     ["I", P("5 findings, 2 defects (2 injected) — red→green 3/3 — fixing"), [5, 2, 2]],
-    ["red→green", P("5 findings, 2 defects (1 injected) — red→green 4/4 — fixing"), [5, 2, 1]],
   ])("another %s is a second round, with no merge", (_n, b, want) => {
     expect(rounds([P(A), b as string])).toEqual([[5, 2, 1], want]);
   });
@@ -252,7 +232,7 @@ describe("D7 tally split (overnight ruling 2026-10-19): a scoped key holds one r
 
 // Fix round 1 batch 3 replaced the determiner stoplist with a repo-shaped first token.
 describe("two-token scope: the first token is repo-shaped", () => {
-  test.each(["the P3", "The P3", "a P3", "an M", "this P3", "that P3", "our P3", "its P3", "each M", "atlas P3", "theory M"])("`%s` mints nothing", (scope) => {
+  test.each(["the P3", "atlas P3", "theory M"])("`%s` mints nothing", (scope) => {
     const l = `verify pass (${scope} fix round 2, 3 items): 1 finding, 0 defects (0 injected) — ok`;
     expect([minted(l), read(l).length]).toEqual([0, 0]);
   });

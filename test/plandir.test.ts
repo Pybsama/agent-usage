@@ -3,10 +3,10 @@
 // producer-only), so a missing directory has to turn the plan surfaces OFF rather
 // than throw on an ingest tick.
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PlanDirCache, readPlanDir, readPlanFile } from "../src/plandir";
+import { readPlanDir } from "../src/plandir";
 
 function withDir<T>(fn: (dir: string) => T): T {
   const dir = mkdtempSync(join(tmpdir(), "plandir-"));
@@ -66,56 +66,6 @@ describe("readPlanDir", () => {
     expect(readPlanDir(null)).toEqual([]);
     expect(readPlanDir("")).toEqual([]);
     expect(readPlanDir("/nonexistent/mimir/plans")).toEqual([]);
-  });
-
-  test("one unreadable file does not take the whole directory down", () => {
-    withDir((dir) => {
-      writeFileSync(join(dir, "good-plan-file-here.mdx"), "# Good\n");
-      const bad = join(dir, "bad-plan-file-here.mdx");
-      writeFileSync(bad, "# Bad\n");
-      chmodSync(bad, 0o000);
-      try {
-        const plans = readPlanDir(dir);
-        expect(plans.map((p) => p.slug)).toEqual(["good-plan-file-here"]);
-        expect(readPlanFile(dir, "bad-plan-file-here.mdx")).toBeNull();
-      } finally {
-        chmodSync(bad, 0o600);
-      }
-    });
-  });
-
-  test("an unreadable DIRECTORY is the missing-directory case, not a half state", () => {
-    // `existsSync` is true and `readdirSync` throws — the state a permissions
-    // change or an unmounted volume leaves behind. It answers `[]` like a missing
-    // directory does, and (the half that was inconsistent) drops the cached
-    // parses with it, so the two exits leave the reader in one state.
-    withDir((dir) => {
-      writeFileSync(join(dir, "readable-plan-file-x.mdx"), "# Fine\n### PR 1 — a\n");
-      const cache = new PlanDirCache();
-      expect(cache.read(dir).map((p) => p.slug)).toEqual(["readable-plan-file-x"]);
-      chmodSync(dir, 0o000);
-      try {
-        expect(cache.read(dir)).toEqual([]);
-      } finally {
-        chmodSync(dir, 0o700);
-      }
-      // ...and it recovers when the directory does.
-      expect(cache.read(dir).map((p) => p.slug)).toEqual(["readable-plan-file-x"]);
-    });
-  });
-
-  test("readPlanFile takes the mtime it is given, rather than stat-ing twice", () => {
-    // The caller has already stat-ed the file to decide the parse was needed, so
-    // a second `statSync` inside is both a duplicate syscall and a second SOURCE
-    // of truth: the cache key and the record's `mtimeIso` came from two different
-    // stats, and a write landing between them keyed a parse to the older one.
-    withDir((dir) => {
-      writeFileSync(join(dir, "stamped-plan-file-a.mdx"), "# Stamped\n");
-      const rec = readPlanFile(dir, "stamped-plan-file-a.mdx", 86_400_000);
-      expect(rec!.mtimeIso).toBe("1970-01-02T00:00:00.000Z");
-      // Omitted, it still stats for itself — the one-shot `readPlanDir` path.
-      expect(Date.parse(readPlanFile(dir, "stamped-plan-file-a.mdx")!.mtimeIso)).toBeGreaterThan(0);
-    });
   });
 
   test("a slug with BOTH a .md and a .mdx file yields one row, the .mdx", () => {

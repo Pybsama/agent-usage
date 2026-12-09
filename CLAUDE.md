@@ -40,7 +40,7 @@ verb — `install`, `restart`, `start`, `stop`, `status`, `logs` — dispatches 
   `parse.ts`/`scan.ts`/`transcripts.ts` (ingest), `pricing.ts` (static price table).
 - `test/` — `*.test.ts` suites: most `src/` modules have a namesake, but about
   60% of the suites are named for a feature, script or review round instead
-  (`fix-round*`, `ledger-counts-v30*`, `review5-p6`), so grep for a symbol
+  (`r20-p4-fix1b1`, `markers-v35`, `review5-p6`), so grep for a symbol
   rather than guessing a file name. `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hooks) + `*.ts` one-shot tools.
 - `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from
@@ -58,7 +58,7 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   `tsc` sees a string, so it cannot see a broken rule. Three guards do what it
   cannot — `test/styles.test.ts` (braces, flat-sheet, indentation-vs-brace-depth,
   selector survival through Bun's CSS parser), `test/stylesheet.test.ts`
-  (comment balance, named rules), and `test/server.test.ts`'s rule-count
+  (comment and brace balance), and `test/server.test.ts`'s rule-count
   invariant. **Indent two spaces per nesting level**: that is a load-bearing
   convention, not a style preference — it is the only evidence in the file that
   a `}` sits in the wrong place, since every other check reads the braces

@@ -115,14 +115,6 @@ describe("Notifier", () => {
     expect(n.enabled).toBe(true);
   });
 
-  test("the configured argv is copied, so a later mutation cannot change it", () => {
-    const r = recorder();
-    const cmd = ["notify", "--to", "phone"];
-    const n = new Notifier({ command: cmd, spawn: r.spawn });
-    cmd[2] = "everyone";
-    n.forward(payload(), T0);
-    expect(r.calls[0]!.cmd).toEqual(["notify", "--to", "phone"]);
-  });
 });
 
 describe("startedEvents", () => {
@@ -202,16 +194,6 @@ describe("startedEvents", () => {
     expect(startedEvents(null, working, T0)).toEqual([]);
   });
 
-  test("both events can start on one fold", () => {
-    const both = state({
-      state: "needs-attention",
-      needsAttentionAtMs: T0,
-      finishedHintUntilMs: T0 + FINISHED_HINT_WINDOW_MS,
-    });
-    // ...but the hint half still has to be showing, and `hasFinishedHint` is
-    // false for a red row, so this is the stamp alone.
-    expect(startedEvents(null, both, T0)).toEqual(["needs-attention"]);
-  });
 });
 
 describe("the done-hint against TOLD state (live-agents v2, PR 6)", () => {

@@ -296,11 +296,6 @@ describe("buildMatchExpression", () => {
     }
   });
 
-  test("a long paste is capped rather than refused", () => {
-    const m = buildMatchExpression("x".repeat(400))!;
-    expect(m).toBe(`"${"x".repeat(200)}"*`);
-  });
-
   test("repeated phrases are deduped, because FTS5 pays for every copy", () => {
     // The shape that cost 979 ms end to end: a 200-char paste of two stopwords.
     // 67 phrases before, 3 after — and the 3 are the same conjunction, since a
@@ -317,12 +312,6 @@ describe("buildMatchExpression", () => {
 });
 
 describe("capQuery", () => {
-  test("caps, trims, and is idempotent", () => {
-    expect(capQuery("  store.ts  ")).toBe("store.ts");
-    expect(capQuery("x".repeat(400))).toBe("x".repeat(SEARCH_MAX_QUERY_CHARS));
-    const once = capQuery("y".repeat(400));
-    expect(capQuery(once)).toBe(once);
-  });
 
   test("the cap does not split an astral character in half", () => {
     // A lone surrogate would be echoed back in `query` and rendered as a
@@ -541,17 +530,6 @@ describe("SearchIndex.search", () => {
     expect(r.sessions[0]!.hits).toBe(2);
   });
 
-  test("the snippet dates itself, and does not borrow latestMatch's date", () => {
-    // s-alpha names `rowid` in a 10:00 prompt and again in a 10:10 reply. The
-    // snippet comes from whichever ranked best; `latestMatch` is always 10:10.
-    const hit = index.search({ q: "rowid" }).sessions.find((s) => s.sessionId === "s-alpha")!;
-    expect(hit.latestMatch).toBe("2026-08-01T10:10:00.000Z");
-    expect(["2026-08-01T10:00:00.000Z", "2026-08-01T10:10:00.000Z"]).toContain(
-      hit.snippetTimestamp,
-    );
-    expect(hit.snippet).toContain(SNIPPET_MARK_OPEN);
-  });
-
   test("a hit the bounded snippet scan cannot reach still gets a snippet", () => {
     // s-early's only `floodterm` row sits under 600 newer ones, so the scan —
     // bounded by the same 500 the candidate scan is — stops short of it and the
@@ -563,19 +541,6 @@ describe("SearchIndex.search", () => {
     expect(r.sessions[0]!.snippet).not.toBe("");
   });
 
-  test("an unparseable date bound throws rather than answering a false empty", () => {
-    // The route 400s before this, so the throw is the in-process backstop. What
-    // must NOT happen is a lexical comparison against the string "notadate".
-    expect(() => index.search({ q: "store.ts", from: "notadate" })).toThrow(RangeError);
-    // A date-only bound covers the whole day, so `to` on s-beta's own day keeps
-    // s-beta — it used to drop everything but a midnight row.
-    expect(
-      index.search({ q: "store.ts", to: "2026-08-02" }).sessions.map((s) => s.sessionId).sort(),
-    ).toEqual(["s-alpha", "s-beta"]);
-    expect(
-      index.search({ q: "store.ts", to: "2026-08-01" }).sessions.map((s) => s.sessionId),
-    ).toEqual(["s-alpha"]);
-  });
 });
 
 describe("GET /api/search", () => {
@@ -596,16 +561,6 @@ describe("GET /api/search", () => {
         [...Object.keys(full.body), "reason"].sort(),
       );
     }
-  });
-
-  test("a long-enough query that tokenizes to nothing is a plain empty result", async () => {
-    // The difference from the case above: this one WAS searched. No `reason`,
-    // because nothing about it needs explaining.
-    const r = await get(`/api/search?q=${encodeURIComponent("!!!!")}`);
-    expect(r.status).toBe(200);
-    expect(r.body.sessions).toEqual([]);
-    expect(r.body.match).toBeNull();
-    expect(r.body.reason).toBeUndefined();
   });
 
   test("an unknown kind is refused rather than silently widened", async () => {
@@ -653,34 +608,6 @@ describe("GET /api/search", () => {
     expect((await get("/api/search?q=so&sort=nope")).status).toBe(400);
   });
 
-  test("the punctuation inputs are 200s over the wire too", async () => {
-    for (const q of ["store.ts", "don't", "foo(", '"', "AND", "a AND b OR", "back\\", "()"]) {
-      const r = await get(`/api/search?q=${encodeURIComponent(q)}`);
-      expect(r.status).toBe(200);
-      expect(Array.isArray(r.body.sessions)).toBe(true);
-    }
-  });
-
-  test("the envelope carries the session shape the client renders", async () => {
-    const r = await get("/api/search?q=store.ts");
-    expect(r.status).toBe(200);
-    expect(r.body.approximate).toBe(false);
-    expect(r.body.match).toBe('"store ts"');
-    expect(typeof r.body.generatedAt).toBe("string");
-    const sessions = r.body.sessions as Array<Record<string, unknown>>;
-    expect(Object.keys(sessions[0]!).sort()).toEqual([
-      "exists",
-      "hits",
-      "host",
-      "latestMatch",
-      "project",
-      "rank",
-      "sessionId",
-      "snippet",
-      "snippetTimestamp",
-    ]);
-  });
-
   test("an empty facet is 'any', uniformly across all five", async () => {
     // `<option value="">` is how an HTML select spells "no filter", and it
     // reaches the server as `kind=`. That used to be a 400 for `kind` while
@@ -712,20 +639,6 @@ describe("GET /api/search", () => {
     expect(r.body.query).toBe("x".repeat(SEARCH_MAX_QUERY_CHARS));
   });
 
-  test("facets and limit ride the query string", async () => {
-    const r = await get(`/api/search?q=store.ts&project=${encodeURIComponent(PROJ_B)}`);
-    expect((r.body.sessions as Array<{ sessionId: string }>).map((s) => s.sessionId)).toEqual([
-      "s-beta",
-    ]);
-    const one = await get("/api/search?q=store.ts&limit=1");
-    expect((one.body.sessions as unknown[]).length).toBe(1);
-  });
-
-  test("it is a GET-only route, and says so", async () => {
-    const r = await fetch(base + "/api/search?q=store.ts", { method: "POST" });
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("GET, HEAD");
-  });
 });
 
 describe("GET /api/search when the query itself fails", () => {

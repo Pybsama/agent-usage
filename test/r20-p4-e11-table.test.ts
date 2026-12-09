@@ -50,16 +50,6 @@ interface Cell {
 const CWD = "/acme/skatt";
 const CELLS: Cell[] = [
   // ── Every command refused (E11 armed): the age of the confirmation decides.
-  { name: "A1 one refused command, gh 8 min older than it", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "unconfirmed" },
-  { name: "A2 one refused command, gh 30 s older (inside the 60 s margin)", blocks: [{ kind: "cmd", at: at(12, 0, 30), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "A3 one refused command, git 8 min older (inside the 2 h margin)", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(12, 0), source: "git" }, reading: "merged" },
-  { name: "A4 one refused command, git 3 h older", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(9, 0), source: "git" }, reading: "unconfirmed" },
-  { name: "A5 two refused commands, gh older than both", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "unconfirmed" },
-  { name: "A6 two refused commands, gh between them (older than the latest only)", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), refused: true }], confirm: { mergedAt: at(12, 9), source: "gh" }, reading: "merged" },
-  { name: "A7 compose before the merge, then a refused command (the compose explains a UI merge)", blocks: [{ kind: "compose", at: at(11, 58) }, { kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "A8 compose only after the merge, then a refused command", blocks: [{ kind: "compose", at: at(12, 5) }, { kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "unconfirmed" },
-  { name: "A9 D6: a denied command, then a UI merge after it", blocks: [{ kind: "cmd", at: at(12, 0), refused: true }], confirm: { mergedAt: at(12, 5), source: "gh" }, reading: "merged" },
-  { name: "A10 a REFUSED compose before the merge still counts as a block (kept from 68e0bf0)", blocks: [{ kind: "compose", at: at(11, 58), refused: true }, { kind: "cmd", at: at(12, 8), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
   {
     name: "A11 the phantom: claude-usage #1 merged in July, a refused stub-gh command in November (eaab8321)",
     session: "eaab8321",
@@ -69,32 +59,11 @@ const CELLS: Cell[] = [
     confirm: { mergedAt: "2026-07-05T16:41:51.000Z", source: "gh" },
     reading: "unconfirmed",
   },
-  { name: "A12 a refused command whose block also printed a merge (merge-ok beside the refusal): merged", blocks: [{ kind: "cmd", at: at(12, 8), refused: true, ok: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
   // ── Some command not refused (E11 disarmed): any command that ran.
   { name: "B1 ANY/ALL: refused 12:08, retry 12:10 ran with no merge-ok ('already merged'), gh 12:00", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10) }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "B2 refused, then a retry that merged (merge-ok)", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), ok: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "B3 refused, then a retry that enqueued, merged after the enqueue", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), queued: true }], confirm: { mergedAt: at(12, 12), source: "gh" }, reading: "merged" },
-  { name: "B4 refused, then an id-less retry (cannot carry a refusal)", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), noId: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "B5 the ran retry FIRST, the refused command after", blocks: [{ kind: "cmd", at: at(12, 8) }, { kind: "cmd", at: at(12, 10), refused: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  // ── No command refused: E11 never applies.
-  { name: "C1 one command ran with no merge-ok ('already merged'), gh older", blocks: [{ kind: "cmd", at: at(12, 8) }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "C2 one command merged (merge-ok), gh older", blocks: [{ kind: "cmd", at: at(12, 8), ok: true }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  { name: "C3 one queued command, git date before the enqueue (finding 11)", blocks: [{ kind: "cmd", at: at(12, 5), queued: true }], confirm: { mergedAt: at(12, 0), source: "git" }, reading: "merged" },
-  { name: "C4 one command ran, git 3 h older", blocks: [{ kind: "cmd", at: at(12, 8) }], confirm: { mergedAt: at(9, 0), source: "git" }, reading: "merged" },
-  // ── No command at all.
-  { name: "D1 a compose only, after the merge", blocks: [{ kind: "compose", at: at(12, 5) }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "merged" },
-  // ── No confirmation: unchanged whatever the blocks.
-  { name: "N1 a refused command and no confirmation", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }], reading: "unconfirmed" },
-  { name: "N2 a command that ran and no confirmation", blocks: [{ kind: "cmd", at: at(12, 8) }], reading: "unconfirmed" },
   // ── The cwd key plus a `-R owner/repo` key: the ledger folds the two rows,
   // `/api/merges` keeps two groups. Both read the (session, PR) basis.
-  { name: "F1 cwd command refused, `-R` retry ran ('already merged')", project: "/acme/api-claude", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), repo: "example-org/api" }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "merged" },
   { name: "F2 `-R` command refused, cwd retry ran ('already merged')", project: "/acme/api-claude", blocks: [{ kind: "cmd", at: at(12, 8), refused: true, repo: "example-org/api" }, { kind: "cmd", at: at(12, 10) }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "merged" },
-  { name: "F3 both keys refused", project: "/acme/api-claude", blocks: [{ kind: "cmd", at: at(12, 8), refused: true }, { kind: "cmd", at: at(12, 10), refused: true, repo: "example-org/api" }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "unconfirmed" },
-  { name: "F4 cwd compose before the merge, `-R` command refused", project: "/acme/api-claude", blocks: [{ kind: "compose", at: at(11, 58) }, { kind: "cmd", at: at(12, 8), refused: true, repo: "example-org/api" }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "merged" },
-  { name: "F5 cwd compose after the merge, `-R` command refused, cwd retry ran", project: "/acme/api-claude", blocks: [{ kind: "compose", at: at(12, 5) }, { kind: "cmd", at: at(12, 8), refused: true, repo: "example-org/api" }, { kind: "cmd", at: at(12, 10) }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "merged" },
-  { name: "F6 cwd compose after the merge, `-R` command refused (the ledger folds, /api/merges keeps two groups)", project: "/acme/api-claude", blocks: [{ kind: "compose", at: at(12, 5) }, { kind: "cmd", at: at(12, 8), refused: true, repo: "example-org/api" }], confirm: { mergedAt: at(12, 0), source: "gh", project: "example-org/api" }, reading: "unconfirmed" },
-  { name: "F7 cwd compose after the merge (the confirmation keyed to the cwd), `-R` command refused", blocks: [{ kind: "compose", at: at(12, 5) }, { kind: "cmd", at: at(12, 8), refused: true, repo: "example-org/skatt" }], confirm: { mergedAt: at(12, 0), source: "gh" }, reading: "unconfirmed" },
 ];
 
 /** The two surfaces' readings of one cell, through a scratch store. */

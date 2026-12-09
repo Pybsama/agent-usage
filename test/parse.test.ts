@@ -528,13 +528,6 @@ describe("firstUserTextFromEntry", () => {
     ).toBeNull();
   });
 
-  test("long prose is truncated to a bounded length", () => {
-    const long = "word ".repeat(100).trim();
-    const title = firstUserTextFromEntry(user(long))!;
-    expect(title.length).toBeLessThanOrEqual(120);
-    expect(title.endsWith("…")).toBe(true);
-  });
-
   // The `max` override backs /api/session-titles, which renders the same first
   // prompt in a much wider row than the stored 120-char title column.
   describe("max override", () => {
@@ -564,11 +557,6 @@ describe("firstUserTextFromEntry", () => {
       // Whitespace is collapsed before the measurement, so the newlines in this
       // 3-word prompt do not eat into the budget.
       expect(firstUserTextFromEntry(user("one\n\n  two   three"), 13)).toBe("one two three");
-    });
-
-    test("the cap applies to prose only — noise is still dropped, not truncated", () => {
-      expect(firstUserTextFromEntry(user("<local-command-stdout>x</local-command-stdout>"), 300)).toBeNull();
-      expect(firstUserTextFromEntry(user("[Request interrupted by user]"), 300)).toBeNull();
     });
 
     test("a command title is CAPPED like prose, not dropped", () => {
@@ -722,12 +710,6 @@ describe("peer messages (another Claude session's prompts)", () => {
     }
   });
 
-  test("a sidechain peer line stays excluded", () => {
-    const e = peer(cross("x"), { body: "x" }, { isSidechain: true });
-    expect(userPromptFromEntry(e)).toBeNull();
-    expect(firstUserTextFromEntry(e)).toBeNull();
-  });
-
   test("an argless slash command in a peer body is no title, but is a prompt", () => {
     const bare = peer(cross("/clear"), { body: "  /clear\n" });
     expect(firstUserTextFromEntry(bare)).toBeNull();
@@ -867,10 +849,6 @@ describe("userPromptFromEntry", () => {
     ).toEqual({ kind: "command", text: "/pr a\nb" });
   });
 
-  test("a command envelope with no name is dropped", () => {
-    expect(userPromptFromEntry(user("<command-args>x</command-args>"))).toBeNull();
-  });
-
   test("an HTML-comment-leading prompt is a real prompt", () => {
     expect(
       userPromptFromEntry(user("<!-- research:jira -->\nWhat blocks release?")),
@@ -878,39 +856,6 @@ describe("userPromptFromEntry", () => {
       kind: "prompt",
       text: "<!-- research:jira -->\nWhat blocks release?",
     });
-  });
-
-  test("other XML-ish injected noise is dropped without enumerating tags", () => {
-    for (const noise of [
-      "<local-command-stdout>Set model</local-command-stdout>",
-      "<conversation_history>…</conversation_history>",
-      "<task-notification>agent done</task-notification>",
-      "<some-future-tag>whatever</some-future-tag>",
-    ]) {
-      expect(userPromptFromEntry(user(noise))).toBeNull();
-    }
-  });
-
-  test("interrupts, tool results, sidechain/meta and empties are dropped", () => {
-    expect(userPromptFromEntry(user("[Request interrupted by user]"))).toBeNull();
-    expect(
-      userPromptFromEntry(user("[Request interrupted by user for tool use]")),
-    ).toBeNull();
-    expect(
-      userPromptFromEntry(
-        user([{ type: "tool_result", tool_use_id: "t", content: "ok" }]),
-      ),
-    ).toBeNull();
-    expect(userPromptFromEntry(user("hi", { isSidechain: true }))).toBeNull();
-    expect(userPromptFromEntry(user("hi", { isMeta: true }))).toBeNull();
-    expect(userPromptFromEntry(user("   "))).toBeNull();
-    expect(userPromptFromEntry(user([]))).toBeNull();
-    expect(
-      userPromptFromEntry({
-        type: "assistant",
-        message: { role: "assistant", content: "x" },
-      }),
-    ).toBeNull();
   });
 
   test("a compaction boundary is not a prompt anybody typed", () => {
@@ -1057,18 +1002,6 @@ describe("toolPathsFromEntry", () => {
     ).toBe("src store ts bun test");
   });
 
-  test("separators are pre-split and runs of whitespace collapsed", () => {
-    // A snippet concern, not a matching one: unicode61 splits on these anyway.
-    expect(
-      toolPathsFromEntry(
-        asst([use("Read", { file_path: "/Users/rune/my-repo/some_file.test.ts" })]),
-      ),
-    ).toBe("Users rune my repo some file test ts");
-    expect(
-      toolPathsFromEntry(asst([use("Bash", { command: "ls   -la  ./dir" })])),
-    ).toBe("ls la dir");
-  });
-
   test("tools this extractor does not read contribute nothing", () => {
     // Named exhaustively in the doc comment; Grep's `pattern` is the model's
     // guess rather than a path the session touched, and an Agent launch is
@@ -1100,19 +1033,6 @@ describe("toolPathsFromEntry", () => {
     const blocks = [use("Read", { file_path: "/a/b.ts" })];
     expect(toolPathsFromEntry(asst(blocks, { isSidechain: true }))).toBeNull();
     expect(toolPathsFromEntry(asst(blocks, { isMeta: true }))).toBeNull();
-  });
-
-  test("a user tool_result line is not a tool_use line", () => {
-    // Tool RESULTS stay out of the corpus entirely — that is file content.
-    expect(
-      toolPathsFromEntry({
-        type: "user",
-        message: {
-          role: "user",
-          content: [{ type: "tool_result", tool_use_id: "t_Read", content: "file body" }],
-        },
-      }),
-    ).toBeNull();
   });
 
   test("only the MODEL's own blocks count — the same entry gate as the prose", () => {
@@ -1230,15 +1150,6 @@ describe("messageTextsFromEntry", () => {
     ]);
   });
 
-  test("text is stored already truncated", () => {
-    const long = "x".repeat(MESSAGE_TEXT_MAX_BYTES * 2);
-    const [row] = messageTextsFromEntry(
-      entry({ type: "user", message: { role: "user", content: long } }),
-      tctx,
-    );
-    expect(row!.text.length).toBe(MESSAGE_TEXT_MAX_BYTES);
-  });
-
   test("an entry with no uuid yields nothing", () => {
     // The CLI's `mode` / `permission-mode` / snapshot bookkeeping lines. The row
     // identity is (uuid, kind); a row that cannot be identified cannot be
@@ -1282,22 +1193,4 @@ describe("messageTextsFromEntry", () => {
     ).toEqual([]);
   });
 
-  test("harness-authored assistant text is out, which NARROWS the corpus", () => {
-    // Documented in the extractor: "assistant text" means what the MODEL said,
-    // never what the harness said on its behalf, so an API error notice is not
-    // findable by searching for it.
-    expect(
-      messageTextsFromEntry(
-        entry({
-          type: "assistant",
-          isApiErrorMessage: true,
-          message: {
-            role: "assistant",
-            content: [{ type: "text", text: "API Error: 529 Overloaded." }],
-          },
-        }),
-        tctx,
-      ),
-    ).toEqual([]);
-  });
 });

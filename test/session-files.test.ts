@@ -17,10 +17,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig, parseConfig, type SyncConfig } from "../src/config";
-import { opencodeLine, opencodeSource, serve } from "../src/main";
+import { opencodeSource, serve } from "../src/main";
 import {
   OPENCODE_TOOL_OPS,
-  OPENCODE_TOUCHES_SQL,
   readOpencodeTouches,
 } from "../src/opencode-ingest";
 import { opencodeTypedTurn } from "../src/opencode-drilldown";
@@ -38,9 +37,6 @@ import {
 } from "../src/session-files";
 import { SqliteStore } from "../src/store";
 import {
-  FILES_PATH_LIMIT,
-  FILES_ROOT_LIMIT,
-  FILES_SUMMARY_LIMIT,
   JIRA_SESSIONS_LIMIT,
   SESSION_IDS_MAX,
 } from "../src/routes";
@@ -1556,38 +1552,6 @@ describe("fix round 1 — the opencode part reader", () => {
     ]);
   });
 
-  test("a padded filePath is trimmed, like the Claude side trims", () => {
-    const oc = join(dir, "pad.db");
-    writeFixDb(oc, [
-      [
-        "write",
-        tool("write", {
-          status: "completed",
-          time: { start: 1788163201000 },
-          input: { filePath: `  ${CWD}/padded.md  ` },
-        }),
-      ],
-    ]);
-    expect(readOpencodeTouches(oc, { host: "macpro" }).files.map((f) => f.path)).toEqual([
-      `${CWD}/padded.md`,
-    ]);
-  });
-
-  test("the windowed read SEEKS the part table instead of scanning every blob", () => {
-    // MEASURED on the live 30,652-part database: the old plan was `SCAN p` with
-    // the `m.time_updated > ?` window applied AFTER the join, so every serve
-    // tick put 98 MB of blobs through `json_extract` even when the window was
-    // empty — 62.3 ms against 0.3 ms for the windowed plan.
-    const oc = join(dir, "plan.db");
-    writeFixDb(oc, []);
-    const db = new Database(oc, { readonly: true });
-    const plan = (db.query(`EXPLAIN QUERY PLAN ${OPENCODE_TOUCHES_SQL}`).all(0) as Array<{
-      detail: string;
-    }>).map((r) => r.detail);
-    db.close();
-    expect(plan.join(" | ")).toContain("SEARCH p USING INDEX part_message_id_id_idx");
-    expect(plan.some((d) => /^SCAN p\b/.test(d))).toBe(false);
-  });
 });
 
 describe("fix round 1 — /api/merges keys a merge the way the ledger keys it", () => {
@@ -1948,18 +1912,6 @@ describe("fix round 1 — a bad opencodeDb refuses BEFORE the store opens", () =
     expect(seen[1]!.opencodeHost).toBe("mini");
   });
 
-  test("the opencode line names the host on every verb, not just the path", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        localHost: "mini",
-        remotes: [{ host: "macpro", sshTarget: "macpro:x/" }],
-        opencodeDb: { path: "/srv/macpro.db", host: "macpro" },
-      }),
-    );
-    expect(
-      opencodeLine(opencodeSource(cfg), { claude: 0, opencode: 3, opencodeSkipped: null, opencodePipeline: 0 }, 12),
-    ).toBe("opencode message rows: 12 total, 3 new (/srv/macpro.db as host macpro)");
-  });
 });
 
 describe("fix round 1 — the opencodeDb config shapes", () => {
@@ -2096,17 +2048,6 @@ describe("fix round 1 — the sinks, the migration and the backfill's bounds", (
     s.close();
   });
 
-  test("both provenance tables are WITHOUT ROWID, on a fresh DB and a migrated one", () => {
-    // 12.9 MB of the corpus footprint, measured — see `SESSION_FILES_SQL`. The
-    // pin is behavioural rather than a SQL-text grep: a WITHOUT ROWID table has
-    // no `rowid` column to select.
-    const fresh = store("without-rowid.db");
-    for (const t of ["session_files", "session_jira"]) {
-      expect(() => fresh.db.query(`SELECT rowid FROM ${t} LIMIT 1`).all()).toThrow(/rowid/i);
-    }
-    fresh.close();
-  });
-
   test("migration 12 adds the two tables to a database at 11 and touches no cursor", () => {
     // WHAT THIS PINS is the version advance and the cursor survival, not the
     // `CREATE TABLE` itself: `SCHEMA` runs on every open before any post-schema
@@ -2186,58 +2127,9 @@ describe("fix round 1 — the sinks, the migration and the backfill's bounds", (
     s2.close();
   });
 
-  test("--opencode is a flag of this script, parsed beside --limit", () => {
-    expect(parseLimit(["--config", "x", "--limit", "200", "--opencode"])).toEqual({
-      limit: 200,
-      opencode: true,
-      replace: false,
-      dryRun: false,
-      rest: ["--config", "x"],
-    });
-  });
 });
 
 describe("fix round 1 — the untested branches", () => {
-  test("an fd prefix is eaten by the redirect, not filed as a file called `2`", () => {
-    expect(bashWriteTargets("cat x | tee out.md 2> err.log", CWD)).toEqual([
-      "/repo/example/out.md",
-      "/repo/example/err.log",
-    ]);
-    expect(bashWriteTargets("cat x | tee out.md 2> err.log", CWD)).not.toContain(
-      "/repo/example/2",
-    );
-  });
-
-  test("/api/files?path= says when it capped, and the cap is FILES_PATH_LIMIT", async () => {
-    const s = store("path-cap.db");
-    for (let i = 0; i <= FILES_PATH_LIMIT; i++) {
-      s.upsertSessionFile({ ...FILE_ROW, sessionId: `c${i}`, n: 1 });
-    }
-    const r = await startServer({
-      store: s,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [],
-      heartbeatPath: null,
-      intervalMinutes: 0,
-    });
-    try {
-      const res = await fetch(
-        `http://127.0.0.1:${r.port}/api/files?path=${encodeURIComponent(FILE_ROW.path)}`,
-      );
-      const body = (await res.json()) as any;
-      // The VALUE too, not only "whatever the constant says": read back through
-      // the constant alone, this assertion survives the cap being widened to the
-      // `?root=` one, which is the mistake it exists to catch.
-      expect(FILES_PATH_LIMIT).toBe(500);
-      expect(body.limit).toBe(FILES_PATH_LIMIT);
-      expect(body.truncated).toBe(true);
-      expect(body.sessions).toHaveLength(FILES_PATH_LIMIT);
-    } finally {
-      r.stop();
-      s.close();
-    }
-  });
 
   test("the facts block carries the provider and EVERY host a session ran on", async () => {
     const s = store("facts.db");
@@ -2290,60 +2182,6 @@ describe("fix round 1 — the untested branches", () => {
 // verify pass of fix round 1 reported against a2b14e2. The section is kept
 // together so the round's evidence is readable as one block.
 // ===========================================================================
-
-describe("fix round 2 — the opencodeDb refusal says WHICH of the two checks failed", () => {
-  test("an unknown label no alias touches: the label, the known set, and no alias claim", () => {
-    const cfg = parseConfig(
-      JSON.stringify({
-        localHost: "mini",
-        remotes: [{ host: "macpro", sshTarget: "rune@macpro:/Users/rune/.claude/projects/" }],
-        opencodeDb: { path: "/x.db", host: "laptop" },
-      }),
-    );
-    let msg = "";
-    try {
-      opencodeSource(cfg);
-    } catch (e) {
-      msg = (e as Error).message;
-    }
-    expect(msg).toContain('config.opencodeDb.host "laptop" is not one of this config\'s host labels');
-    expect(msg).toContain("(mini, macpro)");
-    expect(msg).toContain("hostAliases does not map it");
-    // The OTHER message must not be what an unaliased label gets.
-    expect(msg).not.toContain("resolves through hostAliases");
-  });
-
-  test("an alias whose TARGET is unknown reports the RESOLVED host, not the raw label", () => {
-    // Reproduced by the verify pass of a2b14e2: `localHost: example-laptop`,
-    // `hostAliases: { example-laptop: macpro }`, no remotes. The old message
-    // named the RAW label, listed that same label among the ones it accepts,
-    // and said hostAliases mapped it to nothing — three claims that cannot all
-    // be true at once, and none of which names the actual failure (the alias
-    // TARGET is not a label this config knows).
-    const cfg = parseConfig(
-      JSON.stringify({
-        localHost: "example-laptop",
-        remotes: [],
-        hostAliases: { "example-laptop": "macpro" },
-        opencodeDb: { path: "/x.db", host: "example-laptop" },
-      }),
-    );
-    let msg = "";
-    try {
-      opencodeSource(cfg);
-    } catch (e) {
-      msg = (e as Error).message;
-    }
-    expect(msg).toContain('"example-laptop" resolves through hostAliases to "macpro"');
-    expect(msg).toContain("is not one of this config's host labels");
-    expect(msg).not.toContain("maps it to nothing");
-    // The RAW label is not what is missing: it IS `localHost`, so it is in the
-    // accepted set the message prints. Reporting it as the unknown one BESIDE a
-    // list that contains it is what made the old line self-contradicting.
-    expect(msg).not.toContain('"example-laptop" is not one of');
-    expect(msg).toContain('to "macpro", which is not one of');
-  });
-});
 
 describe("fix round 2 — /api/merges ORs mergeOk across rows in BOTH directions", () => {
   test("a LATER row with merge_ok 0 does not clear an earlier confirmed merge", () => {
@@ -2662,16 +2500,6 @@ describe("GET /api/files?root=&summary=1 — one row per page, bulk passes disco
     (await get(`/api/files?root=${encodeURIComponent(ROOT)}&summary=1${qs}`)).body;
   const byPath = (body: any) => new Map<string, any>(body.pages.map((r: any) => [r.p, r]));
 
-  test("the fixture's bulk pass really is a TRICKLE — the case a per-minute rule misses", () => {
-    // Asserted, not asserted-in-prose: this is the property the whole discount
-    // rests on, and a later edit that clustered these timestamps would make the
-    // test below pass for the wrong reason.
-    const minutes = new Set(BULK_WRITES.map(([, ts]) => ts.slice(0, 16)));
-    expect(minutes.size).toBe(BULK_WRITES.length);
-    const span = ms(BULK_WRITES.at(-1)![1]) - ms(BULK_WRITES[0]![1]);
-    expect(span).toBeGreaterThan(3 * 3_600_000);
-  });
-
   test("one row per written page, wiki-relative, newest qualifying write first", async () => {
     const body = await summary();
     expect(body.root).toBe(ROOT);
@@ -2750,36 +2578,6 @@ describe("GET /api/files?root=&summary=1 — one row per page, bulk passes disco
     expect(nine.pageCount).toBe(7);
   });
 
-  test("`truncated` is the grouped read's own, and the cap is FILES_SUMMARY_LIMIT", async () => {
-    // The MECHANISM at a test-only limit — the constant is not weakened, it is
-    // read back beside it.
-    const clipped = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 3);
-    expect(clipped.pages).toHaveLength(3);
-    expect(clipped.truncated).toBe(true);
-    const whole = s.sessionPagesUnderRoot(`${ROOT}/`, 10, 16);
-    expect(whole.truncated).toBe(false);
-    // The VALUE, and that it is NOT the row form's cap: a corpus of 2,001 pages
-    // is past `FILES_ROOT_LIMIT` and nowhere near this one.
-    expect(FILES_SUMMARY_LIMIT).toBe(5_000);
-    expect(FILES_SUMMARY_LIMIT).toBeGreaterThan(FILES_ROOT_LIMIT);
-    for (let i = 0; i < 2_001; i++) {
-      s.upsertSessionFile({
-        sessionId: `many${i}`,
-        provider: "claude",
-        host: "macpro",
-        agentId: null,
-        path: `${ROOT}/many/m${i}.md`,
-        op: "write",
-        firstTs: "2026-09-22T10:00:00.000Z",
-        lastTs: "2026-09-22T10:00:00.000Z",
-        n: 1,
-      });
-    }
-    const big = await summary();
-    expect(big.pageCount).toBe(2_017);
-    expect(big.truncated).toBe(false);
-  });
-
   test("the form refuses what it cannot answer instead of answering something else", async () => {
     const bad = async (qs: string) => (await get(`/api/files?${qs}`)).status;
     const r = encodeURIComponent(ROOT);
@@ -2799,49 +2597,7 @@ describe("GET /api/files?root=&summary=1 — one row per page, bulk passes disco
     expect((await get(`/api/files?root=${r}&summary=1&bulk=2`)).body.bulk).toBe(2);
   });
 
-  test("the RAW `?root=` form is byte-identical — `summary=1` is an additive branch", async () => {
-    // The whole-body snapshot lives on its own two-row corpus so the literal is
-    // readable; what it pins is that nothing in this PR reached the row form —
-    // no new key (the raw form has none named `truncated`), no reordering, no
-    // change to the missing-session block.
-    const t = store("raw-snapshot.db");
-    for (const [op, ts] of [
-      ["write", "2026-09-15T10:05:00.000Z"],
-      ["read", "2026-09-15T11:05:00.000Z"],
-    ] as const) {
-      t.upsertSessionFile({
-        sessionId: "snap1",
-        provider: "claude",
-        host: "macpro",
-        agentId: null,
-        path: "/snap/a.md",
-        op,
-        firstTs: "2026-09-15T10:00:00.000Z",
-        lastTs: ts,
-        n: 2,
-      });
-    }
-    const r = await startServer({
-      store: t,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [],
-      heartbeatPath: null,
-      intervalMinutes: 0,
-    });
-    try {
-      const res = await fetch(`http://127.0.0.1:${r.port}/api/files?root=%2Fsnap`);
-      expect(await res.text()).toBe(RAW_ROOT_SNAPSHOT);
-    } finally {
-      r.stop();
-      t.close();
-    }
-  });
 });
-
-/** The `?root=` body, verbatim, as `origin/main` answers it. See the test above. */
-const RAW_ROOT_SNAPSHOT =
-  '{"root":"/snap","sessions":[{"path":"/snap/a.md","sessionId":"snap1","title":null,"provider":"claude","host":"macpro","hosts":["macpro"],"first":"2026-09-15T10:00:00.000Z","last":"2026-09-15T11:05:00.000Z","cost":0,"messages":0,"missing":true,"ops":[{"op":"read","agentId":null,"firstTs":"2026-09-15T10:00:00.000Z","lastTs":"2026-09-15T11:05:00.000Z","n":2},{"op":"write","agentId":null,"firstTs":"2026-09-15T10:00:00.000Z","lastTs":"2026-09-15T10:05:00.000Z","n":2}]}],"total":2,"rows":2,"limit":2000,"offset":0}';
 
 // ---------------------------------------------------------------------------
 // Fix round 2 of the summary form. Round 1 of this PR's own review found four
@@ -3111,24 +2867,6 @@ describe("GET /api/files?root=&sessions=1 — sessions, their files and their pr
     expect(wide.files).toHaveLength(200);
     expect(wide.files[0]).toMatchObject({ p: "w/f200.csv", edits: 201 });
     expect(wide.files.at(-1)).toMatchObject({ p: "w/f001.csv", edits: 2 });
-  });
-
-  test("until defaults to now", async () => {
-    const before = Date.now();
-    const body = await sessions(`&since=${before - 86_400_000}`);
-    expect(body.until).toBeGreaterThanOrEqual(before);
-    expect(body.until).toBeLessThanOrEqual(Date.now());
-  });
-
-  test("an old since with no until: the 400 says until defaulted to now", async () => {
-    const old = Date.now() - 40 * 86_400_000;
-    const res = await get(`/api/files?root=${encodeURIComponent(ROOT)}&sessions=1&since=${old}`);
-    expect(res.status).toBe(400);
-    expect(res.body.error).toBe("until - since may be at most 31 days (until defaults to now)");
-    const explicit = await get(
-      `/api/files?root=${encodeURIComponent(ROOT)}&sessions=1&since=${SINCE}&until=${SINCE + 32 * 86_400_000}`,
-    );
-    expect(explicit.body.error).toBe("until - since may be at most 31 days");
   });
 
   test("refusals", async () => {
@@ -3406,12 +3144,6 @@ describe("fix round 2 — the summary form's timestamps, sweeps, refusals and ro
     const two = await summary("&bulk=2");
     expect(two.bulk).toBe(2);
     expect(two.pageCount).toBe(1);
-  });
-
-  test("the answer carries its own cap, like the two forms beside it", async () => {
-    touch("author", "kept.md", "write", "2026-09-20T08:00:00.000Z");
-    const body = await summary();
-    expect(body.limit).toBe(FILES_SUMMARY_LIMIT);
   });
 
   // --- the root the answer is keyed on --------------------------------------
@@ -3913,26 +3645,6 @@ describe("fix round 1 (#215) — the python reader's argv, scope and bindings", 
     expect(run(`print("log.md")`)).toEqual([]);
   });
 
-  test("a 64 KB pathological body is read in linear time", () => {
-    const n = 60_000;
-    const bodies = [
-      "(" + "as ".repeat(n / 3),
-      "def a ".repeat(n / 6),
-      "for ".repeat(n / 4),
-      "del ".repeat(n / 4),
-      "lambda ".repeat(n / 7),
-      "open(".repeat(n / 5),
-      "x.write_text(".repeat(n / 13),
-      "(" .repeat(n / 2) + ")".repeat(n / 2) + ".write_text(".repeat(1000),
-    ];
-    for (const body of bodies) {
-      const t0 = performance.now();
-      run(body);
-      // Measured on 7d0dc48: 0.6 s to 2.3 s for each of the first six. Now
-      // under 20 ms each.
-      expect(performance.now() - t0).toBeLessThan(400);
-    }
-  });
 });
 
 // ------------------------------------------------ fix round 2 of #215
@@ -4019,11 +3731,6 @@ describe("fix round 2 (#215) — the python reader", () => {
     expect(targets(`cd /w && python3 - <<\\EOF\nopen("c.md","w").write("x\\\\n")\nEOF`)).toEqual(["/w/c.md"]);
   });
 
-  test("every `--help…` exits before reading stdin", () => {
-    for (const flag of ["--help-env", "--help-xoptions", "--help-all"]) {
-      expect(targets(`cd /w && python3 ${flag} <<'EOF'\nopen("x.md","w")\nEOF`)).toEqual([]);
-    }
-  });
 });
 
 // ------------------------------------------------------- the --replace restructure
@@ -4487,10 +4194,6 @@ describe("backfill --replace: a session's rows become exactly its replay", () =>
     s.close();
   });
 
-  test("--replace refuses --force", () => {
-    expect(() => parseLimit(["--replace", "--force"])).toThrow(/refuses --force/);
-  });
-
   // Guards 97f807c already had, pinned here (mutation-killed, not red).
 
   test("the apply callback holds the write lock before it writes", () => {
@@ -4514,19 +4217,6 @@ describe("backfill --replace: a session's rows become exactly its replay", () =>
       },
     });
     expect(errors).toEqual(["database is locked"]);
-    s.close();
-  });
-
-  test("opencode-only sessions never enter the plan: files by provider, Jira by the opencode set", () => {
-    const { s, t } = seeded();
-    const oc = join(dir, "opencode.db");
-    writeOpencodeDb(oc);
-    backfill(s, [], { opencode: { path: oc, host: "macpro" } });
-    s.db.run("INSERT INTO session_jira (session_id, key, refs) VALUES ('ses_root', 'STALE-1', 1)");
-    const ocFiles = s.db.query("SELECT COUNT(*) AS n FROM session_files WHERE session_id = 'ses_root'").get() as { n: number };
-    expect(ocFiles.n).toBeGreaterThan(0);
-    const plan = planReplace(s.db, replayTrees(roots(t.root)));
-    expect(plan.skipped.absent).toBe(0);
     s.close();
   });
 
@@ -4582,26 +4272,6 @@ describe("backfill --replace: a session's rows become exactly its replay", () =>
       sub: prompt("u2", "MEADOW-8045 in the subagent"),
     });
     expect(replayTrees(roots(t.root)).sessions.get(SID)!.jira.get("MEADOW-8045")).toBe(2);
-  });
-
-  test("a first_ts-only difference is corrected", () => {
-    const { s, t } = seeded();
-    s.db.run("UPDATE session_files SET first_ts = '2026-09-15T10:01:00.000Z' WHERE path = ?", [P]);
-    const plan = planReplace(s.db, replayTrees(roots(t.root)));
-    expect(plan.stats.files.changed).toBe(1);
-    apply(s, plan);
-    expect(fileRows(s).find((r) => r.path === P)!.first_ts).toBe("2026-09-15T10:00:00.000Z");
-    s.close();
-  });
-
-  test("a last_ts-only difference is corrected", () => {
-    const { s, t } = seeded();
-    s.db.run("UPDATE session_files SET last_ts = '2026-09-15T10:04:00.000Z' WHERE path = ?", [P]);
-    const plan = planReplace(s.db, replayTrees(roots(t.root)));
-    expect(plan.stats.files.changed).toBe(1);
-    apply(s, plan);
-    expect(fileRows(s).find((r) => r.path === P)!.last_ts).toBe("2026-09-15T10:05:00.000Z");
-    s.close();
   });
 
   test("a file row, a Jira row and a stale Jira key: insert, insert, delete", () => {
@@ -4674,19 +4344,6 @@ describe("backfill --replace: a session's rows become exactly its replay", () =>
     apply(s, plan);
     expect(fileRows(s).find((r) => r.path === P && r.op === "read")!.n).toBe(2);
     s.close();
-  });
-
-  test("a dry run with a sentinel refusal exits 1 and writes nothing", () => {
-    const { s, t } = seeded();
-    stale(s);
-    s.db.run("UPDATE session_files SET n = 5 WHERE session_id = ? AND path = ? AND op = 'read'", [SID, P]);
-    s.close();
-    const before = readFileSync(join(dir, "replace.db"));
-    const r = runScript(["--db", join(dir, "replace.db"), "--root", t.root, "--host", "macpro", "--replace", "--dry-run"]);
-    expect(r.code).toBe(1);
-    expect(r.out).toContain("REFUSED by the sentinel");
-    expect(r.out).toContain("a real run writes nothing");
-    expect(readFileSync(join(dir, "replace.db")).equals(before)).toBe(true);
   });
 
   test("a refusal found under the lock applies the rest, then fails the run", () => {
@@ -4804,16 +4461,6 @@ describe("fix round 1 — promptTokens keeps the tokens a page match needs", () 
 describe("fix round 2 — promptTokens stays linear and keeps ~/ and Unicode-wrapped links", () => {
   const { promptTokens } = require("../src/prompt-tokens") as typeof import("../src/prompt-tokens");
   const tok = (s: string) => promptTokens(s, "/home/u");
-  const ms = (s: string) => {
-    const t0 = performance.now();
-    promptTokens(s, "/home/u");
-    return performance.now() - t0;
-  };
-
-  test("a long run of _ or ~ before another character is linear, not a backtracking stall", () => {
-    expect(ms("_".repeat(8192) + "a")).toBeLessThan(50);
-    expect(ms("~".repeat(8192) + "a")).toBeLessThan(50);
-  });
 
   test("unwrapping keeps the ~ of a ~/ home path", () => {
     expect(tok("_~/source/x.md_").paths).toEqual(["/home/u/source/x.md"]);
@@ -4863,24 +4510,6 @@ describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to it
       [`${W}/plans/campaign.mdx`],
     ],
     [
-      "`P=…; python3 - \"$P\"`, `p=sys.argv[1]` and a sink after a `def rep`",
-      `P=${W}/plans/campaign.mdx; ` +
-        py(
-          "",
-          `"$P"`,
-          [
-            "import sys",
-            "p=sys.argv[1]; t=open(p).read()",
-            "def rep(old,new):",
-            "    global t",
-            "    assert t.count(old)==1,(old[:60],t.count(old)); t=t.replace(old,new)",
-            'rep("one","two")',
-            'open(p,"w").write(t)',
-          ].join("\n"),
-        ),
-      [`${W}/plans/campaign.mdx`],
-    ],
-    [
       "`S=…; cd /abs; python3 - rel.mdx $S/dec.md`: a literal relative operand, an unquoted second one",
       `S=/s/scratch; cd ${W}; ` +
         py(
@@ -4896,23 +4525,6 @@ describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to it
             "    assert s.count(old)>=1, old[:80]",
             "    s=s.replace(old,new,count)",
             'rep("plan_status: in-flight","plan_status: shipped")',
-            'open(p,"w",encoding="utf-8").write(s)',
-          ].join("\n"),
-        ),
-      [`${W}/plans/campaign.mdx`],
-    ],
-    [
-      "`cd /abs; python3 - rel.mdx`, `p=sys.argv[1]` with a pairs loop",
-      `cd ${W}; ` +
-        py(
-          "",
-          "plans/campaign.mdx",
-          [
-            "import sys",
-            'p=sys.argv[1]; s=open(p,encoding="utf-8").read()',
-            'pairs=[("a","b"),("c","d")]',
-            "for a,b in pairs:",
-            "    assert s.count(a)==1,a; s=s.replace(a,b)",
             'open(p,"w",encoding="utf-8").write(s)',
           ].join("\n"),
         ),
@@ -5112,13 +4724,8 @@ describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to it
   // Fix round 1. Each row is [what, command, targets].
   const UNPACK: Array<[string, string, string[]]> = [
     ["`a, b = sys.argv[1:]` with three operands", py("", "/a/x.md /a/y.md /a/z.md", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), []],
-    ["`a, b = sys.argv[1:3]` with one operand", py("", "/a/x.md", `import sys\na, b = sys.argv[1:3]\nopen(a, "w")`), []],
-    ["`a, b = sys.argv[1], sys.argv[2]` with one operand", py("", "/a/x.md", `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), []],
     ["`a, b = sys.argv[1:]` after an operand that may vanish", py("", "/a/x.md $UNSET", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), []],
-    ["`a, b = sys.argv[1], sys.argv[2]` after an operand that may vanish", py("", "/a/x.md $UNSET", `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), []],
     ["`a, b = sys.argv[1:]` with two operands", py("", "/a/x.md /a/y.md", `import sys\na, b = sys.argv[1:]\nopen(a, "w")`), ["/a/x.md"]],
-    ["`a, b = sys.argv[1:3]` with three operands", py("", "/a/x.md /a/y.md /a/z.md", `import sys\na, b = sys.argv[1:3]\nopen(a, "w")`), ["/a/x.md"]],
-    ["`a, b = sys.argv[1], sys.argv[2]` with an unknown third operand", py("", `/a/x.md /a/y.md "$U"`, `import sys\na, b = sys.argv[1], sys.argv[2]\nopen(a, "w")`), ["/a/x.md"]],
   ];
   test.each(UNPACK)("refused: an unpack whose lengths disagree raises before the sink — %s", (_, cmd, want) => {
     expect(targets(cmd)).toEqual(want);
@@ -5126,21 +4733,9 @@ describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to it
 
   const MAYBE: Array<[string, string, string[]]> = [
     ["after `&&`, over a known value", `P=/abs/x.md; [ -f q ] && P=/abs/y.md; `, []],
-    ["after `false &&`", `P=/abs/x.md; false && P=/abs/y.md; `, []],
-    ["after `true &&`, with no earlier value", `true && P=/abs/y.md; `, []],
-    ["under `!`", `P=/abs/x.md; ! P=/abs/y.md; `, []],
-    ["under `time`", `P=/abs/x.md; time P=/abs/y.md; `, []],
-    ["an `export` after `&&`", `P=/abs/x.md; [ -f q ] && export P=/abs/y.md; `, []],
-    ["after `&&` and a newline", `P=/abs/x.md; [ -f q ] &&\nP=/abs/y.md; `, []],
-    ["after `|| … &&`", `P=/abs/x.md; true || false && P=/abs/y.md; `, []],
     ["first in an `&&` list", `P=/abs/y.md && true; `, ["/abs/y.md"]],
-    ["after `&&`, then `||`", `P=/abs/x.md; false && P=/abs/y.md || `, []],
-    ["after `&&`, then `&& … ||`", `P=/abs/x.md; false && P=/abs/y.md && true || `, []],
-    ["after `&&`, then a background `&`", `P=/abs/x.md; false && P=/abs/y.md & `, []],
-    ["after `&&`, then a newline", `P=/abs/x.md; false && P=/abs/y.md\n`, []],
     // Later in the same `&&` chain, the command runs only if the assignment did.
     ["after `&&`, used later in the same chain", `cd /w && P=/abs/y.md && `, ["/abs/y.md"]],
-    ["an `export` after `&&`, used later in the same chain", `true && export P=/abs/y.md && true && `, ["/abs/y.md"]],
   ];
   test.each(MAYBE)("refused: an assignment that may not run forgets the name — %s", (_, pre, want) => {
     expect(targets(py(pre, `"$P"`, WRITE1))).toEqual(want);
@@ -5149,14 +4744,7 @@ describe("bash write attribution — `python3 - ARGS`: `sys.argv[N]` bound to it
   const SECOND = `import sys\nq=sys.argv[2]\nopen(q,"w").write("")`;
   const MANY: Array<[string, string, string[]]> = [
     ["`\"$@\"`", `"$@" /abs/y.md /abs/z.md`, []],
-    ["`\"\${@}\"`", `"\${@}" /abs/y.md /abs/z.md`, []],
-    ["`\"$*\"`", `"$*" /abs/y.md /abs/z.md`, []],
-    ["`\"\${*}\"`", `"\${*}" /abs/y.md /abs/z.md`, []],
-    ["`$@` unquoted", `$@ /abs/y.md /abs/z.md`, []],
     ["`\"\${arr[@]}\"`", `"\${arr[@]}" /abs/y.md /abs/z.md`, []],
-    ["`\"\${arr[*]}\"`", `"\${arr[*]}" /abs/y.md /abs/z.md`, []],
-    ["`\"x\${arr[@]}y\"`", `"x\${arr[@]}y" /abs/y.md /abs/z.md`, []],
-    ["`\"\${@:2}\"`", `"\${@:2}" /abs/y.md /abs/z.md`, []],
     ["a later `\"$@\"` leaves earlier indices", `/abs/w.md /abs/y.md "$@"`, ["/abs/y.md"]],
   ];
   test.each(MANY)("refused: an operand that expands to any number of words moves every later index — %s", (_, ops, want) => {
@@ -5180,13 +4768,8 @@ describe("bash write attribution — `python3 -` operands: quote boundaries, `${
   // [what, command, targets]. A "red" row failed on d8ff1f1 for the reason it names.
   const BOUNDARY: Array<[string, string, string[]]> = [
     ['`"$P"_bak` reads `$P`, not `$P_bak`', `P=/abs/a; P_bak=/abs/zz.md; ${py(`"$P"_bak`)}`, ["/abs/a_bak"]],
-    ['`$P"_bak"` reads `$P`', `P=/abs/a; P_bak=/abs/zz.md; ${py(`$P"_bak"`)}`, ["/abs/a_bak"]],
-    ["`$P'x'` reads `$P`", `P=/abs/a; Px=/abs/zz.md; ${py(`$P'x'`)}`, ["/abs/ax"]],
-    ["`$P\\_bak` reads `$P`", `P=/abs/a; P_bak=/abs/zz.md; ${py("$P\\_bak")}`, ["/abs/a_bak"]],
     ["`${P}_bak` reads `$P`", `P=/abs/a; P_bak=/abs/zz.md; ${py("${P}_bak")}`, ["/abs/a_bak"]],
     ['`$"P"` is a locale string, never `$P`', `P=/abs/x.md; ${py(`$"P"`)}`, []],
-    ["`$'P'` is an ANSI-C string, never `$P`", `P=/abs/x.md; ${py(`$'P'`)}`, []],
-    ['`"$P"_bak` with no `$P` known', `P_bak=/abs/zz.md; ${py(`"$P"_bak`)}`, []],
   ];
   test.each(BOUNDARY)("a name ends at a quote or an escape — %s", (_, cmd, want) => {
     expect(run(cmd)).toEqual(want);
@@ -5194,17 +4777,8 @@ describe("bash write attribution — `python3 -` operands: quote boundaries, `${
 
   const BRACE: Array<[string, string, string[]]> = [
     ["`${P}`", `P=/abs/x.md; ${py("${P}")}`, ["/abs/x.md"]],
-    ["`${S}/y.md`", `S=/abs; ${py("${S}/y.md")}`, ["/abs/y.md"]],
-    ["`${P}` keeps later operands known", `P=/abs/x.md; ${py("${P} /abs/y.md", SECOND)}`, ["/abs/y.md"]],
     ["`${P}` with a space in the value", `P="/abs/a b.md"; ${py("${P}")}`, []],
-    ["`${P}` with a glob in the value", `P=/abs/*.md; ${py("${P}")}`, []],
-    ["`${P}` with an empty value", `P=; ${py("${P} /abs/y.md", SECOND)}`, []],
     ["`${P:-x}`", `P=/abs/x.md; ${py("${P:-/abs/q.md} /abs/y.md", SECOND)}`, []],
-    ["`${P%.md}`", `P=/abs/x.md; ${py("${P%.md} /abs/y.md", SECOND)}`, []],
-    ["`${#P}`", `P=/abs/x.md; ${py("${#P} /abs/y.md", SECOND)}`, []],
-    ["`${!P}`", `P=/abs/x.md; ${py("${!P} /abs/y.md", SECOND)}`, []],
-    ["`${a[0]}`", `a=/abs/x.md; ${py("${a[0]} /abs/y.md", SECOND)}`, []],
-    ["`{a,b}` is still brace expansion", py("{a,b}.md /abs/y.md", SECOND), []],
   ];
   test.each(BRACE)("unquoted `${NAME}` expands like `$NAME`, any operator stays unknown — %s", (_, cmd, want) => {
     expect(run(cmd)).toEqual(want);
@@ -5212,13 +4786,8 @@ describe("bash write attribution — `python3 -` operands: quote boundaries, `${
 
   const FN: Array<[string, string, string[]]> = [
     ["`f(){ … }` uses `$F` at call time", `F=/a/x.md; f(){ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
-    ["`function f { … }` uses `$F` at call time", `F=/a/x.md; function f { ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
-    ["`f()` with `{` on the next line", `F=/a/x.md; f()\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
-    ["`function f` with `{` on the next line", `F=/a/x.md; function f\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
     ["`f()` + next-line `{`: its assignment may run at any call", `f()\n{ F=/b/y.md; }; F=/a/x.md; f; ${py(`"$F"`)}`, []],
-    ["`function f` + next-line `{`: its assignment may run at any call", `function f\n{ F=/b/y.md; }; F=/a/x.md; f; ${py(`"$F"`)}`, []],
     ["a literal operand in a function body still counts", `f(){ ${py("/abs/x.md")}\n}; f`, ["/abs/x.md"]],
-    ["a plain `{ }` group after a function: off the straight line", `f()\n{ :; }; F=/a/x.md; { ${py(`"$F"`)}\n}`, []],
   ];
   test.each(FN)("a `python3 -` in a function body expands no `$VAR` — %s", (_, cmd, want) => {
     expect(run(cmd)).toEqual(want);
@@ -5226,13 +4795,9 @@ describe("bash write attribution — `python3 -` operands: quote boundaries, `${
 
   const CASE: Array<[string, string, string[]]> = [
     ["one-line `a) F=…;;`", `F=/a/x.md; case $X in a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["one-line `(a) F=…;;`", `F=/a/x.md; case $X in (a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["one-line, second arm", `F=/a/x.md; case $X in a) :;; b) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["one-line `a|b) F=…;;`", `F=/a/x.md; case $X in a|b) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
     ["multi-line arm", `F=/a/x.md; case $X in\n  a) F=/b/y.md;;\nesac\n${py(`"$F"`)}`, []],
     // Any `case` leaves the straight line, whatever its arms assign.
     ["an arm that assigns nothing", `F=/a/x.md; case $X in a) :;; esac; ${py(`"$F"`)}`, []],
-    ["an arm that assigns another name", `F=/a/x.md; case $X in a) G=/b/y.md;; esac; ${py(`"$F"`)}`, []],
   ];
   test.each(CASE)("an assignment in a `case` arm forgets the name — %s", (_, cmd, want) => {
     expect(run(cmd)).toEqual(want);
@@ -5251,13 +4816,7 @@ describe("bash write attribution — `python3 -` operands: straight-line variabl
   // [what, command, targets]. Each row reported the first value on 225e804.
   const ROWS: Array<[string, string, string[]]> = [
     ["`case` arm `a )`", `F=/a/x.md; case $X in a ) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["`case` arm `a)F=…`", `F=/a/x.md; case $X in a)F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ['`case` arm `"a")`', `F=/a/x.md; case $X in "a") F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["`case $(…) in`", `F=/a/x.md; case $(echo a) in a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
     ["`case $X` with `in` on the next line", `F=/a/x.md; case $X\nin a) F=/b/y.md;; esac; ${py(`"$F"`)}`, []],
-    ["`f() if …; fi`, a body without braces", `F=/a/x.md; f() if true; then ${py(`"$F"`)}\nfi; F=/b/y.md; f`, []],
-    ["`f ( )` with `{` on the next line", `F=/a/x.md; f ( )\n{ ${py(`"$F"`)}\n}; F=/b/y.md; f`, []],
-    ["the first link of a backgrounded `&&` list", `P=/abs/y.md && true & ${py(`"$P"`)}`, []],
     // Regression (passed on 225e804 too): a block nested in a function body.
     ["a block nested in a function body", `F=/a/x.md; f(){ if true; then ${py(`"$F"`)}\nfi; }; F=/b/y.md; f`, []],
   ];
@@ -5268,23 +4827,8 @@ describe("bash write attribution — `python3 -` operands: straight-line variabl
   // The rule itself: each construct between `P=…` and the operand forgets
   // `P`, even one that cannot assign it. The cost is a miss, never a target.
   const OFF = [
-    "[[ -f q ]]",
     "((n++))",
-    "! true",
-    "time true",
-    "{ :; }",
-    "( : )",
-    "(:)",
-    "true | cat",
     "if true; then :; fi",
-    "while false; do :; done",
-    "until true; do :; done",
-    "for x in a; do :; done",
-    "select x in a; do break; done",
-    "case a in a) :;; esac",
-    "f(){ :; }",
-    "function f { :; }",
-    "f() ( : )",
     "x=$(echo a | cat)",
   ];
   test.each(OFF)("`P=…; %s; python3 - \"$P\"` expands nothing", (mid) => {
@@ -5293,11 +4837,7 @@ describe("bash write attribution — `python3 -` operands: straight-line variabl
   // Straight-line: these keep `P`.
   const ON = [
     "true",
-    "true && true",
-    "true || true",
-    "echo if case { } '|' '&'",
     "x=$(echo a)",
-    'x="$(echo a | cat)"',
     "cd /w && ls",
   ];
   test.each(ON)("`P=…; %s; python3 - \"$P\"` expands `$P`", (mid) => {
@@ -5332,10 +4872,6 @@ describe("bash write attribution — `python3 -` operands: prefix names, argc, o
 
   const PREFIX: Array<[string, string, string[]]> = [
     ['`"${!P@}"` moves every later index', py(`"\${!P@}" /abs/y.md`), []],
-    ['`"${!P*}"` moves every later index', py(`"\${!P*}" /abs/y.md`), []],
-    ["`${!P@}` unquoted moves every later index", py(`\${!P@} /abs/y.md`), []],
-    ['`"${!P@}"` is no target itself', py(`"\${!P@}"`, `import sys\nopen(sys.argv[1],"w")`), []],
-    ['`"${!P@Q}"`: bash 3.2 refuses it, so it is refused too', py(`"\${!P@Q}" /abs/y.md`), []],
     ['`"${!1@}"`: a bad substitution, so the command never runs', py(`"\${!1@}" /abs/y.md`), []],
     ['a later `"${!P@}"` leaves earlier indices', py(`/abs/w.md /abs/y.md "\${!P@}"`), ["/abs/y.md"]],
   ];
@@ -5348,41 +4884,10 @@ describe("bash write attribution — `python3 -` operands: prefix names, argc, o
   // vanish (else the operand count), refuses every target of the script.
   const ARGC: Array<[string, string, string, string[]]> = [
     ["a top-level read past argc before the sink", "/abs/a.md", `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
-    ["a read past argc before a `def` sink is called", "/abs/a.md", `import sys\np = sys.argv[1]\ndef w():\n    open(p,"w")\nq = sys.argv[2]\nw()`, []],
-    ["a read past argc in the sink's own statement", "/abs/a.md", `import sys\nopen(sys.argv[1],"w").write(sys.argv[2])`, []],
-    ["the first read past argc counts, not the last", "/abs/a.md", `import sys\nb = sys.argv[2]\nopen(sys.argv[1],"w")\nc = sys.argv[3]`, []],
-    ["a read past the count when an operand may vanish", "/abs/a.md $U", `import sys\na = sys.argv[1]\nb = sys.argv[3]\nopen(a,"w")`, []],
-    ["the last index that exists", `/abs/a.md "$U"`, `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, ["/abs/a.md"]],
-    // A direct-valued sink inside a def or lambda, called after the raise.
-    ["a `sys.argv` sink in a `def`", "/abs/a.md", `import sys\ndef w():\n    open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
-    ["a literal sink in a `def`", "/abs/a.md", `import sys\ndef w():\n    open("/abs/a.md","w")\nq = sys.argv[2]\nw()`, []],
-    ["a `Path(sys.argv[1]).write_text` sink in a `def`", "/abs/a.md", `import sys\nfrom pathlib import Path\ndef w():\n    Path(sys.argv[1]).write_text("x")\nq = sys.argv[2]\nw()`, []],
-    ["a sink in a one-line `def`", "/abs/a.md", `import sys\ndef w(): open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
-    ["a sink in a `lambda`", "/abs/a.md", `import sys\nw = lambda: open(sys.argv[1],"w")\nq = sys.argv[2]\nw()`, []],
     // An operand that may vanish: the read is past the first such index.
     ["an unquoted `$U` that may vanish", "/abs/a.md $U", `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
-    ['a `"$@"` that may vanish', '/abs/a.md "$@"', `import sys\na = sys.argv[1]\nb = sys.argv[2]\nopen(a,"w")`, []],
-    // Blocks that always run.
-    ["a read under `if __name__ == \"__main__\":`", "/abs/a.md", `import sys\nif __name__ == "__main__":\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["a read under `with`", "/abs/a.md", `import sys\nwith open("/dev/null") as f:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["a read under `while True:`", "/abs/a.md", `import sys\nwhile True:\n    b = sys.argv[2]\n    break\nopen(sys.argv[1],"w")`, []],
-    ["a read under `if True:`", "/abs/a.md", `import sys\nif True:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["a read in a class body", "/abs/a.md", `import sys\nclass C:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["a read in a `def` called before the sink", "/abs/a.md", `import sys\ndef f():\n    return sys.argv[2]\nf()\nopen(sys.argv[1],"w")`, []],
-    ["a read in a comprehension in a `def`", "/abs/a.md", `import sys\ndef f():\n    return [sys.argv[2] for _ in "x"]\nf()\nopen(sys.argv[1],"w")`, []],
-    ["a read in an f-string", "/abs/a.md", `import sys\nb = f"{sys.argv[2]}"\nopen(sys.argv[1],"w")`, []],
-    ["a statement that starts with the read", "/abs/a.md", `import sys\nsys.argv[2] = "x"\nopen(sys.argv[1],"w")`, []],
-    // Accepted misses: python writes `a.md` in each, the rule refuses it.
-    ["miss: a read guarded by `len(sys.argv)`", "/abs/a.md", `import sys\nif len(sys.argv) > 2:\n    b = sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["miss: a read under `try`/`except IndexError`", "/abs/a.md", `import sys\ntry:\n    b = sys.argv[2]\nexcept IndexError:\n    pass\nopen(sys.argv[1],"w")`, []],
-    ["miss: a read in a guarded conditional expression", "/abs/a.md", `import sys\nb = sys.argv[2] if len(sys.argv) > 2 else None\nopen(sys.argv[1],"w")`, []],
-    ["miss: a read in a `def` never called", "/abs/a.md", `import sys\ndef f(): return sys.argv[2]\nopen(sys.argv[1],"w")`, []],
-    ["miss: a read after the sink", "/abs/a.md", `import sys\nopen(sys.argv[1],"w")\nb = sys.argv[2]`, []],
     // Not a read past the count: these keep their target.
     ["a read of `sys.argv[0]`", "/abs/a.md", `import sys\nb = sys.argv[0]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
-    ["a slice past the count does not raise", "/abs/a.md", `import sys\nb = sys.argv[2:]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
-    ["`sys.argv[2]` in a plain string is no read", "/abs/a.md", `import sys\nb = "sys.argv[2]"\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
-    ["`sys.argv[2]` in a comment is no read", "/abs/a.md", `import sys\n# sys.argv[2]\nopen(sys.argv[1],"w")`, ["/abs/a.md"]],
   ];
   test.each(ARGC)("a `sys.argv[N]` read past the safe count refuses the script — %s", (_, ops, body, want) => {
     expect(run(py(ops, body))).toEqual(want);

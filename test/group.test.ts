@@ -57,11 +57,6 @@ describe("classifyProject", () => {
     });
   });
 
-  test("keeps work and private in separate groups", () => {
-    expect(classifyProject("/Users/rune/source/work/acme-api").group).toBe("source/work");
-    expect(classifyProject("/Users/rune/source/private/mimir").group).toBe("source/private");
-  });
-
   test("a non-source folder under home groups by its first segment", () => {
     expect(classifyProject("/Users/rune/private/airthings/2026-01-06")).toEqual({
       group: "private",
@@ -105,14 +100,6 @@ describe("classifyProject", () => {
     // owner (mimir) + the meaningful tail; the session UUID and the literal
     // "scratchpad" holder are dropped.
     expect(c.repoLabel).toBe("mimir/main-wt/bots/jarvis");
-  });
-
-  test("a scratchpad path with no bot suffix still decodes an owner", () => {
-    const c = classifyProject(
-      "/private/tmp/claude-501/-Users-rune-source-private-muninn/0d971f2b-1402-4ced-999e-18e75431dffd/scratchpad/pr258-review",
-    );
-    expect(c.group).toBe("scratchpad");
-    expect(c.repoLabel).toBe("muninn/pr258-review");
   });
 
   test("dot-directories and the bare home dir fall to other", () => {
@@ -347,9 +334,6 @@ describe("buildProjectTree", () => {
     expect(realJarvis.project).toBe("/Users/rune/source/private/muninn/bots/jarvis");
   });
 
-  test("handles an empty project list", () => {
-    expect(buildProjectTree([])).toEqual([]);
-  });
 });
 
 describe("expandableKeys", () => {

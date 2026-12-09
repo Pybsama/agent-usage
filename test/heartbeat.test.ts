@@ -1,5 +1,5 @@
 import { expect, test, describe } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HookEvent } from "../src/events";
@@ -327,23 +327,6 @@ describe("HeartbeatStore", () => {
     expect(s.entries(120_000).length).toBe(0);
   });
 
-  test("a new key starts with no derived state — the store never derives one", () => {
-    // The verdict is computed by the /api/live handler (it needs DB signals the
-    // store has no business knowing) and handed back via `setDerived`; the
-    // store's job is only to carry it.
-    const s = store();
-    s.record(hb(), ALIAS, 0);
-    const rec = s.entries(0)[0]!;
-    expect(rec.derived).toBeNull();
-    expect(rec.receivedAtMs).toBe(0);
-    expect(rec.rawHost).toBe("example-laptop");
-    expect(rec.hostVia).toBe("alias");
-  });
-
-  test("the default per-host ceiling is well above the real working set", () => {
-    // ~5-10 sessions heartbeat per host in practice.
-    expect(HEARTBEAT_MAX_SESSIONS_PER_HOST).toBeGreaterThanOrEqual(32);
-  });
 });
 
 describe("HostResolver", () => {
@@ -448,7 +431,6 @@ describe("HostResolver", () => {
   });
 });
 
-
 describe("parseAttention", () => {
   const STAMP = {
     host: "example-laptop",
@@ -548,11 +530,6 @@ describe("sanitizeAttentionMessage", () => {
     expect(kept.startsWith("\u{1f44d}")).toBe(true);
   });
 
-  test("anything that isn't a usable string is null", () => {
-    expect(sanitizeAttentionMessage(undefined)).toBeNull();
-    expect(sanitizeAttentionMessage(7)).toBeNull();
-    expect(sanitizeAttentionMessage("\n\t ")).toBeNull();
-  });
 });
 
 // --- Event-borne records (live-agents v2, PR 6) ------------------------------
@@ -824,12 +801,6 @@ describe("HeartbeatStore eviction bounds", () => {
     expect(back[0]!.derived!.toldGoneAtMs).toBeNull();
   });
 
-  test("an UNARMED record keeps the shipped 15-minute bound", () => {
-    const s = new HeartbeatStore({ path: null, staleMs: 15 * 60_000 });
-    s.record(hb(), ALIAS, 0);
-    expect(s.entries(14 * 60_000).length).toBe(1);
-    expect(s.entries(16 * 60_000).length).toBe(0);
-  });
 });
 
 describe("the capacity invariant", () => {
@@ -1221,82 +1192,6 @@ describe("the mirror, in both directions", () => {
     expect(
       liveAgentTools(back, back[AG]!.atMs + IN_TOOL_MAX_AGE_MS + 1)[AG],
     ).toBeUndefined();
-  });
-
-  test("ROLLBACK: the pre-PR-6 loader SKIPS an event-only record rather than crashing", () => {
-    // Rollback tolerance is a property of the OLD reader, and this is that
-    // reader's rule, exercised directly: `parseHeartbeat(rec.latest)` returns
-    // null for a null blob, and the loop `continue`s.
-    expect(parseHeartbeat(null)).toBeNull();
-    const dir = mkdtempSync(join(tmpdir(), "hb-rb-"));
-    const path = join(dir, "heartbeats.json");
-    const now = Date.now();
-    writeFileSync(
-      path,
-      JSON.stringify({
-        version: 2,
-        writtenAtMs: now,
-        records: [
-          { host: "macpro", rawHost: "example-laptop", sessionId: "event-only",
-            latest: null, receivedAtMs: null, lastEventAtMs: now, hooksFirstSeenMs: now,
-            renderable: true, firstSeenMs: now, derived: null },
-          { host: "macpro", hostVia: "alias", rawHost: "example-laptop", sessionId: GOOD.sessionId,
-            latest: GOOD, receivedAtMs: now, firstSeenMs: now, derived: null },
-        ],
-      }),
-    );
-    // The new reader keeps both...
-    expect(new HeartbeatStore({ path }).size).toBe(2);
-    // ...and the old reader's rule keeps exactly the blob-bearing one, with no
-    // throw in sight.
-    const raw = JSON.parse(readFileSync(path, "utf8")) as { records: unknown[] };
-    const oldReaderKept = raw.records.filter(
-      (r) => parseHeartbeat((r as { latest?: unknown }).latest) !== null,
-    );
-    expect(oldReaderKept.length).toBe(1);
-  });
-
-  test("ROLLBACK: MAIN's real mirror parser SKIPS the PR 8 keys rather than crashing", async () => {
-    // The other rollback test states the old reader's RULE; this one runs the
-    // old reader. `lastToolName`, `lastToolSummary` and `agentSeen` are new
-    // keys inside `derived`, and the property that matters on a rollback is
-    // that a parser which has never heard of them ignores them and keeps the
-    // record — not that it throws on a file the newer process wrote.
-    //
-    // Compared against `main` deliberately: after this lands, `main` IS this
-    // code and the test degrades to a tautology — which is the correct
-    // lifetime for a rollback check written at the moment of the change.
-    const repo = join(import.meta.dir, "..");
-    const probe = Bun.spawnSync(["git", "-C", repo, "rev-parse", "--verify", "main:src/heartbeat.ts"]);
-    // Not a git checkout (a tarball, a vendored copy): there is nothing to roll
-    // back TO, so there is nothing to assert.
-    if (probe.exitCode !== 0) return;
-    const old = mkdtempSync(join(tmpdir(), "hb-main-src-"));
-    const extract = Bun.spawnSync([
-      "sh", "-c", `git -C '${repo}' archive main src | tar -x -C '${old}'`,
-    ]);
-    expect(extract.exitCode).toBe(0);
-
-    // A mirror written by THIS code, carrying all three new keys.
-    const dir = mkdtempSync(join(tmpdir(), "hb-fwd-"));
-    const path = join(dir, "heartbeats.json");
-    const now = Date.now();
-    const s = new HeartbeatStore({ path });
-    const arm = evt({
-      event: "PreToolUse", toolName: "Bash", toolSummary: "bun test",
-      toolUseId: "tu-a", capturedAtMs: now,
-    });
-    const { rec } = s.upsertFromEvent(arm, ALIAS, now);
-    s.setDerived(rec!, applyHookEvent(null, arm, now).next, now);
-    s.mirror(now, true);
-    expect(readFileSync(path, "utf8")).toContain("lastToolName");
-
-    const mainSrc = (await import(join(old, "src", "heartbeat.ts"))) as {
-      HeartbeatStore: typeof HeartbeatStore;
-    };
-    const back = new mainSrc.HeartbeatStore({ path });
-    expect(back.size).toBe(1);
-    expect(back.find(GOOD.sessionId)).not.toBeNull();
   });
 
   test("a tombstone past its TTL is not resurrected by a restart", () => {

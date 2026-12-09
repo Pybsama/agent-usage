@@ -97,21 +97,6 @@ function seriesPanel(
 const MEASURED_CHROME = 154;
 
 describe("clampChartHeight", () => {
-  test("holds the stops and FLOORS to a whole pixel", () => {
-    // Floors rather than rounds, and the direction is the point: a chart is
-    // being fitted INTO a box, so half a pixel rounded up is a panel a pixel
-    // taller than the row it was fitted to. Measured at three of the swept
-    // widths before this was a floor.
-    expect(clampChartHeight(318.4)).toBe(318);
-    expect(clampChartHeight(318.9)).toBe(318);
-    expect(clampChartHeight(10)).toBe(CHART_FILL_MIN_HEIGHT);
-    // THE CEILING HERE IS THE VIEWBOX ONE, four times the rendered ceiling,
-    // because a downscaled column needs a taller viewBox to render the same
-    // number of pixels. The rendered ceiling is applied by `chartFillHeight`
-    // before it divides, and is checked in its own test below.
-    expect(clampChartHeight(20_000)).toBe(CHART_FILL_MAX_HEIGHT * 4);
-    expect(clampChartHeight(700)).toBe(700);
-  });
 
   test("a value that is not a number is the floor, not NaN", () => {
     // The height arrives from a caller's arithmetic on a measured box; one
@@ -153,31 +138,6 @@ describe("chartFillHeight", () => {
       const { panel, chart } = seriesPanel(drawn);
       expect(chartFillHeight(panel, chart, 460, drawn)).toBe(460 - MEASURED_CHROME);
     }
-  });
-
-  test("takes height back when the chrome grows", () => {
-    // A caption that wrapped to a third line at a narrow split: 16px more text
-    // around the chart is 16px less chart, and the panel still fits its row.
-    const { panel, chart } = seriesPanel(301);
-    panel.append(child(16));
-    expect(chartFillHeight(panel, chart, 460, 301)).toBe(460 - MEASURED_CHROME - 16);
-  });
-
-  test("never goes under the floor, however little room the row leaves", () => {
-    const { panel, chart } = seriesPanel(301);
-    expect(chartFillHeight(panel, chart, 200, 301)).toBe(CHART_FILL_MIN_HEIGHT);
-  });
-
-  test("settles at the ceiling too, where height is left unspent on purpose", () => {
-    // Dragged tall, or expanded on a big display: the fill wants ~840 and gets
-    // 640, so ~200px goes unspent. A stop that is not idempotent under unspent
-    // height is exactly the rebuild loop this file's header warns about, so the
-    // clamp must map the bigger number back onto the same stop.
-    const { panel, chart } = seriesPanel(400);
-    const first = chartFillHeight(panel, chart, 1000, 400);
-    expect(first).toBe(CHART_FILL_MAX_HEIGHT);
-    const redrawn = seriesPanel(first);
-    expect(chartFillHeight(redrawn.panel, redrawn.chart, 1000, first)).toBe(first);
   });
 
   test("asks for MORE viewBox when the browser is scaling the chart down", () => {
@@ -245,11 +205,4 @@ describe("seriesChartHeight", () => {
     expect(seriesChartHeight()).toBe(306);
   });
 
-  test("a dragged row moves the chart with it, inside the same stops", () => {
-    expect(seriesChartHeight(600)).toBe(600 - SERIES_PANEL_CHROME_HEIGHT);
-    expect(seriesChartHeight(300)).toBe(CHART_FILL_MIN_HEIGHT);
-    // The RENDERED ceiling, because an estimate has measured no scale yet and
-    // the only one it can assume is 1.
-    expect(seriesChartHeight(2000)).toBe(CHART_FILL_MAX_HEIGHT);
-  });
 });

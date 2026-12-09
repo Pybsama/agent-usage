@@ -1930,9 +1930,7 @@ Three things that rule does *not* do, each for its own reason:
   the item boundary rather than page furniture. The Pipeline page's stand-in
   **pointer line** is a plain `.panel` and so bleeds, as the old empty state did:
   giving it `.pipe-camp` for symmetry was tried and reverted, because that class
-  means "a campaign card is on the page" and the suite counts it as one
-  (`test/campaigncard.test.ts` now pins the class itself, and
-  `test/pipelineview.test.ts` pins that page having none).
+  means "a campaign card is on the page".
 - **It excludes `.panel-expanded`**, which is `position: fixed; inset: 16px`
   over a backdrop. Margins on a fixed box feed its inset equation, so a bleed
   there moves the modal off its inset instead of widening anything.

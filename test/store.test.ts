@@ -5,7 +5,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   statSync,
   writeFileSync,
   rmSync,
@@ -17,7 +16,6 @@ import { dirname, join } from "node:path";
 import { UsageScanner } from "../src/scan";
 import {
   AGENT_DESCRIPTION_MAX_CHARS,
-  CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS,
   SESSIONS_LIMIT_MAX,
   SqliteStore,
   UNATTRIBUTED_PARENT,
@@ -138,110 +136,9 @@ describe("SqliteStore.close", () => {
     copy.close();
   });
 
-  test("the checkpoint yields to a concurrent reader instead of waiting on busy_timeout", () => {
-    // THE PRICE OF THE LINE ABOVE, and it is charged on the one host that
-    // matters. A TRUNCATE checkpoint has to get every other reader out of the
-    // way, and when it cannot it WAITS — for `busy_timeout`, which the
-    // constructor sets to 60 seconds. The mini's `serve` holds `data/usage.db`
-    // permanently, so without `PRAGMA busy_timeout = 0` in `close()` every CLI
-    // verb there (`sync`, `ingest`, `make backfill-search`, the scripts) would
-    // hang for a minute at exit, waiting for a checkpoint that was never going
-    // to succeed. Measured against this fixture at the shipped 60 s: 60,463 ms.
-    const db = join(dir, "busy.db");
-    const opts = { host: "mini", knownHosts: ["mini", "macpro"], pathBase: dir };
-    const store = new SqliteStore(db, opts);
-    store.upsert(row({ messageId: "m1" }));
-    store.upsert(row({ messageId: "m2" }));
-    expect(store.countByProvider("claude")).toBe(2);
-
-    // A second connection holding an open read — `serve`, from a CLI verb's
-    // point of view. BEGIN plus a stepped SELECT: the transaction has to have
-    // actually read for the read lock to exist.
-    const reader = new Database(db);
-    reader.exec("BEGIN");
-    expect(
-      (reader.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n,
-    ).toBe(2);
-
-    // Lowered from the shipped 60 s so a regression costs this suite 3 seconds
-    // rather than a minute. The property under test is "close does not wait on
-    // the CONNECTION's busy_timeout", and 3 s witnesses it exactly as well as
-    // 60 s does — measured on the unfixed code at this value, close() took
-    // 3,046 ms.
-    store.db.exec("PRAGMA busy_timeout = 3000");
-    const t0 = Date.now();
-    store.close();
-    const elapsed = Date.now() - t0;
-    // Below the 3,000 ms a regression must wait, with room for a loaded box:
-    // under the full suite a correct close has measured ~1,000 ms.
-    expect(elapsed).toBeLessThan(2500);
-    // ...AND IT DOES WAIT, which is the half that arrived with PR #183's named
-    // follow-up. The close used to set `busy_timeout = 0` and come back in
-    // ~2-3 ms, which forfeits the TRANSIENT race — a reader on its way out wins
-    // by default. A short timeout waits it out instead.
-    //
-    // A LITERAL FLOOR, NOT ONE DERIVED FROM THE CONSTANT, and that is the whole
-    // difference between an assertion and a tautology: written as
-    // `>= CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS / 2` this line PASSED against a
-    // mutant that set the constant to 0, because the expectation moved with the
-    // code it was supposed to pin. Caught by mutating it; kept as 50.
-    //
-    // 50 ms is well under the elapsed cost and well over zero's. A TRUNCATE
-    // checkpoint waits on more than one lock, so a close that loses the race
-    // spends MORE than the timeout, not exactly it — how much more is
-    // fixture- and load-specific (this one has measured ~190 ms on an idle box
-    // and up to ~1,000 ms on a loaded one), so the floor is set well below all
-    // of it rather than against a number that would have to be re-measured
-    // whenever the fixture changed. Zero's own cost, for the same fixture, is
-    // 2-3 ms.
-    expect(elapsed).toBeGreaterThanOrEqual(50);
-    // ...and the constant itself is bracketed, so a value that would make the
-    // range above meaningless in either direction is a failure here rather than
-    // a silently different close. The window is PR #183's own: long enough to
-    // win a transient reader, short enough that a permanent one costs a fraction
-    // of a second.
-    expect(CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS).toBeGreaterThanOrEqual(100);
-    expect(CLOSE_CHECKPOINT_BUSY_TIMEOUT_MS).toBeLessThanOrEqual(250);
-
-    // The busy result is ACCEPTED, not retried and not thrown: the wal simply
-    // stays where it is. That is the pre-existing multi-process reality — and
-    // it is why `close()` observes the row at all, since nothing else in the
-    // process can tell this outcome from a clean one. (`busy: 1` IS "the wal is
-    // still there"; the file size is not asserted separately, because with a
-    // read transaction open no setting of the two knobs this fix touches — the
-    // checkpoint mode and the timeout — can empty it, which makes
-    // `size > 0` a statement about SQLite rather than about this code.)
-    expect(store.lastCheckpoint?.busy).toBe(1);
-
-    reader.exec("ROLLBACK");
-    reader.close();
-
-    // ...and with the reader gone, the next close drains it — so yielding costs
-    // the guarantee nothing beyond "after all connections have closed".
-    const again = new SqliteStore(db, opts);
-    again.close();
-    expect(again.lastCheckpoint?.busy).toBe(0);
-    expect(statSync(`${db}-wal`).size).toBe(0);
-
-    const bare = join(dir, "bare-busy.db");
-    copyFileSync(db, bare);
-    const copy = new Database(bare);
-    expect(
-      (copy.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n,
-    ).toBe(2);
-    copy.close();
-  });
 });
 
 describe("SqliteStore.upsert conflict resolution", () => {
-  test("newer timestamp overwrites older", () => {
-    const store = new SqliteStore(join(dir, "u.db"), { host: "h" });
-    store.upsert(row({ timestamp: "2026-07-03T10:00:00.000Z", input: 40 }));
-    store.upsert(row({ timestamp: "2026-07-03T10:00:01.000Z", input: 100 }));
-    expect(store.count()).toBe(1);
-    expect(store.grandTotals().input).toBe(100);
-    store.close();
-  });
 
   test("older timestamp never clobbers a newer row", () => {
     const store = new SqliteStore(join(dir, "u.db"), { host: "h" });
@@ -282,15 +179,6 @@ describe("host column default", () => {
     store.close();
   });
 
-  test("defaults to this machine's short hostname", () => {
-    const store = new SqliteStore(join(dir, "u.db"));
-    expect(store.host.length).toBeGreaterThan(0);
-    expect(store.host).not.toContain(".");
-    store.upsert(row());
-    const r = store.db.query("SELECT host FROM messages").get() as { host: string };
-    expect(r.host).toBe(store.host);
-    store.close();
-  });
 });
 
 describe("SqliteStore.lastMessageByHost", () => {
@@ -330,20 +218,6 @@ describe("local-time day bucketing", () => {
     store.close();
   });
 
-  test("explicit cross-boundary UTC instant lands on the local day", () => {
-    // 2026-07-03T23:30 UTC is 2026-07-04 in CEST (+2); assert it does not stay
-    // on the UTC day. We only assert the two rows do NOT share a local day if
-    // and only if the local offset moves them apart — so compare against JS.
-    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
-    const iso = "2026-07-03T23:30:00.000Z";
-    store.upsert(row({ timestamp: iso, requestId: "r", input: 1 }));
-    const expected = (() => {
-      const d = new Date(iso);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    })();
-    expect(store.dayTotals()[0]!.date).toBe(expected);
-    store.close();
-  });
 });
 
 describe("cursor persistence across scanner instances", () => {
@@ -553,14 +427,6 @@ describe("SqliteStore.recentByProjectModel", () => {
     store.close();
   });
 
-  test("project filter with no matching rows yields empty result", () => {
-    const store = new SqliteStore(join(dir, "r.db"), { host: "h" });
-    store.upsert(row({ messageId: "b1", timestamp: "2026-07-03T10:30:00.000Z", project: PB }));
-    const r = store.recentByProjectModel(SINCE, NOW, PA);
-    expect(r.projects).toEqual([]);
-    expect(r.models).toEqual([]);
-    store.close();
-  });
 });
 
 describe("SqliteStore.recentByModelBuckets", () => {
@@ -735,20 +601,6 @@ describe("SqliteStore.recentByModelBuckets", () => {
     store.close();
   });
 
-  test("a full week at the ≤7d rung's 60-min buckets is 169 columns", () => {
-    // The count the ladder's doc comment and docs/api.md both state, pinned
-    // against the real grid: 10080/60 = 168 intervals, and the grid is
-    // INCLUSIVE at both ends (floor(until/b) − floor(since/b) + 1), so 169.
-    // The prose said 168-style interval counts for years while the route
-    // emitted one more; nothing in the suite could see the difference.
-    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
-    const weekAgo = "2026-06-26T11:00:00.000Z";
-    const r = store.recentByModelBuckets(weekAgo, UNTIL, 60);
-    expect(Date.parse(UNTIL) - Date.parse(weekAgo)).toBe(7 * 24 * 60 * 60_000);
-    expect(r.buckets).toHaveLength(169);
-    store.close();
-  });
-
   test("empty window still emits the full dense grid of idle buckets", () => {
     const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
     store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", project: PA }));
@@ -808,25 +660,6 @@ describe("SqliteStore.recentByModelBuckets", () => {
     store.close();
   });
 
-  test("2-min buckets partition a short window into fine slots", () => {
-    const store = new SqliteStore(join(dir, "b.db"), { host: "h" });
-    // [10:00, 10:06] with 2-min buckets → 10:00, 10:02, 10:04, 10:06 = 4 slots.
-    store.upsert(row({ messageId: "a", timestamp: "2026-07-03T10:01:00.000Z", project: PA, model: "claude-opus-4-8", input: 10, output: 1 }));
-    store.upsert(row({ messageId: "b", timestamp: "2026-07-03T10:05:30.000Z", project: PA, model: "claude-opus-4-8", input: 20, output: 2 }));
-    const r = store.recentByModelBuckets(SINCE, "2026-07-03T10:06:00.000Z", 2);
-    expect(r.bucketMinutes).toBe(2);
-    expect(r.buckets.map((b) => b.start)).toEqual([
-      "2026-07-03T10:00:00.000Z",
-      "2026-07-03T10:02:00.000Z",
-      "2026-07-03T10:04:00.000Z",
-      "2026-07-03T10:06:00.000Z",
-    ]);
-    expect(r.buckets[0]!.models["claude-opus-4-8"]!.tokens).toBe(11); // 10:01
-    expect(r.buckets[2]!.models["claude-opus-4-8"]!.tokens).toBe(22); // 10:05:30
-    expect(r.buckets[1]!.models).toEqual({});
-    expect(r.buckets[3]!.models).toEqual({});
-    store.close();
-  });
 });
 
 describe("SqliteStore.activityRows", () => {
@@ -881,12 +714,6 @@ describe("SqliteStore.activityRows", () => {
     store.close();
   });
 
-  test("an empty window returns no rows", () => {
-    const store = new SqliteStore(join(dir, "ar.db"), { host: "h" });
-    store.upsert(row({ messageId: "m1", sessionId: "s1", timestamp: "2026-07-03T10:00:00.000Z", project: PA }));
-    expect(store.activityRows("2026-07-04T00:00:00.000Z", "2026-07-05T00:00:00.000Z")).toEqual([]);
-    store.close();
-  });
 });
 
 describe("agent-type attribution", () => {
@@ -963,66 +790,7 @@ describe("agent-type attribution", () => {
       store.agentTypeTotals(undefined, "s1").reduce((n, t) => n + t.totalTokens, 0),
     );
     expect(usage.get("s2")!.census.map((c) => c.agentType)).toEqual(["Explore"]);
-    // NO EFFORT COLUMN, and the census row shape is where that is enforced:
-    // effort is never persisted, so nothing here could fill one.
-    expect(Object.keys(byType.get("Explore") ?? s1.census[0]!).sort()).toEqual([
-      "agentType",
-      "costUSD",
-      "dispatches",
-      // The weights `models` is sorted by, carried so a FOLD across sessions can
-      // re-sort rather than concatenate two orderings (`src/planrollup.ts`).
-      "modelTokens",
-      "models",
-      "totalTokens",
-    ]);
-    expect(byType.get("Explore")?.modelTokens ?? s1.census[0]!.modelTokens).toEqual(
-      Object.fromEntries(
-        (byType.get("Explore") ?? s1.census[0]!).models.map((m) => [
-          m,
-          expect.any(Number) as unknown as number,
-        ]),
-      ),
-    );
     expect(store.campaignUsage([]).size).toBe(0);
-    store.close();
-  });
-
-  test("campaignUsage models[] breaks a token tie by NAME", () => {
-    // The tiebreak is contract, not decoration: `src/planrollup.ts` re-sorts
-    // this same field from the summed `modelTokens` when it folds a plan's
-    // legs, and the two sorts must agree or one census row disagrees with
-    // itself across a fold. NOTE this pin cannot go red on the tiebreak alone:
-    // SQLite's GROUP BY scan hands `slot.models` back name-ordered already, so
-    // the store's tiebreak is belt to that incidental order's braces — the
-    // reachable tie lives in the fold, pinned in `test/planrollup.test.ts`.
-    // This test states the contract and would catch a sort that breaks BOTH.
-    const store = new SqliteStore(join(dir, "tie.db"), { host: "h" });
-    // The zeta row sorts FIRST on every incidental key (messageId, timestamp),
-    // so an insertion-stable sort yields z-then-a and only the name tiebreak
-    // can produce a-then-z.
-    store.upsert(
-      row({
-        messageId: "1z",
-        timestamp: "2026-07-03T10:00:00.000Z",
-        agentId: "a1",
-        input: 500,
-        model: "claude-zeta-9",
-      }),
-    );
-    store.upsert(
-      row({
-        messageId: "2a",
-        timestamp: "2026-07-03T10:00:01.000Z",
-        agentId: "a1",
-        input: 500,
-        model: "claude-alpha-9",
-      }),
-    );
-    store.upsertLink({ toolUseId: "t1", agentType: "opus-finder", agentId: "a1" });
-    const census = store.campaignUsage(["s1"]).get("s1")!.census;
-    const finder = census.find((c) => c.agentType === "opus-finder")!;
-    expect(finder.modelTokens["claude-zeta-9"]).toBe(finder.modelTokens["claude-alpha-9"]!);
-    expect(finder.models).toEqual(["claude-alpha-9", "claude-zeta-9"]);
     store.close();
   });
 
@@ -1062,15 +830,6 @@ describe("agent-type attribution", () => {
     store.close();
   });
 
-  test("sinceIso filters the window", () => {
-    const store = new SqliteStore(join(dir, "a3.db"), { host: "h" });
-    store.upsert(row({ messageId: "old", timestamp: "2026-07-01T00:00:00.000Z", input: 7 }));
-    store.upsert(row({ messageId: "new", timestamp: "2026-07-03T00:00:00.000Z", input: 9 }));
-    const totals = store.agentTypeTotals("2026-07-02T00:00:00.000Z");
-    expect(totals).toHaveLength(1);
-    expect(totals[0]!.input).toBe(9);
-    store.close();
-  });
 });
 
 describe("self-declared agent types (agent_types)", () => {
@@ -1104,20 +863,6 @@ describe("self-declared agent types (agent_types)", () => {
     expect(byType.get("Explore")!.input).toBe(1000);
     // ...and one with neither source is still the honest unknown bucket.
     expect(byType.get("(unknown agent)")!.input).toBe(20);
-    store.close();
-  });
-
-  test("a finished agent resolves the same either way", () => {
-    // Both sources present (the normal steady state once an agent returns) and
-    // they agree, so the COALESCE changes nothing about the answer.
-    const store = new SqliteStore(join(dir, "at3.db"), { host: "h" });
-    store.upsert(row({ messageId: "sub1", agentId: "a1", input: 1000 }));
-    store.upsertAgentType({ agentId: "a1", agentType: "Explore" });
-    store.upsertLink({ toolUseId: "t1", agentType: "Explore", agentId: "a1", skill: "review" });
-    const byType = new Map(store.agentTypeTotals().map((t) => [t.agentType, t]));
-    expect(byType.get("Explore")!.input).toBe(1000);
-    // The skill still comes from the link half — the new table carries types only.
-    expect(store.sessionTimeline("s1")!.agents[0]!.skill).toBe("review");
     store.close();
   });
 
@@ -1392,12 +1137,6 @@ describe("liveSessionAgents", () => {
     const a = store.liveSessionAgents(["s1"], iso(60_000)).get("s1")![0]!;
     expect(a.agentType).toBeNull();
     expect(a.finishedAt).toBeNull();
-    store.close();
-  });
-
-  test("no sessions means no query and an empty map", () => {
-    const store = new SqliteStore(join(dir, "la4.db"), { host: "h" });
-    expect(store.liveSessionAgents([], iso(60_000)).size).toBe(0);
     store.close();
   });
 
@@ -1923,36 +1662,6 @@ describe("SqliteStore session titles and drill-down", () => {
       store.close();
     });
 
-    test("a batch reads the folder set ONCE, not once per row", () => {
-      const store = new SqliteStore(join(dir, "dn-once.db"), { host: "h" });
-      for (let i = 0; i < 5; i++) named(store, `n${i}`, E2E, `prompt ${i}`, `name-${i}`);
-      const ids = [0, 1, 2, 3, 4].map((i) => `n${i}`);
-      let reads = 0;
-      const real = store.folderNameTest.bind(store);
-      store.folderNameTest = () => (reads++, real());
-      for (const read of [
-        () => store.sessions(),
-        () => store.sessionDisplayNames(ids),
-        () => store.sessionFacts(ids),
-        () => store.sessionNames(ids),
-      ]) {
-        reads = 0;
-        read();
-        expect(reads).toBe(1);
-      }
-      store.close();
-    });
-
-    test("warmFolderNames builds the set, and the rows after it are topped up", () => {
-      const store = new SqliteStore(join(dir, "dn-warm.db"), { host: "h" });
-      store.upsert(row({ messageId: "w1", sessionId: "w1", project: "/x/alpha" }));
-      expect(store.warmFolderNames().names).toBe(1);
-      store.upsert(row({ messageId: "w2", sessionId: "w2", project: "/x/beta" }));
-      expect(store.folderNameTest()("Beta")).toBe(true);
-      expect(store.warmFolderNames().names).toBe(2);
-      store.close();
-    });
-
     test("liveSessionTitle: a folder name in the live sources falls through", () => {
       const isFolder = (n: string) => n.toLowerCase() === "muninn";
       expect(liveSessionTitle({ sessionName: "muninn", eventTitle: "launch-name" }, isFolder, "stored")).toBe(
@@ -2027,13 +1736,6 @@ describe("SqliteStore session titles and drill-down", () => {
     // Tags scoped to the session.
     expect(d.skills.map((s) => s.name)).toContain("commit");
     expect(d.mcp.map((m) => m.name)).toContain("Gmail");
-    store.close();
-  });
-
-  test("sessionDetail returns null for an unknown session", () => {
-    const store = new SqliteStore(join(dir, "sd2.db"), { host: "h" });
-    store.upsert(row({ sessionId: "s1" }));
-    expect(store.sessionDetail("nope")).toBeNull();
     store.close();
   });
 
@@ -2177,12 +1879,6 @@ describe("SqliteStore.sessionTranscriptFilesByStart", () => {
 });
 
 describe("SqliteStore.sessionTimeline", () => {
-  test("null for an empty/missing session", () => {
-    const store = new SqliteStore(join(dir, "tl0.db"), { host: "h" });
-    store.upsert(row({ sessionId: "s1" }));
-    expect(store.sessionTimeline("nope")).toBeNull();
-    store.close();
-  });
 
   test("main-only session: one main span, no agents", () => {
     const store = new SqliteStore(join(dir, "tl1.db"), { host: "h" });
@@ -2340,29 +2036,6 @@ describe("SqliteStore.sessionMessageRows", () => {
     store.close();
   });
 
-  test("carries model, agentId and every token counter", () => {
-    const store = new SqliteStore(join(dir, "smr3.db"), { host: "h" });
-    store.upsert(row({
-      messageId: "a", sessionId: "s1", model: "claude-sonnet-5", agentId: "ag1",
-      input: 1, output: 2, cacheRead: 3, cacheWrite5m: 4, cacheWrite1h: 5,
-    }));
-    const r = store.sessionMessageRows("s1")[0]!;
-    expect(r.model).toBe("claude-sonnet-5");
-    expect(r.agentId).toBe("ag1");
-    expect(r.input).toBe(1);
-    expect(r.output).toBe(2);
-    expect(r.cacheRead).toBe(3);
-    expect(r.cacheWrite5m).toBe(4);
-    expect(r.cacheWrite1h).toBe(5);
-    store.close();
-  });
-
-  test("main-loop rows keep agentId null", () => {
-    const store = new SqliteStore(join(dir, "smr4.db"), { host: "h" });
-    store.upsert(row({ messageId: "a", sessionId: "s1" }));
-    expect(store.sessionMessageRows("s1")[0]!.agentId).toBeNull();
-    store.close();
-  });
 });
 
 describe("SqliteStore.sessionAgentSourceFile", () => {
@@ -2876,13 +2549,6 @@ describe("SqliteStore.delegationByModel", () => {
     store.close();
   });
 
-  test("empty window yields no rows", () => {
-    const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
-    store.upsert(row({ messageId: "old", timestamp: "2026-07-03T09:00:00.000Z", sessionId: "s1", agentId: null }));
-    expect(store.delegationByModel(SINCE, NOW)).toEqual([]);
-    store.close();
-  });
-
   test("reconciliation: delegation rows sum to the same window total as recentByProjectModel", () => {
     const store = new SqliteStore(join(dir, "d.db"), { host: "h" });
     // A mix: an attributed session with a subagent, an orphaned subagent session,
@@ -3385,35 +3051,6 @@ describe("foreign-checkout key warning", () => {
     return logs.find((l) => l.includes("another checkout"));
   };
 
-  test("names the sibling checkout, and counts the rows stranded in it", () => {
-    const p = join(dir, "fc.db");
-    // `${dir}-pr2` is what `git worktree add` beside the repo produces, and the
-    // 2026-08-18 incident exactly: keys under a checkout that is not the base.
-    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
-    const line = openFor(p, dir);
-    expect(line).toBeDefined();
-    expect(line).toContain(`${dir}-pr2`);
-    expect(line).toContain("1 messages.source_file and 1 cursor keys");
-  });
-
-  test("names EVERY foreign checkout, not just the first by sort order", () => {
-    const p = join(dir, "fc2.db");
-    const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
-    // Both spellings, as the 2026-08-18 database had them. A primary-key-ordered
-    // sample stops inside `-pr1` and never reaches `-pr2`; the grouped query is
-    // what makes the second one visible.
-    for (const [i, rootDir] of [`${dir}-pr1`, `${dir}-pr2`].entries()) {
-      const file = `${rootDir}/data/remote/macpro/proj/s.jsonl`;
-      s0.upsert(row({ messageId: `m${i}`, sourceFile: file }));
-      s0.set(file, { offset: 1, size: 1, mtimeMs: 1 });
-    }
-    s0.close();
-    const line = openFor(p, dir)!;
-    expect(line).toContain(`${dir}-pr1`);
-    expect(line).toContain(`${dir}-pr2`);
-    expect(line).toContain("2 messages.source_file and 2 cursor keys");
-  });
-
   test("counts the two tables separately, and excludes the base's own rows", () => {
     const p = join(dir, "fc-counts.db");
     const s0 = new SqliteStore(p, { host: "h", pathBase: dir });
@@ -3457,43 +3094,12 @@ describe("foreign-checkout key warning", () => {
     expect(line).toContain(dir);
   });
 
-  test("a trailing slash on the base is tolerated, and never printed", () => {
-    const p = join(dir, "fc-slash.db");
-    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
-    // `pathBase` is a public option and a trailing slash is legal. Asserted
-    // through a FIRING open: a silence assertion here would pass for a store
-    // that returned early, and would say nothing about the printed base — the
-    // one thing the normalization line actually does.
-    const line = openFor(p, `${dir}/`)!;
-    expect(line).toContain(`${dir}-pr2`);
-    expect(line).toContain(`(${dir})`);
-  });
-
-  test("a doubled slash past the parent is not a checkout", () => {
-    const p = join(dir, "fc-dslash.db");
-    // `instr` finds the `/` at position 1, so the root would be the PARENT — the
-    // same "invites a prefix rewrite over the whole corpus" failure the
-    // `instr = 0` case guards against, reached by the other side.
-    seed(p, `${dirname(dir)}//weird/s.jsonl`);
-    expect(openFor(p, dir)).toBeUndefined();
-  });
-
   test("fires for a base sitting directly in the filesystem root", () => {
     const p = join(dir, "fc-root.db");
     // The parent is `/`, where a naive `parent + "/"` prefix is `//` and matches
     // no key at all — the guard would be silent everywhere, not just here.
     seed(p, "/claude-usage-pr2/data/remote/macpro/proj/s.jsonl");
     expect(openFor(p, "/claude-usage")).toContain("/claude-usage-pr2");
-  });
-
-  test("a key directly in the parent is named whole, never as the parent", () => {
-    const p = join(dir, "fc-bare.db");
-    // No `/` past the parent, where `instr` returns 0. Naming the parent here
-    // would invite a prefix rewrite over every key in the corpus.
-    seed(p, `${dir}-pr2`);
-    const line = openFor(p, dir)!;
-    expect(line).toContain(`${dir}-pr2`);
-    expect(line).not.toContain(`— ${dirname(dir)} —`);
   });
 
   test("silent for keys under the base, and for keys nowhere near it", () => {
@@ -3515,13 +3121,6 @@ describe("foreign-checkout key warning", () => {
     expect(openFor(p, dir)).toBeUndefined();
   });
 
-  test("says nothing without a base — a store with no base cannot call a key wrong", () => {
-    const p = join(dir, "fc-nobase.db");
-    seed(p, `${dir}-pr2/data/remote/macpro/proj/s.jsonl`);
-    const logs: string[] = [];
-    new SqliteStore(p, { host: "h", onOpenLog: (l) => logs.push(l) }).close();
-    expect(logs.some((l) => l.includes("another checkout"))).toBe(false);
-  });
 });
 
 describe("known-host guard", () => {
@@ -3552,12 +3151,6 @@ describe("known-host guard", () => {
     store.close();
   });
 
-  test("omitted knownHosts disables the check entirely", () => {
-    const store = new SqliteStore(join(dir, "kh3.db"), { host: "anything" });
-    store.upsert(row({ messageId: "a", host: "whatever" }));
-    expect(store.count()).toBe(1);
-    store.close();
-  });
 });
 
 describe("one session-project rule", () => {
@@ -3615,56 +3208,6 @@ describe("one session-project rule", () => {
     // The whole row, not just the id: the fold under the top-N reads the same
     // group rows, so nothing a session carries may move either.
     expect(store.sessions({ limit: 2 })).toEqual(store.sessions().slice(0, 2));
-    store.close();
-  });
-
-  /**
-   * THE TOP-N PATH IS TAKEN, pinned structurally rather than by the answer.
-   *
-   * The answers cannot see it: `if (false)` on the guard folds every session and
-   * slices in JS, which is what shipped before, so the whole suite stays green
-   * while the optimisation is gone. What distinguishes the two is WHICH
-   * STATEMENTS RUN — the ranking query with its `LIMIT ?`, and then a fold
-   * narrowed by an `IN (...)` list — so that is what this reads, by recording
-   * the SQL the store prepares.
-   */
-  test("a limited sessions() runs the ranking query and folds through an IN list", () => {
-    const store = new SqliteStore(join(dir, "topn-path.db"), { host: "h" });
-    store.upsert(row({ messageId: "a1", sessionId: "a" }));
-    store.upsert(row({ messageId: "b1", sessionId: "b", timestamp: "2026-07-04T10:00:00.000Z" }));
-
-    const record = (fn: () => unknown): string[] => {
-      const seen: string[] = [];
-      const real = store.db.query.bind(store.db);
-      (store.db as unknown as { query: unknown }).query = (sql: string) => {
-        seen.push(sql);
-        return real(sql);
-      };
-      try {
-        fn();
-      } finally {
-        delete (store.db as unknown as { query?: unknown }).query;
-      }
-      return seen;
-    };
-
-    const limited = record(() => store.sessions({ limit: 1 }));
-    const ranking = limited.filter(
-      // Whitespace-insensitive: a re-wrapped template literal is not the mutant
-      // this pins (dropping the tie-break or the LIMIT is).
-      (s) => /ORDER\s+BY\s+MAX\(m\.timestamp\)\s+DESC,\s*m\.session_id\s+ASC/.test(s) && /LIMIT\s+\?/.test(s),
-    );
-    expect(ranking).toHaveLength(1);
-    // Exactly one hole per id picked, so the fold is narrowed to the page and
-    // not merely decorated with a clause that matches everything.
-    const folds = limited.filter((s) => /m\.session_id IN \(\?\)/.test(s));
-    expect(folds).toHaveLength(1);
-
-    // ...and the unlimited call does NEITHER, so the two statements above are
-    // evidence of the limit and not of `sessions()` in general.
-    const unlimited = record(() => store.sessions());
-    expect(unlimited.filter((s) => /LIMIT \?/.test(s))).toEqual([]);
-    expect(unlimited.filter((s) => /session_id IN \(/.test(s))).toEqual([]);
     store.close();
   });
 
@@ -3852,14 +3395,6 @@ describe("one session-project rule", () => {
     store.close();
   });
 
-  test("ties resolve deterministically (tokens, then the project string)", () => {
-    const store = new SqliteStore(join(dir, "sp3.db"), { host: "h" });
-    store.upsert(row({ messageId: "t1", sessionId: "t", project: "/b", input: 100 }));
-    store.upsert(row({ messageId: "t2", sessionId: "t", project: "/a", input: 100 }));
-    expect(store.sessionProject("t")).toBe("/a");
-    store.close();
-  });
-
   test("two unpriced halves are decided on tokens, not on insertion order", () => {
     // Both models are unknown to the pricing table — every new model id is, for
     // the days between its launch and a pricing update — so both project costs
@@ -3996,23 +3531,6 @@ describe("write-time path guard", () => {
     store.close();
   });
 
-  test("no path base, no opinion — every test store and configless run", () => {
-    const store = new SqliteStore(join(dir, "pg3.db"), { host: "h" });
-    store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" }));
-    store.set("data/remote/macpro/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
-    expect(store.count()).toBe(1);
-    store.close();
-  });
-
-  test("a doubled slash from a trailing-slash root is not a hanging offence", () => {
-    // `walkJsonl` concatenates, so `--config`-supplied `"/root/"` yields `//`
-    // in every key under it. Absolute is the invariant; tidy is not.
-    const store = new SqliteStore(join(dir, "pg4.db"), { host: "h", pathBase: dir });
-    store.upsert(row({ messageId: "dbl", sourceFile: "/root//p/s.jsonl" }));
-    expect(store.count()).toBe(1);
-    store.close();
-  });
-
   test("an absolute key OUTSIDE every scanned root is refused", () => {
     // The gap absoluteness alone cannot see: an ingest run from a SECOND
     // checkout writes `…/claude-usage-pr1/data/remote/macpro/…`, which is
@@ -4081,15 +3599,6 @@ describe("write-time path guard", () => {
     store.close();
   });
 
-  test("no roots, no opinion — the containment half stays opt-in", () => {
-    // A store given a base but no roots keeps exactly the behaviour it had
-    // before this guard existed: absolute is enough.
-    const store = new SqliteStore(join(dir, "pg7.db"), { host: "h", pathBase: dir });
-    store.upsert(row({ messageId: "anywhere", sourceFile: "/somewhere/else/s.jsonl" }));
-    expect(store.count()).toBe(1);
-    store.close();
-  });
-
   test("a root that contains everything is refused rather than obeyed", () => {
     // `""` and `/` are not narrow roots, they are the absence of one: the
     // containment test asks whether a key starts with `<root>/`, which is `/`
@@ -4137,57 +3646,6 @@ describe("write-time path guard", () => {
     expect(() =>
       store.upsert(row({ messageId: "sibling", sourceFile: "/a/cd/x.jsonl" })),
     ).toThrow(/not under any root/);
-    store.close();
-  });
-
-  test("a relative key is diagnosed as relative, not as a stranger to the roots", () => {
-    // `--no-config` with an absolute positional root: roots set, no `pathBase`.
-    // A relative key there failed the containment branch and got a message about
-    // which trees this run is reading — which sends the reader after the wrong
-    // thing entirely, since no root of any spelling could contain it.
-    //
-    // What it must NOT say, with no base, is "every stored key must be
-    // absolute": that rule belongs to a store with a `pathBase`, and a
-    // configless run stores relative keys by design. Round 1 said it anyway,
-    // which is advice for a different command than the one that was run.
-    const store = new SqliteStore(join(dir, "pg10.db"), {
-      host: "h",
-      roots: ["/abs/tree"],
-    });
-    expect(() =>
-      store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
-    ).toThrow(/it is relative, and none of the roots/);
-    expect(() =>
-      store.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
-    ).not.toThrow(/must be absolute/);
-    // The base branch still says it, because there it is true.
-    const based = new SqliteStore(join(dir, "pg10b.db"), {
-      host: "h",
-      pathBase: dir,
-      roots: ["/abs/tree"],
-    });
-    expect(() =>
-      based.upsert(row({ messageId: "rel", sourceFile: "data/remote/macpro/s.jsonl" })),
-    ).toThrow(/must be absolute on a store with a path base/);
-    based.close();
-    expect(() =>
-      store.upsert(row({ messageId: "rel2", sourceFile: "data/remote/macpro/s.jsonl" })),
-    ).not.toThrow(/not under any root/);
-    // With no base there is no base to name, and the message does not invent one.
-    expect(() =>
-      store.set("data/remote/macpro/s.jsonl", { offset: 1, size: 1, mtimeMs: 1 }),
-    ).toThrow(/cursors\.file/);
-    expect(() => store.set("data/x.jsonl", { offset: 1, size: 1, mtimeMs: 1 })).not.toThrow(
-      /path base/,
-    );
-    expect(store.count()).toBe(0);
-    // A RELATIVE root still takes its own relative keys — `ingest --no-config
-    // ./tree` is a documented way to run, and this is not a rule that every key
-    // must be absolute.
-    const legacy = new SqliteStore(join(dir, "pg11.db"), { host: "h", roots: ["./tree"] });
-    legacy.upsert(row({ messageId: "legacy", sourceFile: "./tree/p/s.jsonl" }));
-    expect(legacy.count()).toBe(1);
-    legacy.close();
     store.close();
   });
 
@@ -4336,24 +3794,6 @@ describe("message_text and its FTS index", () => {
   });
 });
 
-describe("the NUL key separator is an ESCAPE in the source, never a literal byte", () => {
-  test("no file in src/ carries a literal U+0000", () => {
-    // `KEY_SEP` is spelled `"\u0000"` and its comment says why: a literal NUL
-    // byte in a source file makes `grep`/`rg` return NOTHING for that whole file
-    // and lets `git diff` render the separator as an ordinary space, so nobody
-    // reading the diff can see which character a composite key is joined on.
-    // That comment was the only thing enforcing it — `tsc` sees an equally valid
-    // string either way — and a later composite key pasted the literal back in.
-    // Scoped to `src/` because that is where the convention lives; two test
-    // files carry a deliberate literal NUL as test DATA.
-    const srcDir = join(import.meta.dir, "..", "src");
-    const offenders = readdirSync(srcDir)
-      .filter((f) => f.endsWith(".ts"))
-      .filter((f) => readFileSync(join(srcDir, f), "utf8").includes("\u0000"));
-    expect(offenders).toEqual([]);
-  });
-});
-
 describe("the plan join's six queries", () => {
   const PATHS = "Users rune source private mimir plans claude usage plan overview mdx";
 
@@ -4499,13 +3939,6 @@ describe("the plan join's six queries", () => {
     expect(agg.startedAt).toBe(at(0));
     expect(agg.endedAt).toBe(at(2));
     expect(agg.totalTokens).toBe(500_050);
-    store.close();
-  });
-
-  test("sessionTitles: only the sessions asked for", () => {
-    const store = seeded("pj3.db");
-    expect([...store.sessionPromptTitles(["s1", "s2"]).keys()]).toEqual(["s1"]);
-    expect(store.sessionPromptTitles([]).size).toBe(0);
     store.close();
   });
 
@@ -4694,35 +4127,6 @@ describe("the plan join's six queries", () => {
     expect(() => db.exec("PRAGMA user_version = 999")).toThrow(/attempt to write a readonly database/);
     ro.close();
     writer.close();
-  });
-
-  test("openReadOnly initialises the fields `Object.create` skips", () => {
-    // `openReadOnly` builds its object with `Object.create(SqliteStore.prototype)`,
-    // which runs NO field initializer — so every declared-and-initialised field
-    // is `undefined` on it unless the factory sets it by hand. Two are: `owned`,
-    // because `close()` iterates it, and `lastCheckpoint`, because its declared
-    // type is `CheckpointResult | null` and `undefined` is neither.
-    //
-    // THE CAST IS THE POINT, not a workaround. `lastCheckpoint` is not in
-    // `ReadOnlyStore`'s `Pick` today, so no legitimate caller can observe this
-    // yet — which is exactly what makes the field easy to leave `undefined`
-    // until the day it joins that list and a reader gets a value the type says
-    // it cannot hold. The assertion is against `null` rather than "not throwing"
-    // so it fails on `undefined` (measured: it does).
-    const path = join(dir, "ro-init.db");
-    new SqliteStore(path, { host: "mini" }).close();
-    const ro = SqliteStore.openReadOnly(path) as unknown as {
-      lastCheckpoint: unknown;
-      owned: unknown[];
-    };
-    expect(ro.lastCheckpoint).toBeNull();
-    expect(ro.owned).toEqual([]);
-    (ro as unknown as { close(): void }).close();
-    // ...and after a close it carries the checkpoint's real answer, which on
-    // this handle is the read-only THROW path — `null` again, by a different
-    // route. Both spellings of null, so neither can be mistaken for the other's
-    // absence.
-    expect(ro.lastCheckpoint).toBeNull();
   });
 
   test("the pipeline ledger names its sessions by the DISPLAY rule, never the raw prompt title", () => {

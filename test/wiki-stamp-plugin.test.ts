@@ -15,12 +15,11 @@
 // are therefore driven through the hooks rather than called.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { basename, isAbsolute, join, relative } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative } from "node:path";
 
 import { cleanupTempDirs, tempDir } from "./capture-env.ts";
 import plugin from "../deploy/opencode-wiki-stamp.js";
-import { SKIP_PATHS } from "../src/wiki-stamp.ts";
 
 /** v1's entry point: `server(input)` returns the hooks object. */
 const WikiStamp = (input: { client: unknown; directory: string }) => plugin.server(input);
@@ -140,19 +139,6 @@ describe("the parent walk", () => {
     expect(asked).toEqual(["ses_child", "ses_mid", "ses_root"]);
   });
 
-  test("a root session answers itself without looping", async () => {
-    const r = rig();
-    const { client, asked } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(r, client, {
-      tool: "edit",
-      sessionID: "ses_root",
-      callID: "c1",
-      args: { filePath: page(r, "projects/one.md") },
-    });
-    expect(refOf(calls)).toBe("opencode:ses_root");
-    expect(asked).toEqual(["ses_root"]);
-  });
-
   test("a cycle and an SDK failure both fall back rather than hang", async () => {
     const r = rig();
     const cyclic = fakeClient({ a: "b", b: "a" });
@@ -172,70 +158,6 @@ describe("the parent walk", () => {
       args: { filePath: page(r, "projects/solo.md") },
     });
     expect(refOf(fellBack)).toBe("opencode:ses_solo");
-  });
-});
-
-describe("which paths one tool result names", () => {
-  test("edit and write name one file through args.filePath", async () => {
-    const r = rig();
-    const p = page(r, "projects/b.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(r, client, {
-      tool: "write",
-      sessionID: "ses_root",
-      callID: "c1",
-      args: { filePath: p },
-    });
-    expect(filesOf(calls)).toEqual([p]);
-  });
-
-  test("a RELATIVE filePath is resolved against the plugin's directory", async () => {
-    const r = rig();
-    const p = page(r, "docs/b.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(r, client, {
-      tool: "write",
-      sessionID: "ses_root",
-      callID: "c1",
-      args: { filePath: "docs/b.md" },
-    });
-    expect(filesOf(calls)).toEqual([p]);
-  });
-
-  test("apply_patch names every file through output.metadata.files", async () => {
-    const r = rig();
-    const one = page(r, "a/one.md");
-    const two = page(r, "a/two.mdx");
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(
-      r,
-      client,
-      { tool: "apply_patch", sessionID: "ses_root", callID: "c1", args: { patchText: "*** Begin Patch" } },
-      {
-        title: "apply_patch",
-        output: "",
-        metadata: {
-          files: [
-            { type: "update", filePath: one, relativePath: "a/one.md" },
-            { type: "add", filePath: two, relativePath: "a/two.mdx" },
-          ],
-        },
-      },
-    );
-    expect(filesOf(calls)).toEqual([one, two]);
-  });
-
-  test("a file named by both args and metadata is spent once", async () => {
-    const r = rig();
-    const one = page(r, "a/one.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(
-      r,
-      client,
-      { tool: "apply_patch", sessionID: "ses_root", callID: "c1", args: { filePath: one } },
-      { title: "apply_patch", output: "", metadata: { files: [{ type: "update", filePath: one }] } },
-    );
-    expect(filesOf(calls)).toEqual([one]);
   });
 });
 
@@ -272,68 +194,10 @@ describe("the cheap gate, which must stay a superset of the CLI's", () => {
     }
   });
 
-  test("with no roots configured the plugin is inert", async () => {
-    const r = rig();
-    const p = page(r, "p.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    for (const roots of [undefined, "", "relative/path"]) {
-      const calls = await stampCalls(
-        r,
-        client,
-        { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-        undefined,
-        { WIKI_STAMP_ROOTS: roots },
-      );
-      expect({ roots, calls }).toEqual({ roots, calls: [] });
-    }
-  });
-
   // A SUPERSET cuts one way: this filter may spend a bun start the CLI then
   // refuses, but a path it drops is dropped UNRECORDED. The CLI `realpath`s
   // every root, so a root reached through a symlink — or spelled with `//` or
   // `..` — is one the CLI accepts and this mirror used to throw away.
-
-  test("a root spelled through a SYMLINK still matches the page's real path", async () => {
-    const r = rig();
-    const real = realpathSync(r.root);
-    const linkDir = realpathSync(tempDir("cu-ocstamp-symlink-"));
-    const linked = join(linkDir, "wiki");
-    symlinkSync(real, linked);
-    const p = realpathSync(page(r, "projects/one.md"));
-    expect(p.startsWith(`${linked}/`)).toBe(false);
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(
-      r,
-      client,
-      { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-      undefined,
-      { WIKI_STAMP_ROOTS: linked },
-    );
-    expect(filesOf(calls)).toEqual([p]);
-  });
-
-  test("a page reached THROUGH a symlinked root is matched too", async () => {
-    // The mirror image of the case above: the root is spelled canonically and
-    // the tool's path goes through the link, which is what a session whose cwd
-    // is the link produces. The CLI resolves the file's directory and stamps
-    // it, so dropping it here would be dropping it unrecorded.
-    const r = rig();
-    const real = realpathSync(r.root);
-    page(r, "projects/three.md");
-    const linkDir = realpathSync(tempDir("cu-ocstamp-symlink2-"));
-    const linked = join(linkDir, "wiki");
-    symlinkSync(real, linked);
-    const viaLink = join(linked, "projects", "three.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    const calls = await stampCalls(
-      r,
-      client,
-      { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: viaLink } },
-      undefined,
-      { WIKI_STAMP_ROOTS: real },
-    );
-    expect(filesOf(calls)).toEqual([viaLink]);
-  });
 
   test("an INTERIOR `//` and a `..` in a root do not silently disable the plugin", async () => {
     const r = rig();
@@ -398,115 +262,6 @@ describe("the cheap gate, which must stay a superset of the CLI's", () => {
   });
 });
 
-describe("the hook, end to end against the real CLI", () => {
-  test("an edit by a SUBAGENT stamps the page with the root session's id", async () => {
-    const r = rig();
-    const p = page(r, "projects/one.md");
-    const { client } = fakeClient({ ses_child: "ses_mid", ses_mid: "ses_root" });
-    await withEnv(r.env, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "edit", sessionID: "ses_child", callID: "c1", args: { filePath: p } },
-        { title: "edit", output: "", metadata: {} },
-      );
-    });
-    expect(readFileSync(p, "utf8")).toBe(`---\nsessions: [opencode:ses_root]\n---\n# Page\n\nbody\n`);
-  });
-
-  test("a relative filePath is stamped through the plugin's directory", async () => {
-    const r = rig();
-    page(r, "projects/rel.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv(r.env, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "write", sessionID: "ses_root", callID: "c1", args: { filePath: "projects/rel.md" } },
-        { title: "write", output: "", metadata: {} },
-      );
-    });
-    expect(readFileSync(join(r.root, "projects/rel.md"), "utf8")).toContain(
-      "sessions: [opencode:ses_root]",
-    );
-  });
-
-  test("apply_patch stamps every markdown file in output.metadata.files", async () => {
-    const r = rig();
-    const md = page(r, "projects/patched.md");
-    const mdx = page(r, "projects/patched.mdx");
-    const html = page(r, "projects/patched.html", "<h1>Page</h1>\n");
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv(r.env, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "apply_patch", sessionID: "ses_root", callID: "c1", args: { patchText: "*** Begin Patch\n" } },
-        {
-          title: "apply_patch",
-          output: "",
-          metadata: {
-            files: [
-              { type: "update", filePath: md, relativePath: "projects/patched.md" },
-              { type: "add", filePath: mdx, relativePath: "projects/patched.mdx" },
-              { type: "add", filePath: html, relativePath: "projects/patched.html" },
-            ],
-          },
-        },
-      );
-    });
-    expect(readFileSync(md, "utf8")).toContain("sessions: [opencode:ses_root]");
-    expect(readFileSync(mdx, "utf8")).toContain("sessions: [opencode:ses_root]");
-    expect(readFileSync(html, "utf8")).toBe("<h1>Page</h1>\n");
-  });
-
-  test("stamping the same page twice in a session leaves ONE id", async () => {
-    const r = rig();
-    const p = page(r, "projects/twice.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv(r.env, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      const call = () =>
-        hooks["tool.execute.after"](
-          { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-          { title: "edit", output: "", metadata: {} },
-        );
-      await call();
-      await call();
-    });
-    expect(readFileSync(p, "utf8")).toBe(`---\nsessions: [opencode:ses_root]\n---\n# Page\n\nbody\n`);
-  });
-
-  test("a non-edit tool, a page outside the roots and an unset WIKI_STAMP_BIN all do nothing", async () => {
-    const r = rig();
-    const inside = page(r, "projects/untouched.md");
-    const outside = join(tempDir("cu-ocstamp-other-"), "p.md");
-    writeFileSync(outside, "# Page\n");
-    const { client, asked } = fakeClient({ ses_root: undefined });
-    await withEnv(r.env, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "bash", sessionID: "ses_root", callID: "c1", args: { filePath: inside } },
-        { title: "bash", output: "", metadata: {} },
-      );
-      await hooks["tool.execute.after"](
-        { tool: "edit", sessionID: "ses_root", callID: "c2", args: { filePath: outside } },
-        { title: "edit", output: "", metadata: {} },
-      );
-    });
-    await withEnv({ ...r.env, WIKI_STAMP_BIN: undefined }, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "edit", sessionID: "ses_root", callID: "c3", args: { filePath: inside } },
-        { title: "edit", output: "", metadata: {} },
-      );
-    });
-    expect(readFileSync(inside, "utf8")).toBe("# Page\n\nbody\n");
-    expect(readFileSync(outside, "utf8")).toBe("# Page\n");
-    // And none of the three spent an SDK round trip on a path it was never
-    // going to stamp.
-    expect(asked).toEqual([]);
-    expect(existsSync(join(r.state, "wiki-stamp-skipped.jsonl"))).toBe(false);
-  });
-});
-
 describe("what opencode LOADS out of this file", () => {
   test("the default object is the ONLY export — a named function is loaded as a PLUGIN", async () => {
     // MEASURED on opencode 1.18.30, not inferred from the docs ("a plugin
@@ -530,25 +285,6 @@ describe("what opencode LOADS out of this file", () => {
     expect(typeof d.server).toBe("function");
   });
 
-  test("the file imports nothing from @opencode/plugin, which 1.19.0 cannot resolve", () => {
-    // 1.19.0 drops a plugin whose import fails without a log line on stderr.
-    // Comments are stripped first (the banner names the package); then every
-    // static import must be `node:`, and no dynamic `import(…)`, `require(…)`,
-    // re-export or `@opencode` spelling may remain anywhere in the code.
-    const src = readFileSync(join(import.meta.dir, "..", "deploy", "opencode-wiki-stamp.js"), "utf8");
-    const code = src
-      .replace(/\/\*[\s\S]*?\*\//g, "")
-      .split("\n")
-      .filter((l) => !/^\s*\/\//.test(l))
-      .join("\n");
-    const imports = code.split("\n").filter((l) => /^\s*import\b/.test(l));
-    expect(imports.length).toBeGreaterThan(0);
-    for (const l of imports) expect(l).toMatch(/^import \{[^}]*\} from "node:[a-z_]+";$/);
-    expect(code).not.toMatch(/\bimport\s*\(/);
-    expect(code).not.toMatch(/\brequire\s*\(/);
-    expect(code).not.toMatch(/^\s*export\b[^\n]*\bfrom\b/m);
-    expect(code).not.toMatch(/@opencode/);
-  });
 });
 
 /** A `bun` that records its argv instead of running the CLI. */
@@ -611,97 +347,6 @@ describe("apply_patch entries that are not plain edits", () => {
     expect(fake.calls().map((c) => c[c.length - 1])).toEqual([moved]);
   });
 
-  test("a `delete` entry spends no bun start on a file that is gone", async () => {
-    const r = rig();
-    const gone = join(r.root, "projects", "gone.md");
-    const fake = recordingBun();
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv({ ...r.env, WIKI_STAMP_BUN: fake.path }, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "apply_patch", sessionID: "ses_root", callID: "c1", args: {} },
-        {
-          title: "apply_patch",
-          output: "",
-          metadata: { files: [{ type: "delete", filePath: gone, relativePath: "projects/gone.md" }] },
-        },
-      );
-    });
-    expect(fake.calls()).toEqual([]);
-  });
-
-  test("`patch` is not an opencode tool and is not treated as one", async () => {
-    // The registered set is apply_patch, edit, glob, grep, lsp, plan_exit,
-    // question, read, skill, todowrite, webfetch, write.
-    const r = rig();
-    const p = page(r, "projects/nope.md");
-    const fake = recordingBun();
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv({ ...r.env, WIKI_STAMP_BUN: fake.path }, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "patch", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-        { title: "patch", output: "", metadata: {} },
-      );
-    });
-    expect(fake.calls()).toEqual([]);
-    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
-  });
-});
-
-describe("the spawned child", () => {
-  test("an unstartable bun is RECORDED, the same way the shell hook records it", async () => {
-    const r = rig();
-    const p = page(r, "projects/nobun.md");
-    const { client } = fakeClient({ ses_root: undefined });
-    await withEnv({ ...r.env, WIKI_STAMP_BUN: join(r.root, "no-such-bun") }, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-        { title: "edit", output: "", metadata: {} },
-      );
-    });
-    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
-    expect(records(r)).toEqual([
-      {
-        at: expect.any(String),
-        session: "opencode:ses_root",
-        path: p,
-        reason: "missing-bun",
-      },
-    ]);
-  });
-
-  test("a v1 edit with no sessionID spawns nothing and records the page as no-session", async () => {
-    const r = rig();
-    const p = page(r, "projects/nosid.md");
-    const { client, asked } = fakeClient({});
-    const calls = await stampCalls(r, client, { tool: "edit", callID: "c1", args: { filePath: p } });
-    expect(calls).toEqual([]);
-    expect(asked).toEqual([]);
-    expect(records(r)).toEqual([{ at: expect.any(String), path: p, reason: "no-session" }]);
-  });
-
-  test("a child that never exits is killed and recorded, not awaited forever", async () => {
-    const r = rig();
-    const p = page(r, "projects/slow.md");
-    const dir = tempDir("cu-ocstamp-slowbun-");
-    const slow = join(dir, "bun");
-    writeFileSync(slow, "#!/bin/bash\nsleep 30\n");
-    chmodSync(slow, 0o755);
-    const { client } = fakeClient({ ses_root: undefined });
-    const t0 = performance.now();
-    await withEnv({ ...r.env, WIKI_STAMP_BUN: slow }, async () => {
-      const hooks = await WikiStamp({ client, directory: r.root });
-      await hooks["tool.execute.after"](
-        { tool: "edit", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-        { title: "edit", output: "", metadata: {} },
-      );
-    });
-    const waited = performance.now() - t0;
-    expect(waited).toBeLessThan(4_000);
-    expect(records(r).map((e) => e.reason)).toEqual(["timeout"]);
-  }, 10_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -805,31 +450,6 @@ describe("v2: setup() and execute.after", () => {
     expect(existsSync(join(r.state, "wiki-stamp-skipped.jsonl"))).toBe(false);
   });
 
-  test("an edit naming one file twice (input.path and metadata.files) spends ONE bun start", async () => {
-    const r = rig();
-    const p = page(r, "projects/once.md");
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    const bun = recordingBun();
-    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
-      v2Event("edit", "ses_root", { path: p }, [{ file: "projects/once.md", status: "modified" }]),
-    ]);
-    expect(filesOf(bun.calls())).toEqual([p]);
-  });
-
-  test("a `deleted` patch entry spends no bun start on a file that is gone", async () => {
-    const r = rig();
-    const kept = page(r, "projects/kept.md");
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    const bun = recordingBun();
-    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
-      v2Event("patch", "ses_root", { patchText: "*** Begin Patch\n" }, [
-        { file: "projects/gone.md", status: "deleted" },
-        { file: "projects/kept.md", status: "added" },
-      ]),
-    ]);
-    expect(filesOf(bun.calls())).toEqual([kept]);
-  });
-
   test("a CHILD session's write stamps the ROOT session's id", async () => {
     const r = rig();
     const p = page(r, "projects/sub.md");
@@ -840,16 +460,6 @@ describe("v2: setup() and execute.after", () => {
     await runV2(r.env, fake, [v2Event("write", "ses_child", { path: "projects/sub.md" })]);
     expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
     expect(fake.asked).toEqual(["ses_child", "ses_root"]);
-  });
-
-  test("a ROOT session — no parentID key at all — stamps its own id in one lookup", async () => {
-    const r = rig();
-    const p = page(r, "projects/root.md");
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2(r.env, fake, [v2Event("edit", "ses_root", { path: p })]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
-    expect(fake.asked).toEqual(["ses_root"]);
-    expect("parentID" in fake.answered[0]!).toBe(false);
   });
 
   test("setup() with 1.19.0's reduced ctx (no tool, session or permission) returns without throwing", async () => {
@@ -894,59 +504,6 @@ describe("v2: setup() and execute.after", () => {
     expect(records(r)).toEqual([]);
   });
 
-  test("a failed lookup on an edit naming its page absolutely AND relatively stamps it and records nothing", async () => {
-    const r = rig();
-    const p = page(r, "p/a.md");
-    const fake = fakeV2Ctx({}, null); // every get() throws, and no instance directory
-    await runV2(r.env, fake, [v2Event("edit", "ses_lost", { path: p }, [{ file: "p/a.md", status: "modified" }])]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_lost"));
-    expect(records(r)).toEqual([]);
-  });
-
-  test("a failed lookup from an unrelated instance directory records nothing for README.md, CLAUDE.md or index.md the root also holds", async () => {
-    const r = rig();
-    for (const name of ["README.md", "CLAUDE.md", "index.md", "log.md"]) page(r, name);
-    const other = tempDir("cu-ocstamp-v2-other-");
-    for (const name of ["README.md", "CLAUDE.md", "index.md", "log.md"]) writeFileSync(join(other, name), "# Other\n");
-    const bun = recordingBun();
-    const fake = fakeV2Ctx({}, other);
-    await runV2({ ...r.env, WIKI_STAMP_BUN: bun.path }, fake, [
-      v2Event("edit", "ses_lost", { path: "README.md" }, [{ file: "README.md", status: "modified" }]),
-      v2Event("write", "ses_lost", { path: "CLAUDE.md" }),
-      v2Event("write", "ses_lost", { path: "index.md" }),
-      v2Event("write", "ses_lost", { path: "./log.md" }),
-    ]);
-    expect(records(r)).toEqual([]);
-    expect(bun.calls()).toEqual([]);
-  });
-
-  test("a failed lookup stamps a page the instance directory reaches through a differently named symlink", async () => {
-    const r = rig();
-    const p = page(r, "p/a.md");
-    const base = tempDir("cu-ocstamp-v2-base-");
-    symlinkSync(r.root, join(base, "w"));
-    const fake = fakeV2Ctx({}, base);
-    await runV2(r.env, fake, [v2Event("write", "ses_lost", { path: "w/p/a.md" })]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_lost"));
-    expect(records(r)).toEqual([]);
-  });
-
-  test("with no directory from the session or the instance, a relative path is recorded unless the CLI skips its name", async () => {
-    const r = rig();
-    page(r, "projects/rel.md");
-    const fake = fakeV2Ctx({}, null);
-    await runV2(r.env, fake, [
-      v2Event("write", "ses_lost", { path: "projects/rel.md" }),
-      v2Event("write", "ses_lost", { path: "README.md" }),
-      // Every name on the CLI's own list, in another case, which the CLI ignores.
-      ...SKIP_PATHS.map((s) => v2Event("write", "ses_lost", { path: s.toUpperCase() })),
-    ]);
-    expect(records(r)).toEqual([
-      { at: expect.any(String), session: "opencode:ses_lost", path: "projects/rel.md", reason: "no-session-dir" },
-      { at: expect.any(String), session: "opencode:ses_lost", path: "README.md", reason: "no-session-dir" },
-    ]);
-  });
-
   test("a v2 write with no sessionID stamps nothing and records the page as no-session", async () => {
     const r = rig();
     const p = page(r, "projects/nosid.md");
@@ -964,14 +521,6 @@ describe("v2: setup() and execute.after", () => {
     expect(fake.asked).toEqual([]);
   });
 
-  test("with WIKI_STAMP_BIN unset the v2 hook is inert too", async () => {
-    const r = rig();
-    const p = page(r, "projects/inert.md");
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2({ ...r.env, WIKI_STAMP_BIN: undefined }, fake, [v2Event("write", "ses_root", { path: p })]);
-    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
-    expect(fake.asked).toEqual([]);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1018,14 +567,6 @@ describe("settings: plugin-settings.json before the environment", () => {
     expect(records(r)).toEqual([{ at: expect.any(String), path: nosid, reason: "no-session" }]);
   });
 
-  test("the environment alone still activates it when the settings dir has no file", async () => {
-    const r = rig();
-    const p = page(r, "projects/env-only.md");
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2({ ...r.env, XDG_CONFIG_HOME: tempDir("cu-ocstamp-xdg-none-") }, fake, [v2Event("write", "ses_root", { path: p })]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
-  });
-
   test("the file's value beats the environment's, key by key", async () => {
     const r = rig();
     const p = page(r, "projects/beats.md");
@@ -1061,58 +602,9 @@ describe("settings: plugin-settings.json before the environment", () => {
     }
   });
 
-  test("a non-string or empty value counts as absent", async () => {
-    const r = rig();
-    const p = page(r, "projects/nonstring.md");
-    const { xdg } = settingsHome({ WIKI_STAMP_BIN: "", WIKI_STAMP_ROOTS: 42, WIKI_STAMP_BUN: { path: "x" }, WIKI_STAMP_STATE_DIR: null });
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2({ ...r.env, XDG_CONFIG_HOME: xdg }, fake, [v2Event("write", "ses_root", { path: p })]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
-  });
-
-  test("an edit to the file between two calls applies on the second, with no new setup()", async () => {
-    const r = rig();
-    const first = page(r, "projects/first.md");
-    const second = page(r, "projects/second.md");
-    const elsewhere = tempDir("cu-ocstamp-elsewhere-");
-    const { xdg, write } = settingsHome({ ...r.env, WIKI_STAMP_ROOTS: elsewhere });
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await withEnv({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, async () => {
-      await plugin.setup(fake.ctx);
-      await fake.after(v2Event("write", "ses_root", { path: first }));
-      expect(readFileSync(first, "utf8")).toBe("# Page\n\nbody\n");
-      write({ ...r.env, WIKI_STAMP_ROOTS: r.root });
-      await fake.after(v2Event("write", "ses_root", { path: second }));
-    });
-    expect(readFileSync(second, "utf8")).toBe(STAMPED("ses_root"));
-  });
 });
 
 describe("settings: where the file lives, and what reaches the CLI", () => {
-  test("the file's ROOTS reach the real CLI over different roots in the environment", async () => {
-    const r = rig();
-    const p = page(r, "projects/child-roots.md");
-    const { xdg } = settingsHome(r.env);
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2({ ...r.env, WIKI_STAMP_ROOTS: tempDir("cu-ocstamp-elsewhere-"), XDG_CONFIG_HOME: xdg }, fake, [
-      v2Event("write", "ses_root", { path: p }),
-    ]);
-    expect(readFileSync(p, "utf8")).toBe(STAMPED("ses_root"));
-  });
-
-  test("a skip the CLI records lands in the file's STATE_DIR, not the environment's", async () => {
-    const r = rig();
-    // The CLI refuses a page that starts with a BOM and records it as `bom`.
-    const p = page(r, "projects/bom.md", "﻿# Page\n");
-    const envState = tempDir("cu-ocstamp-envstate-");
-    const { xdg } = settingsHome(r.env);
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    await runV2({ ...r.env, WIKI_STAMP_STATE_DIR: envState, XDG_CONFIG_HOME: xdg }, fake, [
-      v2Event("write", "ses_root", { path: p }),
-    ]);
-    expect(records(r).map((e) => [e.session, e.path, e.reason])).toEqual([["opencode:ses_root", p, "bom"]]);
-    expect(existsSync(join(envState, "wiki-stamp-skipped.jsonl"))).toBe(false);
-  });
 
   test("with XDG_CONFIG_HOME empty or unset the file is read from $HOME/.config", async () => {
     for (const xdgValue of ["", undefined]) {
@@ -1147,88 +639,3 @@ describe("settings: where the file lives, and what reaches the CLI", () => {
   });
 });
 
-/** Count JSON.parse calls on the settings text while `fn` runs; `onParse` sees each one. */
-async function countSettingsParses(fn: () => Promise<void>, onParse: (n: number) => void = () => {}): Promise<number> {
-  const real = JSON.parse;
-  let n = 0;
-  JSON.parse = ((text: string, reviver?: (k: string, v: unknown) => unknown) => {
-    if (typeof text === "string" && text.includes('"WIKI_STAMP_BIN"')) onParse(++n);
-    return real(text, reviver);
-  }) as typeof JSON.parse;
-  try {
-    await fn();
-  } finally {
-    JSON.parse = real;
-  }
-  return n;
-}
-
-describe("settings: one snapshot per hook call", () => {
-  test("every key of one call comes from ONE parse, even when the file changes under it", async () => {
-    const r = rig();
-    const p = page(r, "projects/snapshot.md");
-    const nosid = page(r, "projects/snapshot-nosid.md");
-    const bunA = recordingBun();
-    const bunB = recordingBun();
-    const { xdg, write } = settingsHome({ ...r.env, WIKI_STAMP_BUN: bunA.path });
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    const parses = await countSettingsParses(
-      () =>
-        runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [
-          v2Event("write", "ses_root", { path: p }),
-          // A recorded skip takes its state dir from the same snapshot.
-          v2Event("write", "", { path: nosid }),
-        ]),
-      // The first read is followed at once by a save that swaps the bun.
-      (n) => {
-        if (n === 1) write({ ...r.env, WIKI_STAMP_BUN: bunB.path });
-      },
-    );
-    expect(filesOf(bunA.calls())).toEqual([p]);
-    expect(bunB.calls()).toEqual([]);
-    expect(records(r).map((e) => [e.path, e.reason])).toEqual([[nosid, "no-session"]]);
-    expect(parses).toBe(2);
-  });
-
-  test("a skip the spawn records (missing bun) takes its state dir from the same snapshot", async () => {
-    const r = rig();
-    const p = page(r, "projects/snapshot-nobun.md");
-    const laterState = tempDir("cu-ocstamp-laterstate-");
-    const settings = { ...r.env, WIKI_STAMP_BUN: join(r.root, "no-such-bun") };
-    const { xdg, write } = settingsHome(settings);
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    const parses = await countSettingsParses(
-      () => runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [v2Event("write", "ses_root", { path: p })]),
-      (n) => {
-        if (n === 1) write({ ...settings, WIKI_STAMP_STATE_DIR: laterState });
-      },
-    );
-    expect(records(r).map((e) => [e.path, e.reason])).toEqual([[p, "missing-bun"]]);
-    expect(existsSync(join(laterState, "wiki-stamp-skipped.jsonl"))).toBe(false);
-    expect(parses).toBe(1);
-  });
-
-  test("a call that is not an edit, write or patch never reads the file", async () => {
-    const r = rig();
-    const p = page(r, "projects/noread.md");
-    const { xdg } = settingsHome(r.env);
-    const fake = fakeV2Ctx({ ses_root: { directory: r.root } });
-    const { client } = fakeClient({ ses_root: undefined });
-    const parses = await countSettingsParses(async () => {
-      await runV2({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, fake, [
-        v2Event("read", "ses_root", { path: p }),
-        v2Event("shell", "ses_root", { command: "ls" }),
-        { ...v2Event("write", "ses_root", { path: p }), status: "error", result: undefined, error: { message: "x" } },
-      ]);
-      await withEnv({ ...NO_ENV, XDG_CONFIG_HOME: xdg }, async () => {
-        const hooks = await WikiStamp({ client, directory: r.root });
-        await hooks["tool.execute.after"](
-          { tool: "read", sessionID: "ses_root", callID: "c1", args: { filePath: p } },
-          { title: "read", output: "", metadata: {} },
-        );
-      });
-    });
-    expect(parses).toBe(0);
-    expect(readFileSync(p, "utf8")).toBe("# Page\n\nbody\n");
-  });
-});

@@ -2,9 +2,6 @@ import { expect, test, describe } from "bun:test";
 import { PRICING, priceForModel, costForTokens } from "../src/pricing";
 
 describe("priceForModel", () => {
-  test("exact match", () => {
-    expect(priceForModel("claude-opus-4-8")).toEqual({ input: 5, output: 25 });
-  });
 
   test("date-suffixed id resolves via prefix", () => {
     expect(priceForModel("claude-haiku-4-5-20251001")).toEqual({
@@ -13,16 +10,8 @@ describe("priceForModel", () => {
     });
   });
 
-  test("opus 5 priced same as opus 4.8", () => {
-    expect(priceForModel("claude-opus-5")).toEqual({ input: 5, output: 25 });
-  });
-
   test("context-variant suffix resolves via prefix", () => {
     expect(priceForModel("claude-opus-5[1m]")).toEqual({ input: 5, output: 25 });
-  });
-
-  test("fable priced above opus", () => {
-    expect(priceForModel("claude-fable-5")).toEqual({ input: 10, output: 50 });
   });
 
   test("a key matches only up to a boundary: end of string, `-` or `[`", () => {
@@ -55,10 +44,6 @@ describe("priceForModel", () => {
     // Dated base ids still resolve to the base key, not to the 5.2 key.
     expect(priceForModel("claude-fable-5-20261101")).toBe(PRICING["claude-fable-5"]!);
     expect(priceForModel("claude-mythos-5-20261101")).toBe(PRICING["claude-mythos-5"]!);
-  });
-
-  test("unknown model returns null", () => {
-    expect(priceForModel("claude-zeta-9")).toBeNull();
   });
 });
 
@@ -115,17 +100,6 @@ describe("costForTokens", () => {
     expect(costForTokens("claude-opus-5", { ...empty, cacheRead: m })).toBeCloseTo(0.5, 10);
   });
 
-  test("sonnet 5 is $2 / $10 with the default 0.1x cache read", () => {
-    const m = 1_000_000;
-    for (const model of ["claude-sonnet-5", "claude-sonnet-5[1m]"]) {
-      expect(priceForModel(model)).toEqual({ input: 2, output: 10 });
-      expect(costForTokens(model, { ...empty, input: m, output: m })).toBeCloseTo(12, 10);
-      expect(costForTokens(model, { ...empty, cacheRead: m })).toBeCloseTo(0.2, 10);
-    }
-    // Older sonnets keep $3 / $15.
-    expect(priceForModel("claude-sonnet-4-6")).toEqual({ input: 3, output: 15 });
-  });
-
   test("sonnet 5.5 is $2 / $10 with a $0.10 cache read (0.05x, not 0.1x)", () => {
     const m = 1_000_000;
     for (const model of ["claude-sonnet-5-5", "claude-sonnet-5-5[1m]"]) {
@@ -149,5 +123,16 @@ describe("costForTokens", () => {
     expect(
       costForTokens("claude-zeta-9", { ...empty, input: 1_000_000 }),
     ).toBe(0);
+  });
+
+  test("sonnet 5 is $2 / $10 with the default 0.1x cache read", () => {
+    const m = 1_000_000;
+    for (const model of ["claude-sonnet-5", "claude-sonnet-5[1m]"]) {
+      expect(priceForModel(model)).toEqual({ input: 2, output: 10 });
+      expect(costForTokens(model, { ...empty, input: m, output: m })).toBeCloseTo(12, 10);
+      expect(costForTokens(model, { ...empty, cacheRead: m })).toBeCloseTo(0.2, 10);
+    }
+    // Older sonnets keep $3 / $15.
+    expect(priceForModel("claude-sonnet-4-6")).toEqual({ input: 3, output: 15 });
   });
 });

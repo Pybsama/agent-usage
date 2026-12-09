@@ -79,13 +79,6 @@ describe("the seed reads the merge's own landed expectation off the verb-flags r
     expect(scanArm(entries, [1])).toEqual([{ id: "tu_s", ok: 1, queued: 0 }]);
   });
 
-  test("the row carries the flags line and the landed line", () => {
-    const evs = entries.flatMap((e) => pipelineEventsFromEntry(e, ctx, newPipelineScanState()));
-    expect(evs.find((e) => e.kind === "verb-flags")!.quote).toBe(
-      'plain\nlanded {"subject":"Ship it (#5)","logLast":true}',
-    );
-  });
-
   test("a v32 row never reads its quote; a v27-v31 row reads it for landed", () => {
     const q = "gh pr merge 5 --squash --subject 'From the quote (#5)'";
     const landed = (flags: string, markersVersion: number) =>

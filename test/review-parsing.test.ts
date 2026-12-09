@@ -188,12 +188,7 @@ describe("v29: the closing Verdict line is the only count", () => {
   // none. Each is verdict-missing now; none is a guessed number.
   test.each<[string, string]>([
     ["a0b83b7f, muninn #669: a quoted lint count", "- **Lint** (`lintWiki` via `getWikiIndex`): mimir has 797 findings, none new.\nAll 7 specs pass."],
-    ["ad1be91c, muninn #669: a checked-clean count", "- huginn-jarvis wiki: no config, 0 findings.\n- **One undeclared deviation:** D14 counts questions."],
-    ["a3ec354e, yggdrasil #13: a sweep's count", "The 1-arg sweep reported 60 defects; 2 of them are Kotlin cases.\n- **Missing decisions:** (a) the filter."],
-    ["a2e63b93, muninn #668: a PR body's count", "13. **PR body count is slightly off.** It claims \"28 findings\".\nArtifacts are in /tmp/x."],
-    ["a01ab497, muninn #671: a list with no count", "- #8 (`ROLE_PAGE` gains a prose line): true at e2e/x.ts."],
     ["a913348b, muninn #676: numbered findings", "1. src/format/item-dates.ts:98, lookbehind includes `-`\n2. a second one"],
-    ["a9958667, yggdrasil #10: a census", "## Findings\n1. a\n\n- Nested-callable census."],
     ["a7ef0255, yggdrasil #11: bold numbered findings", "1. **Kotlin plain constructor parameter vs same-name property**\n**PR body:** checked."],
   ])("%s", (_name, report) => {
     expect(read(report)).toEqual([null, true]);

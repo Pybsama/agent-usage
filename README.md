@@ -189,7 +189,7 @@ The detail lives under [`docs/`](./docs); this README is the map.
   `pricing.ts` (static price table — **edit prices here**).
 - `test/` — `*.test.ts` suites: most `src/` modules have a namesake, but about
   60% of the suites are named for a feature, script or review round instead
-  (`fix-round*`, `ledger-counts-v30*`, `review5-p6`), so grep for a symbol
+  (`r20-p4-fix1b1`, `markers-v35`, `review5-p6`), so grep for a symbol
   rather than guessing a file name. `fixtures/` holds real transcript samples.
 - `scripts/` — `*.sh` capture hooks (status line / hook events) + `*.ts` one-shot tools.
 - `deploy/` — four LaunchAgent plists + one systemd user unit, rendered from

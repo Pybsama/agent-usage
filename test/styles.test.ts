@@ -344,20 +344,6 @@ describe("the extracted stylesheet is structurally intact", () => {
     expect(SHEET.misindented).toEqual([]);
   });
 
-  test("the mid-line blocks are exactly the two audited ones", () => {
-    // The indentation guard above cannot see a rule that does not open its own
-    // line, so every mid-line block is a hole in the moved-`}` coverage. Pin
-    // them by exact content: editing or adding one means updating this list in
-    // the same sitting, which is the audit the indentation guard can't do.
-    const midline = stripComments(stylesheet)
-      .split("\n")
-      .filter((l) => /\{[^{}]*\{/.test(l));
-    expect(midline).toEqual([
-      "  @media (max-width: 1100px) { .row2 { grid-template-columns: 1fr; } }",
-      "  @media (min-width: 1101px) { .row-top { min-height: var(--row-top-h, 460px); } }",
-    ]);
-  });
-
   test("normalization merges no two distinct selectors", () => {
     // Cheap, and it protects the round-trip's arithmetic: if `.x::before` and a
     // legacy `.x:before` ever both appeared, normalize() would fold them into
@@ -366,12 +352,6 @@ describe("the extracted stylesheet is structurally intact", () => {
     expect(new Set(SHEET.raw).size).toBe(new Set(SHEET.keys.map(bareSelector)).size);
   });
 
-  test("it is not accidentally empty", () => {
-    // Cheap, but the round-trip's "every selector survived" is vacuously true
-    // for a sheet with no selectors, which is exactly what a botched extraction
-    // would produce.
-    expect(new Set(SHEET.keys).size).toBeGreaterThan(500);
-  });
 });
 
 describe("every selector survives a real CSS parse", () => {

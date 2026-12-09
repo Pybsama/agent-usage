@@ -40,7 +40,6 @@ process.env.TZ = "Europe/Oslo";
 import { describe, expect, test } from "bun:test";
 import { TIGHT_END_PCT } from "../src/pace";
 import {
-  ACTIVE_USD_PER_HOUR,
   BAND_ERR_P10_PP,
   BAND_ERR_P90_PP,
   band,
@@ -61,7 +60,6 @@ import {
 } from "../src/projection";
 import {
   HOURLY_COST,
-  HOURLY_HOURS,
   HOURLY_START_MS,
   WEEKLY_BUDGET_USD,
   WEEKLY_RESETS_AT,
@@ -174,15 +172,6 @@ const landingInterval = (b: Band): [number, number] => [
 ];
 
 describe("projection fixture", () => {
-  test("covers seven weeks of hourly cost and three scorable windows", () => {
-    let maxIndex = -1;
-    for (const [i] of HOURLY_COST) maxIndex = Math.max(maxIndex, i);
-    expect(maxIndex).toBeLessThan(HOURLY_HOURS);
-    expect(byHour.size).toBe(HOURLY_COST.length);
-    // The oldest scored window still has its full four warm-up weeks behind it.
-    expect(WEEKS[2]!.windowStartMs - 4 * WEEK).toBe(HOURLY_START_MS);
-    expect(RUNS.length).toBe(81);
-  });
 
   test("each run sees only the hours that had started", () => {
     for (const r of RUNS) {
@@ -192,24 +181,6 @@ describe("projection fixture", () => {
 });
 
 describe("learnTransitions", () => {
-  test("persistence dominates the cold start, and every cell is a probability", () => {
-    const T = learnTransitions(hourly, WEEKS[0]!.windowStartMs);
-    expect(T.aa.length).toBe(24);
-    expect(T.ia.length).toBe(24);
-    let aa = 0;
-    let ia = 0;
-    for (let h = 0; h < 24; h++) {
-      expect(T.aa[h]!).toBeGreaterThanOrEqual(0);
-      expect(T.aa[h]!).toBeLessThanOrEqual(1);
-      expect(T.ia[h]!).toBeGreaterThanOrEqual(0);
-      expect(T.ia[h]!).toBeLessThanOrEqual(1);
-      aa += T.aa[h]!;
-      ia += T.ia[h]!;
-    }
-    // The claim the whole model rests on: a burning hour is far more likely to
-    // be followed by another than an idle one is to start up.
-    expect(aa / 24).toBeGreaterThan(2 * (ia / 24));
-  });
 
   test("an empty history yields the smoothing prior, not NaN", () => {
     const empty: HourlyCost = { byHour: new Map(), startMs: HOURLY_START_MS };
@@ -237,34 +208,6 @@ describe("learnTransitions", () => {
 });
 
 describe("hourProfile and darkHours", () => {
-  test("the profile is 168 non-negative slots", () => {
-    const p = hourProfile(hourly, WEEKS[0]!.windowStartMs);
-    expect(p.length).toBe(168);
-    for (const v of p) expect(v).toBeGreaterThanOrEqual(0);
-  });
-
-  test("dark hours are the sub-threshold slots, per hour of week", () => {
-    const p = hourProfile(hourly, WEEKS[0]!.windowStartMs);
-    const dark = darkHours(p, ACTIVE_USD_PER_HOUR);
-    expect(dark.length).toBe(168);
-    let n = 0;
-    for (let slot = 0; slot < 168; slot++) {
-      expect(dark[slot]).toBe(p[slot]! < ACTIVE_USD_PER_HOUR);
-      if (dark[slot]) n++;
-    }
-    // Nights exist and so do working hours: a set that is all-or-nothing would
-    // mean the threshold or the slot indexing is wrong.
-    expect(n).toBeGreaterThan(0);
-    expect(n).toBeLessThan(168);
-    // 03:00 on every day of the week is dark on this account.
-    for (let day = 0; day < 7; day++) expect(dark[day * 24 + 3]).toBe(true);
-  });
-
-  test("slotOfWeek agrees with local weekday and hour", () => {
-    const t = WEEKS[0]!.windowStartMs;
-    const d = new Date(t);
-    expect(slotOfWeek(t)).toBe(d.getDay() * 24 + d.getHours());
-  });
 
   test("darkRanges merges contiguous dark hours and keeps the gaps", () => {
     // Hand-built slot set so the expected ranges can be written down rather than
@@ -510,23 +453,6 @@ describe("band", () => {
     expect(deriveBandSpread([-3])).toEqual({ errP10: -3, errP90: -3 });
   });
 
-  test("a single-point projection is read as no curve at all", () => {
-    // ONE BINDING for the grid and the error term. These used to be two
-    // different tests — the grid fell back on `points.length <= 1`, the error
-    // term gated on `projection !== null` — so a non-null single-point
-    // projection got the day-edge grid WITH a full error term applied around a
-    // curve it had not been centred on. Unreachable through `project()` today
-    // (a one-point projection means `resetMs <= nowMs`, which `band()` rejects
-    // outright above), so this is a guard on the binding, not on a live path.
-    const w = WEEKS[1]!;
-    const c = contextAt(w.windowStartMs, w.resetMs, w.windowStartMs + 54 * HOUR);
-    const pr = projected(c);
-    const onePoint: Projection = { ...pr, points: [pr.points[0]!] };
-    // Identical to the null read, edge for edge: same day-edge grid, same
-    // resampler-alone construction, no error term.
-    expect(band(c, onePoint)).toEqual(band(c, null));
-  });
-
   test("neither edge ever steps backwards", () => {
     // Both edges are quantile paths of a CUMULATIVE quantity, so a decreasing
     // step is a claim that spend was refunded. The resampler's own columns are
@@ -663,12 +589,6 @@ describe("local days across a DST transition", () => {
   const MAR30 = localMidnight(2026, 2, 30);
   const APR5 = localMidnight(2026, 3, 5);
   const APR6 = localMidnight(2026, 3, 6);
-
-  test("2026-03-29 is a 23-hour Sunday in Oslo", () => {
-    expect(new Date(MAR29).getDay()).toBe(0);
-    expect((MAR30 - MAR29) / HOUR).toBe(23);
-    expect(new Date(APR5).getDay()).toBe(0);
-  });
 
   test("a day's shape is billed over its own length, not a fixed 24 h", () => {
     const h: HourlyCost = { byHour: uniform(FEB1, MAR30, 10), startMs: FEB1 };

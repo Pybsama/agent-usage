@@ -5,7 +5,6 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIRM_EXPORT_FILE, formatExportLog, runConfirmExport } from "../src/confirm-export";
 import { buildPipelineLedger } from "../src/pipeline-ledger";
 import { SqliteStore } from "../src/store";
 
@@ -54,58 +53,3 @@ describe("item 1: /api/merges keys a <known>-<suffix> row as the ledger does", (
   });
 });
 
-const T0 = "2026-10-19T12:00:00.000Z";
-const merged = (pr: number, login: string) => ({
-  number: pr,
-  title: `PR ${pr}`,
-  mergedAt: "2026-10-01T13:53:11Z",
-  mergeCommit: { oid: `sha${pr}` },
-  author: { login },
-  mergedBy: { login },
-});
-const openEntry = (pr: number, login: string) => ({ number: pr, state: "OPEN", headRefName: `b${pr}`, author: { login } });
-
-async function exportWith(mergedList: unknown[], openList: unknown[]) {
-  const dir = mkdtempSync(join(tmpdir(), "r15-fix2b2-x-"));
-  try {
-    const out = join(dir, CONFIRM_EXPORT_FILE);
-    const result = await runConfirmExport({
-      out,
-      slugs: ["example-org/meadow-api"],
-      owners: ["example-org"],
-      host: "macpro",
-      sinceIso: "2026-07-21T00:00:00Z",
-      whoami: async () => ({ ok: true, login: "RuneLind" }),
-      runGh: async () => ({ ok: true, out: JSON.stringify(mergedList), openOut: JSON.stringify(openList) }),
-      now: () => Date.parse(T0),
-      limit: 3,
-    });
-    return formatExportLog(result, out, "2026-07-21T00:00:00Z", T0).slice(1);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-describe("item 3: both truncation lines print the --limit passed", () => {
-  test("3 raw merged PRs, 1 of them the user's, at --limit 3: the merged line says --limit 3", async () => {
-    const lines = await exportWith([merged(30, "RuneLind"), merged(29, "colleague"), merged(28, "colleague")], []);
-    expect(lines).toEqual([`${T0} confirm-export: example-org/meadow-api: TRUNCATED at --limit 3`]);
-  });
-
-  test("an open list of 4 answered at --limit 3: the open line says --limit 3", async () => {
-    const open = [openEntry(100, "RuneLind"), openEntry(99, "c"), openEntry(98, "c"), openEntry(97, "c")];
-    const lines = await exportWith([], open);
-    expect(lines).toEqual([`${T0} confirm-export: example-org/meadow-api: open list TRUNCATED at --limit 3`]);
-  });
-
-  test("a repo with both lists truncated prints both lines", async () => {
-    const lines = await exportWith(
-      [merged(30, "RuneLind"), merged(29, "c"), merged(28, "c")],
-      [openEntry(100, "RuneLind"), openEntry(99, "c"), openEntry(98, "c")],
-    );
-    expect(lines).toEqual([
-      `${T0} confirm-export: example-org/meadow-api: TRUNCATED at --limit 3`,
-      `${T0} confirm-export: example-org/meadow-api: open list TRUNCATED at --limit 3`,
-    ]);
-  });
-});

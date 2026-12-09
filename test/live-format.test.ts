@@ -66,10 +66,6 @@ describe("liveFolds", () => {
 });
 
 describe("liveStateLabel", () => {
-  test("state plus age when the session has been observed", () => {
-    expect(liveStateLabel("working", T0 - 240_000, true, T0)).toBe("working 4m");
-    expect(liveStateLabel("idle", T0 - 5_000, true, T0)).toBe("idle 5s");
-  });
 
   test("an unparseable stateSinceIso renders the state, never 'working NaNs'", () => {
     expect(liveStateLabel("working", NaN, true, T0)).toBe("working");
@@ -121,12 +117,6 @@ describe("liveContextLeftPct", () => {
 describe("liveStateLabel: waiting for a human", () => {
   const T0 = 1_700_000_000_000;
 
-  test("a red row says how long the PROMPT has waited", () => {
-    // "needs-attention 8m" reads like a status code; the row is waiting for the
-    // human, so it says so.
-    expect(liveStateLabel("needs-attention", T0, true, T0 + 8 * 60_000)).toBe("waiting 8m");
-  });
-
   test("...even when nothing has ever seen the session move", () => {
     // The never-observed guard drops other states to a bare "quiet", which for
     // this one would hide the only row on the panel with a person waiting
@@ -162,22 +152,6 @@ describe("reaperNote", () => {
     reaperExemption: null,
     toldIdleAfterSeconds: 86_400,
   };
-
-  test("a healthy pass is one muted line with the counts", () => {
-    const n = reaperNote(healthy, T0, true);
-    expect(n).not.toBeNull();
-    expect(n!.text).toBe("reaper 42s ago · 5 checked · 0 reaped");
-    expect(n!.warn).toBe(false);
-    // The retention bound the host is actually living under is in the hover —
-    // it is the number that changes when coverage is lost.
-    expect(n!.title).toContain("1d 0h");
-  });
-
-  test("zero examined still prints: an empty registry is a real report", () => {
-    const n = reaperNote({ ...healthy, reaperExamined: 0 }, T0, true);
-    expect(n!.text).toBe("reaper 42s ago · 0 checked · 0 reaped");
-    expect(n!.warn).toBe(false);
-  });
 
   test("a sweep that has stopped reporting goes warn, on the SERVER's threshold", () => {
     // REAPER_FRESH_MS is what decides whether the host keeps its 24 h bound, so

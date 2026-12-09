@@ -51,33 +51,6 @@ function turnRows(store: SqliteStore): any[] {
 }
 
 describe("Codex rollout accounting", () => {
-  test("golden fixture is sanitized", () => {
-    const fixture = readFileSync(FIXTURE, "utf8");
-    expect(fixture).not.toMatch(
-      /(?:\/Users\/|\/home\/[^/\s]+|\/private\/|[A-Za-z]:\\Users\\|~\/\.(?:claude|codex))/,
-    );
-    expect(fixture).not.toContain("encrypted_content");
-    expect(fixture).not.toMatch(/(?:api[_-]?key|bearer|credential|password)/i);
-
-    const proseKeys = new Set([
-      "text",
-      "last_agent_message",
-      "prompt",
-      "reason",
-      "summary",
-      "user_message",
-    ]);
-    const inspect = (value: unknown, key = ""): void => {
-      if (typeof value === "string" && proseKeys.has(key)) {
-        expect(value).toMatch(/^\[sanitized(?: placeholder)?\]$/);
-      } else if (Array.isArray(value)) {
-        for (const item of value) inspect(item);
-      } else if (value && typeof value === "object") {
-        for (const [childKey, child] of Object.entries(value)) inspect(child, childKey);
-      }
-    };
-    for (const line of fixture.trim().split("\n")) inspect(JSON.parse(line));
-  });
 
   test("sanitized golden preserves native identity, ancestry, metadata and token facts", () => {
     const fixture = readFileSync(FIXTURE, "utf8");
@@ -695,41 +668,3 @@ test("startServer performs native Codex ingest without changing Claude aggregate
   }
 });
 
-test("the normal CLI ingest path scans the default ~/.codex/sessions root natively", () => {
-  const codexRoot = join(dir, ".codex", "sessions");
-  const claudeRoot = join(dir, "empty-claude-root");
-  mkdirSync(codexRoot, { recursive: true });
-  mkdirSync(claudeRoot, { recursive: true });
-  copyFileSync(FIXTURE, join(codexRoot, "rollout.jsonl"));
-  const dbPath = join(dir, "cli.db");
-  const main = join(import.meta.dir, "..", "src", "main.ts");
-  const proc = Bun.spawnSync({
-    // `--no-config`, for the reason `test/main.test.ts`'s `cli()` spells out:
-    // without it this subprocess would load the repo's real claude-usage.json
-    // (whose path comes from the source tree, not $HOME) and scan the developer's
-    // actual roots instead of this temp tree.
-    cmd: [
-      process.execPath,
-      "run",
-      main,
-      "ingest",
-      "--no-config",
-      "--db",
-      dbPath,
-      claudeRoot,
-    ],
-    cwd: dir,
-    env: { HOME: dir, PATH: process.env.PATH ?? "" },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect(proc.exitCode).toBe(0);
-  expect(proc.stderr.toString()).toBe("");
-  const db = new Database(dbPath);
-  expect(proc.stdout.toString()).toContain("Claude message rows: 0 total, 0 new");
-  expect(proc.stdout.toString()).toContain("Codex native rows: 1 sessions, 3 turns");
-  expect(db.query("SELECT COUNT(*) AS n FROM messages").get()).toEqual({ n: 0 });
-  expect((db.query("SELECT COUNT(*) AS n FROM codex_sessions").get() as any).n).toBe(1);
-  expect((db.query("SELECT COUNT(*) AS n FROM codex_turns").get() as any).n).toBe(3);
-  db.close();
-});

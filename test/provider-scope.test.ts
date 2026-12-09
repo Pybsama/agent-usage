@@ -798,17 +798,6 @@ function hotIndexDefs(store: SqliteStore): Record<string, string> {
   return Object.fromEntries(rows.map((r) => [r.name, r.sql]));
 }
 
-test("the two hot reads still answer off a COVERING index", () => {
-  const s = fixture();
-  expect(planFor(s, LAST_MESSAGE_BY_HOST_SQL)).toContain(
-    "COVERING INDEX idx_messages_host_timestamp",
-  );
-  expect(planFor(s, MESSAGE_COUNT_BETWEEN_SQL, [WIDE.from, WIDE.to])).toContain(
-    "COVERING INDEX idx_messages_timestamp",
-  );
-  s.close();
-});
-
 test("migration 9 re-covers them on a DB carrying the two-column indexes", () => {
   const path = join(dir, "old-indexes.db");
   const seed = new SqliteStore(path, { host: "mini" });

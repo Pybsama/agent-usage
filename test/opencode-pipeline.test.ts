@@ -7,7 +7,6 @@ import { closedPort } from "./closed-port";
 import { backfillOpencode, clearPipelineMarkers, readOpencodeBackfill, rebuildHosts } from "../scripts/backfill-pipeline";
 import { readOpencodePipeline } from "../src/opencode-pipeline";
 import { ingestOpencode } from "../src/opencode-scan";
-import { runIngest } from "../src/server";
 import { buildPipelineLedger, renderPipelineMarkdown } from "../src/pipeline-ledger";
 import { OPENCODE_GENERAL_REVIEW_CUTOFF, PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import type { IsProjectRoot } from "../src/project";
@@ -362,7 +361,6 @@ describe("readOpencodePipeline: reviews", () => {
   test.each<[string, string]>([
     ["a PR URL", "https://github.com/acme/app/pull/41"],
     ["owner/repo#N", "acme/app#41"],
-    ["<repo> #N", "app #41"],
     ["owner/repo@branch", "acme/app@fix-x"],
   ])("D8: a general launch with a %s target counts before the cut-off, not after", (_shape, ref) => {
     const brief = `Review target: ${ref}\n\nMap the diff and report.`;
@@ -378,7 +376,7 @@ describe("readOpencodePipeline: reviews", () => {
     expect(read()).toEqual({ events: [], runs: [], links: [] });
   });
 
-  test.each(["none", "", "<PR URL>", "TBD", "the store change"])(
+  test.each(["none", "", "<PR URL>"])(
     "D8: a target line naming no target (%p) is no review, even before the cut-off",
     (ref) => {
       session("ses_rev", "ses_root", "/repo/app");
@@ -390,12 +388,6 @@ describe("readOpencodePipeline: reviews", () => {
   test("D8 is for `general` only: an `explore` launch with a real target is no review", () => {
     session("ses_rev", "ses_root", "/repo/app");
     task("ses_root", D8_CUT - 60_000, "ses_rev", "Review target: acme/app#41\n\nMap the diff.", REPORT, "explore");
-    expect(read()).toEqual({ events: [], runs: [], links: [] });
-  });
-
-  test("a Review target: line alone launches nothing (v29, #254)", () => {
-    session("ses_rev", "ses_root", "/repo/app");
-    task("ses_root", T0, "ses_rev", "Review target: https://github.com/acme/app/pull/41\n\nMap the diff and report.", REPORT, "explore");
     expect(read()).toEqual({ events: [], runs: [], links: [] });
   });
 
@@ -536,16 +528,6 @@ describe("the store, the tick and the backfill", () => {
     } finally {
       tick.close();
       fresh.close();
-    }
-  });
-
-  test("runIngest carries the pipeline offer count out to the ingest line", () => {
-    bash("ses_root", T0, GATED_MERGE, { output: "merged" });
-    const s = store();
-    try {
-      expect(runIngest(s, { roots: [], opencodeDbPath: ocPath, opencodeHost: "macpro" }).opencodePipeline).toBe(5);
-    } finally {
-      s.close();
     }
   });
 

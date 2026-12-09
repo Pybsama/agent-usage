@@ -21,7 +21,6 @@ import {
   type LedgerConfirm,
   type LedgerEvent,
   type LedgerInput,
-  type LedgerReview,
 } from "../src/pipeline-ledger";
 import { PIPELINE_MARKERS_VERSION } from "../src/pipeline-markers";
 import { SqliteStore } from "../src/store";
@@ -57,20 +56,6 @@ const confirm = (pr: number, subject: string, mergedAt: string | null, over: Par
 });
 const ledger = (over: Partial<LedgerInput>) =>
   buildPipelineLedger({ merges: [], gates: [], reviewTyped: [], reviews: [], confirms: [], campaignSessions: new Set(), ...over });
-const review = (sessionId: string, at: string, over: Partial<LedgerReview> = {}): LedgerReview => ({
-  toolUseId: `tu_r_${sessionId}_${at}`,
-  sessionId,
-  timestamp: at,
-  prNumber: null,
-  repo: null,
-  project: "/acme/skatt",
-  agentId: `ag_${sessionId}_${at}`,
-  findingsCount: 2,
-  empirical: true,
-  verdictQuote: "Verdict: 2 findings",
-  hasVerdict: true,
-  ...over,
-});
 
 /** A store in a scratch directory, and its events written the way ingest writes them. */
 function scratchStore() {
@@ -387,22 +372,6 @@ if (a[0] === "pr" && a[1] === "view") {
       expect(Date.parse(GH_3625) - Date.parse(COMMITTED_3625)).toBe(1138_000);
     });
 
-    test("a source='gh' row keeps gh's mergedAt and is never dated from git", async () => {
-      fakeGh({ "example-org/meadow-api#3625": { mergedAt: GH_3625, oid: sha } });
-      insert(3625, sha, "gh");
-      await backfillMergedAt(new Database(dbPath), cfg(), { dryRun: false, gh: true });
-      expect(merged()).toEqual([{ pr: 3625, m: "2026-11-17T09:38:06.000Z", a: 0 }]);
-    });
-
-    test("a second run writes nothing", async () => {
-      fakeGh({ "example-org/meadow-api#3625": { mergedAt: GH_3625, oid: sha } });
-      insert(3625, sha, null);
-      const db = new Database(dbPath);
-      await backfillMergedAt(db, cfg(), { dryRun: false, gh: true });
-      const again = await backfillMergedAt(db, cfg(), { dryRun: false, gh: true });
-      db.close();
-      expect(again.written).toBe(0);
-    });
   });
 });
 
@@ -796,14 +765,6 @@ describe("finding 10: E11 against the earliest block, compositions included", ()
     expect(l.merges.map((m) => [m.via, m.state])).toEqual([["merge-cmd", "merged"]]);
   });
 
-  test("the phantom stays refused: a command-only row confirmed by a July merge (claude-usage #1, eaab8321)", () => {
-    const l = ledger({
-      // Refused by the merge-gate hook (fix round 2 batch 1: E11's only rows).
-      merges: [ev("merge-cmd", day(27, 21, 57), { sessionId: "eaab8321", prNumber: 1, quote: "gh pr merge 1 --squash", hookRefused: 1 })],
-      confirms: [confirm(1, "Add JSONL parser core library (#1)", "2026-07-05T16:41:51.000Z")],
-    });
-    expect(l.merges.map((m) => [m.state, m.confirm])).toEqual([["merge-unconfirmed", null]]);
-  });
 });
 
 /**
@@ -822,18 +783,6 @@ describe("finding c: E11 on an approximate merge time", () => {
   test("GitHub's time 40 min before it still refuses it", () => {
     const l = ledger({ merges: cmd(), confirms: [confirm(12, subj, day(19, 11, 50))] });
     expect(l.merges.map((m) => m.state)).toEqual(["merge-unconfirmed"]);
-  });
-  test("an approximate July merge against a November command (the phantom) is still refused, here and on /api/merges", () => {
-    const { s, put, done } = scratchStore();
-    try {
-      const id = put("merge-cmd", "eaab", day(27, 21, 57), { prNumber: 1, project: "/cu", repo: "/cu", quote: "gh pr merge 1 --squash" });
-      put("hook-refused", "eaab", day(27, 21, 57), { toolUseId: id, quote: "PreToolUse:Bash hook error" });
-      s.upsertMergeConfirm({ project: "/cu", prNumber: 1, sha: "abc", subject: "Add JSONL parser core library (#1)", confirmedAt: day(28), mergedAt: "2026-07-05T16:41:51.000Z", mergedAtApprox: true });
-      expect(buildPipelineLedger(s.ledgerInputForSessions(["eaab"])).merges.map((m) => m.state)).toEqual(["merge-unconfirmed"]);
-      expect(s.mergesForSessions(["eaab"]).map((r) => r.subject)).toEqual([null]);
-    } finally {
-      done();
-    }
   });
   test("/api/merges agrees: an approximate time 40 min early confirms the command row", () => {
     const { s, put, done } = scratchStore();

@@ -83,9 +83,6 @@ function freshStore(): SqliteStore {
 }
 
 describe("the month boundary", () => {
-  test("monthEndInstant is the 1st of the NEXT month, local midnight", () => {
-    expect(monthEndInstant(at(2026, 8, 8)).getTime()).toBe(new Date(2026, 9, 1).getTime());
-  });
 
   // The one case an arithmetic `+1 month` gets wrong without a branch. `Date`
   // normalizes month 12 into January of the next year, which is why there is
@@ -219,17 +216,6 @@ describe("the pacing block", () => {
     s.close();
   });
 
-  // The projection is deliberately withheld: `project()`'s chain and its band
-  // were backtested on Claude's weekly window only. `paceNotes` branches on
-  // this field, so a non-null one here would silently print clock-time
-  // "empty ~tomorrow 09:12" verdicts off an unbacktested model.
-  test("no hour-by-hour projection rides along", () => {
-    const s = freshStore();
-    s.upsert(row("m1", 2_000_000, at(2026, 8, 3), OPENCODE_PROVIDER));
-    expect(buildOpencodeBudget(s, at(2026, 8, 8), 400)!.pace!.projection).toBeNull();
-    s.close();
-  });
-
   // THE SLICE WIDTH IS PINNED TO SEVEN DAYS, and the expected value is a
   // LITERAL. Computing it from `RECENT_BURN_MONTHLY_SECONDS` — which the first
   // draft did — makes the assertion self-referential: it then passes at 3, 4 or
@@ -311,12 +297,6 @@ describe("the first 48 hours report no pace", () => {
     expect(buildOpencodeBudget(s, atGate, 400)!.pace).not.toBeNull();
     expect(buildOpencodeBudget(s, new Date(atGate.getTime() - 1), 400)!.pace).toBeNull();
     s.close();
-  });
-
-  // 48 h, not 15 min. `MIN_RECENT_SECONDS` was calibrated against a 5-hour
-  // window (5% of it); against a month it is 0.03%, so it gates nothing here.
-  test("the gate is two days, not the shared recent-slice floor", () => {
-    expect(PACE_MIN_ELAPSED_SECONDS).toBe(48 * 3600);
   });
 
   // elapsedFraction is top-level precisely so it outlives the gate; a card that

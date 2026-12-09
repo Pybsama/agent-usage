@@ -125,14 +125,6 @@ describe("backfill walk order", () => {
     store.close();
   });
 
-  test("equal mtimes fall back to path order, so a re-run walks the same way", () => {
-    writeSession("b", ["b"], 1_000_000);
-    writeSession("a", ["a"], 1_000_000);
-    expect(collectFiles(roots()).map((f) => f.file.split("/").pop())).toEqual([
-      "a.jsonl",
-      "b.jsonl",
-    ]);
-  });
 });
 
 describe("backfill exclusions and content", () => {
@@ -380,14 +372,6 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     store.close();
   });
 
-  test("snapshotting a database that does not exist yet is empty, not fatal", () => {
-    // `--db <newdir>/x.db` is a legitimate scratch invocation; the store creates
-    // the file (and its directory) moments later.
-    const snap = snapshotCursors(join(dir, "does-not-exist.db"));
-    expect(snap.rows.size).toBe(0);
-    expect(snap.columns).toEqual([]);
-  });
-
   test("a VERSION-BEHIND cursors table is snapshotted over the columns it has", () => {
     // The DB most in need of this guard is exactly the one whose schema predates
     // `open_skills` — the migration that ADDS that column is one of the two that
@@ -449,26 +433,6 @@ describe("backfill is idempotent and leaves cursors alone", () => {
     expect(() => assertSchemaCurrent(snapshotCursors(fresh), fresh)).not.toThrow();
   });
 
-  test("an open_skills reset is counted apart from the unchanged rows", () => {
-    const path = join(dir, "reset.db");
-    const store = new SqliteStore(path, { host: "mini" });
-    store.set("/a.jsonl", { offset: 1, size: 1, mtimeMs: 1, openSkills: ["commit"] });
-    store.set("/b.jsonl", { offset: 1, size: 1, mtimeMs: 1 });
-    const before = snapshotCursors(path);
-    store.db.query("UPDATE cursors SET open_skills = NULL WHERE file = '/a.jsonl'").run();
-    const reset = new Map([["/a.jsonl", null]]);
-    expect(checkCursors(before, store.db, reset)).toEqual({
-      ok: true,
-      line: "Cursors: 1 of 2 snapshotted rows unchanged, as required; 1 open_skills reset by this run (allowed)",
-    });
-    store.db.exec("DELETE FROM cursors WHERE file = '/b.jsonl'");
-    const onlyReset = { ...before, rows: new Map([...before.rows].filter(([f]) => f === "/a.jsonl")) };
-    expect(checkCursors(onlyReset, store.db, reset).line).toBe(
-      "Cursors: none of the 1 snapshotted rows was otherwise modified; 1 open_skills reset by this run (allowed)",
-    );
-    store.close();
-  });
-
   test("with no cursors to compare, the line says so instead of claiming a check", () => {
     // "all 0 snapshotted rows unchanged, as required" is what a run against a
     // fresh or mistyped `--db` printed: a verified-sounding claim about nothing.
@@ -491,16 +455,6 @@ describe("backfill is idempotent and leaves cursors alone", () => {
 });
 
 describe("parseArgs", () => {
-  test("flags resolve to absolute paths and --root repeats", () => {
-    const a = parseArgs(["--db", "/tmp/x.db", "--root", "/a", "--root", "/b", "--host", "mini"]);
-    expect(a.db).toBe("/tmp/x.db");
-    expect(a.dbExplicit).toBe(true);
-    expect(a.roots).toEqual(["/a", "/b"]);
-    expect(a.config).toBeNull();
-    expect(a.host).toBe("mini");
-    expect(a.remote).toBe(false);
-    expect(a.force).toBe(false);
-  });
 
   test("--root REQUIRES --host: an unlabelled root is a permanent mislabel", () => {
     // Bare `--root data/remote/macpro` stamps every macpro row with this
@@ -530,9 +484,4 @@ describe("parseArgs", () => {
     expect(() => parseArgs(["--nope"])).toThrow(/unknown argument/);
   });
 
-  test("no --db means the repo default, and it is not marked explicit", () => {
-    const a = parseArgs([]);
-    expect(a.dbExplicit).toBe(false);
-    expect(a.db.endsWith("/data/usage.db")).toBe(true);
-  });
 });

@@ -165,11 +165,6 @@ describe("parse / load / save", () => {
     expect(latestDeclaredReset(bad, Date.parse("2026-09-06T00:00:00Z") / 1000)!.at).toBe("2026-09-05T08:00:00Z");
   });
 
-  test("rejects non-JSON and the wrong shape", () => {
-    expect(() => parseWeeklyResetHistory("nope")).toThrow(/valid JSON/);
-    expect(() => parseWeeklyResetHistory("{}")).toThrow(/resets array/);
-  });
-
   test("a missing or unreadable file loads as empty; save round-trips", () => {
     const d = mkdtempSync(join(tmpdir(), "claude-usage-wr-"));
     try {

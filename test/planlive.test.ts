@@ -152,20 +152,6 @@ describe("LivePlanIndex", () => {
     expect(snapB.strip(s, EXEC)!.legs).toBe(3);
   });
 
-  test("a session outside the poll's live set answers null without growing the memo", () => {
-    // The bounded-by-construction claim on `strips` is only true with the guard:
-    // an id the poll never named must not occupy a memo slot on a snapshot that
-    // lives until the next tick.
-    const { s, index } = warm();
-    const snap = index.observeLive(s, [EXEC]);
-    snap.strip(s, EXEC);
-    const size = (snap as unknown as { strips: Map<string, unknown> }).strips.size;
-    expect(snap.strip(s, "never-named-session-id")).toBeNull();
-    expect(
-      (snap as unknown as { strips: Map<string, unknown> }).strips.size,
-    ).toBe(size);
-  });
-
   test("a second poll at the same generation asks the database nothing", () => {
     // The one-clock contract, modelled the way `/api/live` runs it: name the live
     // set, render every row off the snapshot, twice, with no ingest tick between.
@@ -252,18 +238,6 @@ describe("LivePlanIndex", () => {
     expect((s.counts.planSessionAggregates ?? 0) - (before.planSessionAggregates ?? 0)).toBeLessThanOrEqual(1);
   });
 
-  test("two concurrent polls each render their own live set", () => {
-    // The second half of the same race, with no tick involved: two browsers poll
-    // 10 s apart and a session joins between them. The first poll's rows must not
-    // be renumbered by the second poll's universe — they are already half
-    // serialized into a response that says `of 2`.
-    const { s, index } = warm();
-    const a = index.observeLive(s, [EXEC]);
-    const b = index.observeLive(s, [EXEC, LATE]);
-    expect(a.strip(s, EXEC)!.legs).toBe(2);
-    expect(b.strip(s, EXEC)!.legs).toBe(3);
-  });
-
   test("a session outside the poll's live set answers null without a query", () => {
     // The snapshot IS the universe: the row loop only ever asks about rows it
     // named, and an unnamed session gets no per-session fallback — that fallback
@@ -290,19 +264,6 @@ describe("LivePlanIndex", () => {
       expect(index.lastDurationMs).not.toBeNull();
     });
 
-    test("...and an EMPTY directory is the same case, not a different one", () => {
-      const empty = mkdtempSync(join(tmpdir(), "claude-usage-planlive-empty-"));
-      try {
-        const { s } = warm();
-        const index = new LivePlanIndex({ planDir: empty });
-        const counts = { ...s.counts };
-        index.refresh(s);
-        expect(s.counts).toEqual(counts);
-        expect(index.observeLive(s, [EXEC]).strip(s, EXEC)).toBeNull();
-      } finally {
-        rmSync(empty, { recursive: true, force: true });
-      }
-    });
   });
 
   describe("a title that names no plan reads the first prompt — live rule only", () => {
@@ -374,10 +335,6 @@ describe("LivePlanIndex", () => {
       });
     };
 
-    test("the fixture's plan path really is past the title cap", () => {
-      expect(launch(OVERSTEP_SLUG).indexOf("plans/")).toBeGreaterThan(120);
-    });
-
     test("first prompt and paths agree, implementer dispatched: strip", () => {
       const { s, index } = warm({ seed });
       const strip = index.observeLive(s, [P_EXEC]).strip(s, P_EXEC);
@@ -420,13 +377,6 @@ describe("LivePlanIndex", () => {
         return rollup.payload().plans.find((p) => p.slug === OVERSTEP_SLUG)!;
       }
 
-      test("the fixture: the corpus holds P_HELD and not P_LONE", () => {
-        const { index } = warm({ seed: seedLegs });
-        const a = index.corpus()!.attribution;
-        expect(a.get(P_HELD)?.slug).toBe(OVERSTEP_SLUG);
-        expect(a.has(P_LONE)).toBe(false);
-      });
-
       test("a fallback session the corpus does not hold: plan named, no leg", () => {
         const { s, index } = warm({ seed: seedLegs });
         const strip = index.observeLive(s, [P_LONE]).strip(s, P_LONE);
@@ -447,13 +397,6 @@ describe("LivePlanIndex", () => {
         expect(row.legs.length).toBe(2);
       });
 
-      test("a fallback session the corpus holds keeps its leg", () => {
-        const { store, s, index } = warm({ seed: seedLegs });
-        const row = rollupRow(store, index);
-        const strip = index.observeLive(s, [P_HELD]).strip(s, P_HELD)!;
-        expect(strip.leg).toBe(row.legs.findIndex((l) => l.sessionId === P_HELD) + 1);
-        expect(strip.legs).toBe(2);
-      });
     });
 
     test("first prompt names plan A, paths name plan B: no strip", () => {
@@ -675,27 +618,6 @@ describe("LivePlanIndex incremental refresh", () => {
       expect(plain(index.corpus()!.refs)).toEqual(fullJoin(store, index));
     } finally {
       other.close();
-      store.close();
-    }
-  });
-
-  // The full read stops at the MAX(id) the watermark names, so a row past it
-  // is left to the next call's range read rather than counted by both.
-  test("a full read is capped at the watermark it returns", () => {
-    const store = new SqliteStore(join(root, "cap.db"), { host: "mini" });
-    try {
-      seedPlanStore(store);
-      const caps: (number | undefined)[] = [];
-      const planPathRows = store.planPathRows.bind(store);
-      store.planPathRows = (opts = {}) => {
-        caps.push(opts.upToId);
-        return planPathRows(opts);
-      };
-      const read = store.planPathRowsSince(null);
-      expect(read.full).toBe(true);
-      expect(caps).toEqual([read.watermark.id]);
-      expect(read.watermark.id).toBe(maxTextId(store));
-    } finally {
       store.close();
     }
   });

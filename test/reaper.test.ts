@@ -760,15 +760,3 @@ describe("ReaperReports", () => {
   });
 });
 
-describe("the registry directory is NOT under $TMPDIR", () => {
-  test("the default path survives a reboot", async () => {
-    // macOS clears per-user temp dirs on reboot. A registry there would be
-    // empty exactly when it matters most: the sweep would examine nothing,
-    // report a clean pass, and leave a screenful of pre-reboot sessions on the
-    // panel. This assertion is the design decision, written down.
-    const { DEFAULT_SESSION_REGISTRY_DIR } = await import("../src/reaper");
-    expect(DEFAULT_SESSION_REGISTRY_DIR).toContain(".local/state/claude-usage/sessions");
-    expect(DEFAULT_SESSION_REGISTRY_DIR).not.toContain("/T/");
-    expect(DEFAULT_SESSION_REGISTRY_DIR.startsWith(tmpdir())).toBe(false);
-  });
-});

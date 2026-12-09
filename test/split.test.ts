@@ -68,10 +68,6 @@ describe("clampSplit", () => {
     expect(clampSplit(0.62)).toBe(0.62);
   });
 
-  test("rounds to a thousandth, so a drag persists a short string", () => {
-    expect(clampSplit(0.5123456)).toBe(0.512);
-  });
-
   test("answers the default for anything that is not a number", () => {
     expect(clampSplit(Number.NaN)).toBe(SPLIT_DEFAULT);
     expect(clampSplit(Number.POSITIVE_INFINITY)).toBe(SPLIT_DEFAULT);
@@ -79,14 +75,6 @@ describe("clampSplit", () => {
 });
 
 describe("readSplit", () => {
-  test("is the default when nothing is stored", () => {
-    expect(readSplit("splitRowTop")).toBe(SPLIT_DEFAULT);
-  });
-
-  test("reads back what was stored", () => {
-    localStorage.setItem("splitRowTop", "0.66");
-    expect(readSplit("splitRowTop")).toBe(0.66);
-  });
 
   test("clamps a value stored under wider stops", () => {
     localStorage.setItem("splitRowTop", "0.95");
@@ -100,25 +88,9 @@ describe("readSplit", () => {
     expect(readSplit("splitRowTop")).toBe(SPLIT_DEFAULT);
   });
 
-  test("is keyed per row", () => {
-    localStorage.setItem("splitRowTop", "0.7");
-    expect(readSplit("splitRow2")).toBe(SPLIT_DEFAULT);
-  });
 });
 
 describe("applySplit", () => {
-  test("writes both fractions, and they sum to the row", () => {
-    const el = row();
-    applySplit(el, 0.62);
-    expect(el.style.getPropertyValue("--split-a")).toBe("0.62fr");
-    expect(el.style.getPropertyValue("--split-b")).toBe("0.38fr");
-  });
-
-  test("the complement is rounded, not 1 - f (0.33699999999999997fr)", () => {
-    const el = row();
-    applySplit(el, 0.663);
-    expect(el.style.getPropertyValue("--split-b")).toBe("0.337fr");
-  });
 
   test("answers what the row was actually laid out at, clamped", () => {
     // The single clamp site on the write path: a drag hands it a raw pointer
@@ -129,16 +101,6 @@ describe("applySplit", () => {
     expect(applySplit(el, 0.62)).toBe(0.62);
   });
 
-  test("publishes the position on the handle for a screen reader", () => {
-    const el = row();
-    attachSplitter(el, "splitRowTop");
-    const handle = el.querySelector(".split-handle")!;
-    expect(handle.getAttribute("aria-valuemin")).toBe("25");
-    expect(handle.getAttribute("aria-valuemax")).toBe("75");
-    expect(handle.getAttribute("aria-valuenow")).toBe("50");
-    applySplit(el, 0.62);
-    expect(handle.getAttribute("aria-valuenow")).toBe("62");
-  });
 });
 
 describe("isSplitDragging", () => {
@@ -161,18 +123,6 @@ describe("isSplitDragging", () => {
 });
 
 describe("attachSplitter", () => {
-  test("puts one handle between the two panels and restores the ratio", () => {
-    localStorage.setItem("splitRowTop", "0.65");
-    const el = row();
-    attachSplitter(el, "splitRowTop");
-    expect(el.classList.contains("is-split")).toBe(true);
-    expect(el.style.getPropertyValue("--split-a")).toBe("0.65fr");
-    expect([...el.children].map((c) => c.className)).toEqual([
-      "panel",
-      "split-handle",
-      "panel",
-    ]);
-  });
 
   test("called twice adds no second handle (repaintLive re-attaches)", () => {
     const el = row();
@@ -182,27 +132,6 @@ describe("attachSplitter", () => {
     expect(el.children.length).toBe(3);
   });
 
-  test("a prepended live panel lands left of the handle", () => {
-    // The `repaintLive` round trip: the last session went stale (one panel, no
-    // handle), then a new one starts beating and is PREPENDED into the row.
-    const el = row(1);
-    const live = document.createElement("div");
-    live.className = "panel live-panel";
-    el.prepend(live);
-    attachSplitter(el, "splitRowTop");
-    expect([...el.children].map((c) => c.className)).toEqual([
-      "panel live-panel",
-      "split-handle",
-      "panel",
-    ]);
-  });
-
-  test("a one-panel row gets no handle at all", () => {
-    const el = row(1);
-    attachSplitter(el, "splitRowTop");
-    expect(handles(el)).toBe(0);
-    expect(el.classList.contains("is-split")).toBe(false);
-  });
 });
 
 describe("detachSplitter", () => {

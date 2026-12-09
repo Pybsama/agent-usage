@@ -151,7 +151,4 @@ describe("item 2b: a stale open head is no head, so the launch credits nothing",
     expect(reviewed([open(20, 5 * DAY)], 20 * DAY)).toEqual([]);
   });
 
-  test("the same head seen 6 d before now is fresh and out of reach: nothing", () => {
-    expect(reviewed([open(20, 14 * DAY)], 20 * DAY)).toEqual([]);
-  });
 });

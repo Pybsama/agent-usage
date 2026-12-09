@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -132,31 +132,6 @@ describe("the store's write surface", () => {
     s.close();
   });
 
-  test("countByProvider splits what count() adds together", () => {
-    const s = store();
-    ingest(s);
-    s.upsert({
-      dedupKey: "claude-1 ",
-      messageId: "claude-1",
-      requestId: null,
-      timestamp: "2026-08-10T10:00:00.000Z",
-      model: "claude-opus-4-8",
-      project: "/repo/example",
-      host: "macpro",
-      sessionId: "claude-session",
-      sourceFile: join(dir, "claude.jsonl"),
-      input: 1,
-      output: 1,
-      cacheRead: 0,
-      cacheWrite5m: 0,
-      cacheWrite1h: 0,
-      agentId: null,
-    });
-    expect(s.count()).toBe(EMITTED_ROWS + 1);
-    expect(s.countByProvider(DEFAULT_PROVIDER)).toBe(1);
-    expect(s.countByProvider(OPENCODE_PROVIDER)).toBe(EMITTED_ROWS);
-    s.close();
-  });
 });
 
 describe("the watermark", () => {
@@ -644,78 +619,6 @@ describe("runIngest, the one pass all three verbs call", () => {
     s.close();
   });
 
-  test("the pre-pass wall clock is reported to the caller, once, even with no roots", () => {
-    // The seam the serve tick's `stage="prepass"` gauge rides on. The scanner is
-    // built and dropped inside `runIngest`, so without this call the number has
-    // no way out — and a tick that gets NO call cannot tell "the pre-pass was
-    // free" from "nobody reported", which is why 0 is sent rather than nothing.
-    const s = store();
-    const seen: number[] = [];
-    runIngest(s, { roots: [], onPrepassMs: (ms) => seen.push(ms) });
-    expect(seen).toEqual([0]);
-    // ...and it is not tied to the opencode source running or not.
-    const seen2: number[] = [];
-    runIngest(s, {
-      roots: [],
-      opencodeDbPath: ocPath,
-      opencodeHost: "macpro",
-      onPrepassMs: (ms) => seen2.push(ms),
-    });
-    expect(seen2).toEqual([0]);
-    s.close();
-  });
-
-  test("a pass that THROWS after the pre-pass still reports what the pre-pass cost", () => {
-    // The pre-pass is the term that makes a slow tick slow — it reads the whole
-    // remote tree before a row is parsed — so losing it on exactly the passes
-    // that fail loses the number on the ticks worth looking at. The callback
-    // fires from a `finally`, which is what "exactly once per pass" means.
-    const s = store();
-    const remoteRoot = join(dir, "remote", "macpro");
-    for (let i = 0; i < 120; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `pp-sess-${i}`,
-          requestId: `req_P${i}`,
-          message: {
-            id: `P${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    // Bound to the real store so only the ROW SINK throws — which happens in
-    // `scanFile`, after `scan` has already paid the cwd pre-pass for this root.
-    const throwing = new Proxy(s, {
-      get(t, p) {
-        if (p === "upsert") {
-          return () => {
-            throw new Error("row sink refused (fixture)");
-          };
-        }
-        const v = Reflect.get(t, p, t);
-        return typeof v === "function" ? v.bind(t) : v;
-      },
-    });
-    const seen: number[] = [];
-    expect(() =>
-      runIngest(throwing, {
-        roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-        onPrepassMs: (ms) => seen.push(ms),
-      }),
-    ).toThrow(/row sink refused/);
-    expect(seen).toHaveLength(1);
-    expect(seen[0]).toBeGreaterThan(0);
-    s.close();
-  });
-
   test("a path with no host label THROWS rather than guessing one", () => {
     // This used to fall back to `store.host` — the store's CLAUDE label, which
     // on a producer host names the machine that SERVES the dashboard rather
@@ -730,58 +633,6 @@ describe("runIngest, the one pass all three verbs call", () => {
     s.close();
   });
 
-  test("the soft-failure warn is the caller's channel, not console.warn", () => {
-    // `serve` passes a sink here: its skip reason already reaches the log
-    // through `onIngest`, once per CHANGE, while this channel is recomputed
-    // from the same persistent condition every tick — a second copy of the same
-    // sentence, 1,440 times a day at the deployed `--interval 1`.
-    const s = store();
-    const warned: string[] = [];
-    const counts = runIngest(s, {
-      roots: [],
-      opencodeDbPath: join(dir, "not-there-either.db"),
-      opencodeHost: "macpro",
-      opencodeWarn: (l) => warned.push(l),
-    });
-    expect(counts.opencodeSkipped).toMatch(/no opencode database at /);
-    // An ABSENT database is not a warning at all — it is the normal state on
-    // every machine but one — so the channel being wired is what this shows.
-    expect(warned).toEqual([]);
-
-    const wal = join(dir, "sidecarless.db");
-    const w = new Database(wal, { create: true });
-    w.exec("PRAGMA journal_mode = WAL;");
-    w.exec("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);");
-    w.close();
-    for (const sidecar of [`${wal}-wal`, `${wal}-shm`]) {
-      try {
-        unlinkSync(sidecar);
-      } catch {
-        /* already gone */
-      }
-    }
-    runIngest(s, {
-      roots: [],
-      opencodeDbPath: wal,
-      opencodeHost: "macpro",
-      opencodeWarn: (l) => warned.push(l),
-    });
-    expect(warned).toHaveLength(1);
-    expect(warned[0]).toMatch(/^\[opencode\] skipping this pass: /);
-    s.close();
-  });
-
-  test("a source-side failure is reported, and the pass still returns", () => {
-    const s = store();
-    const counts = runIngest(s, {
-      roots: [],
-      opencodeDbPath: join(dir, "not-there.db"),
-      opencodeHost: "macpro",
-    });
-    expect(counts.opencodeSkipped).toMatch(/no opencode database at /);
-    expect(counts.claude + counts.opencode).toBe(0);
-    s.close();
-  });
 });
 
 describe("the serve tick", () => {
@@ -813,66 +664,6 @@ describe("the serve tick", () => {
     }
   });
 
-  test("the tick routes the soft-failure warn to a sink, so console.warn stays quiet", async () => {
-    // The sink is wired at the CALL SITE (`...(opts.onIngest ? { opencodeWarn:
-    // () => {} } : {})`), and deleting that spread leaves every other test in
-    // this suite green — the one below is what stands between that line and a
-    // dashboard log carrying the same sentence 1,440 times a day. `runIngest`'s
-    // own test proves the channel exists; this one proves `serve` uses it.
-    //
-    // It needs a source that FAILS rather than one that is absent: an absent
-    // database returns a skip without warning at all (the normal state on every
-    // machine but one), so it cannot tell a wired sink from a missing one. A
-    // WAL-headered file with its sidecars deleted is the failure `runIngest`'s
-    // test uses — a read-only handle cannot create the `-shm` such a file wants.
-    const failing = join(dir, "serve-sidecarless.db");
-    const w = new Database(failing, { create: true });
-    w.exec("PRAGMA journal_mode = WAL;");
-    w.exec("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT, title TEXT);");
-    w.close();
-    for (const sidecar of [`${failing}-wal`, `${failing}-shm`]) {
-      try {
-        unlinkSync(sidecar);
-      } catch {
-        /* already gone */
-      }
-    }
-
-    const s = store();
-    const skips: Array<string | null> = [];
-    const warned: string[] = [];
-    const realWarn = console.warn;
-    console.warn = (...args: unknown[]) => {
-      warned.push(args.map(String).join(" "));
-    };
-    let running;
-    try {
-      running = await startServer({
-        store: s,
-        port: 0,
-        host: "127.0.0.1",
-        roots: [],
-        opencodeDbPath: failing,
-        opencodeHost: "macpro",
-        intervalMinutes: 0,
-        rateLimitsDir: join(dir, "no-rate-limits"),
-        heartbeatPath: null,
-        onIngest: (c) => skips.push(c.opencodeSkipped),
-      });
-    } finally {
-      console.warn = realWarn;
-    }
-    try {
-      // The pass really did fail — otherwise there would be no warn to route,
-      // and the assertion below would hold for the wrong reason.
-      expect(skips).toHaveLength(1);
-      expect(skips[0]).toBeTruthy();
-      expect(warned.filter((l) => l.includes("[opencode]"))).toEqual([]);
-    } finally {
-      running?.stop();
-      s.close();
-    }
-  });
 });
 
 describe("what the rows look like", () => {

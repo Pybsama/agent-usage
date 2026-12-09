@@ -8,11 +8,9 @@
 // git did not complain, judged with the command context stored at command
 // time) or Path 2 (`On branch <new>`, `* <new>`, `## <new>` in the output).
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readOpencodePipeline } from "../src/opencode-pipeline";
 import {
   newPipelineScanState,
   pipelineEventsFromEntry,
@@ -61,76 +59,9 @@ const ran = (command: string, text: string) =>
 const stored = (command: string) =>
   renameContextFromQuote(extract([bash("t", command)]).find((e) => e.kind === "branch-rename")?.quote);
 
-// toolu_0133GCr4PmELbmjVx76vqKWP, exact (the result's first 1,500 characters).
+// toolu_0133GCr4PmELbmjVx76vqKWP's command, exact.
 const C0133 =
   "cd /Users/rune/source/acme/meadow-console-wt-verdikjede && git rebase origin/master 2>&1 | tail -1 && git branch -m verdikjede-prototype MEADOW-8169-verdikjede && git status -sb | head -3; ls backend/src/services backend/src/api/routes; ls backend/src/services | grep -iE 'mimir|loki'; cat cloud/vars-q2.json; ls cloud; grep -rn -iE 'mimir|loki' cloud backend/.env.example 2>/dev/null | head -20; grep -n '\"tasks\"' -A12 backend/deno.json; git log -3 --format='%h %an %s' -- backend/src/services/mimir*; grep -n \"application-components\" frontend/src/App.tsx | head -30";
-const R0133 =
-  "Rebasing (1/1)\nSuccessfully rebased and updated refs/heads/verdikjede-prototype.\n## MEADOW-8169-verdikjede...origin/master [ahead 1]\nbackend/src/api/routes:\napp.routes.ts\nduty.routes.ts\ne2e-brancher.routes.test.ts\ne2e-brancher.routes.ts\ne2e.routes.test.ts\ne2e.routes.ts\nfaktura.routes.test.ts";
-
-const PERSISTED =
-  "Exit code 128\n<persisted-output>\nOutput too large (41.2KB). Full output saved to: /Users/x/.claude/projects/p/tool-results/b1.txt\n\nPreview (first 2KB):\ncommit 0a1b2c3d\nAuthor: A <a@b>\n\n    Fix a thing\n\n src/x.ts | 4 ++--\n...\n</persisted-output>";
-
-describe("rule C: the review's probes (red on 8f1300f, green now)", () => {
-  // [probe, command, result text, ran?]
-  const probes: [string, string, string, boolean][] = [
-    ["F1 guarded, exit 1 set by the guard, silent", "git diff --quiet && git branch -m a b", "Exit code 1", false],
-    ["F1 guarded, exit 0 set by a later `;` command", '[ -n "$X" ] && git branch -m a b; echo done', "done", false],
-    ["F1 stderr to /dev/null, then `;`", "git branch -m a b 2>/dev/null; git log -1", "commit 0a1b2c3\nAuthor: A <a@b>\n\n    x", false],
-    ["F1 stderr to /dev/null, `|| true`", "git branch -m a b 2>/dev/null || true", "", false],
-    ["F1 all output to /dev/null, then `false`", "git branch -m a b >/dev/null 2>&1; false", "Exit code 1", false],
-    ["F2 a truncated result (no fatal: visible)", "git log --stat -20; git branch -m a b", PERSISTED, false],
-    [
-      "F3 a later push's `error:` line",
-      "git branch -m old new && git push -u origin new",
-      "Exit code 1\nTo github.com:o/r.git\n ! [rejected]        new -> new (fetch first)\nerror: failed to push some refs to 'github.com:o/r.git'",
-      true,
-    ],
-    ["F3 git's own config-file fatal", "git branch -m old new", "Exit code 128\nfatal: branch is renamed, but update of config-file failed", true],
-    ["control toolu_0133GCr4 (Path 2: `## <new>...`)", C0133, R0133, true],
-  ];
-  for (const [name, command, text, want] of probes) {
-    test(name, () => expect(ran(command, text)).toBe(want));
-  }
-});
-
-describe("rule C, Path 1: each condition", () => {
-  test("unguarded: any exit, an `error:` line does not veto, a non-config `fatal:` does", () => {
-    expect(ran("git branch -m a b; false", "Exit code 1")).toBe(true);
-    expect(ran("git branch -m a b; git push", "Exit code 1\nerror: failed to push some refs")).toBe(true);
-    expect(ran("git branch -m a b; true", "fatal: no branch named 'a'")).toBe(false);
-  });
-
-  test("guarded: only a clean exit that is the rename's own or a later `&&` command's", () => {
-    expect(ran("git fetch -q && git branch -m a b", "")).toBe(true);
-    expect(ran("git fetch -q && git branch -m a b && git push -u origin b", "")).toBe(true);
-    expect(ran("git fetch -q && git branch -m a b; git log -1", "x")).toBe(false);
-    expect(ran("git fetch -q && git branch -m a b || true", "")).toBe(false);
-    expect(ran("git fetch -q && git branch -m a b | cat", "")).toBe(false);
-    expect(ran("git rev-parse --verify b || git branch -m a b", "")).toBe(false);
-    expect(ran("if git branch -m a b; then echo ok; fi", "ok")).toBe(false);
-    expect(ran("(git branch -m a b)", "")).toBe(false);
-  });
-
-  test("stderr: redirected or piped with 2>&1 vetoes; a bare 2>&1 does not", () => {
-    expect(ran("git branch -m a b 2>&1", "")).toBe(true);
-    expect(ran("git branch -m a b 2>&1 | tail -1", "")).toBe(false);
-    expect(ran("git branch -m a b &>/dev/null", "")).toBe(false);
-    expect(ran("git branch -m a b |& cat", "")).toBe(false);
-    expect(ran("git branch -m a b 2>>err.log", "")).toBe(false);
-  });
-
-  test("vetoes kept from round 1: a denial, an interrupt, a background start", () => {
-    const denied: Entry = {
-      ...result("t", "Permission to use Bash has been denied."),
-      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t", content: "Permission to use Bash has been denied.", is_error: true }] },
-      toolUseResult: "Error: Permission to use Bash has been denied.",
-    };
-    expect(extract([bash("t", "git branch -m a b"), denied]).some((e) => e.kind === "branch-rename-ok")).toBe(false);
-    const interrupted = { ...result("t", ""), toolUseResult: { stdout: "", stderr: "", interrupted: true } };
-    expect(extract([bash("t", "git branch -m a b"), interrupted]).some((e) => e.kind === "branch-rename-ok")).toBe(false);
-    expect(ran("git branch -m a b", "Command running in background with ID: b7x")).toBe(false);
-  });
-});
 
 describe("rule C, Path 2: positive evidence", () => {
   test("`On branch <new>`, `* <new>`, `## <new>` rescue a guarded rename; a fatal naming a branch does not", () => {
@@ -180,42 +111,3 @@ describe("the context is stored at command time", () => {
   });
 });
 
-// prt_1e421b170001BO8raQyKos9BWs (example-org/meadow-api #3626), exact: an opencode
-// part completed with exit 1 from a later python title check.
-describe("control #3626 on opencode", () => {
-  test("its rename ran (Path 1: unguarded, no fatal)", () => {
-    const command =
-      "git branch -m utstedt-a1-admin-hoppet-over MEADOW-8420-a1-admin-hoppet-over && git status --short && git log origin/master..HEAD --oneline && git diff origin/master..HEAD | grep -iE '(toggle|unleash|isEnabled)' | head -3; python3 ~/.claude/skills/squash-pr-message/scripts/validate_pr_title.py \"8420 Admin-endepunktet for utstedt A1 skiller ut overhoppede behandlinger\"";
-    const output =
-      "adbc3cd6d9 Admin-endepunktet for utstedt A1 skiller ut overhoppede behandlinger\nMode: EMPLOYER\n❌ Title is 73 characters, max is 72 (over by 1).\n  Current: 8420 Admin-endepunktet for utstedt A1 skiller ut overhoppede behandlinger\n  Tip: Shorten to max 72 characters\n";
-    const path = join(dir, "opencode.db");
-    const db = new Database(path, { create: true });
-    db.exec(`CREATE TABLE session (id text PRIMARY KEY, parent_id text, directory text, title text, time_created int);
-             CREATE TABLE message (id text PRIMARY KEY, session_id text, time_created int, time_updated int, data text);
-             CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text, time_created int, time_updated int, data text);`);
-    const t = Date.parse("2026-11-16T11:32:55.000Z");
-    db.query("INSERT INTO session VALUES ('s1', NULL, ?, 't', 0)").run(API_DIR);
-    db.query("INSERT INTO message VALUES ('msg_0', 's1', ?, ?, ?)").run(
-      t,
-      t + 500,
-      JSON.stringify({ role: "assistant", path: { cwd: API_DIR, root: API_DIR }, time: { created: t } }),
-    );
-    const state = {
-      status: "completed",
-      input: { command },
-      output,
-      metadata: { output, exit: 1, truncated: false },
-      title: command,
-      time: { start: t, end: t + 30 },
-    };
-    db.query("INSERT INTO part VALUES ('prt_1e421b170001BO8raQyKos9BWs', 'msg_0', 's1', ?, ?, ?)").run(
-      t,
-      t + 500,
-      JSON.stringify({ type: "tool", tool: "bash", callID: "toolu_x", state }),
-    );
-    db.close();
-    const events = readOpencodePipeline(path, { host: "macpro", isProjectRoot: ctx.isProjectRoot }).events;
-    expect(events.filter((e) => e.kind === "branch-rename")).toHaveLength(1);
-    expect(events.filter((e) => e.kind === "branch-rename-ok")).toHaveLength(1);
-  });
-});

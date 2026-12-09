@@ -191,15 +191,6 @@ describe("factsBlock reports the session's top model and its delegated cost", ()
     expect(body.sessions[0].model).toBe("aaa-unpriced");
   });
 
-  test("...by CODEPOINT, so the answer does not move with the server's locale", async () => {
-    const { body } = await get("/api/sessions-by-id?ids=facts-case");
-    expect(body.sessions[0].cost).toBe(0);
-    // `localeCompare` answers `aaa-unpriced` here — an ICU collation, so it also
-    // answers differently under a different `LANG`. A fact route may not.
-    expect("aaa-unpriced".localeCompare("Zzz-unpriced")).toBeLessThan(0);
-    expect(body.sessions[0].model).toBe("Zzz-unpriced");
-  });
-
   test("a session with no main-loop row delegates its whole cost", async () => {
     const { body } = await get("/api/sessions-by-id?ids=facts-agentonly");
     const [only] = body.sessions;
@@ -686,15 +677,6 @@ describe("/api/merges?prs= answers by GitHub coordinate", () => {
     expect(body.merges[0].sessionId).toBe("p-mixed");
     expect(body.merges[0].prNumber).toBe(60);
     expect(body.merges[0].mergeOk).toBe(true);
-    expect(body.unmapped).toEqual([]);
-  });
-
-  test("two keys for one coordinate is no longer a refusal", async () => {
-    // The reverse resolution called this ambiguous and 400ed. Forward, the
-    // question does not arise: a merge maps to one coordinate or none.
-    const { status, body } = await get("/api/merges?prs=Org/Dup%2312");
-    expect(status).toBe(200);
-    expect(body.merges).toEqual([]);
     expect(body.unmapped).toEqual([]);
   });
 

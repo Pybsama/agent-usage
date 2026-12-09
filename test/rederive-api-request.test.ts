@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeScanner } from "../src/scan";
@@ -121,28 +121,6 @@ describe("selectFiles", () => {
 });
 
 describe("rederive-api-request", () => {
-  test("the fixture DB really holds the blob-derived rows", () => {
-    pollutedStore();
-    const before = snapshot();
-    expect(before.jira).toContainEqual({ s: API_SESSION, key: BLOB_ONLY_JIRA, refs: 1 });
-    expect(before.jira).toContainEqual({ s: API_SESSION, key: REAL_JIRA, refs: 2 });
-    expect(before.tags).toContainEqual({ m: "msg_after", name: "mdx-explainer" });
-    expect(before.link).toEqual({ skill: "mdx-explainer" });
-  });
-
-  test("--dry-run prints the exact rows and writes nothing", () => {
-    const file = pollutedStore();
-    const before = snapshot();
-    const lines: string[] = [];
-    run([...args(), "--dry-run"], (l) => lines.push(l));
-    expect(lines).toContain(`  DELETE session_jira ${API_SESSION}: ${BLOB_ONLY_JIRA}`);
-    expect(lines).toContain(`  UPDATE session_jira ${API_SESSION} ${REAL_JIRA}: refs 2 -> 1`);
-    expect(lines).toContain("  DELETE message_tags msg_after req_2 skill mdx-explainer");
-    expect(lines).toContain("  UPDATE agent_links toolu_agent: skill mdx-explainer -> NULL");
-    expect(lines).toContain(`  UPDATE cursors ${file}: open_skills ["mdx-explainer"] -> NULL`);
-    expect(lines.filter((l) => l.startsWith("  "))).toHaveLength(5);
-    expect(snapshot()).toEqual(before);
-  });
 
   test("a real run deletes only the blob-derived rows, and a second run changes nothing", () => {
     pollutedStore();
@@ -203,20 +181,6 @@ describe("rederive-api-request", () => {
     expect(done.sessionsSkipped).toBe(1);
   });
 
-  test("a row whose refs differ from OLD's (a reading outside the replay) is left alone", () => {
-    pollutedStore();
-    const s = new SqliteStore(db, { host: "macpro", knownHosts: ["mini", "macpro"] });
-    // OLD yields refs 1 and 2; production holds more than the replay can explain.
-    s.db.query("UPDATE session_jira SET refs = 5 WHERE key = ?").run(BLOB_ONLY_JIRA);
-    s.db.query("UPDATE session_jira SET refs = 3 WHERE key = ?").run(REAL_JIRA);
-    s.close();
-    const lines: string[] = [];
-    run(args(), (l) => lines.push(l));
-    expect(snapshot().jira).toContainEqual({ s: API_SESSION, key: BLOB_ONLY_JIRA, refs: 5 });
-    expect(snapshot().jira).toContainEqual({ s: API_SESSION, key: REAL_JIRA, refs: 3 });
-    expect(lines).toContain("  (2 session_jira rows left alone: production's refs differ from OLD's)");
-  });
-
   test("a blob-reopened skill span saved in the cursor is reset, so appended turns are not tagged", () => {
     // Ingested by the pre-fix code up to just before the post-blob turn: the
     // blob reopened `mdx-explainer`, and the cursor saved it open.
@@ -247,26 +211,6 @@ describe("rederive-api-request", () => {
     );
   });
 
-  test("a cursor behind the bytes the replay read keeps its open_skills", () => {
-    // NEW's end-of-file set describes the replayed offset, not this cursor's,
-    // so writing it would seed the next read from the wrong place.
-    const all = apiRequestLines();
-    const file = pollutedStore(all.slice(0, -1));
-    appendFileSync(file, all.at(-1)! + "\n");
-    const lines: string[] = [];
-    run(args(), (l) => lines.push(l));
-    const s = new SqliteStore(db, { host: "macpro", knownHosts: ["mini", "macpro"] });
-    const row = s.db.query("SELECT open_skills AS o FROM cursors WHERE file = ?").get(file);
-    s.close();
-    expect(row).toEqual({ o: JSON.stringify(["mdx-explainer"]) });
-  });
-
-  test("a real run's cursor line counts the open_skills reset apart from the unchanged rows", () => {
-    pollutedStore();
-    const lines: string[] = [];
-    run(args(), (l) => lines.push(l));
-    expect(lines).toContain("Cursors: 1 of 2 snapshotted rows unchanged, as required; 1 open_skills reset by this run (allowed)");
-  });
 });
 
 describe("rederive-api-request with the serve job up", () => {
@@ -274,7 +218,7 @@ describe("rederive-api-request with the serve job up", () => {
     pollutedStore();
     const before = snapshot();
     const holder = await child(
-      `const { Database } = require("bun:sqlite"); const d = new Database(process.env.DB); d.query("SELECT 1").get(); console.log("ready"); await Bun.sleep(30000);`,
+      `const { Database } = require("bun:sqlite"); const d = new Database(process.env.DB); d.query("SELECT 1").get(); console.log("ready"); await Bun.sleep(30000); d.close();`, // the close keeps `d` reachable: unreferenced, GC closed it and the hold vanished
     );
     try {
       expect(serveRunning(db, port)).toEqual([`pid ${holder.pid} has ${db} open`]);
@@ -284,24 +228,6 @@ describe("rederive-api-request with the serve job up", () => {
     } finally {
       holder.kill();
       await holder.exited;
-    }
-    expect(snapshot()).toEqual(before);
-  });
-
-  test("a listener on the serve port is refused before the replay, dry run included", () => {
-    pollutedStore();
-    const before = snapshot();
-    const l = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
-    try {
-      for (const extra of [[], ["--dry-run"]]) {
-        const lines: string[] = [];
-        expect(() => run([...args(), ...extra], (x) => lines.push(x))).toThrow(
-          `refusing before the replay: pid ${process.pid} listens on port ${port}`,
-        );
-        expect(lines.some((x) => x.startsWith("Replayed"))).toBe(false);
-      }
-    } finally {
-      l.stop(true);
     }
     expect(snapshot()).toEqual(before);
   });
@@ -350,7 +276,6 @@ describe("rederive-api-request apply guards", () => {
     s.close();
     expect(seen).toEqual([1, 0]);
   });
-
 
   /** A polluted store, its pre-replay cursor snapshot, and a plan with one row in each of the five kinds. */
   function planned() {

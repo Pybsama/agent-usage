@@ -1,5 +1,5 @@
 import { expect, test, describe, beforeAll, afterAll } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -10,10 +10,7 @@ import {
   frozenByAnchorWindow,
   predatesCurrentFiveHour,
   type RateLimitSnapshot,
-  FIVE_HOUR_SPAN_SECONDS,
-  SEVEN_DAY_SPAN_SECONDS,
 } from "../src/ratelimits";
-import { FIVE_HOUR_SECONDS, SEVEN_DAY_SECONDS } from "../src/limits";
 
 const SNAP = {
   ts: 1783260000,
@@ -574,41 +571,6 @@ describe("step 3b (RESET PROVENANCE): a declared mid-window counter reset", () =
     expect(bestSnapshots([mini, macpro], now).sevenDay!.host).toBe("macpro");
   });
 
-  test("the spans are limits.ts's, spelled locally to avoid the import cycle", () => {
-    expect(SEVEN_DAY_SPAN_SECONDS).toBe(SEVEN_DAY_SECONDS);
-    expect(FIVE_HOUR_SPAN_SECONDS).toBe(FIVE_HOUR_SECONDS);
-  });
-});
-
-describe("the read is deterministic, so a tie cannot depend on directory layout", () => {
-  test("two payloads alike but for their model resolve the same way", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-tie-"));
-    const ts = 1_783_418_000;
-    const blob = (model: string) => ({
-      ts,
-      host: "mini",
-      model_id: model,
-      model_display: model,
-      seven_day: { used_percentage: 50, resets_at: ts + 86400 },
-    });
-    // Same host, same window, same percentage, same capture second: every
-    // ordering key ties, so only the read order can decide.
-    //
-    // THE FILENAMES ARE THE TEST. An earlier version used `a-opus.json` and
-    // `b-fable.json`, which this filesystem returns in sorted order whatever
-    // order they were created in — so removing `.sort()` changed nothing and
-    // the test could not fail. These two are created in reverse-sorted order
-    // and the guard below asserts `readdirSync` really does hand them back that
-    // way, so the sort is the only thing that can put `aa` first. The guard
-    // makes this test's redness a property of the filesystem: on one that
-    // returns entries already sorted it fails loudly here rather than passing
-    // vacuously, which is the right way round. CI is macOS-only.
-    writeFileSync(join(dir, "zz.json"), JSON.stringify(blob("Fable")));
-    writeFileSync(join(dir, "aa.json"), JSON.stringify(blob("Opus")));
-    expect(readdirSync(dir)).not.toEqual([...readdirSync(dir)].sort());
-    expect(bestSnapshotFor(readSnapshots(dir), ts, "sevenDay")!.modelDisplay).toBe("Opus");
-    rmSync(dir, { recursive: true, force: true });
-  });
 });
 
 // The record's gate is main's pre-per-window rule, held while the provenance

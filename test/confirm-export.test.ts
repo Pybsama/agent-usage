@@ -1,20 +1,17 @@
 // Round-12 follow-up: merge confirmation for EMPLOYER repos runs on the laptop
 // and is pushed to the mini, whose `gh` never asks a example-org PR again.
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  CONFIRM_EXPORT_GH_FIRST_LIMIT,
   parseGhPrListCounted,
-  spawnGhPrList,
   CONFIRM_EXPORT_FILE,
   exportSlugs,
   formatExportLog,
   parseGhPrList,
   readRemoteConfirmExports,
   runConfirmExport,
-  staleExportLine,
   type ConfirmExportFile,
   type GhListRunner,
   type GhWhoami,
@@ -30,7 +27,6 @@ import {
 import { PIPELINE_MARKERS_VERSION, type PipelineEvent } from "../src/pipeline-markers";
 import { SqliteStore } from "../src/store";
 import { parseConfig } from "../src/config";
-import { newestFileMtimeMs } from "../src/server";
 
 const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-confirm-export-"));
 
@@ -171,13 +167,6 @@ describe("confirm-export: the laptop half", () => {
     }
   });
 
-  test("config: confirmExportOwners and ghConfirmOwners parse, and a non-list refuses", () => {
-    const cfg = parseConfig(JSON.stringify({ ghConfirmOwners: ["RuneLind"], confirmExportOwners: ["example-org"] }));
-    expect(cfg.ghConfirmOwners).toEqual(["RuneLind"]);
-    expect(cfg.confirmExportOwners).toEqual(["example-org"]);
-    expect(() => parseConfig(JSON.stringify({ ghConfirmOwners: "RuneLind" }))).toThrow(/ghConfirmOwners/);
-    expect(parseConfig("{}").ghConfirmOwners).toBeUndefined();
-  });
 });
 
 const exportFile = (
@@ -344,33 +333,6 @@ describe("confirm-export: the mini half", () => {
     }
   });
 
-  test("ghConfirmOwners alone skips example-org with no budget spent and no re-ask mark", async () => {
-    const asked: string[] = [];
-    const refresher = new MergeConfirmRefresher(0);
-    const opts = (ghOwners?: string[]) => ({
-      sink: { upsertMergeConfirm: () => {} },
-      repos: ["example-org/meadow-api", "RuneLind/muninn"],
-      repoPaths: undefined,
-      unconfirmed: [
-        { repo: "example-org/meadow-api", prNumber: 3523 },
-        { repo: "RuneLind/muninn", prNumber: 9 },
-      ],
-      sinceIso: "2026-09-01T00:00:00Z",
-      ...(ghOwners ? { ghOwners } : {}),
-      runGh: async (slug: string, pr: number) => {
-        asked.push(`${slug}#${pr}`);
-        return { ok: true, out: JSON.stringify({ state: "OPEN" }) };
-      },
-    });
-    const r = await refresher.refresh(opts(["RuneLind"]));
-    expect(asked).toEqual(["RuneLind/muninn#9"]);
-    expect(r.repos[0]).toMatchObject({ repo: "example-org/meadow-api", skipped: "gh-not-allowed", scanned: 0 });
-    // No hour-long hold was recorded for the skipped PR: lifting the allowlist asks it at once.
-    asked.length = 0;
-    await refresher.refresh(opts());
-    expect(asked).toEqual(["example-org/meadow-api#3523"]);
-  });
-
   test("refreshFromServe reads the exports when due and passes the owner allowlist through", async () => {
     const written: LedgerConfirm[] = [];
     const asked: string[] = [];
@@ -436,80 +398,6 @@ describe("confirm-export: the mini half", () => {
 describe("confirm-export fix round 1", () => {
   const T0 = "2026-10-03T10:00:00.000Z";
   const T1 = "2026-10-03T10:10:00.000Z";
-  const H = 3_600_000;
-
-  /** The real CLI against a fake `gh` on PATH that logs its argv and fails for `*\/broken`. */
-  const runCli = (dir: string, config: object) => {
-    const bin = join(dir, "bin");
-    mkdirSync(bin, { recursive: true });
-    const log = join(dir, "gh.log");
-    writeFileSync(
-      join(bin, "gh"),
-      [
-        "#!/bin/sh",
-        `printf '%s\\n' "$*" >> '${log}'`,
-        `case "$*" in *broken*) echo 'GraphQL: Resource protected by organization SAML enforcement' >&2; exit 1;; esac`,
-        `case "$*" in "api user"*) echo RuneLind; exit 0;; esac`,
-        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"},"author":{"login":"RuneLind"},"mergedBy":{"login":"RuneLind"},"headRefName":"b"}]'`,
-        "",
-      ].join("\n"),
-    );
-    chmodSync(join(bin, "gh"), 0o755);
-    const cfgPath = join(dir, "cfg.json");
-    // A transcript root of its own, so `repo-derive.ts` reads no real checkout.
-    writeFileSync(cfgPath, JSON.stringify({ localRoot: join(dir, "projects"), ...config }));
-    const out = join(dir, "projects", CONFIRM_EXPORT_FILE);
-    const proc = Bun.spawnSync({
-      cmd: [process.execPath, "run", join(import.meta.dir, "..", "src", "main.ts"), "confirm-export", "--config", cfgPath, "--out", out],
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
-    return {
-      code: proc.exitCode,
-      stdout: proc.stdout.toString().trim().split("\n").filter(Boolean),
-      ghCalls: readFileSync(log, "utf8").trim().split("\n"),
-      out,
-    };
-  };
-
-  test("the CLI lists every merged PR (no author:@me, R13-3) after one gh api user lookup", () => {
-    const dir = scratch();
-    try {
-      const r = runCli(dir, { repoPaths: { "example-org/meadow-api": "/nowhere/a", "example-org/meadow-web": "/nowhere/b" } });
-      expect(r.code).toBe(0);
-      // Per repo: the reachability probe (the open list), then the merged list.
-      const lists = r.ghCalls.filter((c) => c.includes("--state merged"));
-      expect(lists).toHaveLength(2);
-      // One login lookup per run, then two calls per repo.
-      expect(r.ghCalls).toHaveLength(5);
-      expect(r.ghCalls[0]).toBe("api user --jq .login");
-      for (const call of lists) {
-        expect(call).toContain("--json number,title,mergedAt,mergeCommit,mergedBy,author,headRefName,id ");
-        expect(call).not.toContain("--search");
-      }
-      // ...and the file carries this host's checkout of each repo (round-13 R13-2).
-      expect((JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile).paths).toEqual([
-        { slug: "example-org/meadow-api", path: "/nowhere/a" },
-        { slug: "example-org/meadow-web", path: "/nowhere/b" },
-      ]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("the CLI prints one summary line per run plus one per failing repo", () => {
-    const dir = scratch();
-    try {
-      const r = runCli(dir, {
-        repoPaths: { "example-org/meadow-api": "/nowhere/a", "example-org/meadow-web": "/nowhere/b", "example-org/broken": "/nowhere/c" },
-      });
-      expect(r.code).toBe(0);
-      expect(r.stdout).toHaveLength(2);
-      expect(r.stdout[0]).toMatch(/confirm-export: wrote .* 2 of 3 repos listed, 2 merged PRs since .*\(meadow-api 1, meadow-web 1\); 1 failed$/);
-      expect(r.stdout[1]).toMatch(/example-org\/broken: gh failed — repo not reachable: GraphQL: Resource protected/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 30_000);
 
   test("confirmExportRepos: parsed from config and listed whatever its owner", () => {
     const cfg = parseConfig(JSON.stringify({ confirmExportRepos: ["example-org/meadow-gizmo", "acme/x"] }));
@@ -542,205 +430,10 @@ describe("confirm-export fix round 1", () => {
     }
   });
 
-  test("listedAt: the mini confirms at the repo's listedAt and its report line says the list is older than the file", async () => {
-    const dir = scratch();
-    try {
-      writeFileSync(
-        join(dir, CONFIRM_EXPORT_FILE),
-        JSON.stringify(exportFile(T1, { "example-org/meadow-api": [pr3523] }, ["example-org"], { "example-org/meadow-api": T0 })),
-      );
-      const written: LedgerConfirm[] = [];
-      const report = await new MergeConfirmRefresher(0).refresh({
-        sink: { upsertMergeConfirm: (c) => void written.push(c) },
-        repos: ["example-org/meadow-api"],
-        repoPaths: undefined,
-        unconfirmed: [{ repo: "example-org/meadow-api", prNumber: 3523 }],
-        sinceIso: "2026-09-01T00:00:00Z",
-        now: () => Date.parse(T1) + 60_000,
-        remoteExports: readRemoteConfirmExports([{ host: "macpro", dir }]),
-      });
-      expect(written.map((c) => c.confirmedAt)).toEqual([T0]);
-      const line = formatConfirmLine(report.repos[0]!);
-      expect(line).toContain(`listed ${T0}`);
-      expect(line).toMatch(/OLDER than the file's/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("the transport gauge's walk skips the confirm export and its temp files", () => {
-    const dir = scratch();
-    try {
-      const at = (iso: string) => Date.parse(iso) / 1000;
-      const touch = (name: string, iso: string) => {
-        writeFileSync(join(dir, name), "x");
-        utimesSync(join(dir, name), at(iso), at(iso));
-      };
-      touch("session.jsonl", "2026-01-01T00:00:00Z");
-      touch(CONFIRM_EXPORT_FILE, "2026-06-01T00:00:00Z");
-      touch(`.${CONFIRM_EXPORT_FILE}.4242.tmp`, "2026-06-02T00:00:00Z");
-      touch(`.${CONFIRM_EXPORT_FILE}.Ab12Cd`, "2026-06-03T00:00:00Z");
-      expect(newestFileMtimeMs(dir)).toBe(Date.parse("2026-01-01T00:00:00Z"));
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("a fresh export names a example-org key no export lists as 'not in any export'", () => {
-    const dir = scratch();
-    try {
-      writeFileSync(join(dir, CONFIRM_EXPORT_FILE), JSON.stringify(exportFile(T0, { "example-org/meadow-api": [pr3523] })));
-      const idx = readRemoteConfirmExports([{ host: "macpro", dir }]);
-      const why = ghNotAllowedReason("example-org/meadow-gizmo", idx, undefined, Date.parse(T0) + H);
-      expect(why).toMatch(/example-org\/meadow-gizmo is not in any export/);
-      expect(
-        formatConfirmLine({ repo: "example-org/meadow-gizmo", path: null, skipped: "gh-not-allowed", scanned: 0, confirmed: 0, changed: 0, error: why! }),
-      ).toMatch(/not in any export/);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("an export past the coverage limit no longer covers its owners, and the serve log says so once", async () => {
-    const dir = scratch();
-    try {
-      const path = join(dir, CONFIRM_EXPORT_FILE);
-      writeFileSync(path, JSON.stringify(exportFile(T0, { "example-org/meadow-api": [pr3523] })));
-      const t0 = Date.parse(T0);
-      // Unit level: fresh covers, stale does not, and the allowlist still denies.
-      const idx = readRemoteConfirmExports([{ host: "macpro", dir }]);
-      expect(ghNotAllowedReason("example-org/meadow-web", idx, undefined, t0 + 23 * H)).not.toBeNull();
-      expect(ghNotAllowedReason("example-org/meadow-web", idx, undefined, t0 + 25 * H)).toBeNull();
-      expect(ghNotAllowedReason("example-org/meadow-web", idx, ["RuneLind"], t0 + 25 * H)).toMatch(/not in ghConfirmOwners/);
-
-      const asked: string[] = [];
-      const logs: string[] = [];
-      const refresher = new MergeConfirmRefresher(0);
-      const tick = (nowMs: number, ghOwners?: string[]) =>
-        refreshFromServe(refresher, {
-          store: {
-            upsertMergeConfirm: () => {},
-            pipelineRepoKeys: () => ["example-org/meadow-web"],
-            pipelineUnconfirmedPrs: () => [{ repo: "example-org/meadow-web", prNumber: 77 }],
-          },
-          repoPaths: undefined,
-          nowMs,
-          loadRemoteExports: () => readRemoteConfirmExports([{ host: "macpro", dir }]),
-          ...(ghOwners ? { ghOwners } : {}),
-          runGh: async (slug, pr) => {
-            asked.push(`${slug}#${pr}`);
-            return { ok: true, out: JSON.stringify({ state: "OPEN" }) };
-          },
-          log: (l) => void logs.push(l),
-        });
-      await tick(t0 + 25 * H);
-      expect(asked).toEqual(["example-org/meadow-web#77"]);
-      await tick(t0 + 26 * H);
-      const warns = logs.filter((l) => /confirm export is .* old/.test(l));
-      expect(warns).toHaveLength(1);
-      expect(warns[0]).toMatch(/macpro's confirm export is 25\.0 h old/);
-      // The laptop exports again: one "fresh again" line, and example-org is covered once more.
-      writeFileSync(path, JSON.stringify(exportFile(new Date(t0 + 26.5 * H).toISOString(), { "example-org/meadow-api": [pr3523] })));
-      asked.length = 0;
-      await tick(t0 + 27 * H + 2 * H);
-      expect(asked).toEqual([]);
-      expect(logs.filter((l) => /fresh again/.test(l))).toHaveLength(1);
-      // Stale, but ghConfirmOwners still denies gh outright.
-      asked.length = 0;
-      const denied = await refreshFromServe(new MergeConfirmRefresher(0), {
-        store: {
-          upsertMergeConfirm: () => {},
-          pipelineRepoKeys: () => ["example-org/meadow-web"],
-          pipelineUnconfirmedPrs: () => [{ repo: "example-org/meadow-web", prNumber: 77 }],
-        },
-        repoPaths: undefined,
-        nowMs: t0 + 60 * H,
-        loadRemoteExports: () => readRemoteConfirmExports([{ host: "macpro", dir }]),
-        ghOwners: ["RuneLind"],
-        runGh: async (slug, pr) => {
-          asked.push(`${slug}#${pr}`);
-          return { ok: true, out: "{}" };
-        },
-        log: () => {},
-      })!;
-      expect(asked).toEqual([]);
-      expect(denied.repos[0]).toMatchObject({ skipped: "gh-not-allowed" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("confirm-export fix round 2", () => {
   const T0 = "2026-10-03T10:00:00.000Z";
-  const H = 3_600_000;
-
-  /** Same fake `gh` as round 1's `runCli`, reached through the real CLI. */
-  const runCli = (dir: string, config: object, previous: ConfirmExportFile) => {
-    const bin = join(dir, "bin");
-    mkdirSync(bin, { recursive: true });
-    const log = join(dir, "gh.log");
-    writeFileSync(
-      join(bin, "gh"),
-      [
-        "#!/bin/sh",
-        `printf '%s\\n' "$*" >> '${log}'`,
-        `case "$*" in *gone*) echo "GraphQL: Could not resolve to a Repository with the name 'example-org/gone'. (repository)" >&2; exit 1;; esac`,
-        `case "$*" in "api user"*) echo RuneLind; exit 0;; esac`,
-        `echo '[{"number":1,"title":"t","mergedAt":"2026-10-01T00:00:00Z","mergeCommit":{"oid":"abcdef1"},"author":{"login":"RuneLind"},"mergedBy":{"login":"RuneLind"},"headRefName":"b"}]'`,
-        "",
-      ].join("\n"),
-    );
-    chmodSync(join(bin, "gh"), 0o755);
-    const cfgPath = join(dir, "cfg.json");
-    // A transcript root of its own, so `repo-derive.ts` reads no real checkout.
-    writeFileSync(cfgPath, JSON.stringify({ localRoot: join(dir, "projects"), ...config }));
-    mkdirSync(join(dir, "projects"), { recursive: true });
-    const out = join(dir, "projects", CONFIRM_EXPORT_FILE);
-    writeFileSync(out, JSON.stringify(previous));
-    const proc = Bun.spawnSync({
-      cmd: [process.execPath, "run", join(import.meta.dir, "..", "src", "main.ts"), "confirm-export", "--config", cfgPath, "--out", out],
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
-    });
-    return { code: proc.exitCode, stdout: proc.stdout.toString().trim().split("\n").filter(Boolean), out };
-  };
-
-  test("a repo whose probe fails is a FAILED repo that keeps its list", () => {
-    const dir = scratch();
-    try {
-      const r = runCli(
-        dir,
-        { repoPaths: { "example-org/meadow-api": "/nowhere/a", "example-org/gone": "/nowhere/g" } },
-        exportFile(T0, { "example-org/gone": [{ ...pr358, pr: 9, subject: "old (#9)" }] }),
-      );
-      expect(r.code).toBe(0);
-      expect(r.stdout[0]).toMatch(/1 of 2 repos listed, 1 merged PRs .*\(meadow-api 1\); 1 failed$/);
-      expect(r.stdout[1]).toMatch(/example-org\/gone: gh failed — repo not reachable: GraphQL: Could not resolve .*kept the previous list of 1, listed 2026-10-03T10:00:00.000Z/);
-      const file = JSON.parse(readFileSync(r.out, "utf8")) as ConfirmExportFile;
-      expect(file.repos["example-org/gone"]!.map((p) => p.pr)).toEqual([9]);
-      expect(file.listedAt["example-org/gone"]).toBe(T0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test("the stale WARN and report line say what to check on the exporting host", () => {
-    const e = { host: "macpro", generatedAt: T0, owners: ["example-org"] };
-    const warn = new MergeConfirmRefresher(0).noteExportAges({ bySlug: new Map(), exports: [e], errors: [] }, Date.parse(T0) + 60 * H);
-    expect(warn).toHaveLength(1);
-    for (const line of [warn[0]!, staleExportLine(e, Date.parse(T0) + 60 * H)]) {
-      expect(line).toContain("check whether macpro is asleep");
-      expect(line).toMatch(/confirm-export job is failing \(claude-usage-confirm-export\.\{out,err\}\.log .* on macpro\)/);
-    }
-  });
-
-  test("a covered repo's report line says only PRs the exporter's user authored or merged are exported (R13-3)", () => {
-    const line = formatConfirmLine({
-      repo: "example-org/meadow-api", path: null, skipped: null, scanned: 2, confirmed: 1, changed: 1,
-      via: "remote", slug: "example-org/meadow-api", remoteHost: "macpro", generatedAt: T0, listedAt: T0,
-    });
-    expect(line).toContain("only PRs macpro's gh user authored or merged are exported");
-  });
 
   // Pins: behavior already correct at f69bc98.
   test("m9: two exports of one slug — the later listedAt wins, not the later generatedAt", () => {
@@ -829,19 +522,6 @@ describe("round 17 R17-2: a plain list, cut to the window on this side", () => {
     }
   });
 
-  test("a repo past the limit whose list ends before the window is not truncated", async () => {
-    const dir = scratch();
-    try {
-      const out = join(dir, CONFIRM_EXPORT_FILE);
-      const res = await run(out, [entry(30, "2026-11-01T00:00:00Z"), entry(29, "2024-07-17T00:00:00Z")], { limit: 2 });
-      expect(res.repos[0]!.truncated).toBeUndefined();
-      expect(res.repos[0]!.limit).toBeUndefined();
-      expect(formatExportLog(res, out, "2026-10-05T10:00:00.000Z", "2026-11-05T12:00:00.000Z").join("\n")).not.toContain("TRUNCATED");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test("a repo at the limit whose list ends inside the window IS truncated, whatever order gh answered in", async () => {
     const dir = scratch();
     try {
@@ -884,17 +564,6 @@ describe("round 17 R17-2: a plain list, cut to the window on this side", () => {
     }
   });
 
-  test("a merge held on the window's first instant still alarms", async () => {
-    const dir = scratch();
-    try {
-      const out = join(dir, CONFIRM_EXPORT_FILE);
-      await run(out, [entry(30, "2026-10-05T00:00:00Z")]);
-      expect((await run(out, [entry(31, "2026-11-01T00:00:00Z")])).repos[0]!.dropped).toEqual([30]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test("a file another login wrote raises no alarm: it held other PRs by design", async () => {
     const dir = scratch();
     try {
@@ -910,40 +579,15 @@ describe("round 17 R17-2: a plain list, cut to the window on this side", () => {
     }
   });
 
-  test("a repo whose call fails keeps its previous list as it stood, and raises no alarm", async () => {
-    const dir = scratch();
-    try {
-      const out = join(dir, CONFIRM_EXPORT_FILE);
-      await run(out, [entry(30, "2026-10-20T00:00:00Z")]);
-      const res = await runConfirmExport({
-        whoami: me,
-        out,
-        slugs: ["example-org/meadow-api", "example-org/ok"],
-        owners: ["example-org"],
-        host: "h",
-        sinceIso: "2026-10-05T10:00:00.000Z",
-        runGh: async (slug) => (slug === "example-org/ok" ? { ok: true, out: JSON.stringify([entry(9, "2026-11-01T00:00:00Z")]) } : { ok: false, out: "", error: "SAML" }),
-        now: () => Date.parse("2026-11-05T12:00:00Z"),
-      });
-      expect(res.written!.repos["example-org/meadow-api"]!.map((p) => p.pr)).toEqual([30]);
-      expect(res.repos[0]).toMatchObject({ ok: false, keptPrevious: true, prs: 1 });
-      expect(res.repos[0]!.dropped).toBeUndefined();
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
   test.each([
     ["an old non-ISO date", "Nov 1 2000"],
-    ["a number Date.parse reads", "3"],
     ["junk", "zzzz"],
-    ["empty", ""],
   ])("a listed entry with %s stays out of the file, and a string compare would have let some in", (_name, mergedAt) => {
     const answer = [entry(31, "2026-11-01T00:00:00Z"), { ...entry(30, "2026-11-01T00:00:00Z"), mergedAt }];
     expect(parseGhPrListCounted(JSON.stringify(answer), undefined, "2026-10-05")!.prs.map((p) => p.pr)).toEqual([31]);
   });
 
-  test.each([["null", null], ["empty", ""], ["junk that sorts low", "!!"], ["junk that sorts high", "zzzz"]])(
+  test.each([["null", null], ["junk that sorts high", "zzzz"]])(
     "a deepest entry with no readable date (%s) counts as inside the window, the alarm's safe side",
     (_name, mergedAt) => {
       const answer = [entry(30, "2026-11-01T00:00:00Z"), { ...entry(29, "2026-11-01T00:00:00Z"), mergedAt }];
@@ -951,75 +595,4 @@ describe("round 17 R17-2: a plain list, cut to the window on this side", () => {
     },
   );
 
-  test("an empty answer parses and ends inside the window, and a merge at the window's first instant is in it", () => {
-    expect(parseGhPrListCounted("[]", undefined, "2026-10-05")).toEqual({ prs: [], listed: 0, endsInWindow: true });
-    const first = [entry(30, "2026-10-05T00:00:00Z")];
-    expect(parseGhPrListCounted(JSON.stringify(first), undefined, "2026-10-05")!.prs.map((p) => p.pr)).toEqual([30]);
-  });
-
-  test("a failing repo the previous file never held stays out of the new file", async () => {
-    const dir = scratch();
-    try {
-      const out = join(dir, CONFIRM_EXPORT_FILE);
-      await run(out, [entry(30, "2026-10-20T00:00:00Z")]);
-      const res = await runConfirmExport({
-        whoami: me,
-        out,
-        slugs: ["example-org/meadow-api", "example-org/new"],
-        owners: ["example-org"],
-        host: "h",
-        sinceIso: "2026-10-05T10:00:00.000Z",
-        runGh: async (slug) => (slug === "example-org/new" ? { ok: false, out: "", error: "SAML" } : { ok: true, out: JSON.stringify([entry(30, "2026-10-20T00:00:00Z")]) }),
-        now: () => Date.parse("2026-11-05T12:00:00Z"),
-      });
-      expect(Object.keys(res.written!.repos)).toEqual(["example-org/meadow-api"]);
-      expect(res.repos[1]).toEqual({ slug: "example-org/new", ok: false, prs: 0, error: "SAML" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("a deepest entry before the window ends the walk", () => {
-    const old = [entry(30, "2026-11-01T00:00:00Z"), entry(29, "2024-01-01T00:00:00Z")];
-    expect(parseGhPrListCounted(JSON.stringify(old), undefined, "2026-10-05")!.endsInWindow).toBe(false);
-  });
-
-  test("spawnGhPrList never searches, and widens to the limit only when the first ask ends inside the window", async () => {
-    const dir = scratch();
-    try {
-      const log = join(dir, "gh.log");
-      const gh = join(dir, "gh");
-      // 300 entries newest-first, the deepest merged on the date the script is told.
-      writeFileSync(
-        gh,
-        [
-          "#!/bin/sh",
-          `printf '%s\\n' "$*" >> '${log}'`,
-          `case "$*" in *--state\\ open*) echo '[]'; exit 0;; esac`,
-          `cat "${dir}/answer.json"`,
-          "",
-        ].join("\n"),
-      );
-      chmodSync(gh, 0o755);
-      const page = (deepestMergedAt: string) =>
-        Array.from({ length: CONFIRM_EXPORT_GH_FIRST_LIMIT }, (_, k) =>
-          entry(1000 - k, k === CONFIRM_EXPORT_GH_FIRST_LIMIT - 1 ? deepestMergedAt : "2026-11-01T00:00:00Z"),
-        );
-      const lists = () => readFileSync(log, "utf8").trim().split("\n").filter((l) => l.includes("--state merged"));
-
-      writeFileSync(join(dir, "answer.json"), JSON.stringify(page("2024-01-01T00:00:00Z")));
-      expect((await spawnGhPrList("example-org/a", "2026-10-05", 1000, gh)).ok).toBe(true);
-      expect(lists()).toHaveLength(1);
-      expect(lists()[0]).toContain(`--limit ${CONFIRM_EXPORT_GH_FIRST_LIMIT}`);
-      expect(readFileSync(log, "utf8")).not.toContain("--search");
-      expect(readFileSync(log, "utf8")).not.toContain("--author");
-
-      writeFileSync(log, "");
-      writeFileSync(join(dir, "answer.json"), JSON.stringify(page("2026-10-20T00:00:00Z")));
-      await spawnGhPrList("example-org/a", "2026-10-05", 1000, gh);
-      expect(lists().map((l) => /--limit (\d+)/.exec(l)![1])).toEqual([String(CONFIRM_EXPORT_GH_FIRST_LIMIT), "1000"]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

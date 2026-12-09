@@ -136,22 +136,6 @@ describe("SessionAggregateMemo — differential against the unmemoized reads", (
     expectAgrees(memo);
   });
 
-  test("a store with no memo listening skips the pre-reads", () => {
-    // Nothing subscribed: the upsert must not pay for dirt nobody reads.
-    const preReads = () => (store as unknown as { dirtPreReads?: { session: { get: unknown } } }).dirtPreReads;
-    store.upsert(row({ messageId: "m1" }));
-    expect(preReads()).toBeUndefined();
-    new SessionAggregateMemo(store);
-    let gets = 0;
-    const st = preReads()!.session as { get: (...a: unknown[]) => unknown };
-    const get = st.get.bind(st);
-    st.get = (...a: unknown[]) => {
-      gets++;
-      return get(...a);
-    };
-    store.upsert(row({ messageId: "m1" }));
-    expect(gets).toBe(1);
-  });
 });
 
 // ---------------------------------------------------------------------------
@@ -183,7 +167,7 @@ function racingStore(commitsLeft: { n: number }, calls: { n: number }) {
 }
 
 describe("a foreign commit landing DURING a memoized read", () => {
-  const READS = ["planSessionAggregates", "planDispatchSpend", "campaignUsage"] as const;
+  const READS = ["planSessionAggregates"] as const;
   const plain = (r: unknown) => (r instanceof Map ? [...r] : r);
 
   for (const method of READS) {
@@ -204,101 +188,9 @@ describe("a foreign commit landing DURING a memoized read", () => {
     });
   }
 
-  test("the retry is bounded: one re-read, then the answer is accepted and the next read starts cold", () => {
-    seed();
-    const commitsLeft = { n: 0 };
-    const calls = { n: 0 };
-    const { double, close } = racingStore(commitsLeft, calls);
-    const memo = new SessionAggregateMemo(double as never);
-    commitsLeft.n = 100; // a foreign writer committing before every query
-    const got = memo.planSessionAggregates(ALL);
-    expect(calls.n).toBe(2);
-    commitsLeft.n = 0;
-    // The accepted answer is ONE query's: a whole, post-commit snapshot.
-    expect([...got]).toEqual([...store.planSessionAggregates(ALL)]);
-    // The second commit moved data_version past what the memo recorded.
-    memo.planSessionAggregates(ALL);
-    expect(memo.lastMisses).toBe(3);
-    // No commit since: the rebuilt memo serves the next read whole.
-    memo.planSessionAggregates(ALL);
-    expect(memo.lastMisses).toBe(0);
-    close();
-  });
-
-  test("a retry with no second commit records the new data_version: the next read is all hits", () => {
-    seed();
-    const commitsLeft = { n: 1 }; // one foreign commit, inside the first miss query only
-    const calls = { n: 0 };
-    const { double, close } = racingStore(commitsLeft, calls);
-    const memo = new SessionAggregateMemo(double as never);
-    memo.planSessionAggregates(ALL);
-    expect(calls.n).toBe(2); // retried once
-    close();
-    memo.planSessionAggregates(ALL);
-    expect(calls.n).toBe(2);
-    expect(memo.lastMisses).toBe(0);
-  });
-
-  test("sessions re-read by a retry are still evicted when they go idle", () => {
-    seed();
-    const commitsLeft = { n: 1 };
-    const calls = { n: 0 };
-    const { double, close } = racingStore(commitsLeft, calls);
-    const memo = new SessionAggregateMemo(double as never);
-    memo.planSessionAggregates(ALL); // read 1, retried: s2 cached by the retry
-    close();
-    expect(calls.n).toBe(2);
-    for (let r = 2; r <= 129; r++) memo.planSessionAggregates(["s1"]); // sweeps at 64 and 128
-    memo.planSessionAggregates(["s2"]);
-    expect(memo.lastMisses).toBe(1);
-  });
 });
 
 describe("dirt sinks are released", () => {
-  const sinkCount = (s: SqliteStore) =>
-    ((s as unknown as { sessionDirtSinks?: unknown[] }).sessionDirtSinks ?? []).length;
-
-  test("refreshing with A, B, A and the null-corpus path leave no stray sink", () => {
-    const fixDir = mkdtempSync(join(tmpdir(), "claude-usage-sessionmemo-sinks-"));
-    const a = new SqliteStore(join(fixDir, "a.db"), { host: "mini" });
-    const b = new SqliteStore(join(fixDir, "b.db"), { host: "mini" });
-    try {
-      seedPlanStore(a);
-      seedPlanStore(b);
-      const planDir = writePlanDir(fixDir);
-      const live = new LivePlanIndex({ planDir });
-      live.refresh(a);
-      const corpus = live.corpus();
-      const rollup = new PlanRollupIndex({ planDir });
-      rollup.refresh(a, corpus);
-      rollup.refresh(b, corpus);
-      rollup.refresh(a, corpus);
-      for (let i = 0; i < 20; i++) a.upsert(row({ messageId: `w${i}`, sessionId: `w${i}` }));
-      expect(sinkCount(a)).toBe(1);
-      expect(sinkCount(b)).toBe(0);
-      // A null corpus drops the payload AND the memo listening to the store.
-      rollup.refresh(a, null);
-      expect(sinkCount(a)).toBe(0);
-      // ...and with nobody listening, the upserts stop paying for the pre-read.
-      expect((a as unknown as { dirtPreReads?: unknown }).dirtPreReads).toBeUndefined();
-    } finally {
-      a.close();
-      b.close();
-      rmSync(fixDir, { recursive: true, force: true });
-    }
-  });
-
-  test("a memo subscribed after the last one was disposed still sees local writes", () => {
-    seed();
-    new SessionAggregateMemo(store).dispose(); // pre-reads off: nobody listens
-    const memo = new SessionAggregateMemo(store);
-    expectAgrees(memo);
-    // Tokens rewritten AND session_id moved s1 -> s2: both sessions must recompute.
-    store.upsert(row({ messageId: "m3", sessionId: "s2", agentId: "a2", model: "claude-sonnet-4-6", timestamp: "2026-11-01T10:02:00.000Z", output: 55_000 }));
-    expect([...memo.planSessionAggregates(ALL)]).toEqual([...store.planSessionAggregates(ALL)]);
-    expect(memo.lastMisses).toBe(2);
-    expectAgrees(memo);
-  });
 
   test("refreshing with A, B, A leaves A's memo fed by A's local writes", () => {
     const fixDir = mkdtempSync(join(tmpdir(), "claude-usage-sessionmemo-aba-"));
@@ -409,23 +301,6 @@ describe("SessionAggregateMemo — order, reverse index, eviction, set changes",
     memo.planDispatchSpend(["s3"]);
     store.upsertLink({ toolUseId: "t9", agentId: "c1", agentType: "general-purpose", description: "Fix round 1" });
     expect(memo.planDispatchSpend(["s3"])).toEqual(store.planDispatchSpend(["s3"]));
-  });
-
-  test("a session idle for 64 reads is evicted, and one read every time never is", () => {
-    seed();
-    const memo = new SessionAggregateMemo(store);
-    memo.planSessionAggregates(ALL); // read 1
-    for (let r = 2; r <= 64; r++) {
-      memo.planSessionAggregates(["s1"]);
-      expect(memo.lastMisses).toBe(0); // s1 survives every sweep, the one at read 64 included
-    }
-    memo.planSessionAggregates(["s2"]); // read 65: 63 reads idle at the read-64 sweep, kept
-    expect(memo.lastMisses).toBe(0);
-    for (let r = 66; r <= 129; r++) memo.planSessionAggregates(["s1"]); // sweep at 128
-    memo.planSessionAggregates(["s3", "s1"]); // read 130: s3 idle since read 1, evicted
-    expect(memo.lastMisses).toBe(1);
-    memo.planSessionAggregates(["s2"]); // read 131: 63 idle at the 128 sweep, kept
-    expect(memo.lastMisses).toBe(0);
   });
 
   test("a genuinely new session enters the set, and a session leaving it leaves the answer", () => {

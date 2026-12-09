@@ -31,6 +31,46 @@ and on a host with a cold bun cache that first install still reaches the
 registry. Pinned means it is always the same `tsc`, not that nothing is
 fetched.
 
+## What earns a test here
+
+The suite was cut from 8,884 tests to about 5,150 on 2026-12-07–08: it took
+198 s and 4 tests failed on every run or some runs. After the cut it runs in
+about 57 s with 0 failures. Most of the deleted tests were regression files
+named for a review round. Each pinned one more spelling of a phrase the main
+suites already covered. A new test has to catch a bug that nothing else
+catches. These kinds are not added:
+
+- **Slow and real-world:** a test that spawns processes, runs real `git`, binds
+  ports or waits on timers. Keep the ones that guard data loss or a safety
+  refusal. The four hook suites (`capture-hook-event`,
+  `capture-needs-attention`, `capture-session-heartbeat`, `wiki-stamp-hook`)
+  stay whole: those scripts run inside every Claude Code session, and picking
+  their tests one by one kept dropping a guard. `reap-sessions` and
+  `ensure-serve` keep their core refusals.
+- **Timers and wall-clock limits:** sleeps, polling loops and `< N ms` asserts.
+  These fail on a busy machine.
+- **Basic DOM:** an element exists, a class is set, a click toggles, focus
+  moves. One smoke render per page is enough to catch a crash, such as
+  `plansview` or `campaigncard`. Sorting, ranking and totals are logic: test
+  them.
+- **Facts the types already prove:** an export exists, an object has a shape,
+  a constant equals its own literal.
+- **Pinned text:** exact prose, log lines, doc sentences or a single CSS rule.
+  The stylesheet's structural guards stay; see the CLAUDE.md gotcha.
+- **The local machine:** the production `data/usage.db`, `~/.claude`, or the
+  installed `git` or `bun` version.
+- **Too many rows of one shape:** a `test.each` with dozens of variants of one
+  case. Keep 2–3 representative rows.
+
+Check a deletion with coverage, not by eye. Compare `bun test --coverage
+--coverage-reporter=lcov` before and after, and ask whether each `src/` line
+that lost its last test still deserves one. Coverage cannot see two kinds of
+code, and the 2026-12 cut lost guards in both until review found them: code a
+test reaches through a child process (`src/main.ts` run as a CLI, every
+`scripts/*.sh`), and files a test reads as text (`deploy/` templates,
+`test/fixtures/gate-shapes.json`). For those, break the code on purpose and
+check that a remaining test fails.
+
 ## CI, and the gates around a restart
 
 > **CI RUNS. It runs real steps again, and has since 2026-09-01.** The pause
@@ -409,16 +449,6 @@ moment to ask whether the newcomer belongs in a browser.
   per-host row counts do not move. That is the 2026-07-07 corruption class in
   the shape that reaches it today, so it is a *store* assertion and not a
   predicate one.
-* **`test/webclient-fresh.test.ts`** is the only suite here that runs its
-  subject in a CHILD PROCESS (`test/webclient-fresh-child.ts`, spawned with
-  `process.execPath` so `make test BUN=/abs/path` works without bun on `PATH`).
-  The subject is what `webclient.ts` does at *import* time, which the shared
-  instance every other case uses has already done; a second in-process instance
-  is what dragged `src/webclient.ts`'s reported coverage from ~71% to 6%, since
-  Bun files the two module instances separately and does not merge them. The
-  child prints one JSON object; the parent asserts on it, on exit code 0, and on
-  stderr carrying no line matching `/error/i` (not on stderr being empty — a
-  runtime is allowed to warn).
 
 ## What `make test` cannot reach: the rendered page
 

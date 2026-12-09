@@ -88,30 +88,6 @@ process.exit(1);
     sc.done();
   });
 
-  test("401 Bad credentials: one gh call, an auth line in skipped, the git dates still written", async () => {
-    fakeGh(
-      `{\n  "message": "Bad credentials",\n  "documentation_url": "https://docs.github.com/rest",\n  "status": "401"\n}`,
-      "gh: Bad credentials (HTTP 401)\n",
-    );
-    const r = await backfillMergedAt(sc.db, cfg(), { dryRun: false, gh: true });
-    expect(ghCalls()).toHaveLength(1);
-    expect(r.skipped.join("\n")).toContain("gh stopped (auth");
-    expect(sc.rows()).toEqual([
-      { pr: 10, m: "2026-11-17T09:19:08.000Z", a: 1 },
-      { pr: 11, m: "2026-11-17T09:19:08.000Z", a: 1 },
-    ]);
-  });
-
-  test("403 API rate limit: one gh call, a rate-limit line in skipped", async () => {
-    fakeGh(
-      `{"message":"API rate limit exceeded for user ID 1. If you reach out to GitHub Support for help, please include the request ID.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api","status":"403"}`,
-      "gh: API rate limit exceeded for user ID 1. (HTTP 403)\n",
-    );
-    const r = await backfillMergedAt(sc.db, cfg(), { dryRun: false, gh: true });
-    expect(ghCalls()).toHaveLength(1);
-    expect(r.skipped.join("\n")).toContain("gh stopped (rate-limit");
-  });
-
   test("the HTTP body on stdout classifies the failure when stderr says nothing", () => {
     const enc = (o: unknown) => new TextEncoder().encode(JSON.stringify(o));
     const kind = (o: unknown) => classifyGhFailure({ error: ghApiFailure("gh exited 1", enc(o)).text });
@@ -206,23 +182,6 @@ describe("finding 2: the backfill asks gh only about owners this host may ask", 
     }
   });
 
-  test("an owner ghConfirmOwners does not list is not asked", async () => {
-    const sc = scene();
-    try {
-      sc.row("/acme/api", 3625, "a1");
-      sc.row("/mimir", 40, "b1");
-      const { asked, run } = recorder();
-      const cfg = {
-        repoPaths: {},
-        repoUrls: { "/acme/api": "example-org/meadow-api", "/mimir": "RuneLind/mimir" },
-        ghConfirmOwners: ["RuneLind"],
-      } as never;
-      await backfillMergedAt(sc.db, cfg, { dryRun: false, gh: true, run });
-      expect(asked).toEqual(["RuneLind"]);
-    } finally {
-      sc.done();
-    }
-  });
 });
 
 /**

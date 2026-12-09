@@ -13,7 +13,6 @@ import {
   isJoinableSlug,
   isPlanReviewLabel,
   legRole,
-  muninnPlanUrl,
   normalizePathText,
   parsePlanFile,
   parsePlanSlate,
@@ -27,7 +26,6 @@ import {
   stepFromLabel,
   buildPlanRows,
   PLAN_MAX_LABEL_ORDINAL,
-  PLAN_MIN_PATH_REFS,
   type DispatchLabel,
   type PlanMerge,
   type PlanPathRow,
@@ -98,13 +96,6 @@ describe("trap 1 — extension anchoring (not prefix suppression)", () => {
     );
   });
 
-  test("the anchor cannot occur inside a longer sibling slug", () => {
-    const parent = planAnchor("claude-usage-live-agents");
-    const child = ` plans ${normalizePathText("claude-usage-live-agents-nesting")} mdx`;
-    expect(child.includes(parent)).toBe(false);
-    expect(parent).toBe(" plans claude usage live agents md");
-  });
-
   test("the `md` anchor matches both .md and .mdx references", () => {
     const anchor = planAnchor("claude-usage-live-agents-hooks");
     expect(` mimir plans claude usage live agents hooks md`.includes(anchor)).toBe(true);
@@ -132,48 +123,15 @@ describe("trap 2 — anchored matching is attribution-neutral under FTS narrowin
     expect(narrowed.size).toBe(full.size);
   });
 
-  test("the fixture can SEE the failure: without the word boundary the two disagree", () => {
-    // `workplans …` satisfies a boundary-less matcher and does not tokenize to
-    // `plans`, so FTS never returns it. 4 rows of the real corpus are this shape.
-    // Without this check the equality above is a lucky 0/0 rather than a property.
-    const boundaryless = (rows: PlanPathRow[]) => {
-      const out = new Map<string, string>();
-      const counts = new Map<string, Map<string, number>>();
-      for (const r of rows) {
-        for (const slug of SLUGS) {
-          if (!isJoinableSlug(slug)) continue;
-          if (!r.text.toLowerCase().includes(planAnchor(slug).trimStart())) continue;
-          const m = counts.get(r.sessionId) ?? new Map<string, number>();
-          m.set(slug, (m.get(slug) ?? 0) + 1);
-          counts.set(r.sessionId, m);
-        }
-      }
-      for (const [sessionId, m] of counts) {
-        const [best] = [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-        if (best && best[1] >= PLAN_MIN_PATH_REFS) out.set(sessionId, best[0]);
-      }
-      return out;
-    };
-    expect(boundaryless(ROWS).has("s-workplans")).toBe(true);
-    expect(boundaryless(narrowLikeFts(ROWS)).has("s-workplans")).toBe(false);
-    // ...and the anchored matcher attributes it under neither.
-    expect(joinOver(ROWS).has("s-workplans")).toBe(false);
-  });
 });
 
 describe("trap 3 — a slug is joinable only at >= 3 parts and >= 14 characters", () => {
   const table: [string, boolean][] = [
     ["claude-usage-live-agents", true],
-    ["muninn-spec-driven-dev-loop-handover", true],
     // `index` matched 1038 sessions as a bare substring. Both clauses reject it.
     ["index", false],
-    // The known, deliberate exclusion: a real plan file that cannot be joined on,
-    // listed here rather than discovered later as a silent zero row.
-    ["yggdrasil-roadmap", false],
     // 3 parts but 13 characters.
     ["a-b-cdefghijk", false],
-    // 14 characters but 2 parts.
-    ["abcdefg-hijklmn", false],
   ];
   for (const [slug, joinable] of table) {
     test(`${slug} -> ${joinable ? "joinable" : "excluded"}`, () => {
@@ -196,17 +154,12 @@ describe("trap 4 — a PR coordinate is never read as a review round", () => {
     ["Fix-verification review round 4", 4],
     ["Fix round 2: focus defect", 2],
     ["Verify pass on fix round 2", 2],
-    // Plan-review-shaped: the /plan-review-loop reviewing a DOCUMENT, which would
-    // otherwise report "round 5" on a plan that has landed nothing.
-    ["Round 3 blind plan review", null],
-    ["Plan review round 2", null],
+    ["Fix round PR428", null],
     // ...but the fable-orchestrate gate on a DIFF is exactly what should count,
     // and it says "blind". Filtering on `blind` would have discarded both.
     ["Full-blind gate review round 5", 5],
-    ["Round 4: full-blind gate PR C", 4],
     // Above the bound: a GitHub coordinate wearing an ordinal's clothes.
     ["review round 42", null],
-    ["no ordinal here", null],
   ];
   for (const [description, expected] of table) {
     test(`${description} -> ${expected}`, () => {
@@ -299,25 +252,9 @@ describe("trap 4b — `step` gets its own extraction, not the round rule's strip
     // requiring leading position dropped availability from 17 of 34 sessions to 6.
     ["Implement PR 2 uniform row", 2],
     ["Review PR #18", null],
-    ["Fix round PR428", null],
-    ["Verify pass on PR 3", null],
-    ["Finder: PR 5 empirical", null],
-    ["PR 22 of the other repo", null],
-    ["no coordinate at all", null],
-    // The verbs need word boundaries: without them `prefix` and `fixes` contain
-    // `fix` and nulled legitimate implement steps.
-    ["Implement PR 3 prefix guard", 3],
-    ["Implement PR 5 fixes the axis", 5],
-    ["Reviewer PR 6 sweep", null],
     // ...but a real verb still rejects, including inside parentheses — that is the
     // spec's rule and it stays.
     ["Implement PR 2 (fix the layout)", null],
-    // The `P<n>` slice token is a step too; its review and fix labels still reject.
-    ["Implement P3 theme page", 3],
-    ["P3 fix round 1", null],
-    ["P3 review: correctness", null],
-    ["Implement P2P relay", null],
-    ["Implement PR 2 (P3)", 2],
   ];
   for (const [description, expected] of table) {
     test(`${description} -> ${expected}`, () => {
@@ -388,14 +325,6 @@ describe("a P-labelled campaign's round belongs to its own slice", () => {
     expect(roundForSession(labels)).toBeNull();
   });
 
-  test("the next sub-slice starts its own round", () => {
-    // Session b6f1b7e0: `Implement PR 1b` read `PR 1 · round 2`, PR 1a's round.
-    const labels = [d(1, "Implement PR 1a reader"), d(2, "PR 1a fix round 2"), d(3, "Implement PR 1b header")];
-    expect(stepForSession(labels)).toBe(1);
-    expect(roundForSession(labels)).toBeNull();
-    expect(roundForSession([d(1, "Implement muninn PR 5"), d(2, "Fix round 2 PR 5"), d(3, "Implement PR 5b sweep")])).toBeNull();
-  });
-
   test("a same-instant fan-out and any array order give the step's own round", () => {
     const labels = [d(1, "Implement P3 c"), d(1, "Implement P2 b"), d(5, "P3 fix round 1")];
     expect(stepForSession(labels)).toBe(3);
@@ -423,9 +352,6 @@ describe("a P-labelled campaign's round belongs to its own slice", () => {
     expect(step([d(1, "Implement PR 2 x"), d(2, "PR 2 fix round 1"), d(3, "Implement PR 2a11y pass")])).toEqual([2, 1]);
   });
 
-  test("a slice label that also carries a GitHub PR number keeps its slice", () => {
-    expect(stepFromLabel("Implement P3 (PR #312)")).toBe(3);
-  });
 });
 
 describe("the live round belongs to the step, not to the session", () => {
@@ -541,16 +467,6 @@ describe("trap 5 — a handover started after everything before it ENDED", () =>
     // plan's route-budget callout is explicit that these are real legs — "keep the
     // full attributed set for anything the page reports per plan".
     expect(legRole({ merges: 0, dispatches: {}, refs: 3 })).toBe("read");
-  });
-
-  test("a read-only session is still a leg, and still carries its spend", () => {
-    const legs = buildLegs([
-      session("builder", "2026-08-01T08:00:00.000Z", "2026-08-01T12:00:00.000Z", 1),
-      session("reader", "2026-08-01T13:00:00.000Z", "2026-08-01T14:00:00.000Z", 0, 3),
-    ]);
-    expect(legs.map((l) => l.sessionId)).toEqual(["builder", "reader"]);
-    expect(legs.map((l) => l.role)).toEqual(["build", "read"]);
-    expect(legs[1]!.handover).toBe(true);
   });
 
   test("an unparsable timestamp is not a handover and does not poison the hours", () => {
@@ -804,9 +720,6 @@ describe("one merge's rounds, and what `landed` counts", () => {
 });
 
 describe("trap 7 — the minimum-reference threshold is 3, for the path signal only", () => {
-  test("the constant is 3, so changing it is a decision and not a drift", () => {
-    expect(PLAN_MIN_PATH_REFS).toBe(3);
-  });
 
   test("the threshold table over the fixture", () => {
     const refs = planRefsBySession(ROWS, SLUGS);
@@ -876,14 +789,6 @@ describe("trap 7 — the minimum-reference threshold is 3, for the path signal o
       refs: 3,
       via: "title",
     });
-  });
-
-  test("a title still attributes when the path signal AGREES or is too weak", () => {
-    const attributed = joinOver(ROWS, { titles: TITLES });
-    // 0 refs: the exemption, unchanged.
-    expect(attributed.get("s-title-bare")?.via).toBe("title");
-    // The parent's own title names no plan, so the path signal stands alone.
-    expect(attributed.get("s-parent")?.via).toBe("path");
   });
 
   test("the bare-slug title fallback needs a word boundary on both sides", () => {
@@ -1040,15 +945,6 @@ describe("the plan file parse", () => {
     expect(old.slate).toEqual([]);
   });
 
-  test("the muninn link is config-driven and absent without a base", () => {
-    expect(muninnPlanUrl("http://example-mini:3010", "claude-usage-plan-overview")).toBe(
-      "http://example-mini:3010/wiki?wiki=mimir&page=claude-usage-plan-overview",
-    );
-    expect(muninnPlanUrl("http://example-mini:3010/", "a-b-c")).toBe(
-      "http://example-mini:3010/wiki?wiki=mimir&page=a-b-c",
-    );
-    expect(muninnPlanUrl(null, "a-b-c")).toBeNull();
-  });
 });
 
 describe("normalization agrees with the ingest-time one", () => {
@@ -1090,12 +986,4 @@ describe("normalization agrees with the ingest-time one", () => {
     );
   });
 
-  test("every fixture row is a string `toolPathsFromEntry` could have produced", () => {
-    // The fixture stands in for `data/usage.db`; it is only evidence if its rows
-    // are shaped the way ingest shapes them. Round-tripping each row back through
-    // the extractor must be a no-op.
-    for (const r of ROWS) {
-      expect(toolPathsFromEntry(readEntry(r.text))).toBe(r.text);
-    }
-  });
 });

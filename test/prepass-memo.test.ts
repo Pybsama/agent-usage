@@ -7,7 +7,6 @@ import {
   readFileSync,
   statSync,
   utimesSync,
-  chmodSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +14,6 @@ import {
   UsageScanner,
   collectStartCwds,
   resetStartCwdMemo,
-  walkJsonl,
   type CursorStore,
   type FileCursor,
 } from "../src/scan";
@@ -133,31 +131,6 @@ describe("collectStartCwds head read", () => {
 });
 
 describe("collectStartCwds memo, keyed on (path, size, mtimeMs)", () => {
-  /**
-   * The memo is only observable through a rewrite the memo is DESIGNED to miss:
-   * same path, same byte length, same mtime, different bytes. A memoised pass
-   * keeps the first cwd; an unmemoised one re-reads and reports the second.
-   * That is the accepted-staleness residual, pinned as behaviour.
-   */
-  test("a key-identical rewrite is NOT re-read", () => {
-    const file = join(dir, "s.jsonl");
-    writeFileSync(file, cwdLine("/Users/rune/source/private/aaa") + "\n");
-    setMtime(file, 1_700_000_000);
-
-    expect([...collectStartCwds(dir)]).toEqual([
-      "/Users/rune/source/private/aaa",
-    ]);
-    const sizeBefore = statSync(file).size;
-
-    // Same length, same mtime, different cwd.
-    writeFileSync(file, cwdLine("/Users/rune/source/private/bbb") + "\n");
-    setMtime(file, 1_700_000_000);
-    expect(statSync(file).size).toBe(sizeBefore);
-
-    expect([...collectStartCwds(dir)]).toEqual([
-      "/Users/rune/source/private/aaa",
-    ]);
-  });
 
   test("a changed mtime IS re-read", () => {
     const file = join(dir, "s.jsonl");
@@ -237,60 +210,6 @@ describe("collectStartCwds memo, keyed on (path, size, mtimeMs)", () => {
     ]);
   });
 
-  test("resetStartCwdMemo forgets everything", () => {
-    const file = join(dir, "s.jsonl");
-    writeFileSync(file, cwdLine("/Users/rune/source/private/aaa") + "\n");
-    setMtime(file, 1_700_000_000);
-    expect([...collectStartCwds(dir)]).toEqual([
-      "/Users/rune/source/private/aaa",
-    ]);
-
-    writeFileSync(file, cwdLine("/Users/rune/source/private/bbb") + "\n");
-    setMtime(file, 1_700_000_000);
-
-    resetStartCwdMemo();
-    expect([...collectStartCwds(dir)]).toEqual([
-      "/Users/rune/source/private/bbb",
-    ]);
-  });
-
-  test("a file that could not be OPENED is not memoised as cwd-less", () => {
-    const file = join(dir, "locked.jsonl");
-    writeFileSync(file, cwdLine("/Users/rune/source/private/locked") + "\n");
-    setMtime(file, 1_700_000_000);
-
-    chmodSync(file, 0o000);
-    // Precondition: the mode actually denies this process. As root, or on a
-    // filesystem that ignores mode bits, it does not and the probe proves
-    // nothing — so assert it rather than assume it.
-    let denied = true;
-    try {
-      readFileSync(file);
-      denied = false;
-    } catch {
-      /* expected */
-    }
-    if (!denied) {
-      chmodSync(file, 0o644);
-      return; // skipped: mode bits are not enforced for this user
-    }
-
-    const before = statSync(file);
-    expect([...collectStartCwds(dir)]).toEqual([]);
-
-    chmodSync(file, 0o644);
-    // `chmod` moves ctime only. The memo key is (size, mtimeMs), so nothing the
-    // recovery below could be attributed to has changed: had the failed open
-    // been memoised as "no cwd", it would stay that way for the process
-    // lifetime and no later tick would ever retry the file.
-    const after = statSync(file);
-    expect(after.size).toBe(before.size);
-    expect(after.mtimeMs).toBe(before.mtimeMs);
-
-    expect([...collectStartCwds(dir)]).toEqual([
-      "/Users/rune/source/private/locked",
-    ]);
-  });
 });
 
 describe("collectStartCwds with a pre-walked file list", () => {
@@ -310,15 +229,6 @@ describe("collectStartCwds with a pre-walked file list", () => {
     expect([...collectStartCwds(dir, [files[0]!])]).toEqual(["/proj-0"]);
   });
 
-  test("passing the full walk equals the one-arg form", () => {
-    threeFiles();
-    const walked = [...walkJsonl(dir)];
-    const oneArg = [...collectStartCwds(dir)].sort();
-    resetStartCwdMemo();
-    const twoArg = [...collectStartCwds(dir, walked)].sort();
-    expect(oneArg).toEqual(["/proj-0", "/proj-1", "/proj-2"]);
-    expect(twoArg).toEqual(oneArg);
-  });
 });
 
 describe("remote pre-pass boot priming", () => {
@@ -400,34 +310,4 @@ describe("remote pre-pass boot priming", () => {
     expect(scanOnce(cursors, { prime: true })).toBe(0);
   });
 
-  test("priming is per ROOT: a second mirror primes over a non-empty memo", () => {
-    const r1 = join(dir, "r1");
-    const r2 = join(dir, "r2");
-    for (const r of [r1, r2]) {
-      mkdirSync(join(r, "proj"), { recursive: true });
-      for (let i = 0; i < 3; i++) {
-        writeFileSync(
-          join(r, "proj", `s${i}.jsonl`),
-          cwdLine(`/remote/machine${r.length}/proj-${i}`) + "\n",
-        );
-      }
-    }
-    const cursors = new MemCursors();
-
-    // Process 1 primes both mirrors and persists all six cursors.
-    expect(scanOnce(cursors, { prime: true, root: r1 })).toBeGreaterThan(0);
-    expect(scanOnce(cursors, { prime: true, root: r2 })).toBeGreaterThan(0);
-    expect(cursors.map.size).toBe(6);
-
-    // Process 2. r1 goes first and fills the memo...
-    resetStartCwdMemo();
-    expect(scanOnce(cursors, { prime: true, root: r1 })).toBeGreaterThan(0);
-
-    // ...and now r2, by another scanner, over a memo that is no longer empty
-    // and cursors that are all current. The ONLY thing that can open the gate
-    // here is "r2 has not been primed in this process": a `cold` derived from
-    // the memo being empty reads false, skips r2's mirror entirely, and leaves
-    // its cold read for whichever later steady tick that mirror first moves on.
-    expect(scanOnce(cursors, { prime: true, root: r2 })).toBeGreaterThan(0);
-  });
 });

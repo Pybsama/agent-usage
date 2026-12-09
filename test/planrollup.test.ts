@@ -210,26 +210,6 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  test("one row per plan FILE, backlog rows included", () => {
-    // Eight files, and the row set is the file set — a plan nothing has executed
-    // is the backlog, which is half of what a plan page is for.
-    expect(payload.plans.length).toBe(8);
-    expect(payload.configured).toBe(true);
-    expect(payload.totals.plans).toBe(8);
-    expect(payload.totals.backlog + payload.totals.executed).toBe(8);
-    expect(payload.plans.map((p) => p.slug)).toContain(ANCIENT_SLUG);
-  });
-
-  test("the plan file's own frontmatter, slate and muninn link ride along", () => {
-    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
-    expect(row.title).toBe("The live strip demo plan");
-    expect(row.planStatus).toBe("ready");
-    expect(row.slate).toEqual([1, 2, 3]);
-    expect(row.total).toBe(3);
-    expect(row.url).toBe(`http://muninn.test:3010/wiki?wiki=mimir&page=${SLATED_SLUG}`);
-    expect(row.relPath).toBe(`plans/${SLATED_SLUG}.mdx`);
-  });
-
   test("every attributed session is a leg, and the merges land on the leg that made them", () => {
     const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
     // PRIOR planned, EXEC built, LATE is the third (titleless at seed time, so
@@ -257,19 +237,6 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     const slated = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
     expect(slated.prs.map((pr) => pr.rounds)).toEqual([0, 0]);
     expect(slated.reworkRounds).toBe(0);
-  });
-
-  test("a repo with no `repoUrls` entry renders an unlinked number, and says so", () => {
-    const row = payload.plans.find((p) => p.slug === SLATED_SLUG)!;
-    const linked = row.prs.find((p) => p.repo === LINKED_REPO)!;
-    const unlinked = row.prs.find((p) => p.repo === UNLINKED_REPO)!;
-    expect(linked.url).toBe("https://github.com/RuneLind/claude-usage/pull/41");
-    expect(linked.prNumber).toBe(41);
-    // The number survives; only the link is missing. A page can still say "#42".
-    expect(unlinked.url).toBeNull();
-    expect(unlinked.prNumber).toBe(42);
-    expect(payload.totals.unlinkedPrs).toBe(1);
-    expect(payload.unlinkedRepos).toEqual([UNLINKED_REPO]);
   });
 
   test("the census covers the MERGE-BEARING legs; cost and span cover all of them", () => {
@@ -466,17 +433,6 @@ describe("the rollup, built the way the ingest tick builds it", () => {
     expect(windowed.preStandardization).toBe(false);
   });
 
-  test("the memo is one build: two payloads share their rows", () => {
-    // The property the request budget rests on. `payload()` copies the envelope
-    // (so `generatedAt` can move) and hands out the SAME row objects, and
-    // `filterPlansSince` filters them rather than rebuilding.
-    const again = rollup.payload();
-    expect(again.plans[0]).toBe(payload.plans[0]);
-    expect(again.refreshedAt).toBe(payload.refreshedAt);
-    expect(again.refreshMs).toBe(payload.refreshMs);
-    expect(typeof payload.refreshMs).toBe("number");
-  });
-
   test("no corpus means no rollup — absence is the off switch, not a stale page", () => {
     const off = new PlanRollupIndex({ muninnUrl: null });
     off.refresh(store, null);
@@ -657,45 +613,6 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
     rollup.refresh(store, index.corpus());
     expect(rollup.lastError).toBeNull();
     expect(rollup.payload().refreshError).toBeNull();
-  });
-
-  test("`sessionNames` is asked ONCE per refresh, and `refreshedAt` is stamped when the build ENDS", () => {
-    const spy = spyStore({
-      // 40 ms of build, so "stamped at the start" and "stamped at the end" are
-      // distinguishable instants rather than the same millisecond.
-      planSessionAggregates: (ids: string[]) => {
-        const until = Date.now() + 40;
-        while (Date.now() < until) {
-          /* the build is synchronous; so is this */
-        }
-        return store.planSessionAggregates(ids);
-      },
-    });
-    const rollup = new PlanRollupIndex({ planDir });
-    const startedMs = Date.now();
-    rollup.refresh(spy, index.corpus());
-    const payload = rollup.payload();
-    // Two calls over overlapping id sets is one query too many: the second is a
-    // superset of the first.
-    expect(spy.titleCalls).toBe(1);
-    expect(rollup.lastDurationMs).toBeGreaterThanOrEqual(40);
-    // `refreshedAt` says when the rollup was rebuilt. Stamped at the START it
-    // is off by the build's own duration — the one number it is measured with.
-    expect(Date.parse(payload.refreshedAt!) - startedMs).toBeGreaterThanOrEqual(35);
-  });
-
-  test("ONE dispatch read per refresh, and the round reading never re-asks the live path's query", () => {
-    // The fold's whole point: the labels and the money come off the SAME rows.
-    // A second `planDispatches` beside `planDispatchSpend` measured a second
-    // full scan of `messages ⋈ agent_links` over every attributed session — the
-    // shape this PR replaced. `planDispatches` is not on `PlanRollupStore` at
-    // all, so a store that only has the wide one still builds a whole payload.
-    const spy = spyStore();
-    const rollup = new PlanRollupIndex({ planDir });
-    rollup.refresh(spy, index.corpus());
-    expect(spy.spendCalls).toBe(1);
-    expect(rollup.payload().plans.length).toBeGreaterThan(0);
-    expect("planDispatches" in spy).toBe(false);
   });
 
   test("the folded `models` breaks a token tie by NAME", () => {

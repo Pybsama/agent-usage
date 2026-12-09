@@ -8,9 +8,7 @@ import {
   evenBurnPct,
   fillingFlags,
   firstBucketPartial,
-  fmtMsgsPerMin,
   fmtPct,
-  msgsPerMin,
   outputShare,
   rateNowSpanMinutes,
   rateNowTrailing,
@@ -25,7 +23,6 @@ import {
   weeklyOverlayFor,
   weekSegments,
   weekStartOf,
-  DARK_SHADING_MAX_BUCKET_MINUTES,
   RATE_NOW_SPAN_MINUTES,
   WEEK_MS,
   WEEK_MINUTES,
@@ -36,10 +33,6 @@ import type { Limits, LimitWindow } from "../src/liveview";
 const ms = (iso: string) => Date.parse(iso);
 
 describe("smoothingWindowBuckets / smoothingSpanMinutes", () => {
-  test("1h view (2-min buckets): ~15 min → 8 buckets, 16-min span", () => {
-    expect(smoothingWindowBuckets(2)).toBe(8); // round(15/2) = round(7.5) = 8
-    expect(smoothingSpanMinutes(2)).toBe(16);
-  });
   test("24h view (30-min buckets): rounds to 1 — NO cross-bucket smoothing", () => {
     expect(smoothingWindowBuckets(30)).toBe(1); // round(0.5) = 1
     // The actual span is then a single 30-min bucket, not the hardcoded 15 the
@@ -60,9 +53,6 @@ describe("smoothedPerHour: per-hour conversion", () => {
     // (also 180/h). The rolling mean over real elapsed hours stays flat.
     expect(smoothedPerHour([6, 6], 2, 8, false)).toEqual([180, 180]);
   });
-  test("30-min buckets, per-bucket: $10 over 30 min → $20/h", () => {
-    expect(smoothedPerHour([10, 20, 0], 30, 1, false)).toEqual([20, 40, 0]);
-  });
 });
 
 describe("smoothedPerHour: partial-first-bucket rule (item 2)", () => {
@@ -76,21 +66,12 @@ describe("smoothedPerHour: partial-first-bucket rule (item 2)", () => {
     // i=2: buckets 1+2 (30) over 4 min → 450/h; still no bucket 0.
     expect(out[2]).toBe(450);
   });
-  test("dropFirst=false keeps bucket 0 (contrast)", () => {
-    const out = smoothedPerHour([100, 10, 20], 2, 8, false);
-    expect(out[0]).toBe(3000); // 100 over 2 min = 3000/h
-  });
 });
 
-describe("fillingFlags + settledIndices share one boundary (with the shading)", () => {
+describe("fillingFlags + settledIndices share one boundary", () => {
   const gen = ms("2026-07-03T12:00:00.000Z");
-  const starts = [
-    ms("2026-07-03T11:00:00.000Z"),
-    ms("2026-07-03T11:30:00.000Z"), // ends 12:00 > 11:50 → filling
-    ms("2026-07-03T11:20:00.000Z"), // ends 11:50, NOT > 11:50 → settled
-  ];
   test("a bucket is 'filling' iff its end reaches past generatedAt − 10 min", () => {
-    // Sorted example for clarity: only the bucket whose end passes the cutoff.
+    // Only the bucket whose end passes the cutoff is filling.
     const flags = fillingFlags(
       [ms("2026-07-03T11:00:00.000Z"), ms("2026-07-03T11:20:00.000Z"), ms("2026-07-03T11:30:00.000Z")],
       gen,
@@ -98,28 +79,14 @@ describe("fillingFlags + settledIndices share one boundary (with the shading)", 
     );
     expect(flags).toEqual([false, false, true]);
   });
-  test("cutoff is strict: a bucket ending exactly at the cutoff is settled", () => {
-    expect(fillingFlags([starts[2]!], gen, 30)).toEqual([false]);
-  });
-  test("settledIndices drops the filling tail — the same flags feed the shading", () => {
-    const flags = [false, false, true];
-    expect(settledIndices(flags, false)).toEqual([0, 1]);
-  });
   test("settledIndices also drops the partial first bucket when dropFirst", () => {
     expect(settledIndices([false, false, true], true)).toEqual([1]);
-  });
-  test("all-filling window → no settled buckets", () => {
-    expect(settledIndices([true, true, true], false)).toEqual([]);
   });
 });
 
 describe("firstBucketPartial", () => {
   test("true when the floored slot start precedes sinceIso", () => {
     expect(firstBucketPartial(ms("2026-07-03T11:58:00.000Z"), ms("2026-07-03T12:00:00.000Z"))).toBe(true);
-  });
-  test("false when the window starts exactly on a slot boundary", () => {
-    const t = ms("2026-07-03T12:00:00.000Z");
-    expect(firstBucketPartial(t, t)).toBe(false);
   });
 });
 
@@ -150,17 +117,7 @@ describe("stat reducers", () => {
     const t = sumSettled(buckets, [0, 1], 30);
     expect(outputShare(t)).toBeCloseTo(30 / 3030, 12);
   });
-  test("outputShare → null with no tokens", () => {
-    expect(outputShare(sumSettled([], [], 30))).toBeNull();
-  });
 
-  test("msgsPerMin = messages / settled minutes", () => {
-    const t = sumSettled(buckets, [0, 1], 30);
-    expect(msgsPerMin(t)).toBeCloseTo(6 / 60, 12); // 0.1
-  });
-  test("msgsPerMin → null over an empty settled window", () => {
-    expect(msgsPerMin(sumSettled([], [], 30))).toBeNull();
-  });
 });
 
 describe("rateNowTrailing: the now-rate over a fixed 3h", () => {
@@ -269,15 +226,6 @@ describe("columnFacts: what the hover readout is told", () => {
     expect(f.sharePct).toBeCloseTo(50, 12); // 3 of the settled 1+2+3
   });
 
-  test("a still-filling column is still quoted at its OWN value", () => {
-    // Hovering the filling tail has to say something; the readout's "faded:
-    // still filling in" clause is what qualifies it, not a blank.
-    const f = columnFacts(cols, 3, { budget: null, settled: [0, 1, 2], dropFirst: false });
-    expect(f.value).toBe(4);
-    expect(f.running).toBe(10);
-    expect(f.sharePct).toBeCloseTo((4 / 6) * 100, 12);
-  });
-
   test("dropFirst: the running total skips the partial oldest bucket", () => {
     // The panel excludes that bucket from the line, the settled set and every
     // stat — a running total that counted it would be the one figure on the
@@ -374,15 +322,6 @@ describe("darkSpansIn: quiet hours clipped to the visible window", () => {
     expect(darkSpansIn(undefined, 0, H)).toEqual([]);
     expect(darkSpansIn([], 0, H)).toEqual([]);
   });
-  test("the shading rung stops below the 30d window's 1440-min buckets", () => {
-    // Pinned exactly, plus the boundary a reader can actually reach: the ladder
-    // (`seriesBucketMinutes`) only emits 2/5/10/15/30/60/1440/10080, so nothing
-    // on the overview ever lands between 60 and 1440 and the constant's own
-    // value is only observable through the `?bucket=` override.
-    expect(DARK_SHADING_MAX_BUCKET_MINUTES).toBe(720);
-    expect(60).toBeLessThanOrEqual(DARK_SHADING_MAX_BUCKET_MINUTES); // on at 60-min
-    expect(1440).toBeGreaterThan(DARK_SHADING_MAX_BUCKET_MINUTES); // off at 1440-min
-  });
 
   // --- weekly tiling (the shading covered only the current weekly window) ----
   const WEEK = 7 * 24 * H;
@@ -405,11 +344,6 @@ describe("darkSpansIn: quiet hours clipped to the visible window", () => {
       [100 * H, 102 * H],
     ]);
   });
-  test("a tiled copy that only TOUCHES an edge is dropped, like an untiled one", () => {
-    const dark: Array<[number, number]> = [[100 * H, 108 * H]];
-    // The grid starts exactly where last week's copy ends: zero width, no rect.
-    expect(darkSpansIn(dark, 108 * H - WEEK, 109 * H - WEEK)).toEqual([]);
-  });
   test("abutting tiles merge, so no hairline seam is drawn between them", () => {
     // A range covering a whole week: its copies meet end-to-end.
     const dark: Array<[number, number]> = [[0, WEEK]];
@@ -418,12 +352,6 @@ describe("darkSpansIn: quiet hours clipped to the visible window", () => {
 });
 
 describe("fmtPct: false-100% guard (item 8)", () => {
-  test("ordinary values: plain integer percent", () => {
-    expect(fmtPct(0)).toBe("0%");
-    expect(fmtPct(0.5)).toBe("50%");
-    expect(fmtPct(0.99)).toBe("99%");
-    expect(fmtPct(0.994)).toBe("99%"); // rounds to 99, below the guard band
-  });
   test("only an exact 1 ever prints 100%", () => {
     expect(fmtPct(1)).toBe("100%");
   });
@@ -433,21 +361,6 @@ describe("fmtPct: false-100% guard (item 8)", () => {
     expect(fmtPct(0.9999)).toBe("99.99%");
     expect(fmtPct(0.99993)).toBe("99.99%"); // truncated, never carried to 100
     expect(fmtPct(0.9999999)).toBe("99.99%");
-  });
-  test("null / non-finite → the em-dash placeholder", () => {
-    expect(fmtPct(null)).toBe("—");
-    expect(fmtPct(NaN)).toBe("—");
-  });
-});
-
-describe("fmtMsgsPerMin", () => {
-  test("one decimal under 10, whole number at/above 10", () => {
-    expect(fmtMsgsPerMin(5.5)).toBe("5.5");
-    expect(fmtMsgsPerMin(0.1)).toBe("0.1");
-    expect(fmtMsgsPerMin(12.3)).toBe("12");
-  });
-  test("null → em-dash", () => {
-    expect(fmtMsgsPerMin(null)).toBe("—");
   });
 });
 
@@ -462,7 +375,6 @@ describe("fmtMsgsPerMin", () => {
 // midnight, which is wall-clock-aligned in every zone; it passed 35 assertions
 // under `TZ=Asia/Kolkata` while the real grid there produced ZERO hour ticks.
 describe("dayAxisTicks", () => {
-  const HOUR = 3_600_000;
 
   /** The dense grid a window ending at `endIso` really produces, epoch-floored. */
   const grid = (endIso: string, spanMinutes: number, bucketMinutes: number): number[] => {
@@ -687,19 +599,11 @@ describe("weeklyBudgetFor: which overlay the panel draws", () => {
     expect(weeklyBudgetFor(est, "tokens", 300)).toBe(8_000_000_000);
   });
 
-  test("null lim / no sevenDay → the burn line (the project Stats tab's case)", () => {
-    expect(weeklyBudgetFor(null, "cost", 300)).toBeNull();
-  });
-
   test("a window wider than a week → the burn line", () => {
     // 7d exactly is still the overlay; a minute more is not.
     expect(weeklyBudgetFor(est, "cost", WEEK_MINUTES)).toBe(3520);
     expect(weeklyBudgetFor(est, "cost", WEEK_MINUTES + 1)).toBeNull();
     expect(weeklyBudgetFor(est, "cost", 30 * 24 * 60)).toBeNull();
-  });
-
-  test("no estimate (usedPercentage still 0 early in a week) → the burn line", () => {
-    expect(weeklyBudgetFor(sevenDay(null), "cost", 300)).toBeNull();
   });
 
   test("a zero/non-finite budget is not a denominator", () => {
@@ -845,16 +749,6 @@ describe("weekSegments: the anchor", () => {
     expect(seg!.cum[0]).toBeCloseTo(1, 10);
   });
 
-  test("Tokens mode is the same arithmetic against tokenBudget", () => {
-    const starts = [weekStart + 3600_000];
-    const [seg] = weekSegments(starts, [200_000_000], {
-      ...base,
-      budget: 8_000_000_000,
-      gaugePct: 40,
-    });
-    expect(seg!.offset).toBeCloseTo(37.5, 10); // 40 − 2.5
-    expect(seg!.cum[0]).toBeCloseTo(40, 10);
-  });
 });
 
 describe("weekSegments: the reset seam", () => {

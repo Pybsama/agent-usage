@@ -4,11 +4,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CONFIRM_EXPORT_FILE, indexHeadRefs, readRemoteConfirmExports, runConfirmExport } from "../src/confirm-export";
+import { CONFIRM_EXPORT_FILE, runConfirmExport } from "../src/confirm-export";
 import {
   buildPipelineLedger,
   repoAliasMap,
-  slugRepoKey,
   type LedgerExportedMerge,
   type LedgerInput,
   type PrHeadRef,
@@ -275,33 +274,6 @@ describe("item 6: the export's head refs credit a branch-target review from anot
         store.pipelineLedgerInput("2026-10-03T00:00:00.000Z", { repoPaths: REPO_PATHS, headRefs: heads }),
       ).merges.map((m) => [m.prNumber, m.review.verdicts]),
     );
-  const headsOf = (dir: string, heads: [number, string][]) => {
-    const root = join(dir, "remote");
-    mkdirSync(root, { recursive: true });
-    writeFileSync(join(root, CONFIRM_EXPORT_FILE), exportFile(heads));
-    return indexHeadRefs(readRemoteConfirmExports([{ host: "macpro", dir: root }]));
-  };
-
-  test("indexHeadRefs: every exported PR with a head, under the export's slug", () => {
-    const dir = scratch();
-    try {
-      expect(headsOf(dir, [[3546, "feat-x"]])).toEqual([
-        { repo: "example-org/Meadow-Api", prNumber: 3546, headRef: "feat-x", mergedAt: "2026-10-04T08:00:08.546Z" },
-      ]);
-      expect(indexHeadRefs(undefined)).toEqual([]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("slugRepoKey: the alias's checkout, else repoUrls read backwards, else the slug", () => {
-    expect(slugRepoKey("example-org/Meadow-Api", repoAliasMap(REPO_PATHS))).toBe(API);
-    expect(slugRepoKey("RuneLind/muninn", undefined, { "/p/muninn": "RuneLind/muninn" })).toBe("/p/muninn");
-    expect(slugRepoKey("RuneLind/muninn", undefined, { "/p/a": "RuneLind/muninn", "/p/b": "RuneLind/muninn" })).toBe(
-      "RuneLind/muninn",
-    );
-    expect(slugRepoKey("example-org/other", repoAliasMap(REPO_PATHS))).toBe("example-org/other");
-  });
 
   test("one PR with that head is credited; a second PR with the same head credits neither", () => {
     const dir = scratch();

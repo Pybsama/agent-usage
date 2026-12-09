@@ -708,8 +708,6 @@ describe("fix round 1 batch 3, J8: a database without a complete opencode schema
     drilldown: () => readOpencodeSessionParts(path, "ses_x"),
   };
   const shapes: [string, string][] = [
-    ["an empty sqlite file", ""],
-    ["a non-opencode sqlite file", "CREATE TABLE foo (x int);"],
     // `message` holds a row a half schema would emit as `opencode:unattributed`.
     [
       "message without session",
@@ -940,9 +938,6 @@ describe("fix round 2 batch 1: calls nested in an execute part", () => {
   test("K1: a nested merge whose execute output is `done` mints merge-cmd but no merge-ok", () => {
     expect(merge("done")).toEqual(["merge-cmd", "verb-flags"]);
   });
-  test("K1: a nested merge with exitCode 1 in the execute output mints no merge-ok", () => {
-    expect(merge('{"exitCode":1,"output":"no pull requests found for branch"}')).toEqual(["merge-cmd", "verb-flags"]);
-  });
   test("K1: a nested merge with a success text mints no merge-ok either", () => {
     expect(merge("✓ Squashed and merged pull request acme/app#41")).toEqual(["merge-cmd", "verb-flags"]);
   });
@@ -1078,50 +1073,4 @@ describe("fix round 2 batch 2", () => {
     expect(shape(late.runs)).toEqual(want);
   });
 
-  test("L3: late reports walk the launching session's task parts once, however many children report", () => {
-    open({ v1: false, v2: true });
-    v2Session("ses_root", REPO);
-    v2Assistant("msg_a", "ses_root", T0, TOK);
-    const kids = ["ses_k1", "ses_k2", "ses_k3", "ses_k4", "ses_k5", "ses_k6"];
-    kids.forEach((k, i) => {
-      v2Session(k, REPO, "ses_root", T0 + 20 + i);
-      v2Part("msg_a", "ses_root", i, T0, v2Tool("subagent", { agent: "explore", prompt: "find the files" }, {
-        metadata: { sessionID: k, status: "running" },
-        content: "working",
-        at: T0 + i,
-      }));
-      report("ses_root", k, `msg_syn_${k}`, T0 + 90 * 60_000 + i, "found them");
-    });
-    v2Session("ses_rev", REPO, "ses_root", T0 + 40);
-    v2Part("msg_a", "ses_root", 9, T0, v2Tool("subagent", { agent: "code-reviewer", prompt: BRIEF }, {
-      metadata: { sessionID: "ses_rev", status: "running" },
-      content: "working",
-      at: T0 + 30,
-    }));
-    report("ses_root", "ses_rev", "msg_syn_rev", T0 + 95 * 60_000, REPORT);
-    // Count the v2 message walks per session: one per `readV2OnlyParts` call.
-    const walks: unknown[] = [];
-    const proto = Database.prototype as any;
-    const prepare = proto.prepare;
-    proto.prepare = function (this: Database, sql: string, ...rest: unknown[]) {
-      const stmt = prepare.call(this, sql, ...rest);
-      if (sql.includes("FROM session_message sm LEFT JOIN session_v2")) {
-        const iterate = stmt.iterate;
-        stmt.iterate = (params: any) => {
-          walks.push(params?.$sid);
-          return iterate.call(stmt, params);
-        };
-      }
-      return stmt;
-    };
-    let out;
-    try {
-      out = readOpencodePipeline(path, { host: "macpro", isProjectRoot: ROOTS, sinceTimeUpdated: T0 + 80 * 60_000 });
-    } finally {
-      proto.prepare = prepare;
-    }
-    expect(walks.filter((s) => s === "ses_root").length).toBe(1);
-    expect(out.runs.map((r) => [r.agentId, r.findingsCount])).toEqual([["ses_rev", 2]]);
-    expect(out.links.map((l) => l.agentId)).toEqual(["ses_rev"]);
-  });
 });

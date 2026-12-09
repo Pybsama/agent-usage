@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { makeScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
-import { mergeVerbsOf, newPipelineScanState, pipelineEventsFromEntry, type PipelineEvent } from "../src/pipeline-markers";
+import { newPipelineScanState, pipelineEventsFromEntry, type PipelineEvent } from "../src/pipeline-markers";
 import { buildPipelineLedger, type LedgerEvent, type LedgerInput } from "../src/pipeline-ledger";
 
 const ctx = { sourceFile: "probe", isProjectRoot: (p: string) => p === "/src/mine", fallbackProject: "/src/mine", host: "h" };
@@ -76,14 +76,6 @@ const expectCutsAgree = (entries: unknown[]) => {
 };
 
 const LONG = "x ".repeat(300);
-
-describe("A: the prefix walk is linear again", () => {
-  test("8000 `env -i{ ` words read in under a second", () => {
-    const t = performance.now();
-    mergeVerbsOf("env -i{ ".repeat(8000));
-    expect(performance.now() - t).toBeLessThan(1000);
-  });
-});
 
 describe("B: `--disable-auto` is a merge verb, and its output lands nothing", () => {
   test("gh's `Auto-merge disabled` line mints no merge-ok", () => {

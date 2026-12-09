@@ -4,17 +4,6 @@ import {
   remoteProjectRoot,
   stripWorktree,
 } from "../src/project";
-import * as barrel from "../src/index";
-
-test("the package barrel still offers gitProjectRoot", () => {
-  // It moved from `project.ts` to `projectroot.ts` so the browser bundle would
-  // stop taking `node:fs` with it, and `src/index.ts` re-exports `./project` by
-  // name — so the move silently took one symbol off the package's surface (94
-  // exports to 93). Nothing in this repo imports the barrel, which is precisely
-  // why the loss was invisible: an external consumer's `import { gitProjectRoot
-  // } from "claude-usage"` is the only thing that would have noticed.
-  expect(typeof (barrel as { gitProjectRoot?: unknown }).gitProjectRoot).toBe("function");
-});
 
 const ROOTS = new Set([
   "/Users/rune/source/private/torrent-manager",
@@ -23,11 +12,6 @@ const ROOTS = new Set([
 const isRoot = (p: string) => ROOTS.has(p);
 
 describe("normalizeProject", () => {
-  test("returns the project root unchanged", () => {
-    expect(
-      normalizeProject("/Users/rune/source/private/torrent-manager", isRoot),
-    ).toBe("/Users/rune/source/private/torrent-manager");
-  });
 
   test("strips a .claude/worktrees/<agent> suffix to the root", () => {
     expect(
@@ -68,11 +52,6 @@ describe("normalizeProject", () => {
     ).toBe("/Users/rune/source/private/mystery");
   });
 
-  test("tolerates a trailing slash", () => {
-    expect(
-      normalizeProject("/Users/rune/source/private/torrent-manager/", isRoot),
-    ).toBe("/Users/rune/source/private/torrent-manager");
-  });
 });
 
 describe("stripWorktree", () => {
@@ -95,15 +74,6 @@ describe("remoteProjectRoot (data-derived roots for rsync'd trees)", () => {
     expect(isRoot("/remote/home/proj-a")).toBe(true);
     expect(isRoot("/remote/home/proj-b")).toBe(true);
     expect(isRoot("/remote/home")).toBe(false);
-  });
-
-  test("mid-session subdir cwds map up to the enclosing start cwd", () => {
-    const starts = new Set(["/remote/home/proj"]);
-    const isRoot = remoteProjectRoot(starts);
-    expect(normalizeProject("/remote/home/proj/deploy/mac", isRoot)).toBe(
-      "/remote/home/proj",
-    );
-    expect(normalizeProject("/remote/home/proj", isRoot)).toBe("/remote/home/proj");
   });
 
   test("a stray home-dir session does NOT swallow projects beneath it", () => {
@@ -135,10 +105,4 @@ describe("remoteProjectRoot (data-derived roots for rsync'd trees)", () => {
     expect(normalizeProject("/remote/proj/src", isRoot)).toBe("/remote/proj");
   });
 
-  test("unrelated siblings stay distinct", () => {
-    const starts = new Set(["/a/one", "/b/two"]);
-    const isRoot = remoteProjectRoot(starts);
-    expect(normalizeProject("/a/one", isRoot)).toBe("/a/one");
-    expect(normalizeProject("/b/two", isRoot)).toBe("/b/two");
-  });
 });

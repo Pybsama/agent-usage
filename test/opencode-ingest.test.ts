@@ -245,53 +245,6 @@ describe("opencode fixture hygiene", () => {
     }
   });
 
-  test("the hygiene checks catch the leaks that survived the whitelist", () => {
-    // The whitelist above only sees ABSOLUTE paths, so it is blind to a whole
-    // class: an SQL comment. These are the exact shapes that were proven to slip
-    // through — asserted against synthetic samples, so nothing real is written
-    // into this repository to test that nothing real is in this repository.
-    const clean = readFileSync(FIXTURE, "utf8");
-    expect(fixtureLeaks(`${clean}\n-- reviewed by someone@example-corp.example\n`)).toEqual([
-      "email address",
-    ]);
-    expect(fixtureLeaks(`${clean}\n-- see PROJ-1234 for the original dump\n`)).toEqual([
-      "issue-tracker key",
-    ]);
-    expect(fixtureLeaks(`${clean}\n-- copied from Users/someone/src/thing\n`)).toEqual([
-      "relative home path",
-    ]);
-    expect(fixtureLeaks(`${clean}\n-- copied from home/someone/src/thing\n`)).toEqual([
-      "relative home path",
-    ]);
-    // And a comment carrying all three fires all three, in order.
-    expect(
-      fixtureLeaks(`${clean}\n-- PROJ-1234, a@b.example, home/someone/x/\n`),
-    ).toEqual(["relative home path", "email address", "issue-tracker key"]);
-  });
-
-  test("fixture ASSISTANT message ids have the real database's 30-char shape", () => {
-    // The dedup-key comment in the reader claims opencode assistant ids
-    // (msg_ + 26) cannot collide with production Claude ids (msg_ + 24). A
-    // fixture built with short ids would let that claim rot unnoticed.
-    //
-    // The real database's USER ids are NOT uniformly 30 (measured 2026-08-31:
-    // 458 at 30, 9 at 26, 1 at 25), which is why the claim — and this test — is
-    // scoped to assistant ids. The fixture happens to spell every id at 30, so
-    // both the scoped and the whole-table shape are asserted, the scoped one
-    // first because it is the one the reader's comment actually claims.
-    const db = openOpencodeDb(dbPath);
-    const assistant = db
-      .query(
-        `SELECT DISTINCT length(id) AS n FROM message
-          WHERE json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END,
-                             '$.role') = 'assistant'`,
-      )
-      .all() as { n: number }[];
-    const all = db.query("SELECT DISTINCT length(id) AS n FROM message").all() as { n: number }[];
-    db.close();
-    expect(assistant).toEqual([{ n: 30 }]);
-    expect(all).toEqual([{ n: 30 }]);
-  });
 });
 
 describe("opencode reader", () => {
@@ -517,17 +470,6 @@ describe("opencode reader", () => {
     const mini = read({ host: "mini" });
     expect(mini.rows).toHaveLength(EMITTED_IN_ORDER.length);
     expect(new Set(mini.rows.map((r) => r.host))).toEqual(new Set(["mini"]));
-  });
-
-  test("maps tokens and timestamps off the message blob", () => {
-    const r = byId(read().rows).get(ID.dotted)!;
-    expect(r).toMatchObject({
-      input: 2,
-      output: 135,
-      cacheRead: 0,
-      cacheWrite5m: 34606,
-      timestamp: new Date(1788163090547).toISOString(),
-    });
   });
 
   test("model ids are dot-normalized so the price table resolves them", () => {

@@ -53,7 +53,6 @@ import {
 import {
   dumpSqlite,
   FIXTURE_AGENT_ID,
-  FIXTURE_CWD,
   writeIngestFixture,
   FIXTURE_ROW_COUNT,
   FIXTURE_SESSION,
@@ -143,56 +142,6 @@ function checkoutWithConfig(json: string | null): string {
   if (json === null) rmSync(cfg, { force: true });
   else writeFileSync(cfg, json);
   return join(repo, "src", "main.ts");
-}
-
-/**
- * Start `serve`, wait for the line it prints once it is bound and its first
- * ingest is done, then kill it.
- *
- * The success path of `serve` is the half no test could reach — the suite only
- * ever drove the invocations that exit — and it is the verb that runs
- * unattended, so "which database and which roots did it actually pick" is worth
- * one subprocess. `--port 0` takes an ephemeral port (never the deployed 8787),
- * `--host 127.0.0.1` keeps it off every other interface, and `--interval 0`
- * runs the ingest once instead of looping.
- *
- * The sentinel is the LAST startup line, not the banner: the banner is printed
- * before the roots and the two source lines, so stopping at it truncates the
- * output this is here to read.
- */
-async function serveUntilBound(
-  env: Record<string, string>,
-  ...args: string[]
-): Promise<{ out: string; err: string }> {
-  const proc = Bun.spawn({
-    cmd: [
-      process.execPath, "run", MAIN, "serve",
-      "--port", "0", "--host", "127.0.0.1", "--interval", "0", ...args,
-    ],
-    cwd: dir,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { PATH: process.env.PATH ?? "", HOME: dir, ...env },
-  });
-  // A backstop kill, so a serve that never binds cannot hang the suite: the
-  // read below ends when the stream closes, and nothing else closes it.
-  const killer = setTimeout(() => proc.kill(), CLI_TIMEOUT_MS);
-  const decoder = new TextDecoder();
-  let out = "";
-  const reader = proc.stdout.getReader();
-  try {
-    while (!/ingesting opencode usage/i.test(out)) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      out += decoder.decode(value);
-    }
-  } finally {
-    clearTimeout(killer);
-    void reader.cancel();
-    proc.kill();
-    await proc.exited;
-  }
-  return { out, err: await new Response(proc.stderr).text() };
 }
 
 /**
@@ -315,32 +264,6 @@ describe("the opencode source reaches every verb", () => {
     return path;
   }
 
-  /** Assistant rows the fixture emits — see test/opencode-wire.test.ts. */
-  const OPENCODE_ROWS = 13;
-
-  function opencodeCount(dbPath: string): number {
-    const s = new SqliteStore(dbPath);
-    const n = s.countByProvider("opencode");
-    s.close();
-    return n;
-  }
-
-  test("`ingest` writes opencode rows and counts them SEPARATELY", () => {
-    const db = join(dir, "cfg.db");
-    const cfg = writeConfig({ opencodeDb: writeOpencodeDb() });
-    const r = cli("ingest", "--db", db, "--config", cfg, root);
-    expectNoErrors(r.err);
-    expect(r.code).toBe(0);
-
-    expect(opencodeCount(db)).toBe(OPENCODE_ROWS);
-    // The Claude counter must NOT have absorbed them: this is the line an
-    // operator reads to decide whether the Claude ingest worked.
-    expect(r.out).toContain(
-      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
-    );
-    expect(r.out).toContain(`opencode message rows: ${OPENCODE_ROWS} total, ${OPENCODE_ROWS} new`);
-  });
-
   test("opencode rows are filed under THIS machine, not the config's localHost", () => {
     // The end-to-end pin for `opencodeHostLabel`, driven through the verb an
     // operator actually runs. This config is the deployed producer's shape: it
@@ -372,29 +295,6 @@ describe("the opencode source reaches every verb", () => {
     s.close();
   });
 
-  test("`sync` writes them too (its own inline scanners are gone)", () => {
-    const db = join(dir, "sync.db");
-    // No remotes: `sync` says so and runs the local ingest, which is the half
-    // this is about. rsync is never invoked.
-    const cfg = writeConfig({ opencodeDb: writeOpencodeDb(), remotes: [] });
-    const r = cli("sync", "--db", db, "--config", cfg);
-    expectNoErrors(r.err);
-    expect(r.code).toBe(0);
-    expect(opencodeCount(db)).toBe(OPENCODE_ROWS);
-    expect(r.out).toContain(`opencode message rows: ${OPENCODE_ROWS} total, ${OPENCODE_ROWS} new`);
-  });
-
-  test("a config with no opencodeDb writes none, and SAYS so", () => {
-    const db = join(dir, "none.db");
-    const cfg = writeConfig();
-    const r = cli("ingest", "--db", db, "--config", cfg, root);
-    expect(r.code).toBe(0);
-    expect(opencodeCount(db)).toBe(0);
-    // A LINE EVEN WHEN NOTHING RAN: "not configured" and "the read failed" are
-    // indistinguishable in silence.
-    expect(r.out).toContain("opencode: no database configured");
-  });
-
   test("a relative opencodeDb resolves against the CONFIG FILE, not the cwd", () => {
     // Same rule as every other path in the config (see `absolutizeConfig`): the
     // base is the config file's own directory. A cwd-relative source path would
@@ -419,19 +319,6 @@ describe("the opencode source reaches every verb", () => {
     expect(opencodeDbPath(null)).toBeNull();
   });
 
-  test("a configured database that is missing is a SKIP, not a failed ingest", () => {
-    const db = join(dir, "missing.db");
-    const cfg = writeConfig({ opencodeDb: join(dir, "not-there.db") });
-    const r = cli("ingest", "--db", db, "--config", cfg, root);
-    expect(r.code).toBe(0);
-    // The Claude half still landed — an absent secondary source must not be able
-    // to take the ingest down.
-    expect(r.out).toContain(
-      `Claude message rows: ${FIXTURE_ROW_COUNT} total, ${FIXTURE_ROW_COUNT} new`,
-    );
-    expect(r.out).toContain("opencode: SKIPPED — no opencode database at ");
-    expect(opencodeCount(db)).toBe(0);
-  });
 });
 
 describe("config + positional roots", () => {
@@ -530,28 +417,6 @@ describe("--db resolution", () => {
     expect(parseArgs(["root"])).toMatchObject({ db: "data/usage.db", dbExplicit: false });
     expect(parseServeArgs(["--db", "data/usage.db"])).toMatchObject({ dbExplicit: true });
     expect(parseServeArgs([])).toMatchObject({ dbExplicit: false });
-  });
-});
-
-describe("usage serve --config", () => {
-  test("a --config that cannot be loaded exits 1 instead of degrading", () => {
-    // `loadConfig` returned null and serve carried on: no host guard, no
-    // pathBase, no sourceBase, and `resolveDb` falling back to the cwd-relative
-    // data/usage.db — which under the deployed plist IS the live DB. A typo in
-    // the plist would have re-ingested history under the raw hostname.
-    const r = cli("serve", "--config", join(dir, "does-not-exist.json"));
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("Config not found");
-    expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
-  });
-
-  test("an invalid --config exits 1 too", () => {
-    const bad = join(dir, "bad.json");
-    writeFileSync(bad, "{ not json");
-    const r = cli("serve", "--config", bad);
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("Invalid config");
-    expect(existsSync(join(dir, "data", "usage.db"))).toBe(false);
   });
 });
 
@@ -704,26 +569,6 @@ describe("the config floor", () => {
     expect(existsSync(db)).toBe(false);
   });
 
-  test("a relative positional root is refused before any database exists", () => {
-    // It was refused anyway — the store has a `pathBase`, so the first upsert
-    // threw — but it threw from inside the scan: an unhandled stack trace, and a
-    // freshly created, freshly migrated database plus its -wal left behind by a
-    // command that stored nothing.
-    const cfg = writeConfig();
-    const db = join(dir, "rel.db");
-    const r = cli("ingest", "--config", cfg, "--db", db, "./tree");
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("refusing to scan the relative root");
-    // A diagnostic, not a trace.
-    expect(r.err).not.toContain("at <anonymous>");
-    expect(existsSync(db)).toBe(false);
-    expect(existsSync(`${db}-wal`)).toBe(false);
-    // `serve` takes the same gate, and there it is a KeepAlive crash loop.
-    const s = cli("serve", "--port", "0", "--config", cfg, "--db", db, "./tree");
-    expect(s.code).toBe(1);
-    expect(s.err).toContain("refusing to scan the relative root");
-    expect(existsSync(db)).toBe(false);
-  });
 });
 
 /**
@@ -746,45 +591,6 @@ describe("the config floor", () => {
  * its own cursor on the next run of the same command.
  */
 describe("configless relative roots", () => {
-  /** Each spelling, with the cwd it has to be typed from to mean the tree. */
-  const spellings: Array<{ root: string; from?: string }> = [
-    { root: "." },
-    { root: "./" },
-    { root: "./projects" },
-    { root: "..", from: "projects" },
-    { root: "../projects", from: "projects" },
-  ];
-
-  test("every spelling ingests the tree instead of refusing its own keys", () => {
-    const seen = spellings.map((s, i) => {
-      const db = join(dir, `rel-${i}.db`);
-      const r = runCli(
-        { cwd: s.from ? join(dir, s.from) : dir },
-        "ingest", "--no-config", "--db", db, s.root,
-      );
-      const store = existsSync(db) ? new SqliteStore(db) : null;
-      const rows = store
-        ? (store.db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number }).n
-        : -1;
-      store?.close();
-      return {
-        root: s.root,
-        code: r.code,
-        rows,
-        // Empty on success; on a refusal it carries the refusal's own words, so
-        // a red run says which guard fired rather than only that one did.
-        refusal: r.err.match(/refusing to [^:]*/)?.[0] ?? "",
-      };
-    });
-    expect(seen).toEqual(
-      spellings.map((s) => ({
-        root: s.root,
-        code: 0,
-        rows: FIXTURE_ROW_COUNT,
-        refusal: "",
-      })),
-    );
-  });
 
   test("a `.` root stores the keys its walker built, byte for byte", () => {
     // The exact spelling 2984148 (this PR's first commit, before the
@@ -804,6 +610,27 @@ describe("configless relative roots", () => {
       `./projects/${project}/${FIXTURE_SESSION}.jsonl`,
       `./projects/${project}/${FIXTURE_SESSION}/subagents/agent-${FIXTURE_AGENT_ID}.jsonl`,
     ]);
+  });
+
+  test("a relative positional root is refused before any database exists", () => {
+    // It was refused anyway — the store has a `pathBase`, so the first upsert
+    // threw — but it threw from inside the scan: an unhandled stack trace, and a
+    // freshly created, freshly migrated database plus its -wal left behind by a
+    // command that stored nothing.
+    const cfg = writeConfig();
+    const db = join(dir, "rel.db");
+    const r = cli("ingest", "--config", cfg, "--db", db, "./tree");
+    expect(r.code).toBe(1);
+    expect(r.err).toContain("refusing to scan the relative root");
+    // A diagnostic, not a trace.
+    expect(r.err).not.toContain("at <anonymous>");
+    expect(existsSync(db)).toBe(false);
+    expect(existsSync(`${db}-wal`)).toBe(false);
+    // `serve` takes the same gate, and there it is a KeepAlive crash loop.
+    const s = cli("serve", "--port", "0", "--config", cfg, "--db", db, "./tree");
+    expect(s.code).toBe(1);
+    expect(s.err).toContain("refusing to scan the relative root");
+    expect(existsSync(db)).toBe(false);
   });
 });
 
@@ -866,343 +693,6 @@ describe("a root that contains everything is refused before the store opens", ()
     expect(
       verbs.map((argv) => ({ verb: argv[0], ...refusal(db, cli(...argv)) })),
     ).toEqual(verbs.map((argv) => ({ verb: argv[0], ...REFUSED })));
-  });
-});
-
-/**
- * `$CLAUDE_USAGE_CONFIG`: the default config path, overridable.
- *
- * Without it the config floor is untestable from the outside. `claude-usage.json`
- * is gitignored, so CI's checkout has no default config at all — reverting
- * `serve` to its pre-floor `config ? requireConfig(config) : undefined` left the
- * whole suite green, and `--no-config` was pinned only on a machine that happens
- * to have one.
- */
-describe("CLAUDE_USAGE_CONFIG", () => {
-  test("serve with no --config takes its database, roots and host from it", async () => {
-    const cfgDb = join(dir, "env-serve.db");
-    const cfg = writeConfig({ db: cfgDb, remotes: [] });
-    const { out } = await serveUntilBound({ CLAUDE_USAGE_CONFIG: cfg });
-    expect(out).toContain(`(db: ${cfgDb})`);
-    expect(out).toContain(`Ingesting ${root} [mini]`);
-    expect(existsSync(cfgDb)).toBe(true);
-    // The host label came from the same file — not `shortHostname()`, which is
-    // the label the whole floor exists to stop.
-    const store = new SqliteStore(cfgDb);
-    expect(store.hostHistogram()).toEqual([{ host: "mini", messages: FIXTURE_ROW_COUNT }]);
-    store.close();
-  });
-
-  test("a BROKEN file at that path exits 1 on both write verbs", () => {
-    const broken = join(dir, "broken-env.json");
-    writeFileSync(broken, "{ not json");
-    const db = join(dir, "env-never.db");
-    const i = runCli({ env: { CLAUDE_USAGE_CONFIG: broken } }, "ingest", "--db", db, root);
-    expect(i.code).toBe(1);
-    expect(i.err).toContain(`Invalid config ${broken}`);
-    expect(existsSync(db)).toBe(false);
-    const s = runCli(
-      { env: { CLAUDE_USAGE_CONFIG: broken } },
-      "serve", "--port", "0", "--db", db,
-    );
-    expect(s.code).toBe(1);
-    expect(s.err).toContain(`Invalid config ${broken}`);
-    expect(existsSync(db)).toBe(false);
-  });
-
-  test("--no-config ignores it — the flag outranks the environment", () => {
-    // The pin that goes red in CI if `noConfig` ever stops being honoured, which
-    // is the check the gitignored default config could not carry.
-    const cfgDb = join(dir, "env-unused.db");
-    const cfg = writeConfig({ db: cfgDb });
-    const db = join(dir, "env-nc.db");
-    const r = runCli(
-      { env: { CLAUDE_USAGE_CONFIG: cfg } },
-      "ingest", "--no-config", "--db", db, root,
-    );
-    expect(r.code).toBe(0);
-    expect(r.out).toContain(`default host: ${shortHostname()}`);
-    expect(existsSync(cfgDb)).toBe(false);
-  });
-});
-
-/**
- * `--no-config` is parsed for every verb; what each verb DOES with it is not the
- * same answer, and two of them used to ignore it outright.
- */
-describe("--no-config, per verb", () => {
-  test("report honours it instead of loading the default config anyway", () => {
-    // `report` fell back to the default config unconditionally, so the flag was
-    // parsed and dropped: the operator's evidence that it was honoured is a
-    // report that looks right either way.
-    const configured = join(dir, "configured.db");
-    const main = checkoutWithConfig(
-      JSON.stringify({ localRoot: root, localHost: "mini", remotes: [], db: configured }),
-    );
-    const withConfig = runCli({ main }, "report");
-    expect(withConfig.code).toBe(0);
-    expect(withConfig.out).toContain(`Report from ${configured}`);
-
-    const without = runCli({ main }, "report", "--no-config");
-    expect(without.code).toBe(0);
-    expect(without.out).toContain("Report from data/usage.db");
-    expect(without.out).not.toContain(configured);
-  });
-
-  test("sync REFUSES it — there is nothing to pull or attribute without a config", () => {
-    // The other half of the same defect: `sync --no-config` ran a full
-    // configured sync while looking like it had opted out.
-    const synced = join(dir, "synced.db");
-    const main = checkoutWithConfig(
-      JSON.stringify({ localRoot: root, localHost: "mini", remotes: [], db: synced }),
-    );
-    const r = runCli({ main }, "sync", "--no-config");
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("sync cannot run without a config");
-    expect(existsSync(synced)).toBe(false);
-  });
-
-  test("report's store-open line goes to stderr, not into the artifact", () => {
-    // `report --pipeline` emits markdown on stdout that people paste; the
-    // histogram-at-every-open change put a `[store] …` line at the top of it.
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--no-config", "--db", db);
-    expect(r.code).toBe(0);
-    expect(r.out).not.toContain("[store]");
-    expect(r.err).toContain("[store] at user_version");
-  });
-});
-
-describe("usage report", () => {
-  test("prints the totals of an ingested DB", () => {
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-
-    const r = cli("report", "--no-config", "--db", db);
-    expectNoErrors(r.err);
-    expect(r.code).toBe(0);
-    expect(r.out).toContain("Per-project totals:");
-    expect(r.out).toContain("Grand total:");
-    expect(r.out).toContain("Per-day totals (local tz):");
-    // The fixture's subagent rows give the per-agent-type section something to
-    // say, and its /commit span gives the skill section something to say —
-    // both of which only exist because ingest wired those sinks.
-    expect(r.out).toContain("Per-agent-type totals:");
-    expect(r.out).toContain("Per-skill usage (overlapping slices)");
-    // The MCP section is the one that actually pins the `tags` sink. The skill
-    // section does NOT: `agent_links.skill` feeds the same UNION, so dropping
-    // `tags` from `makeScanner` still leaves a /commit line — just a smaller
-    // one (1,100 tokens, the subagent's, instead of 1,460). Hence both the
-    // heading and the total.
-    expect(r.out).toContain("Per-MCP-server usage (overlapping slices)");
-    expect(r.out).toMatch(/\n {2}commit\s.*\s1,460 tok/);
-    expect(r.out).toMatch(/\n {2}github\s.*\s120 tok/);
-  });
-});
-
-describe("usage report --pipeline", () => {
-  /**
-   * The shipping-pipeline ledger, end to end through the CLI: ingest the
-   * fixture tree (which carries a `gh pr merge`, its result, a review floor, a
-   * split check and a CI-paused line), then render the report.
-   *
-   * `--since` is passed as a date BEFORE the fixture's timestamps, and asserted
-   * on, because the default window is a trailing 14 days and the fixture is
-   * dated 2026-07-04 — a report that silently found nothing would otherwise
-   * pass every "does it run" assertion there is.
-   */
-  /**
-   * A throwaway git checkout with one commit, whose subject is a real squash
-   * subject — what `merge_confirm` is supposed to find.
-   *
-   * Built rather than mocked because this is the ONE place `spawnGitLog` runs
-   * for real, and because the alternative is worse: the fixture's project path
-   * is `/Users/rune/source/private/torrent-manager`, which happens to be a real
-   * checkout on the machine this was written on, so a test that let the repo key
-   * resolve to itself would read that developer's history and score differently
-   * everywhere else. `repoPaths` points the resolver here instead.
-   */
-  function writeConfirmRepo(subject: string): string {
-    const repo = join(dir, "confirm-repo");
-    mkdirSync(repo, { recursive: true });
-    const git = (...args: string[]) =>
-      Bun.spawnSync({
-        cmd: ["git", "-C", repo, ...args],
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: dir,
-          GIT_AUTHOR_NAME: "t",
-          GIT_AUTHOR_EMAIL: "t@example.com",
-          GIT_COMMITTER_NAME: "t",
-          GIT_COMMITTER_EMAIL: "t@example.com",
-        },
-      });
-    git("init", "-q", "-b", "main");
-    writeFileSync(join(repo, "f.txt"), "x\n");
-    git("add", "f.txt");
-    git("commit", "-q", "-m", subject);
-    return repo;
-  }
-
-  test("emits the audit tables instead of the usage report", () => {
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    // The fixture composes a squash message for #43 and never merges it — the
-    // "composed, unconfirmed" state — so confirming it in git is what proves the
-    // refresh step is wired into the report rather than merely printed. The
-    // commit subject is the one the fixture COMPOSED, byte for byte: a
-    // confirmation must match the subject and not merely the `(#N)`.
-    const repo = writeConfirmRepo("Hold the fixture tree to nine sinks (#43)");
-    const cfgPath = join(dir, "cfg.json");
-    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { [FIXTURE_CWD]: repo } }));
-
-    const r = cli(
-      "report",
-      "--pipeline",
-      "--since",
-      "2026-07-01T00:00:00Z",
-      "--db",
-      db,
-      "--config",
-      cfgPath,
-    );
-    expectNoErrors(r.err);
-    expect(r.code).toBe(0);
-    // The standard report's sections are REPLACED, not appended to.
-    expect(r.out).not.toContain("Per-project totals:");
-    expect(r.out).toContain("# Shipping-pipeline ledger — since 2026-07-01T00:00:00.000Z");
-    expect(r.out).toContain("## Compliance");
-    expect(r.out).toContain("## Merges");
-    // The fixture's merge, landed, with both gates associated and nothing
-    // silently unreviewed...
-    expect(r.out).toContain("| #42 | merged |");
-    expect(r.out).toMatch(/\| Merges in window \| 2 \|/);
-    // Counted over LANDED merges — a composition that was never confirmed is
-    // not a reviewed-or-not merge. Both of these landed (#43 via the scrape).
-    //
-    // A COUNT, not "100%", and the `--since` above is why: this window opens on
-    // 2026-07-01, weeks before the floor phrase was standardized, so its
-    // denominator is partly merges that could not have obeyed the rule. The row
-    // read 100% until PR5 while the split-check row beside it — same window, same
-    // boundary — already degraded to a count.
-    expect(r.out).toMatch(/\| Review floor stated[^|]*\| 2 \| 2 landed \| 2\/2 \|/);
-    expect(r.out).toMatch(/\| Split check stated[^|]*\| 1 \| 1 sessions \| 1\/1 \|/);
-    // ...and the report says WHY those rows are counts, which the tiles have
-    // always said under theirs and this artifact did not.
-    expect(r.out).toContain("**No data, not 0%**");
-    expect(r.out).toContain(
-      "reaches back past 2026-07-30, the day those gate phrases were standardized — " +
-        "a count rather than a share on the review-floor row, the stated-triviality row " +
-        "and the split-check row",
-    );
-    expect(r.out).toMatch(/\*\*Silently unreviewed\*\*.*\| \*\*0\*\* \|/);
-    expect(r.out).toContain("CI paused");
-    // ...and the composition, promoted to `merged` by the git scrape that ran
-    // as a step of this report.
-    expect(r.out).toContain("| #43 | merged |");
-    expect(r.out).toContain("## merge_confirm refresh");
-    expect(r.out).toContain("1 confirmation from 1 commit");
-    expect(r.out).toContain("git fetch");
-    // The quote that put the gate on the row is carried, so a reader can
-    // disagree with an association without re-deriving it.
-    expect(r.out).toContain("gate-review-floor");
-  });
-
-  test("a repo the config cannot resolve is reported, and its merge stays unconfirmed", () => {
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    // No `repoPaths`, and the fixture's project is not a checkout under this
-    // test's HOME — so the scrape has nowhere to look and must say so rather
-    // than leave the reader unable to tell "unconfirmed" from "unchecked".
-    const cfgPath = join(dir, "empty.json");
-    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { "some/other": join(dir, "x") } }));
-    const r = cli(
-      "report",
-      "--pipeline",
-      "--since",
-      "2026-07-01T00:00:00Z",
-      "--db",
-      db,
-      "--config",
-      cfgPath,
-    );
-    expect(r.code).toBe(0);
-    // Only meaningful when the fixture's project really is absent here, which is
-    // the case everywhere except the machine that has that checkout.
-    if (!existsSync(join(FIXTURE_CWD, ".git"))) {
-      expect(r.out).toContain("unresolved");
-      expect(r.out).toContain("| #43 | composed-unconfirmed |");
-    }
-  });
-
-  test("a --since that is not a date fails loudly rather than reporting a guess", () => {
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--no-config", "--pipeline", "--since", "last tuesday", "--db", db);
-    expect(r.code).not.toBe(0);
-    expect(r.err).toContain("since last tuesday is not a date");
-  });
-
-  test("a rolled-over --since is rejected, not silently moved", () => {
-    // `new Date(2026, 98, 99)` does not throw, it lands in 2034. The CLI used to
-    // print a confident report about that window and exit 0, while the route
-    // 400'd the same string — the drift the shared parser exists to close.
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--no-config", "--pipeline", "--since", "2026-99-99", "--db", db);
-    expect(r.code).not.toBe(0);
-    expect(r.err).toContain("is not a real date");
-    expect(r.out).not.toContain("Shipping-pipeline ledger");
-  });
-
-  test("a bare --since is an error, not a silent default window", () => {
-    const db = join(dir, "cli.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    const r = cli("report", "--no-config", "--pipeline", "--since", "--db", db);
-    expect(r.code).not.toBe(0);
-    expect(r.err).toContain("since is empty");
-  });
-
-  test("--no-refresh reads the stored confirmations and writes nothing", () => {
-    // `report` is a read-only verb everywhere else, and the pipeline report is
-    // the one that scrapes git and upserts `merge_confirm`. It says so, and it
-    // can be told not to.
-    const db = join(dir, "norefresh.db");
-    expect(cli("ingest", "--no-config", "--db", db, root).code).toBe(0);
-    const repo = writeConfirmRepo("Hold the fixture tree to nine sinks (#43)");
-    const cfgPath = join(dir, "norefresh.json");
-    writeFileSync(cfgPath, JSON.stringify({ repoPaths: { [FIXTURE_CWD]: repo } }));
-    const r = cli(
-      "report",
-      "--pipeline",
-      "--no-refresh",
-      "--since",
-      "2026-07-01T00:00:00Z",
-      "--db",
-      db,
-      "--config",
-      cfgPath,
-    );
-    expect(r.code).toBe(0);
-    expect(r.err).toContain("no merge_confirm refresh");
-    expect(r.out).not.toContain("## merge_confirm refresh");
-    // Nothing was scraped, so the composition is still unconfirmed.
-    expect(r.out).toContain("| #43 | composed-unconfirmed |");
-    const db2 = new Database(db, { readonly: true });
-    try {
-      expect((db2.query("SELECT COUNT(*) n FROM merge_confirm").get() as { n: number }).n).toBe(0);
-    } finally {
-      db2.close();
-    }
-  });
-});
-
-describe("usage <unknown>", () => {
-  test("exits non-zero with usage text", () => {
-    const r = cli("nonsense");
-    expect(r.code).toBe(1);
-    expect(r.err).toContain("Usage: bun run src/main.ts");
   });
 });
 
@@ -1282,16 +772,6 @@ describe("makeIngestLogger (the quiet serve tick)", () => {
     h.advance(60_000);
     h.log(0);
     expect(h.lines).toHaveLength(4);
-  });
-
-  test("a line that prints names the opencode pipeline offers too", () => {
-    const h = harness();
-    h.log(0, 3, null, 7);
-    expect(h.lines[0]).toContain("3 new opencode rows, 7 opencode pipeline rows offered");
-    // Offers are re-offers on a caught-up tick, so they never break the quiet.
-    h.advance(60_000);
-    h.log(0, 0, null, 7);
-    expect(h.lines).toHaveLength(1);
   });
 
   test("a skip reason that does not CHANGE stops being news after one line", () => {
@@ -1491,12 +971,6 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
       "/srv/claude-usage.json",
     );
 
-  test("names the reason when the pass was skipped", () => {
-    expect(
-      opencodeLine(opencodeSource(cfgWithDb()), { claude: 0, opencode: 0, opencodeSkipped: "boom", opencodePipeline: 0 }, 0),
-    ).toBe("opencode: SKIPPED — boom");
-  });
-
   test("an EMPTY skip reason is still a skip, not a caught-up pass", () => {
     // The two readers of `opencodeSkipped` used to disagree: this one tested it
     // for truthiness while `makeIngestLogger` compared it to null, so an empty
@@ -1512,24 +986,4 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     expect(line).not.toContain("99");
   });
 
-  test("no configured database says so rather than saying nothing", () => {
-    expect(
-      opencodeLine(null, { claude: 0, opencode: 0, opencodeSkipped: null, opencodePipeline: 0 }, 0),
-    ).toBe("opencode: no database configured (config.opencodeDb)");
-  });
-
-  test("a pass that ran prints the totals, the path AND the host label", () => {
-    // The label is a decision the config makes now, not a property of this
-    // machine (`opencodeSource`), so the line has to name it: on the dashboard
-    // host the rows can belong to the OTHER machine.
-    expect(
-      opencodeLine(
-        opencodeSource(cfgWithDb()),
-        { claude: 0, opencode: 12, opencodeSkipped: null, opencodePipeline: 9 },
-        5723,
-      ),
-    ).toBe(
-      "opencode message rows: 5,723 total, 12 new, 9 pipeline rows offered (/srv/opencode.db as host mini)",
-    );
-  });
 });

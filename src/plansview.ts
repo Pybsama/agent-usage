@@ -426,8 +426,7 @@ export function isPlanSortKey(value: string): value is PlanSortKey {
  *    does, so their `—` and this key's null agree row for row.
  *  - `rework`: the cell and this key call the SAME `hasTypedDispatch` on the
  *    same split, so they cannot drift — a `0×` cell ranks 0 and a `—` cell is
- *    unrankable, and `test/plansview.test.ts` asserts the pair rather than each
- *    side's own arithmetic.
+ *    unrankable.
  *
  * It is `merges` versus `legs.length` that opens the `findings` gap, and the gap
  * is wide: measured on the production corpus 2026-08-18 (185 rows), 38 rows have

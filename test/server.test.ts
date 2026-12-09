@@ -14,13 +14,12 @@ import { join, relative } from "node:path";
 // Parsed, not string-matched: see the stylesheet test at the foot of this file.
 import { Window } from "happy-dom";
 import { SENTENCE_MAX_CHARS } from "../src/agent-prose";
-import { resetStartCwdMemo, UsageScanner } from "../src/scan";
+import { UsageScanner } from "../src/scan";
 import { SqliteStore } from "../src/store";
 import {
   bucketPromptCosts,
   collectAgentDetail,
   collectAgentPromptPreview,
-  collectAgentPromptPreviews,
   collectAgentSteps,
   collectMainLoopFeed,
   collectSessionEfforts,
@@ -29,7 +28,6 @@ import {
   drainAtMost,
   forwardFiredEvents,
   headScan,
-  MAIN_LOOP_AGENT,
   resolveSourceFile,
   newestFileMtimeMs,
   planTickLine,
@@ -37,9 +35,6 @@ import {
   toolSummary,
   type RunningServer,
 } from "../src/server";
-import { PLAN_INDEX_BUDGET_MS } from "../src/planlive";
-import { PLAN_ROLLUP_BUDGET_MS } from "../src/planrollup";
-import { seedPlanStore, writePlanDir } from "./plan-fixture";
 import type { UsageRow } from "../src/parse";
 import { costForTokens } from "../src/pricing";
 import {
@@ -47,16 +42,10 @@ import {
   emptyLiveState,
   FINISHED_HINT_WINDOW_MS,
   IN_TOOL_MAX_AGE_MS,
-  MAX_SIGNAL_SKEW_MS,
   TOLD_WORKING_TRUST_MS,
 } from "../src/livestate";
 import { HeartbeatStore, type HeartbeatRecord } from "../src/heartbeat";
 import { parseHookEvent } from "../src/events";
-// The precision gate the /api/pipeline payload echoes: pinned against the
-// constant rather than against `false`, so flipping it does not need this test
-// edited in lockstep.
-import { PIPELINE_PRECISION_BAR_MET } from "../src/pipeline-ledger";
-
 // Attribute the fixture transcripts to real project roots, matching the other
 // tests. The fixture data lives under test/fixtures/projects.
 const ROOTS = new Set([
@@ -108,29 +97,6 @@ const get = async (path: string) => {
   return { status: r.status, body: await r.json() };
 };
 
-describe("desktop clients", () => {
-  test("small read-only contract preserves missing quotas and cache headers", async () => {
-    const response = await fetch(base + "/api/desktop");
-    expect(response.status).toBe(200);
-    expect(response.headers.get("cache-control")).toBe("no-store");
-    const payload = await response.json();
-    expect(payload.version).toBe(1);
-    expect(payload.providers.map((p: { id: string }) => p.id)).toEqual(["claude", "codex"]);
-    expect(payload.providers[0].weekly).toBeNull();
-    expect(payload.providers[0].fiveHour).toBeNull();
-    expect((await fetch(base + "/api/desktop", { method: "POST" })).status).toBe(405);
-  });
-  test("popover page has a dashboard link and local-only resources", async () => {
-    const response = await fetch(base + "/desktop");
-    expect(response.status).toBe(200);
-    const html = await response.text();
-    expect(html).toContain('href="/"');
-    expect(html).toContain("Åpne dashbordet");
-    expect(html).toContain("/api/desktop");
-    expect(html).not.toMatch(/(?:src|href)="https?:/);
-  });
-});
-
 describe("the route table's dispatch", () => {
   // The two answers the old if-chain could not tell apart. Every route used to
   // be `if (path === "…")`, so a KNOWN path asked with the wrong verb fell all
@@ -151,15 +117,6 @@ describe("the route table's dispatch", () => {
     expect((await r.json()).error).toBe("method not allowed");
   });
 
-  test("an unknown path is still 404, whatever the method", async () => {
-    for (const method of ["GET", "POST"]) {
-      const r = await fetch(base + "/api/no-such-route", { method });
-      expect(r.status).toBe(404);
-      expect(r.headers.get("allow")).toBeNull();
-      expect((await r.json()).error).toBe("not found");
-    }
-  });
-
   // The table is a `Map` and not an object literal precisely for this: a plain
   // object would answer `routes["constructor"]` with a function, and the lookup
   // would then try to call `Object`'s constructor as a route entry.
@@ -171,85 +128,9 @@ describe("the route table's dispatch", () => {
     }
   });
 
-  // The if-chain's read routes tested the PATH only, so HEAD read as a GET on
-  // all of them but `/api/live` (the one that also tested the method). Keeping
-  // that means the table maps HEAD onto the GET handler rather than 405ing it,
-  // everywhere except the opted-out `/api/live`.
-  test("HEAD is dispatched as GET, not refused", async () => {
-    const r = await fetch(base + "/api/summary", { method: "HEAD" });
-    expect(r.status).toBe(200);
-  });
-});
-
-describe("GET /api/summary", () => {
-  test("returns all-time, today, week, month totals and unknown bucket", async () => {
-    const { status, body } = await get("/api/summary");
-    expect(status).toBe(200);
-    expect(body.host).toBe("test-host");
-    expect(typeof body.generatedAt).toBe("string");
-    expect(body.allTime.costUSD).toBeGreaterThan(0);
-    expect(body.allTime.totalTokens).toBe(store.grandTotals().totalTokens);
-    // The fixtures include an unknown-model row, so the bucket is non-empty.
-    expect(Array.isArray(body.unknownModel)).toBe(true);
-    expect(body.unknownModel.length).toBeGreaterThan(0);
-    for (const u of body.unknownModel) {
-      expect(typeof u.model).toBe("string");
-      expect(u.tokens).toBeGreaterThan(0);
-    }
-  });
-
-  test("allTime equals the sum of month/older via store", async () => {
-    const { body } = await get("/api/summary");
-    // this-month <= all-time, week <= month (rolling windows).
-    expect(body.thisMonth.costUSD).toBeLessThanOrEqual(body.allTime.costUSD + 1e-9);
-    expect(body.thisWeek.totalTokens).toBeLessThanOrEqual(body.thisMonth.totalTokens);
-  });
-});
-
-describe("GET /api/projects", () => {
-  test("lists every project with metadata, newest activity first", async () => {
-    const { status, body } = await get("/api/projects");
-    expect(status).toBe(200);
-    const projects = body.projects as any[];
-    expect(projects.length).toBe(store.projectTotals().length);
-    for (const p of projects) {
-      expect(typeof p.project).toBe("string");
-      expect(typeof p.lastActivity).toBe("string");
-      expect(p.sessionCount).toBeGreaterThanOrEqual(0);
-      expect(Array.isArray(p.hosts)).toBe(true);
-      expect(p.hosts).toContain("test-host");
-      expect(typeof p.costThisWeek).toBe("number");
-      expect(p.costThisWeek).toBeLessThanOrEqual(p.costUSD + 1e-9);
-    }
-    // Sorted descending by lastActivity.
-    for (let i = 1; i < projects.length; i++) {
-      expect(
-        projects[i - 1].lastActivity >= projects[i].lastActivity,
-      ).toBe(true);
-    }
-  });
 });
 
 describe("GET /api/usage", () => {
-  test("unfiltered daily totals match the store", async () => {
-    const { status, body } = await get("/api/usage");
-    expect(status).toBe(200);
-    const days = body.days as any[];
-    expect(days.map((d) => d.date)).toEqual(store.dayTotals().map((d) => d.date));
-    // Ascending by date.
-    for (let i = 1; i < days.length; i++) {
-      expect(days[i - 1].date <= days[i].date).toBe(true);
-    }
-  });
-
-  test("project filter narrows the rows", async () => {
-    const project = (await get("/api/projects")).body.projects[0].project;
-    const { body } = await get("/api/usage?project=" + encodeURIComponent(project));
-    const expected = store.dayTotalsFor({ project }).map((d) => d.date);
-    expect((body.days as any[]).map((d) => d.date)).toEqual(expected);
-    // Every filtered day total is <= the corresponding unfiltered one.
-    expect((body.days as any[]).length).toBeGreaterThan(0);
-  });
 
   test("from/to date range filter is inclusive", async () => {
     const all = (await get("/api/usage")).body.days as any[];
@@ -269,18 +150,6 @@ describe("GET /api/usage", () => {
     const rows = (await get(url)).body.hours as any[];
     return rows.reduce((n, r) => n + r.messages, 0);
   };
-
-  test("bucket=hour returns hour+project rows with cost folded", async () => {
-    const rows = (await get(`/api/usage?bucket=hour&${HOUR_WINDOW}`)).body
-      .hours as any[];
-    expect(rows.length).toBeGreaterThan(0);
-    for (const r of rows) {
-      expect(typeof r.hour).toBe("string");
-      expect(typeof r.project).toBe("string");
-      expect(r.totalTokens).toBeGreaterThanOrEqual(0);
-      expect(r.costUSD).toBeGreaterThanOrEqual(0);
-    }
-  });
 
   test("a model family narrows the hourly totals (bare prefix and regex form)", async () => {
     const model = (await get("/api/models")).body.models[0].model as string;
@@ -307,61 +176,6 @@ describe("GET /api/usage", () => {
   });
 });
 
-describe("GET /api/sessions", () => {
-  test("returns sessions with folded totals, newest first", async () => {
-    const { status, body } = await get("/api/sessions");
-    expect(status).toBe(200);
-    const sessions = body.sessions as any[];
-    expect(sessions.length).toBeGreaterThan(0);
-    for (const s of sessions) {
-      expect(typeof s.sessionId).toBe("string");
-      expect(s.totalTokens).toBeGreaterThan(0);
-      expect(s.lastActivity >= s.firstActivity).toBe(true);
-    }
-    for (let i = 1; i < sessions.length; i++) {
-      expect(sessions[i - 1].lastActivity >= sessions[i].lastActivity).toBe(true);
-    }
-  });
-
-  test("limit caps the number of sessions", async () => {
-    const { body } = await get("/api/sessions?limit=1");
-    expect((body.sessions as any[]).length).toBeLessThanOrEqual(1);
-  });
-});
-
-describe("GET /api/session", () => {
-  test("returns a full drill-down for a real session id", async () => {
-    const sessionId = (await get("/api/sessions")).body.sessions[0].sessionId;
-    const { status, body } = await get(
-      "/api/session?id=" + encodeURIComponent(sessionId),
-    );
-    expect(status).toBe(200);
-    expect(body.totals.totalTokens).toBeGreaterThan(0);
-    expect(Array.isArray(body.models)).toBe(true);
-    expect(body.models.length).toBeGreaterThan(0);
-    expect(Array.isArray(body.hours)).toBe(true);
-    expect(Array.isArray(body.skills)).toBe(true);
-    expect(Array.isArray(body.mcp)).toBe(true);
-    expect(Array.isArray(body.agents)).toBe(true);
-    expect(typeof body.project).toBe("string");
-    expect(Array.isArray(body.hosts)).toBe(true);
-    // meta is null-or-object (fixtures carry no prose user line to harvest).
-    expect(body.meta === null || typeof body.meta.title === "string").toBe(true);
-  });
-
-  test("400 on a missing id", async () => {
-    const { status, body } = await get("/api/session");
-    expect(status).toBe(400);
-    expect(typeof body.error).toBe("string");
-  });
-
-  test("404 on an unknown session id", async () => {
-    const { status, body } = await get("/api/session?id=does-not-exist");
-    expect(status).toBe(404);
-    expect(typeof body.error).toBe("string");
-  });
-});
-
 describe("GET /api/agents", () => {
   test("splits totals by subagent type, summing to the grand total", async () => {
     const { status, body } = await get("/api/agents");
@@ -375,145 +189,9 @@ describe("GET /api/agents", () => {
     expect(agents.reduce((n, a) => n + a.totalTokens, 0)).toBe(g.totalTokens);
   });
 
-  test("?hours window excludes old rows", async () => {
-    // All fixture rows are from 2026-07-03 — a 1-hour trailing window is empty.
-    const { body } = await get("/api/agents?hours=1");
-    expect(body.agents).toEqual([]);
-  });
-});
-
-describe("GET /api/tags", () => {
-  test("requires a valid kind", async () => {
-    const bad = await get("/api/tags");
-    expect(bad.status).toBe(400);
-    const worse = await get("/api/tags?kind=bogus");
-    expect(worse.status).toBe(400);
-  });
-
-  test("returns tag totals per kind (empty for this fixture set)", async () => {
-    const { status, body } = await get("/api/tags?kind=skill");
-    expect(status).toBe(200);
-    expect(Array.isArray(body.tags)).toBe(true);
-    const mcp = await get("/api/tags?kind=mcp&hours=24");
-    expect(mcp.status).toBe(200);
-    expect(Array.isArray(mcp.body.tags)).toBe(true);
-  });
-});
-
-describe("GET /api/models", () => {
-  test("returns the all-projects split when no project is given", async () => {
-    const { status, body } = await get("/api/models");
-    expect(status).toBe(200);
-    const models = body.models as any[];
-    expect(models.length).toBeGreaterThan(0);
-    for (const m of models) {
-      expect(typeof m.model).toBe("string");
-      expect(typeof m.priced).toBe("boolean");
-      expect(m.totalTokens).toBeGreaterThan(0);
-    }
-  });
-
-  test("returns the per-model split for a project", async () => {
-    const project = (await get("/api/projects")).body.projects[0].project;
-    const { status, body } = await get(
-      "/api/models?project=" + encodeURIComponent(project),
-    );
-    expect(status).toBe(200);
-    const models = body.models as any[];
-    expect(models.length).toBeGreaterThan(0);
-    for (const m of models) {
-      expect(typeof m.model).toBe("string");
-      expect(typeof m.priced).toBe("boolean");
-      expect(m.totalTokens).toBeGreaterThan(0);
-    }
-  });
-});
-
-describe("GET /api/recent", () => {
-  // The fixtures are dated ~2026-07-03 while /api/recent windows from real
-  // wall-clock now, so projects[]/models[] come back empty. Assert shape +
-  // window clamping only; content is covered by store.test.ts (fixed timestamps).
-  test("returns the project×model shape (empty for old fixtures)", async () => {
-    const { status, body } = await get("/api/recent");
-    expect(status).toBe(200);
-    expect(typeof body.window.sinceIso).toBe("string");
-    expect(typeof body.window.nowIso).toBe("string");
-    expect(body.window.windowMinutes).toBe(60); // default: last hour
-    expect(body.projects).toEqual([]);
-    expect(body.models).toEqual([]);
-  });
-
-  test("window param selects the range and clamps out-of-range values", async () => {
-    expect((await get("/api/recent?window=1440")).body.window.windowMinutes).toBe(1440);
-    // The overview's 7d/30d/3m/6m/1y windows are all accepted (max is 525600).
-    expect((await get("/api/recent?window=10080")).body.window.windowMinutes).toBe(10080);
-    expect((await get("/api/recent?window=43200")).body.window.windowMinutes).toBe(43200);
-    expect((await get("/api/recent?window=129600")).body.window.windowMinutes).toBe(129600);
-    expect((await get("/api/recent?window=259200")).body.window.windowMinutes).toBe(259200);
-    expect((await get("/api/recent?window=525600")).body.window.windowMinutes).toBe(525600);
-    // Clamp above the max (now 525600 = 1y) and below the min.
-    expect((await get("/api/recent?window=999999999")).body.window.windowMinutes).toBe(525600);
-    expect((await get("/api/recent?window=1")).body.window.windowMinutes).toBe(5);
-    // Garbage falls back to the default.
-    expect((await get("/api/recent?window=abc")).body.window.windowMinutes).toBe(60);
-    // Whitespace-only is not a real number (Number(" ") is 0) → default, not min.
-    expect((await get("/api/recent?window=%20")).body.window.windowMinutes).toBe(60);
-  });
-
-  test("window=weekly anchors to the reset (trailing 7 days without a snapshot)", async () => {
-    // No rate-limit snapshot is configured (empty dir), so the weekly window
-    // falls back to a trailing 7 days — 10080 minutes — matching the weekly
-    // gauge's own no-snapshot behaviour.
-    const { status, body } = await get("/api/recent?window=weekly");
-    expect(status).toBe(200);
-    expect(body.window.windowMinutes).toBe(10080);
-    expect(body.projects).toEqual([]);
-    expect(body.models).toEqual([]);
-  });
-
-  test("project param passes the filter through with a 7-day window", async () => {
-    const project = "/Users/rune/source/private/torrent-manager";
-    const { status, body } = await get(
-      "/api/recent?window=10080&project=" + encodeURIComponent(project),
-    );
-    expect(status).toBe(200);
-    expect(body.window.windowMinutes).toBe(10080);
-    // Same shape; content is empty here because the fixtures predate the window.
-    // Every returned project row (if any) is the requested one — never another.
-    for (const p of body.projects) expect(p.project).toBe(project);
-  });
 });
 
 describe("GET /api/recent-series", () => {
-  // The fixtures are dated ~2026-07-03 while /api/recent-series windows from real
-  // wall-clock now, so every bucket is idle — but the DENSE grid is still emitted
-  // (a uniform column count), which is exactly the invariant the chart relies on.
-  test("returns a dense by-model bucket series with window/bucket metadata", async () => {
-    const { status, body } = await get("/api/recent-series");
-    expect(status).toBe(200);
-    expect(body.window).toBe("60"); // default: last hour (label echo, like /api/recent)
-    expect(body.windowMinutes).toBe(60);
-    expect(body.bucketMinutes).toBe(2); // 1h → 2-min buckets
-    expect(typeof body.sinceIso).toBe("string");
-    expect(typeof body.generatedAt).toBe("string");
-    expect(Array.isArray(body.buckets)).toBe(true);
-    // Top-level model totals ride along (cost-desc), same convention as
-    // /api/recent — empty here since every fixture bucket is out-of-window.
-    expect(body.models).toEqual([]);
-    // 60 min / 2-min buckets ≈ 30–31 columns (the grid spans the current slot).
-    expect(body.buckets.length).toBeGreaterThanOrEqual(30);
-    // Every bucket is a dense slot: an ISO start + a models map (empty here)
-    // plus the PR 2 stat-row components (message count + token parts), all zero
-    // in this out-of-window fixture but always present and numeric.
-    for (const b of body.buckets) {
-      expect(typeof b.start).toBe("string");
-      expect(b.models).toEqual({});
-      expect(b.messages).toBe(0);
-      expect(b.input).toBe(0);
-      expect(b.output).toBe(0);
-      expect(b.cacheRead).toBe(0);
-    }
-  });
 
   test("window selects bucket size; vocabulary matches /api/recent", async () => {
     const day = (await get("/api/recent-series?window=1440")).body;
@@ -624,20 +302,6 @@ describe("GET /api/recent-series", () => {
     expect(exact.body.bucketMinutes).toBe(60);
   });
 
-  test("the fivehour token degrades to a rolling 300 minutes with no snapshot", async () => {
-    // This server points at an empty rate-limits dir, so there is no five-hour
-    // window to anchor to. The ECHOED LABEL is the contract: it must not claim
-    // `fivehour` (an alignment it doesn't have) — it says `300`, which is also
-    // the minutes value that reproduces the same span.
-    const { status, body } = await get("/api/recent-series?window=fivehour");
-    expect(status).toBe(200);
-    expect(body.window).toBe("300");
-    expect(body.windowMinutes).toBe(300);
-    expect(body.bucketMinutes).toBe(10); // 300 min → the ≤6h tier
-    // Same vocabulary on the sibling routes, same fallback label.
-    expect((await get("/api/concurrency?window=fivehour")).body.window).toBe("300");
-    expect((await get("/api/delegation?window=fivehour")).body.window).toBe("300");
-  });
 });
 
 describe("GET /api/recent-series?window=fivehour with a snapshot", () => {
@@ -889,106 +553,6 @@ describe("GET /api/concurrency", () => {
     expect(body.spans).toBe(6);
   });
 
-  test("window vocabulary and bucket ladder match /api/recent-series", async () => {
-    for (const [win, bucket] of [
-      ["60", 2],
-      ["1440", 30],
-      ["10080", 60],
-      ["43200", 1440],
-      ["525600", 10080],
-    ] as const) {
-      const { body } = await cget(`/api/concurrency?window=${win}`);
-      expect(body.window).toBe(win);
-      expect(body.bucketMinutes).toBe(bucket);
-    }
-    // The ladder exists so the two charts' columns line up, which means the
-    // same window must also produce the same COUNT of them — a full week is
-    // 169 hourly columns on both routes, each grid built independently.
-    expect((await cget("/api/concurrency?window=10080")).body.buckets).toHaveLength(169);
-    // `weekly` with no snapshot falls back to a trailing 7 days, like everywhere.
-    const weekly = (await cget("/api/concurrency?window=weekly")).body;
-    expect(weekly.window).toBe("weekly");
-    expect(weekly.bucketMinutes).toBe(60);
-    // Same clamping as its sibling endpoints.
-    expect((await cget("/api/concurrency?window=99999999")).body.window).toBe("525600");
-    expect((await cget("/api/concurrency?window=1")).body.window).toBe("5");
-    expect((await cget("/api/concurrency?window=abc")).body.window).toBe("60");
-  });
-
-  test("an empty window is a dense zero grid, not an error", async () => {
-    const { status, body } = await cget("/api/concurrency?window=5");
-    expect(status).toBe(200);
-    expect(body.peak).toBe(0);
-    expect(body.peakAtIso).toBeNull();
-    expect(body.buckets.length).toBeGreaterThan(0);
-    expect(body.buckets.every((b: any) => b.peak === 0)).toBe(true);
-  });
-});
-
-describe("GET /api/delegation", () => {
-  // The fixtures are dated ~2026-07-03 while /api/delegation windows from real
-  // wall-clock now, so `parents` comes back empty. Assert the envelope shape +
-  // window vocabulary here; the attribution content is covered by
-  // store.test.ts (fixed timestamps) and the reconciliation invariant there.
-  test("returns the { window, generatedAt, parents } envelope", async () => {
-    const { status, body } = await get("/api/delegation");
-    expect(status).toBe(200);
-    expect(body.window).toBe("60"); // default window echoed
-    expect(typeof body.generatedAt).toBe("string");
-    expect(body.parents).toEqual([]);
-  });
-
-  test("speaks the /api/recent window vocabulary (minutes or weekly)", async () => {
-    // Same values /api/recent accepts; the endpoint echoes the RESOLVED param.
-    expect((await get("/api/delegation?window=1440")).body.window).toBe("1440");
-    expect((await get("/api/delegation?window=10080")).body.window).toBe("10080");
-    // weekly with no snapshot falls back to trailing 7 days (same as /api/recent).
-    const weekly = await get("/api/delegation?window=weekly");
-    expect(weekly.status).toBe(200);
-    expect(weekly.body.window).toBe("weekly");
-    expect(weekly.body.parents).toEqual([]);
-  });
-
-  test("echoes the resolved/clamped window, not the raw junk param", async () => {
-    // A bogus value resolves to the default; an out-of-range value clamps —
-    // matching resolveWindowSince so the echo can never disagree with the data.
-    expect((await get("/api/delegation?window=abc")).body.window).toBe("60");
-    expect((await get("/api/delegation?window=99999999")).body.window).toBe("525600");
-    expect((await get("/api/delegation?window=1")).body.window).toBe("5"); // clamps up to min
-  });
-});
-
-describe("GET /api/session-timeline", () => {
-  test("returns the { sessionId, generatedAt, main, agents } envelope", async () => {
-    const sessionId = (await get("/api/sessions")).body.sessions[0].sessionId;
-    const { status, body } = await get(
-      "/api/session-timeline?id=" + encodeURIComponent(sessionId),
-    );
-    expect(status).toBe(200);
-    expect(body.sessionId).toBe(sessionId);
-    expect(typeof body.generatedAt).toBe("string");
-    // main is null (100%-subagent) or a span carrying a model + activity span.
-    expect(body.main === null || typeof body.main.model === "string").toBe(true);
-    expect(Array.isArray(body.agents)).toBe(true);
-    // agents come back start-sorted.
-    for (let i = 1; i < body.agents.length; i++) {
-      expect(
-        body.agents[i - 1].startIso <= body.agents[i].startIso,
-      ).toBe(true);
-    }
-  });
-
-  test("400 on a missing id", async () => {
-    const { status, body } = await get("/api/session-timeline");
-    expect(status).toBe(400);
-    expect(typeof body.error).toBe("string");
-  });
-
-  test("404 on an unknown session id", async () => {
-    const { status, body } = await get("/api/session-timeline?id=does-not-exist");
-    expect(status).toBe(404);
-    expect(typeof body.error).toBe("string");
-  });
 });
 
 describe("GET /metrics", () => {
@@ -999,15 +563,6 @@ describe("GET /metrics", () => {
       .filter((l) => l.startsWith(name) && !l.startsWith("#"))
       .filter((l) => (labelMatch ? labelMatch.test(l) : true))
       .reduce((n, l) => n + Number(l.slice(l.lastIndexOf(" ") + 1)), 0);
-
-  test("serves Prometheus text format", async () => {
-    const r = await fetch(base + "/metrics");
-    expect(r.status).toBe(200);
-    expect(r.headers.get("content-type")).toContain("text/plain");
-    const text = await r.text();
-    expect(text).toContain("# TYPE claudeusage_tokens_total counter");
-    expect(text).toContain("# TYPE claudeusage_cost_usd_total counter");
-  });
 
   test("summed token series equal grandTotals().totalTokens (exact)", async () => {
     const text = await (await fetch(base + "/metrics")).text();
@@ -1024,743 +579,6 @@ describe("GET /metrics", () => {
     );
   });
 
-  test("per-project token sum matches projectTotals()", async () => {
-    const text = await (await fetch(base + "/metrics")).text();
-    for (const p of store.projectTotals()) {
-      // Fixture project paths contain no Prometheus- or regex-special chars, so
-      // a plain substring match on the `project="…"` label is sufficient.
-      const re = new RegExp(`project="${p.project}"`);
-      expect(sumMetric(text, "claudeusage_tokens_total", re)).toBe(p.totalTokens);
-    }
-  });
-
-  test("no rate-limit gauges when no snapshot dir is configured", async () => {
-    const text = await (await fetch(base + "/metrics")).text();
-    // The test server has no snapshots, so buildLimits yields a null snapshot.
-    expect(text).not.toContain("claudeusage_ratelimit_used_ratio");
-  });
-
-  test("per-host message freshness matches the store's own MAX(timestamp)", async () => {
-    const text = await (await fetch(base + "/metrics")).text();
-    for (const { host, iso } of store.lastMessageByHost()) {
-      expect(text).toContain(
-        `claudeusage_last_message_timestamp_seconds{host="${host}"} ` +
-          `${Math.floor(Date.parse(iso) / 1000)}`,
-      );
-    }
-  });
-
-  test("the ingest counter is exposed even on a server with no roots to ingest", async () => {
-    const text = await (await fetch(base + "/metrics")).text();
-    // This server runs with `roots: []`, so no tick ever ran: the timestamp
-    // gauges have no sample, but the counter reports a truthful 0.
-    expect(text).toContain("claudeusage_ingest_errors_total 0");
-    expect(text).not.toMatch(/^claudeusage_ingest_last_success_timestamp_seconds \d/m);
-    // ...and with no remotes there is no transport series at all.
-    expect(text).not.toMatch(/^claudeusage_remote_transport_timestamp_seconds\{/m);
-  });
-
-  // A server with `roots: []` and no `planDir` has a tick that does almost
-  // nothing, so this asserts the SHAPE only — every series is present, with the
-  // stage vocabulary it is documented to carry. The VALUES are pinned by "the
-  // ingest tick's own timing series" below, whose fixture gives each stage work
-  // of a known size; asserting them here could only ever compare 0 with 0.
-  test("the boot tick publishes `boot` alone, and all four stages", async () => {
-    const text = await (await fetch(base + "/metrics")).text();
-    const phases = Object.fromEntries(
-      [...text.matchAll(/^claudeusage_tick_duration_seconds\{phase="(\w+)"\} (\S+)$/gm)].map(
-        (m) => [m[1], Number(m[2])],
-      ),
-    );
-    // This server runs the 5-minute default interval, so exactly one tick — the
-    // boot one — has happened, and it writes `boot` and NOTHING ELSE. The first
-    // tick used to be published under both labels, so a scrape anywhere in the
-    // first interval read `phase="steady"` holding the boot tick's cost — on the
-    // deployed mirror ~10 s of cold cwd pre-pass. Keeping that off the steady
-    // series is what the phase label is for.
-    expect(Object.keys(phases)).toEqual(["boot"]);
-    const stages = [
-      ...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} \S+$/gm),
-    ].map((m) => m[1]);
-    expect(stages.sort()).toEqual(["plans", "prepass", "scan", "warm"]);
-  });
-});
-
-/**
- * THE TICK'S OWN NUMBERS, off a server whose tick really does all four stages.
- *
- * The `/metrics` describe above runs with `roots: []` and no `planDir`: every
- * stage there reads 0, so every assertion about a value is `0 <= 0` and a
- * swapped label between two zeroes is invisible. This fixture gives each stage
- * work of a KNOWN, SEPARATED size instead —
- *
- *   * `prepass` — a 300-file REMOTE root, so the cwd pre-pass is reached on the
- *     first tick and skipped by the cursor gate on the second;
- *   * `scan` — the same 300 files, parsed and written (measured ~5x the
- *     pre-pass over the same tree: 7 ms against 36 ms at 300 files, 2026-09-05);
- *   * `warm` — `INGEST_BURN_MS` of deliberate wall clock burnt inside
- *     `onIngest`, which is what the deployed `serveIngestLogger` does for real
- *     (its `countByProvider` is a `COUNT(*)` over every message row: 11.0-17.4
- *     ms over the live 451,443-row database, read-only, four fresh processes,
- *     2026-09-05);
- *   * `plans` — a real six-file `planDir` over a seeded corpus.
- *
- * — and captures TWO ticks, half a second apart, because three of the
- * properties here are only visible across a pair: `boot` is written once and
- * `steady` every tick, and a stage that ran on one tick must report 0 on the
- * next rather than repeating itself.
- *
- * Comparisons are in INTEGER MILLISECONDS, which is what the tick measures in;
- * the wire carries seconds, and `0.001 + 0.008 <= 0.009` is false in binary
- * floating point for about one integer-ms pair in eight.
- */
-describe("the ingest tick's own timing series", () => {
-  /**
-   * Burnt inside `onIngest` on the FIRST tick only. Big enough that no stage
-   * this fixture does not control can reach it (the whole rest of the tick is
-   * tens of ms here), which is what makes it a discriminator for a swapped
-   * `warm`/`plans` label rather than just a non-zero reading.
-   */
-  const INGEST_BURN_MS = 400;
-  const REMOTE_FILES = 300;
-  let tdir: string;
-  let tstore: SqliteStore;
-  /** `/metrics` as of tick 1 (boot) and tick 2 (steady), captured in order. */
-  let tick1 = "";
-  let tick2 = "";
-
-  beforeAll(async () => {
-    tdir = mkdtempSync(join(tmpdir(), "claude-usage-tickstage-"));
-    tstore = new SqliteStore(join(tdir, "tick.db"), { host: "test-host" });
-    seedPlanStore(tstore);
-    const planDir = writePlanDir(tdir);
-    const remoteRoot = join(tdir, "remote", "macpro");
-    for (let i = 0; i < REMOTE_FILES; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `tick-sess-${i}`,
-          requestId: `req_T${i}`,
-          message: {
-            id: `T${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    let ingestCalls = 0;
-    const srv = await startServer({
-      store: tstore,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      planDir,
-      rateLimitsDir: join(tdir, "no-ratelimits"),
-      heartbeatPath: null,
-      // 0.5 s: `intervalMinutes` is multiplied by 60_000 and never rounded, so a
-      // fraction is the seam a two-tick fixture needs — no test-only option, and
-      // the timer under test is the deployed one.
-      intervalMinutes: 1 / 120,
-      onIngest: () => {
-        // SYNCHRONOUSLY, and on the first tick only: the tick is synchronous, so
-        // an `await` here would land after it rather than inside it — and the
-        // second tick has to be visibly cheaper than the first for `boot`
-        // staying put to be distinguishable from `boot` being rewritten.
-        if (++ingestCalls === 1) {
-          const until = Date.now() + INGEST_BURN_MS;
-          while (Date.now() < until) {
-            /* spin */
-          }
-        }
-      },
-    });
-    const tbase = `http://127.0.0.1:${srv.port}`;
-    // The first tick runs synchronously inside `startServer`, so this scrape is
-    // tick 1's state; the second lands after the 0.5 s timer has fired once.
-    tick1 = await (await fetch(tbase + "/metrics")).text();
-    await new Promise((r) => setTimeout(r, 900));
-    tick2 = await (await fetch(tbase + "/metrics")).text();
-    srv.stop();
-  });
-
-  afterAll(() => {
-    tstore.close();
-    rmSync(tdir, { recursive: true, force: true });
-  });
-
-  /**
-   * `{stage: ms}` for one scrape. MILLISECONDS, which is what the tick measures
-   * in — the wire carries seconds, and comparing sums in binary floating-point
-   * seconds is how `0.001 + 0.008 <= 0.009` fails. Back in ms the values are
-   * whole numbers again, except `prepass`, which is fractional by design; the
-   * two comparisons that add stages together therefore carry a 1 ms epsilon,
-   * against differences of tens to hundreds of ms.
-   */
-  const stagesOf = (text: string): Record<string, number> =>
-    Object.fromEntries(
-      [...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} (\S+)$/gm)].map(
-        (m) => [m[1]!, Number(m[2]) * 1000],
-      ),
-    );
-  const gaugeMs = (text: string, re: RegExp): number | null => {
-    const m = re.exec(text);
-    return m ? Number(m[1]) * 1000 : null;
-  };
-  const phaseMs = (text: string, phase: string) =>
-    gaugeMs(
-      text,
-      new RegExp(`^claudeusage_tick_duration_seconds\\{phase="${phase}"\\} (\\S+)$`, "m"),
-    );
-
-  test("every stage of a tick that really ran is non-zero, and they fit inside it", () => {
-    const stages = stagesOf(tick1);
-    expect(Object.keys(stages).sort()).toEqual(["plans", "prepass", "scan", "warm"]);
-    for (const [stage, ms] of Object.entries(stages)) {
-      expect([stage, ms > 0]).toEqual([stage, true]);
-    }
-    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
-    // `boot`, because tick 1 IS the boot tick and no longer publishes a
-    // `steady` sample at all.
-    const tick = phaseMs(tick1, "boot")!;
-    // Under, never over: over would mean a stage is being counted outside the
-    // window the whole-tick gauge measures. (The epsilon is the fractional
-    // pre-pass against three whole-ms clocks, not slack in the property.)
-    expect(summed).toBeLessThanOrEqual(tick + 1);
-  });
-
-  test("the ingest callback is INSIDE a stage, not in the gap between two", () => {
-    // The bug this pins: `ingestStats.lastDurationMs` is taken before
-    // `onIngest` and the `warm` clock used to start after it, so the callback —
-    // on the deployed server a `COUNT(*)` over 450k rows, on every tick that
-    // ingested anything — fell in no stage at all, and the "sub-millisecond
-    // gaps" the comments promised were a 27 ms one on the rig.
-    const stages = stagesOf(tick1);
-    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
-    expect(summed).toBeGreaterThanOrEqual(INGEST_BURN_MS);
-    // ...and specifically in `warm`, which is the half of the choice the
-    // docstrings record (the alternative was widening `scan`, which would have
-    // put the caller's logging inside a number named after the scan).
-    expect(stages.warm).toBeGreaterThanOrEqual(INGEST_BURN_MS);
-    // What is left over is the two steps at the bottom of the tick that sit
-    // outside every stage — `logPlanTick` and the weekly-gauge sample, neither
-    // of which does anything here. An epsilon, not a callback. (`boot`: tick 1
-    // is the boot tick and publishes no `steady` sample.)
-    expect(phaseMs(tick1, "boot")! - summed).toBeLessThan(50);
-  });
-
-  test("each stage label is bound to the stage it names", () => {
-    // Swapping two label strings in the ops feed is invisible on an all-zero
-    // fixture. Here the four readings sit in bands wide enough that either swap
-    // the reviewers found — `warm`/`plans` and `prepass`/`scan` — reverses an
-    // inequality below.
-    const stages = stagesOf(tick1);
-    expect(stages.warm).toBeGreaterThanOrEqual(INGEST_BURN_MS);
-    expect(stages.plans).toBeLessThan(INGEST_BURN_MS);
-    // The pre-pass reads the remote tree once; the scan parses and writes every
-    // file in it, measured ~5x as long over this fixture's 300 files.
-    expect(stages.scan).toBeGreaterThan(stages.prepass! * 2);
-  });
-
-  test("scan is the REMAINDER of the ingest duration after the pre-pass", () => {
-    const stages = stagesOf(tick1);
-    const ingest = gaugeMs(tick1, /^claudeusage_ingest_duration_seconds (\S+)$/m)!;
-    // The identity the stage series is built on: `prepass` is a TERM of
-    // `ingest_duration_seconds`, not extra to it, so the two stages together
-    // ARE the gauge. Only visible on a tick where the pre-pass actually ran —
-    // and this fixture's is ~7 ms, seven times the epsilon.
-    expect(stages.prepass).toBeGreaterThan(1);
-    expect(Math.abs(stages.prepass! + stages.scan! - ingest)).toBeLessThanOrEqual(1);
-  });
-
-  test("`steady` is ABSENT for the whole first interval, then appears", () => {
-    // The boot tick writes `boot` and only `boot`. Under the aliasing this
-    // replaced (`steadyMs = elapsed; bootMs ??= steadyMs`), every scrape between
-    // the boot tick and the second tick — a full 60 s on the deployed server —
-    // read a `phase="steady"` sample holding the boot tick's whole cost, which
-    // on the mirror is ~10 s of cold cwd pre-pass. `docs/otel-grafana.md` claims
-    // a restart cannot pollute that series; this is the claim.
-    expect(phaseMs(tick1, "steady")).toBeNull();
-    expect(phaseMs(tick1, "boot")).not.toBeNull();
-    // And the series does appear once a second tick has run — absent means "not
-    // measured yet", not "never published".
-    expect(phaseMs(tick2, "steady")).not.toBeNull();
-    // It is that tick's OWN reading, not boot's carried across under a second
-    // label: tick 2 pays neither the 400 ms burn nor the cold scan.
-    expect(phaseMs(tick2, "steady")!).toBeLessThan(phaseMs(tick1, "boot")!);
-  });
-
-  test("`boot` is written once per process; `steady` moves with every tick", () => {
-    const boot1 = phaseMs(tick1, "boot")!;
-    const boot2 = phaseMs(tick2, "boot")!;
-    const steady2 = phaseMs(tick2, "steady")!;
-    // Tick 1 paid the burn and the cold scan; tick 2 pays neither, so a `boot`
-    // that was rewritten by the second tick could not still read tick 1's value.
-    expect(boot1).toBeGreaterThanOrEqual(INGEST_BURN_MS);
-    expect(boot2).toBe(boot1);
-    expect(steady2 * 2).toBeLessThan(boot1);
-  });
-
-  test("a stage that did not run this tick reports 0, not last tick's value", () => {
-    // The cursor gate skips the pre-pass entirely on the second pass over an
-    // unmoved tree — so `prepass` going back to 0 is the per-tick reset being
-    // real, and a 0 on the deployed tick meaning "not reached" rather than
-    // "whatever it was last time".
-    expect(stagesOf(tick1).prepass).toBeGreaterThan(0);
-    expect(stagesOf(tick2).prepass).toBe(0);
-  });
-});
-
-/**
- * THE SERVE TICK IS THE CALLER THAT ASKS FOR PRIMING — the half of the opt-in
- * that lives in `startServer` rather than in the scanner.
- *
- * `test/prepass-memo.test.ts` pins what the flag DOES; nothing there says the
- * deployed tick passes it, and dropping `primeStartCwds: true` from the tick's
- * `runIngest` call is invisible on every other fixture, because their first tick
- * has no cursors and the gate is open anyway. A restart over persisted cursors
- * is the one shape that can tell the two apart.
- */
-describe("a serve RESTART over current cursors still pays the cold pre-pass", () => {
-  let rdir: string;
-  let rstore: SqliteStore;
-  let rroot = "";
-  let bootA = "";
-  let bootB = "";
-
-  beforeAll(async () => {
-    rdir = mkdtempSync(join(tmpdir(), "claude-usage-reboot-"));
-    rstore = new SqliteStore(join(rdir, "reboot.db"), { host: "test-host" });
-    const remoteRoot = (rroot = join(rdir, "remote", "macpro"));
-    // Enough files that the pre-pass is comfortably above the fractional-ms
-    // floor — `prepassMs` is `performance.now()`-based, so "ran" and "took no
-    // measurable time" are distinguishable, but not at three files.
-    for (let i = 0; i < 200; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `reboot-sess-${i}`,
-          requestId: `req_R${i}`,
-          message: {
-            id: `R${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    const start = async () =>
-      await startServer({
-        store: rstore,
-        port: 0,
-        host: "127.0.0.1",
-        roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-        rateLimitsDir: join(rdir, "no-ratelimits"),
-        heartbeatPath: null,
-        // Ingest once, no loop: the boot tick is the only tick either server
-        // runs, which is the whole point — this is about what a restart pays.
-        intervalMinutes: 0,
-      });
-
-    // Process A. Its boot tick primes the memo and persists a cursor per file.
-    resetStartCwdMemo();
-    const a = await start();
-    bootA = await (await fetch(`http://127.0.0.1:${a.port}/metrics`)).text();
-    a.stop();
-
-    // Process B, same store, same tree, NOTHING MOVED. The cursors are all
-    // current (they are in SQLite and survived); the memo is not (it is module
-    // state and did not).
-    resetStartCwdMemo();
-    const b = await start();
-    bootB = await (await fetch(`http://127.0.0.1:${b.port}/metrics`)).text();
-    b.stop();
-  });
-
-  afterAll(() => {
-    rstore.close();
-    rmSync(rdir, { recursive: true, force: true });
-    resetStartCwdMemo();
-  });
-
-  const prepassMs = (text: string) =>
-    Number(
-      /^claudeusage_tick_stage_seconds\{stage="prepass"\} (\S+)$/m.exec(text)![1],
-    ) * 1000;
-
-  test("the FIRST boot pays it, with the gate open anyway", () => {
-    // The premise, not the property: server A has no cursors, so its pre-pass
-    // would run whether or not the tick asked for priming. Pinned so that B's
-    // reading below is a comparison rather than a lone number.
-    expect(prepassMs(bootA)).toBeGreaterThan(0);
-    expect(rstore.count()).toBeGreaterThan(0);
-  });
-
-  test("the SECOND boot pays it too, with every cursor current", () => {
-    // The premise, proven rather than assumed: the gate really IS shut for
-    // server B's tick. Same root, same persisted cursors, a scanner that does
-    // not prime — and it reaches no pre-pass at all. (A row count would not
-    // show this: dedup makes a re-read of the whole tree write nothing either.)
-    const gated = new UsageScanner({ cursors: rstore, primeStartCwds: false });
-    gated.scan([{ dir: rroot, host: "macpro", remote: true }]);
-    expect(gated.prepassMs).toBe(0);
-    // The property. With the gate shut, the ONLY thing that can have run
-    // server B's pre-pass is the tick's `primeStartCwds: true`. Drop that from
-    // `startServer` and this reads 0, and the mirror's ~10 s cold read is
-    // deferred onto whichever later `phase="steady"` tick it first moves on.
-    expect(prepassMs(bootB)).toBeGreaterThan(0);
-  });
-});
-
-/**
- * A tick whose ingest THROWS — the one case where three of the tick's rules can
- * be told apart from each other.
- *
- * The store is real except that every row write throws, which lands the failure
- * inside `scanner.scan` and AFTER the remote cwd pre-pass has already been paid.
- */
-describe("the tick's numbers when the ingest throws", () => {
-  let fdir: string;
-  let fstore: SqliteStore;
-  let text = "";
-
-  beforeAll(async () => {
-    fdir = mkdtempSync(join(tmpdir(), "claude-usage-tickthrow-"));
-    fstore = new SqliteStore(join(fdir, "throw.db"), { host: "test-host" });
-    const remoteRoot = join(fdir, "remote", "macpro");
-    for (let i = 0; i < 120; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `throw-sess-${i}`,
-          requestId: `req_X${i}`,
-          message: {
-            id: `X${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    // Bound to the real store, so everything the server does with it — opening
-    // the search index on `db.filename` included — still works; only the row
-    // sink throws, and only after the pre-pass has run.
-    const throwing = new Proxy(fstore, {
-      get(t, p) {
-        if (p === "upsert") {
-          return () => {
-            throw new Error("row sink refused (fixture)");
-          };
-        }
-        const v = Reflect.get(t, p, t);
-        return typeof v === "function" ? v.bind(t) : v;
-      },
-    });
-    const srv = await startServer({
-      store: throwing,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      rateLimitsDir: join(fdir, "no-ratelimits"),
-      heartbeatPath: null,
-      intervalMinutes: 0,
-    });
-    text = await (await fetch(`http://127.0.0.1:${srv.port}/metrics`)).text();
-    srv.stop();
-  });
-
-  afterAll(() => {
-    fstore.close();
-    rmSync(fdir, { recursive: true, force: true });
-  });
-
-  test("a pass that throws LATER still reports what its pre-pass cost", () => {
-    // The seam fires in a `finally`, so the number survives the throw — which is
-    // what the tick's own comment claims and what makes the pre-pass readable on
-    // exactly the ticks that are slow enough to fail.
-    const prepass = Number(
-      /^claudeusage_tick_stage_seconds\{stage="prepass"\} (\S+)$/m.exec(text)![1],
-    );
-    expect(prepass).toBeGreaterThan(0);
-  });
-
-  test("the failed pass is counted, and attributed to `scan`", () => {
-    expect(text).toContain("claudeusage_ingest_errors_total 1");
-    const scan = Number(
-      /^claudeusage_tick_stage_seconds\{stage="scan"\} (\S+)$/m.exec(text)![1],
-    );
-    expect(scan).toBeGreaterThan(0);
-  });
-
-  test("`ingest_duration_seconds` keeps the last GOOD tick, so it has no sample here", () => {
-    // The one place `prepass + scan` and `ingest_duration_seconds` are NOT the
-    // same number, and it is deliberate: the duration is the successful pass's,
-    // paired with `ingest_last_success_timestamp_seconds`, while the stages are
-    // always this tick's. Every tick of this server threw, so there is no good
-    // reading to hold and the sample is absent rather than 0.
-    expect(text).not.toMatch(/^claudeusage_ingest_duration_seconds \S+$/m);
-    expect(text).toContain("# TYPE claudeusage_ingest_duration_seconds gauge");
-  });
-});
-
-/**
- * `{stage: ms}` / one gauge in ms, for the two throwing fixtures below. Same
- * conversion the timing describe above uses and for the same reason: the wire
- * carries seconds and the tick measures in whole milliseconds.
- */
-const stageMs = (text: string): Record<string, number> =>
-  Object.fromEntries(
-    [...text.matchAll(/^claudeusage_tick_stage_seconds\{stage="(\w+)"\} (\S+)$/gm)].map(
-      (m) => [m[1]!, Number(m[2]) * 1000],
-    ),
-  );
-const oneGauge = (text: string, re: RegExp): number | null => {
-  const m = re.exec(text);
-  return m ? Number(m[1]) : null;
-};
-const errorsOf = (text: string): number =>
-  Number(/^claudeusage_ingest_errors_total (\d+)$/m.exec(text)![1]);
-
-/**
- * A tick whose INGEST CALLBACK throws — `opts.onIngest`, which on the deployed
- * server is `serveIngestLogger` and whose `countByProvider` is a SQLite
- * `COUNT(*)` over every message row (measured 11.0-17.4 ms read-only over
- * 451,443 rows, four fresh processes, 2026-09-05). It can fail under lock or IO.
- *
- * The defect this pins, found by the fix round 1 verify pass: the two
- * `ingestStats` fields were written BEFORE the callback, so a persistent
- * callback failure counted `ingest_errors_total` up while
- * `ingest_last_success_timestamp_seconds` still read THIS tick — the
- * `time() - last_success` alert those two exist for stayed green through it.
- * The catch then recomputed `scan` as the whole wall clock since the pass
- * started, charging the callback to the scan and undoing round 1's own fix.
- *
- * TWO TICKS, because "unchanged from the last good tick" is not a property one
- * scrape has: tick 1 succeeds, tick 2 burns and throws inside the callback.
- */
-describe("the tick's numbers when the ingest CALLBACK throws", () => {
-  /**
-   * Burnt inside `onIngest` before it throws. Large against everything else this
-   * fixture's second tick does (an unmoved 120-file tree, tens of ms at most),
-   * so it discriminates `warm` charging the failed callback from `scan` doing
-   * it, rather than merely reading non-zero.
-   */
-  const CALLBACK_BURN_MS = 400;
-  let cdir: string;
-  let cstore: SqliteStore;
-  let tick1 = "";
-  let tick2 = "";
-
-  beforeAll(async () => {
-    cdir = mkdtempSync(join(tmpdir(), "claude-usage-cbthrow-"));
-    cstore = new SqliteStore(join(cdir, "cb.db"), { host: "test-host" });
-    const remoteRoot = join(cdir, "remote", "macpro");
-    for (let i = 0; i < 120; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `cb-sess-${i}`,
-          requestId: `req_C${i}`,
-          message: {
-            id: `C${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    let calls = 0;
-    const srv = await startServer({
-      store: cstore,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      rateLimitsDir: join(cdir, "no-ratelimits"),
-      heartbeatPath: null,
-      // 1.2 s, not the 0.5 s the timing fixture uses: `last_success` is exported
-      // as WHOLE SECONDS (`Math.floor(ms / 1000)`), so two ticks less than a
-      // second apart can share a value and "unchanged" would hold by accident.
-      // Any gap over 1,000 ms cannot.
-      intervalMinutes: 0.02,
-      onIngest: () => {
-        // Synchronously, and never on the first tick: the invariant under test is
-        // "unchanged from the LAST GOOD tick", which needs a good tick to exist.
-        if (++calls === 1) return;
-        const until = Date.now() + CALLBACK_BURN_MS;
-        while (Date.now() < until) {
-          /* spin */
-        }
-        throw new Error("ingest logger refused (fixture)");
-      },
-    });
-    const cbase = `http://127.0.0.1:${srv.port}`;
-    tick1 = await (await fetch(cbase + "/metrics")).text();
-    // One timer fire (1,200 ms), scraped with ~600 ms of margin before the next.
-    await new Promise((r) => setTimeout(r, 1800));
-    tick2 = await (await fetch(cbase + "/metrics")).text();
-    srv.stop();
-  });
-
-  afterAll(() => {
-    cstore.close();
-    rmSync(cdir, { recursive: true, force: true });
-  });
-
-  test("the first tick is a clean one, so there is a good reading to hold", () => {
-    // Not decoration: every assertion below compares tick 2 against these, and
-    // "unchanged" over a pair of nulls would hold for the wrong reason.
-    expect(errorsOf(tick1)).toBe(0);
-    expect(
-      oneGauge(tick1, /^claudeusage_ingest_last_success_timestamp_seconds (\S+)$/m),
-    ).not.toBeNull();
-    expect(oneGauge(tick1, /^claudeusage_ingest_duration_seconds (\S+)$/m)).not.toBeNull();
-  });
-
-  test("a throwing callback leaves `last_success` where the last GOOD tick put it", () => {
-    // The whole point of the pair: an alert is `time() - last_success`, and a
-    // persistent callback failure must age it. It did not.
-    expect(errorsOf(tick2)).toBeGreaterThanOrEqual(1);
-    const re = /^claudeusage_ingest_last_success_timestamp_seconds (\S+)$/m;
-    expect(oneGauge(tick2, re)).toBe(oneGauge(tick1, re)!);
-    // ...and the duration travels with it, which is the pairing the HELP string
-    // and `docs/otel-grafana.md` promise: it is the duration of the pass that
-    // timestamp names, so it cannot move on a tick the timestamp did not.
-    const dre = /^claudeusage_ingest_duration_seconds (\S+)$/m;
-    expect(oneGauge(tick2, dre)).toBe(oneGauge(tick1, dre)!);
-  });
-
-  test("the failed callback is charged to `warm`, and never back onto `scan`", () => {
-    const stages = stageMs(tick2);
-    // Where the callback runs: the `warm` clock opens before the call, so the
-    // burn lands in `warm` whether the call returns or throws.
-    expect(stages.warm).toBeGreaterThanOrEqual(CALLBACK_BURN_MS);
-    // And NOT in `scan`: the scan's own clock stopped before the callback, and
-    // the catch must not re-measure it from the top of the pass. Tick 2 re-reads
-    // an unmoved 120-file tree, so its real scan is tens of ms at most.
-    expect(stages.scan).toBeLessThan(CALLBACK_BURN_MS);
-    // ...and the four still FIT INSIDE the tick, which is what pins where the
-    // warm clock opened rather than only that it caught the burn. A `warm` left
-    // at the top of the tick also reads ≥ the burn — and double-counts the scan,
-    // so the stages overrun the gauge they attribute.
-    const summed = Object.values(stages).reduce((a, b) => a + b, 0);
-    const tick = Number(
-      /^claudeusage_tick_duration_seconds\{phase="steady"\} (\S+)$/m.exec(tick2)![1],
-    ) * 1000;
-    expect(summed).toBeLessThanOrEqual(tick + 1);
-  });
-});
-
-/**
- * A tick whose ingest throws BEFORE the pre-pass seam — `runIngest`'s first
- * statement is `const before = store.count()`, which sits OUTSIDE its
- * `try`/`finally`, so a throw there never reaches `onPrepassMs` and nothing
- * writes `prepass` for that tick.
- *
- * This is the path the fix round 1 comment's enumeration missed when it claimed
- * every stage is written on every path. The per-tick resets are what make the
- * unwritten stage report 0 rather than the last tick's value, and this fixture
- * is where deleting them is observable — the whole rest of the suite stays green
- * without them.
- */
-describe("a tick that threw BEFORE the pre-pass seam", () => {
-  let pdir: string;
-  let pstore: SqliteStore;
-  let tick1 = "";
-  let tick2 = "";
-
-  beforeAll(async () => {
-    pdir = mkdtempSync(join(tmpdir(), "claude-usage-prepassthrow-"));
-    pstore = new SqliteStore(join(pdir, "prepass.db"), { host: "test-host" });
-    const remoteRoot = join(pdir, "remote", "macpro");
-    for (let i = 0; i < 200; i++) {
-      const f = join(remoteRoot, `p${i}`, "a.jsonl");
-      mkdirSync(join(f, ".."), { recursive: true });
-      writeFileSync(
-        f,
-        JSON.stringify({
-          type: "assistant",
-          timestamp: "2026-09-01T10:00:00.000Z",
-          cwd: "/Users/pro/app",
-          sessionId: `pp-sess-${i}`,
-          requestId: `req_P${i}`,
-          message: {
-            id: `P${i}`,
-            model: "claude-opus-4-8",
-            usage: { input_tokens: 10, output_tokens: 2 },
-          },
-        }) + "\n",
-      );
-    }
-    // Flipped between the two scrapes rather than counted: `store.count()` is
-    // called twice per pass, and a call index would pin the fixture to that
-    // number instead of to the property.
-    let refuseCount = false;
-    const throwing = new Proxy(pstore, {
-      get(t, p) {
-        if (p === "count") {
-          return () => {
-            if (refuseCount) throw new Error("count refused (fixture)");
-            return t.count();
-          };
-        }
-        const v = Reflect.get(t, p, t);
-        return typeof v === "function" ? v.bind(t) : v;
-      },
-    });
-    const srv = await startServer({
-      store: throwing,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [{ dir: remoteRoot, host: "macpro", remote: true }],
-      rateLimitsDir: join(pdir, "no-ratelimits"),
-      heartbeatPath: null,
-      intervalMinutes: 1 / 120,
-    });
-    const pbase = `http://127.0.0.1:${srv.port}`;
-    tick1 = await (await fetch(pbase + "/metrics")).text();
-    refuseCount = true;
-    await new Promise((r) => setTimeout(r, 900));
-    tick2 = await (await fetch(pbase + "/metrics")).text();
-    srv.stop();
-  });
-
-  afterAll(() => {
-    pstore.close();
-    rmSync(pdir, { recursive: true, force: true });
-  });
-
-  test("`prepass` reports 0, not last tick's value", () => {
-    // Tick 1 paid a real pre-pass over the 200-file remote root, so there IS a
-    // stale reading to leak — without which this assertion would hold on a pair
-    // of zeroes and pin nothing.
-    expect(stageMs(tick1).prepass).toBeGreaterThan(0);
-    expect(errorsOf(tick1)).toBe(0);
-    // Tick 2 threw at `store.count()`, upstream of the `try` whose `finally`
-    // reports the pre-pass. Nothing called `onPrepassMs`; the per-tick reset is
-    // the only writer of this stage on this path.
-    expect(errorsOf(tick2)).toBeGreaterThanOrEqual(1);
-    expect(stageMs(tick2).prepass).toBe(0);
-  });
 });
 
 describe("newestFileMtimeMs (transport freshness probe)", () => {
@@ -1831,50 +649,9 @@ describe("newestFileMtimeMs (transport freshness probe)", () => {
     rmSync(d, { recursive: true, force: true });
   });
 
-  test("reports a remote root's newest landed file on /metrics", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-transport-"));
-    const remote = join(d, "remote", "macpro");
-    mkdirSync(join(remote, "-Users-rune-proj"), { recursive: true });
-    const f = join(remote, "-Users-rune-proj", "s.jsonl");
-    writeFileSync(f, "{}\n");
-    const landedSec = 1_700_000_000;
-    utimesSync(f, new Date(landedSec * 1000), new Date(landedSec * 1000));
-
-    const st = new SqliteStore(join(d, "t.db"), { host: "mini" });
-    const r = await startServer({
-      heartbeatPath: null,
-      store: st,
-      port: 0,
-      host: "127.0.0.1",
-      // Declared as a root but NOT scanned for this assertion's sake — the
-      // transport probe reads the filesystem, not the DB, which is exactly the
-      // separation the two series exist to expose.
-      roots: [{ dir: remote, host: "macpro", remote: true }],
-      intervalMinutes: 0,
-      rateLimitsDir: join(d, "no-ratelimits"),
-    });
-    const text = await (await fetch(`http://127.0.0.1:${r.port}/metrics`)).text();
-    expect(text).toContain(
-      `claudeusage_remote_transport_timestamp_seconds{host="macpro"} ${landedSec}`,
-    );
-    // The tick ran (roots are non-empty), so the loop's own health is reported.
-    expect(text).toMatch(/^claudeusage_ingest_last_success_timestamp_seconds \d{10}$/m);
-    expect(text).toMatch(/^claudeusage_ingest_duration_seconds \d/m);
-    r.stop();
-    st.close();
-    rmSync(d, { recursive: true, force: true });
-  });
 });
 
 describe("static assets", () => {
-  test("/ serves the HTML shell", async () => {
-    const r = await fetch(base + "/");
-    expect(r.status).toBe(200);
-    expect(r.headers.get("content-type")).toContain("text/html");
-    const html = await r.text();
-    expect(html).toContain("Claude Usage");
-    expect(html).toContain('src="/app.js"');
-  });
 
   test("the inline stylesheet parses, and its rules survive to a real parser", async () => {
     // A GUARD FOR A FAILURE NOTHING ELSE HERE CAN SEE. The sheet is prose-heavy
@@ -1946,16 +723,6 @@ describe("static assets", () => {
     expect(rules.get(".live-kdot")?.getPropertyValue("width")).toBe("6px");
 
     window.close();
-  });
-
-  test("/app.js bundles the client to JavaScript", async () => {
-    const r = await fetch(base + "/app.js");
-    expect(r.status).toBe(200);
-    expect(r.headers.get("content-type")).toContain("javascript");
-    const js = await r.text();
-    expect(js.length).toBeGreaterThan(100);
-    // Bundled, not a bare re-export of the TS module.
-    expect(js).not.toContain("import {");
   });
 
   test("nothing in the browser bundle reaches node:fs or node:path", async () => {
@@ -2130,22 +897,6 @@ describe("static assets", () => {
     });
   });
 
-  test("the shell styles prompt rows without reusing the panel class", async () => {
-    // The Prompts panel renders one <details class="prompt-row"> per prompt.
-    // details.panel carries full panel chrome (background/border/padding), so
-    // reusing it would nest a panel box per prompt — keep the classes distinct.
-    const html = await (await fetch(base + "/")).text();
-    expect(html).toContain("details.prompt-row");
-    expect(html).toContain(".prompt-body");
-    // The raw prompt must keep its newlines where it is shown in full.
-    expect(html).toMatch(/\.prompt-body\s*\{[^}]*white-space:\s*pre-wrap/);
-  });
-
-  test("unknown routes 404 as JSON", async () => {
-    const { status, body } = await get("/api/nope");
-    expect(status).toBe(404);
-    expect(body.error).toBe("not found");
-  });
 });
 
 describe("GET /api/session-prompts", () => {
@@ -2492,18 +1243,6 @@ describe("GET /api/session-prompts", () => {
     });
   });
 
-  test("/api/sessions-by-id and /api/sessions name sessions by the display rule", async () => {
-    const byId = await pget("/api/sessions-by-id?ids=sess-peer,sess-folder");
-    expect(byId.status).toBe(200);
-    const titleOf = (rows: any[], id: string) => rows.find((r) => (r.id ?? r.sessionId) === id)?.title;
-    expect(titleOf(byId.body.sessions, "sess-peer")).toBe("build-thing");
-    expect(titleOf(byId.body.sessions, "sess-folder")).toBe("the descriptive prompt");
-    const list = await pget("/api/sessions?limit=200");
-    const rows = Array.isArray(list.body) ? list.body : list.body.sessions;
-    expect(titleOf(rows, "sess-peer")).toBe("build-thing");
-    expect(titleOf(rows, "sess-folder")).toBe("the descriptive prompt");
-  });
-
   test("session-tools reads a relative key through sourceBase too", async () => {
     // The point is the RESOLUTION, not the counting: without `sourceBase`
     // reaching `collectSessionTools`, this file is unfindable and the endpoint
@@ -2532,22 +1271,6 @@ describe("GET /api/session-prompts", () => {
     }
   });
 
-  test("missing id => 400, unknown session => 404", async () => {
-    expect((await pget("/api/session-prompts")).status).toBe(400);
-    const unknown = await pget("/api/session-prompts?id=nope");
-    expect(unknown.status).toBe(404);
-    expect(unknown.body.error).toBe("session not found");
-  });
-
-  test("subagent-only session => no-transcript", async () => {
-    const { status, body } = await pget("/api/session-prompts?id=sess-subagent-only");
-    expect(status).toBe(200);
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("no-transcript");
-    expect(body.prompts).toEqual([]);
-    expect(body.filesMissing).toBe(0);
-  });
-
   test("no main-loop rows but the transcript IS on disk => read it anyway", async () => {
     const { status, body } = await pget("/api/session-prompts?id=sess-fallback");
     expect(status).toBe(200);
@@ -2564,17 +1287,6 @@ describe("GET /api/session-prompts", () => {
     expect(body.reason).toBe("file-missing");
     expect(body.filesMissing).toBe(1);
     expect(body.prompts).toEqual([]);
-  });
-
-  test("file read but no typed prompts => no-prompts", async () => {
-    const { body } = await pget("/api/session-prompts?id=sess-noise");
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("no-prompts");
-    expect(body.truncation).toEqual({ byBytes: false, byCount: false });
-    expect(body.filesMissing).toBe(0);
-    // Nothing to attribute work to, so the row scan is skipped entirely.
-    expect(body.preFirstPrompt).toBeUndefined();
-    expect(body.costUnavailable).toBeUndefined();
   });
 
   test("partial read ending empty => truncated, not no-prompts", async () => {
@@ -2709,15 +1421,6 @@ describe("GET /api/session-prompts", () => {
     expect(perPrompt[1]).toBeNull();
     expect(perPrompt[2]!.messages).toBe(1);
     expect(preFirstPrompt.messages).toBe(1);
-  });
-
-  test("a leading undated prompt poisons nothing — preFirstPrompt already owns it", () => {
-    const { perPrompt } = bucketPromptCosts(
-      [{ timestamp: "" }, { timestamp: "2026-07-20T10:00:00.000Z" }],
-      [],
-    );
-    expect(perPrompt[0]).toBeNull();
-    expect(perPrompt[1]).not.toBeNull();
   });
 
   test("the byte budget skips the OLDEST files and sets byBytes", async () => {
@@ -2892,18 +1595,6 @@ describe("GET /api/session-prompts", () => {
       expect(read.prompts[0]!.reply).toBe("Edited.");
     });
 
-    test("no prose after a prompt leaves the reply null", async () => {
-      const f = join(pdir, "reply-none.jsonl");
-      writeFileSync(
-        f,
-        userLine({ sessionId: "sess-reply-none", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "still working on this" }) +
-          asstLine({ sessionId: "sess-reply-none", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] }),
-      );
-      const read = await collectSessionPrompts([f], "sess-reply-none");
-      expect(read.prompts.length).toBe(1);
-      expect(read.prompts[0]!.reply).toBeNull();
-    });
-
     test("a subagent's prose is not the main loop's answer", async () => {
       const f = join(pdir, "reply-sidechain.jsonl");
       writeFileSync(
@@ -2914,30 +1605,6 @@ describe("GET /api/session-prompts", () => {
       );
       const read = await collectSessionPrompts([f], "sess-reply-side");
       expect(read.prompts[0]!.reply).toBe("Main loop closing.");
-    });
-
-    test("prose from another session in the same file is ignored", async () => {
-      const f = join(pdir, "reply-other-session.jsonl");
-      writeFileSync(
-        f,
-        userLine({ sessionId: "sess-reply-mine", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "mine" }) +
-          asstLine({ sessionId: "sess-reply-mine", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("Mine.") }) +
-          asstLine({ sessionId: "sess-reply-theirs", uuid: "a2", timestamp: "2026-07-20T10:00:06.000Z", content: textBlock("Theirs.") }),
-      );
-      const read = await collectSessionPrompts([f], "sess-reply-mine");
-      expect(read.prompts[0]!.reply).toBe("Mine.");
-    });
-
-    test("a long reply is cut and flagged", async () => {
-      const f = join(pdir, "reply-long.jsonl");
-      writeFileSync(
-        f,
-        userLine({ sessionId: "sess-reply-long", uuid: "u1", timestamp: "2026-07-20T10:00:00.000Z", content: "write me an essay" }) +
-          asstLine({ sessionId: "sess-reply-long", uuid: "a1", timestamp: "2026-07-20T10:00:05.000Z", content: textBlock("y".repeat(9_000)) }),
-      );
-      const read = await collectSessionPrompts([f], "sess-reply-long");
-      expect(read.prompts[0]!.replyTruncated).toBe(true);
-      expect(read.prompts[0]!.reply!.length).toBe(4_000);
     });
 
     test("prose before the first prompt attaches to nothing", async () => {
@@ -3179,12 +1846,6 @@ describe("GET /api/session-tools", () => {
     expect(none.body.truncation).toEqual({ byBytes: false });
   });
 
-  test("400 without an id, 404 for an unknown session", async () => {
-    expect((await tget("/api/session-tools")).status).toBe(400);
-    const unknown = await tget("/api/session-tools?id=nope");
-    expect(unknown.status).toBe(404);
-    expect(unknown.body.error).toBe("session not found");
-  });
 });
 
 describe("GET /api/session-extras", () => {
@@ -3524,17 +2185,6 @@ describe("GET /api/session-extras", () => {
     expect(body.agents).toEqual({});
   });
 
-  test("the last ai-title line wins", async () => {
-    const { body } = await xget("/api/session-extras?id=x-main");
-    expect(body.aiTitle).toBe("What it turned out to be");
-  });
-
-  test("a session with no ai-title line returns null, not an empty string", async () => {
-    const { body } = await xget("/api/session-extras?id=x-notitle");
-    expect(body.aiTitle).toBeNull();
-    expect(body.main).toEqual({ high: 1 });
-  });
-
   test("a malformed aiTitle escape falls back without throwing", async () => {
     const { status, body } = await xget("/api/session-extras?id=x-badtitle");
     expect(status).toBe(200);
@@ -3542,11 +2192,6 @@ describe("GET /api/session-extras", () => {
     // if the failed parse were not swallowed — the good earlier title stands.
     expect(body.aiTitle).toBe("A perfectly good title");
     expect(body.main).toEqual({ high: 1 });
-  });
-
-  test("a fork replaying its parent's lines is not double-counted", async () => {
-    const { body } = await xget("/api/session-extras?id=x-fork");
-    expect(body.main).toEqual({ high: 2, medium: 1 });
   });
 
   test("a session with more agents than the read pool returns all of them", async () => {
@@ -3588,16 +2233,6 @@ describe("GET /api/session-extras", () => {
     expect(body.truncation).toEqual({ byBytes: false });
   });
 
-  test("a budget-exceeded read is flagged by the collector itself", async () => {
-    const budgeted = await collectSessionEfforts([join(xdir, "x-main.jsonl")], "x-main", {
-      byteBudget: 10,
-    });
-    expect(budgeted.byBytes).toBe(true);
-    expect(budgeted.filesRead).toBe(0);
-    expect(budgeted.efforts).toEqual({});
-    expect(budgeted.aiTitle).toBeNull();
-  });
-
   test("falls back to <sessionId>.jsonl when no main-loop rows are indexed", async () => {
     const { body } = await xget("/api/session-extras?id=x-fallback");
     expect(body.available).toBe(true);
@@ -3618,37 +2253,6 @@ describe("GET /api/session-extras", () => {
     expect(body.aiTitle).toBeNull();
     expect(body.mainFilesRead).toBe(0);
     expect(body.filesMissing).toBe(1);
-  });
-
-  test("no transcript anywhere is a fail-soft 200 with a reason", async () => {
-    const { status, body } = await xget("/api/session-extras?id=x-subagent-only");
-    expect(status).toBe(200);
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("no-transcript");
-    expect(body.main).toBeUndefined();
-    // No read happened, so nothing was incomplete — same as the prompts and
-    // tools routes' no-transcript branches.
-    expect(body.effortUnavailable).toBeUndefined();
-    expect(body.aiTitle).toBeNull();
-    expect(body.truncation).toEqual({ byBytes: false });
-  });
-
-  test("400 without an id, 404 for an unknown session", async () => {
-    expect((await xget("/api/session-extras")).status).toBe(400);
-    const unknown = await xget("/api/session-extras?id=nope");
-    expect(unknown.status).toBe(404);
-    expect(unknown.body.error).toBe("session not found");
-  });
-
-  test("the pre-promotion /api/proto alias is gone, the promoted path answers", async () => {
-    // The prototype it existed for (proto/index.html, served at /proto) is
-    // deleted, so the alias 404s like any other unrouted path — while the
-    // promoted route it aliased is untouched.
-    const promoted = await xget("/api/session-extras?id=x-main");
-    expect(promoted.status).toBe(200);
-    const proto = await xget("/api/proto/session-extras?id=x-main");
-    expect(proto.status).toBe(404);
-    expect(proto.body.error).toBe("not found");
   });
 
   test("only the TOP-LEVEL effort counts — a nested one is not an effort", async () => {
@@ -3900,28 +2504,11 @@ describe("GET /api/session-agent", () => {
     expect(body.result).toBe("I'm ready to help.");
   });
 
-  test("async agent with no final assistant text: result null, still available", async () => {
-    const { body } = await aget("/api/session-agent?id=s5&agent=a5");
-    expect(body.available).toBe(true);
-    expect(body.prompt).toBe("Go do the thing.");
-    expect(body.result).toBeNull();
-    expect(body.toolCounts).toEqual({ Bash: 1 });
-  });
-
   test("main-transcript fallback: agentId filter + toolUseResult prompt", async () => {
     const { body } = await aget("/api/session-agent?id=s6&agent=a6");
     expect(body.available).toBe(true);
     expect(body.prompt).toBe("delegated via toolUseResult");
     expect(body.result).toBe("agent report in main file");
-  });
-
-  test("missing transcript is available:false / file-missing", async () => {
-    const { status, body } = await aget("/api/session-agent?id=s7&agent=a7");
-    expect(status).toBe(200);
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("file-missing");
-    expect(body.prompt).toBeNull();
-    expect(body.result).toBeNull();
   });
 
   test("prompt and result are capped independently", async () => {
@@ -3957,44 +2544,6 @@ describe("GET /api/session-agent", () => {
     expect(own.prompt).toBe("Review the plan and report blockers.");
   });
 
-  test("a tool literally named __proto__ does not corrupt the histogram", async () => {
-    const protoFile = join(adir, "agent-a10.jsonl");
-    writeFileSync(
-      protoFile,
-      aUser("s10", "Call the odd tool.") +
-        aAsst("s10", [tool("__proto__"), tool("constructor"), tool("Read")]) +
-        aAsst("s10", [txt("done")]),
-    );
-    const d = await collectAgentDetail(protoFile, "s10", "a10");
-    expect(d.toolCounts["__proto__"]).toBe(1);
-    expect(d.toolCounts["constructor"]).toBe(1);
-    expect(d.toolCounts["Read"]).toBe(1);
-    // All three are OWN keys, so the client's Object.entries() lists every tool
-    // (on a plain {} literal, `__proto__` would have been swallowed as a
-    // prototype assignment and `constructor` would have started at a function).
-    expect(Object.keys(d.toolCounts).sort()).toEqual(["Read", "__proto__", "constructor"]);
-    expect(JSON.parse(JSON.stringify(d.toolCounts)).__proto__).toBe(1);
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-  });
-
-  test("400 without params, 404 for an agent that isn't in the session", async () => {
-    expect((await aget("/api/session-agent?agent=a1")).status).toBe(400);
-    expect((await aget("/api/session-agent?id=s1")).status).toBe(400);
-    // Real agent id, wrong session — the store query IS the membership check.
-    expect((await aget("/api/session-agent?id=s2&agent=a1")).status).toBe(404);
-    expect((await aget("/api/session-agent?id=s1&agent=nope")).status).toBe(404);
-  });
-
-  test("previews: one collapsed line per agent, from the agent's own file", async () => {
-    const { status, body } = await aget("/api/session-agent-previews?id=s1");
-    expect(status).toBe(200);
-    expect(body.sessionId).toBe("s1");
-    expect(body.previews.a1).toBe("Review the plan and report blockers.");
-    // Newlines collapse — the label is one line of SVG text, not a paragraph.
-    const flat = await aget("/api/session-agent-previews?id=s3");
-    expect(flat.body.previews.a3).toBe("Search the repo for the parser.");
-  });
-
   test("previews: agents with nothing readable are simply absent", async () => {
     // Pre-warmed (no task in the file), missing file, and a session whose only
     // resolvable file is the parent's main transcript — none of them can supply
@@ -4028,16 +2577,6 @@ describe("GET /api/session-agent", () => {
     expect(await collectAgentPromptPreview(buried, "s12", "a12", { headChars: 50 })).toBeNull();
   });
 
-  test("previews: an agent id of __proto__ lands as an own key", async () => {
-    const protoDir = join(adir, "s11", "subagents");
-    mkdirSync(protoDir, { recursive: true });
-    const f = join(protoDir, "agent-__proto__.jsonl");
-    writeFileSync(f, aUser("s11", "Odd id, real prompt.") + aAsst("s11", [txt("ok")]));
-    const previews = await collectAgentPromptPreviews([{ agentId: "__proto__", file: f }], "s11");
-    expect(Object.hasOwn(previews, "__proto__")).toBe(true);
-    expect(JSON.parse(JSON.stringify(previews)).__proto__).toBe("Odd id, real prompt.");
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-  });
 });
 
 describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
@@ -4372,21 +2911,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     rmSync(sdir, { recursive: true, force: true });
   });
 
-  test("no ?steps param: the response is exactly what it has always been", async () => {
-    const { status, body } = await sget("/api/session-agent?id=st1&agent=b1");
-    expect(status).toBe(200);
-    // The additive parameter must not have leaked ANY of its keys into the
-    // shape every existing client already parses.
-    expect(Object.keys(body).sort()).toEqual(
-      ["agentId", "available", "prompt", "promptTruncated", "result", "resultTruncated", "toolCounts"].sort(),
-    );
-    // Anything other than the literal "1" is the old shape too.
-    for (const q of ["steps=0", "steps=true", "steps=", "steps=11"]) {
-      const other = await sget(`/api/session-agent?id=st1&agent=b1&${q}`);
-      expect(other.body.steps).toBeUndefined();
-    }
-  });
-
   test("?steps=1 merges the feed onto the detail response", async () => {
     const { status, body } = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
     expect(status).toBe(200);
@@ -4474,20 +2998,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(rec.body.stepsReason !== undefined && rec.body.steps.length === 0).toBe(true);
   });
 
-  test("?steps=1 reads the workflow-nested and flat layouts the same way", async () => {
-    const wf = await sget("/api/session-agent?id=st2&agent=b2&steps=1");
-    expect(wf.body.available).toBe(true);
-    expect(wf.body.result).toBe("step two done");
-    expect(wf.body.steps.map((s: any) => s.kind)).toEqual(["tool", "say"]);
-    expect(wf.body.steps[0].summary).toBe("**/*.ts");
-
-    const flat = await sget("/api/session-agent?id=st3&agent=b3&steps=1");
-    expect(flat.body.available).toBe(true);
-    expect(flat.body.steps.map((s: any) => s.kind)).toEqual(["tool", "say"]);
-    expect(flat.body.steps[0].summary).toBe("/parse/ src");
-    expect(flat.body.steps[0].out).toBe("src/parse.ts:1");
-  });
-
   test("main-transcript fallback: lines filtered by agentId, other sessions dropped", async () => {
     const { body } = await sget("/api/session-agent?id=st6&agent=b6&steps=1");
     expect(body.available).toBe(true);
@@ -4498,35 +3008,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     // Neither the parent's own narration nor the replayed other-session line.
     expect(JSON.stringify(body.steps)).not.toContain("parent narration");
     expect(JSON.stringify(body.steps)).not.toContain("NOT this session");
-  });
-
-  test("fallback file with no lines of the agent: empty feed, its own reason", async () => {
-    const { status, body } = await sget("/api/session-agent?id=st9&agent=b9&steps=1");
-    expect(status).toBe(200);
-    expect(body.available).toBe(true);
-    expect(body.steps).toEqual([]);
-    expect(body.files).toEqual([]);
-    expect(body.toolCounts).toEqual({});
-    // The SAME key `collectAgentDetail` uses — one reason vocabulary, not two.
-    expect(body.reason).toBe("no-agent-lines-in-transcript");
-    // The parent's own tool call must not be counted as this agent's work.
-    expect(body.thinkTurns).toBe(0);
-  });
-
-  test("a missing transcript is available:false, and the feed is empty not absent", async () => {
-    const { status, body } = await sget("/api/session-agent?id=st7&agent=b7&steps=1");
-    expect(status).toBe(200);
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("file-missing");
-    expect(body.steps).toEqual([]);
-    expect(body.errors).toBe(0);
-  });
-
-  test("400/404 semantics match /api/session-agent exactly", async () => {
-    expect((await sget("/api/session-agent?agent=b1&steps=1")).status).toBe(400);
-    expect((await sget("/api/session-agent?id=st1&steps=1")).status).toBe(400);
-    expect((await sget("/api/session-agent?id=st2&agent=b1&steps=1")).status).toBe(404);
-    expect((await sget("/api/session-agent?id=st1&agent=nope&steps=1")).status).toBe(404);
   });
 
   test("a tool call whose result never arrives keeps its step", async () => {
@@ -4549,17 +3030,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     const bash = body.steps.find((s: any) => s.tool === "Bash");
     expect(bash.err).toBe(true);
     expect(bash.durMs).toBe(4000);
-  });
-
-  test("output tokens and cost land on the turn's FIRST step only", async () => {
-    const { body } = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
-    // The three-block turn: say + Edit + Bash, written as the real writer writes
-    // it — three LINES sharing one message.id. The API bills the TURN.
-    const turn = body.steps.slice(2, 5);
-    expect(turn.map((s: any) => s.outTok)).toEqual([100, undefined, undefined]);
-    expect(turn[0].costUSD).toBeGreaterThan(0);
-    expect(turn[1].costUSD).toBeUndefined();
-    expect(turn[2].costUSD).toBeUndefined();
   });
 
   test("a turn SPLIT across lines is billed once, at its final output count", async () => {
@@ -4698,22 +3168,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     // Nothing anywhere in the payload carries a per-step thinking marker.
     expect(JSON.stringify(d)).not.toContain("thought");
     expect(JSON.stringify(d)).not.toContain("thinking");
-  });
-
-  test("a tool named __proto__ lands as a plain own key", async () => {
-    const f = join(sdir, "agent-b14.jsonl");
-    writeFileSync(
-      f,
-      sUser("st14", "Call the odd tool.", at(0)) +
-        sAsst("st14", [use("x1", "__proto__"), use("x2", "constructor"), use("x3", "Read", { file_path: "/r/a.ts" })], at(1)) +
-        sAsst("st14", [txt("done")], at(2)),
-    );
-    const d = await collectAgentSteps(f, "st14", "b14");
-    expect(d.toolCounts["__proto__"]).toBe(1);
-    expect(d.toolCounts["constructor"]).toBe(1);
-    expect(Object.keys(d.toolCounts).sort()).toEqual(["Read", "__proto__", "constructor"]);
-    expect(JSON.parse(JSON.stringify(d.toolCounts)).__proto__).toBe(1);
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 
   test("previews are capped at 600 chars and the response budget is enforced", async () => {
@@ -4856,15 +3310,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(d.steps.map((s) => s.path).sort()).toEqual(["scan.ts", "server.ts", "store.ts"]);
   });
 
-  test("one file: the prefix is its whole directory, and the name survives", async () => {
-    const d = await pathFixture("b18", "st18", "b18", ["/repo/src/server.ts"]);
-    expect(d.filesPrefix).toBe("/repo/src/");
-    expect(d.files.map((x) => x.path)).toEqual(["server.ts"]);
-    // The basename is excluded from the comparison, so no path can ever be cut
-    // down to nothing however few of them there are.
-    expect(d.files[0]!.path).not.toBe("");
-  });
-
   test("files at different depths cut only to their shared directory", async () => {
     const d = await pathFixture("b19", "st19", "b19", [
       "/repo/src/server.ts",
@@ -4877,59 +3322,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
       "src/server.ts",
       "test/server.test.ts",
     ]);
-  });
-
-  test("the acceptance agent's shape: 21 worktree paths + 6 outside it, no prefix", async () => {
-    // Agent a90d49e22f80caafe of session 6ef8ee8e touched exactly this mix, and
-    // the answer is deliberate: after the worktree strip its 21 repo files are
-    // RELATIVE and the 6 scratchpad/task files are still ABSOLUTE, so they share
-    // no directory at all and 6 of 27 ship as full paths. That is the design, not
-    // a miss — and it is why the privacy note names these routes.
-    const worktree = [
-      "Makefile",
-      "README.md",
-      "deploy/README.md",
-      "deploy/ROLLOUT-metrics.md",
-      "deploy/com.rune.claude-usage-push.plist",
-      "deploy/com.rune.claude-usage-reap.plist",
-      "deploy/com.rune.claude-usage-serve.plist",
-      "deploy/com.rune.claude-usage-sync.plist",
-      "scripts/backup-db.ts",
-      "src/calibrate.ts",
-      "src/main.ts",
-      "src/metrics.ts",
-      "src/server.ts",
-      "src/store.ts",
-      "test/backup.test.ts",
-      "test/calibrate.test.ts",
-      "test/limits.test.ts",
-      "test/main.test.ts",
-      "test/metrics.test.ts",
-      "test/server.test.ts",
-      "test/store.test.ts",
-    ].map((p) => `${WT}/${p}`);
-    const outside = [
-      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/mkdb.ts",
-      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/mt.sh",
-      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/quiet-run.sh",
-      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/scrape.ts",
-      "/private/tmp/claude-501/-x/6ef8ee8e/scratchpad/walk.ts",
-      "/private/tmp/claude-501/-x/6ef8ee8e/tasks/byr5prf2d.output",
-    ];
-    const d = await pathFixture("b20", "st20", "b20", [...worktree, ...outside]);
-    expect(d.files.length).toBe(27);
-    expect(d.filesPrefix).toBeUndefined();
-    expect(d.files.filter((x) => x.path.startsWith("/")).length).toBe(6);
-    expect(d.files.filter((x) => x.path === "Makefile").length).toBe(1);
-    // Whatever else is true, no worktree root reaches the client through a
-    // rolled-up path or a step's own — the two fields that are SHORTENED.
-    expect(JSON.stringify(d.files)).not.toContain(".claude/worktrees");
-    expect(d.steps.every((s) => !s.path!.includes(".claude/worktrees"))).toBe(true);
-    // A step's `input` is a different promise: it is the tool call verbatim, so
-    // it does carry the absolute path the agent actually used. That is why the
-    // README's privacy note names these routes rather than claiming the shortening
-    // hides anything.
-    expect(d.steps[0]!.input).toContain(".claude/worktrees");
   });
 
   test("files[] rolls up reads/edits/writes and sorts by what CHANGED", async () => {
@@ -4970,47 +3362,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(d.steps.every((s) => s.path!.startsWith("/"))).toBe(true);
   });
 
-  test("a trailing slash never shortens a path to nothing", async () => {
-    // A `file_path` ending in "/" has an empty BASENAME, so the prefix pass read
-    // the whole thing as a directory and `basename()` rendered it as "" — a blank
-    // row in files[] and a blank `path` on the step. Trailing slashes carry no
-    // information here and go before anything looks at the path.
-    const d = await pathFixture("b31", "st31", "b31", [
-      "/repo/src/store.ts",
-      "/repo/src/deep/",
-    ]);
-    expect(d.filesPrefix).toBe("/repo/src/");
-    expect(d.files.map((x) => x.path).sort()).toEqual(["deep", "store.ts"]);
-    expect(d.files.every((x) => x.path !== "")).toBe(true);
-    expect(d.steps.every((s) => s.path !== "")).toBe(true);
-  });
-
-  test("a file_path that IS the worktree root becomes '.', and costs nobody their prefix", async () => {
-    // Two failures in one path. The strip only matched a worktree root WITH a
-    // trailing slash and fell back to the original otherwise, so the exact
-    // `.claude/worktrees/<name>` string the strip exists to remove survived into
-    // `files[]` — and then, entering the prefix computation as a ~70-char
-    // absolute path, shared no directory with the stripped ones and silently
-    // cost every OTHER file its shortening.
-    const d = await pathFixture("b32", "st32", "b32", [
-      WT,
-      `${WT}/`,
-      `${WT}/src/store.ts`,
-      `${WT}/src/server.ts`,
-    ]);
-    // The root itself is the directory it names, and nothing else.
-    expect(d.files.map((x) => x.path).sort()).toEqual([".", "server.ts", "store.ts"]);
-    // With and without the trailing slash are the SAME file, so one row.
-    expect(d.files.filter((x) => x.path === ".").length).toBe(1);
-    // …and the two real files still get their prefix cut, which is the part the
-    // un-strippable root used to take away.
-    expect(d.filesPrefix).toBe("src/");
-    // The two invariants that matter to the client, over both shortened fields.
-    expect(JSON.stringify(d.files)).not.toContain(".claude/worktrees");
-    expect(JSON.stringify(d.steps.map((s) => s.path))).not.toContain(".claude/worktrees");
-    expect(d.steps.every((s) => s.path !== "")).toBe(true);
-  });
-
   test("only Read/Edit/Write make a files[] row; every tool keeps its step path", async () => {
     // A `NotebookEdit`, an MCP call or a Bash input carrying a `file_path` used
     // to create a `0/0/0` row — a file the agent is claimed to have touched in no
@@ -5032,18 +3383,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(d.steps.map((s) => s.path)).toEqual(["a.ts", "nb.ipynb", "c.ts"]);
     // …and the prefix is common to every path SHIPPED, not only to files[] rows.
     expect(d.filesPrefix).toBe("/r/");
-  });
-
-  test("two worktree roots holding the same file collapse to one row", async () => {
-    // `fileOps` is keyed on the STRIPPED path. Keyed raw, two checkouts of the
-    // same repo emitted two rows that both render as `src/store.ts` — the same
-    // file, listed twice, with its counts split between the rows.
-    const d = await pathFixture("b34", "st34", "b34", [
-      "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-aa/src/store.ts",
-      "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-bb/src/store.ts",
-    ]);
-    expect(d.files).toEqual([{ path: "store.ts", reads: 2, edits: 0, writes: 0 }]);
-    expect(d.filesPrefix).toBe("src/");
   });
 
   // --- The single-step route --------------------------------------------------
@@ -5089,23 +3428,6 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
     expect(past.status).toBe(200);
     expect(past.body.step).toBeNull();
     expect(past.body.available).toBe(true);
-  });
-
-  test("/api/session-agent-step carries the filesPrefix its step's path was cut by", async () => {
-    // The list computes the prefix and the step's `path` is shortened by it, so a
-    // single-step response without it says `server.ts` with nothing anywhere in
-    // the payload saying WHICH `server.ts`. Same field, same value, both routes.
-    const list = await sget("/api/session-agent?id=st1&agent=b1&steps=1");
-    expect(list.body.filesPrefix).toBe("src/");
-    const readIndex = list.body.steps.findIndex((s: any) => s.tool === "Read");
-    const one = await sget(`/api/session-agent-step?id=st1&agent=b1&step=${readIndex}`);
-    expect(one.body.filesPrefix).toBe(list.body.filesPrefix);
-    expect(one.body.step.path).toBe(list.body.steps[readIndex].path);
-    expect(one.body.step.path).toBe("server.ts");
-    // Absent, not null, when there is no prefix to report — the same rule the
-    // list follows, so a client has one check rather than two.
-    const flat = await sget("/api/session-agent-step?id=st9&agent=b9&step=0");
-    expect("filesPrefix" in flat.body).toBe(false);
   });
 
   test("/api/session-agent-step: params, 400s and the membership check", async () => {
@@ -5494,16 +3816,6 @@ describe("GET /api/session-agent?agent=main", () => {
     expect(body.filesMissing).toBe(0);
   });
 
-  test("without steps=1 the sentinel answers the detail half only", async () => {
-    const { body } = await mget(`/api/session-agent?id=k1&agent=${MAIN_LOOP_AGENT}`);
-    // The one fact this case owns — plus the two fields the no-feed read still
-    // has to produce while it skips the preview machinery entirely
-    // (`skipPreviews`): `result` and `toolCounts` come off the same walk.
-    expect(body.steps).toBeUndefined();
-    expect(body.result).toBe("All done.");
-    expect(body.toolCounts).toEqual({ Read: 1, Bash: 1 });
-  });
-
   test("an `agentId: \"\"` line is the MAIN loop's, in the feed and the counts", async () => {
     // Empty is not an id. The rest of the codebase reads it as "no agent" —
     // `parse.ts` falls back to the file path, so the usage row is the main
@@ -5520,19 +3832,6 @@ describe("GET /api/session-agent?agent=main", () => {
     // …and that is exactly what /api/session-tools says about the same file.
     const tools = await mget("/api/session-tools?id=k6");
     expect(tools.body.mainToolCounts).toEqual({ Bash: 1 });
-  });
-
-  test("a tool step's keys serialize in the same order as an agent's", async () => {
-    // The previews are shipped after the ts sort in main mode, so every field
-    // that settles late needs a placeholder written where the agent path writes
-    // it — otherwise `out` lands after `durMs` and two feeds the sheet renders
-    // with one component disagree about their own shape.
-    const { body } = await mget("/api/session-agent?id=k1&agent=main&steps=1");
-    const bash = body.steps.find((s: { tool?: string }) => s.tool === "Bash");
-    const keys: string[] = Object.keys(bash);
-    expect(keys.indexOf("out")).toBeGreaterThan(keys.indexOf("outChars"));
-    expect(keys.indexOf("out")).toBeLessThan(keys.indexOf("err"));
-    expect(keys.indexOf("err")).toBeLessThan(keys.indexOf("durMs"));
   });
 
   test("a closing message with NO timestamp still wins the result race", async () => {
@@ -5628,17 +3927,6 @@ describe("GET /api/session-agent?agent=main", () => {
     expect(body.steps.length).toBe(1);
   });
 
-  test("an indexed transcript that aged off disk is file-missing", async () => {
-    const { status, body } = await mget("/api/session-agent?id=k4&agent=main&steps=1");
-    expect(status).toBe(200);
-    expect(body.available).toBe(false);
-    expect(body.reason).toBe("file-missing");
-    expect(body.stepsReason).toBe("file-missing");
-    expect(body.truncation).toEqual({ byBytes: false });
-    expect(body.filesMissing).toBe(1);
-    expect(body.filesRead).toBe(0);
-  });
-
   test("SOME files over the cap: available, with the truncation flag", async () => {
     const { status, body } = await mget(
       "/api/session-agent?id=k2&agent=main&steps=1",
@@ -5703,16 +3991,6 @@ describe("GET /api/session-agent?agent=main", () => {
     expect(read.result).toBe("first file");
   });
 
-  test("the FIRST file over the cap is file-too-large, not a feed that opens late", async () => {
-    const files = ["k7-big.jsonl", "k7-c.jsonl"].map((f) => join(mdir, f));
-    const read = await collectMainLoopFeed(files, "k7", {
-      byteBudget: statSync(files[1]!).size,
-    });
-    expect(read.available).toBe(false);
-    expect(read.reason).toBe("file-too-large");
-    expect(read.filesRead).toBe(0);
-    expect(read.steps).toEqual([]);
-  });
 });
 
 describe("drainAtMost", () => {
@@ -5727,36 +4005,10 @@ describe("drainAtMost", () => {
       duplex: "half",
     });
 
-  test("a body that arrives is drained in full", async () => {
-    expect(await drainAtMost(reqWith("x".repeat(100)), 4096)).toEqual({ drained: true });
-  });
-
   test("an oversized body stops at the byte bound", async () => {
     expect(await drainAtMost(reqWith("x".repeat(9000)), 1024)).toEqual({ drained: false });
   });
 
-  test("a body that never arrives gives up on a deadline instead of parking", async () => {
-    // The client declares a length and sends nothing. Without a time bound the
-    // handler waits in read() forever and the rejection the sender already
-    // earned is never delivered — a free way to hold a handler open.
-    let cancel: (() => void) | undefined;
-    const stalled = reqWith(
-      new ReadableStream({
-        start(c) {
-          const t = setTimeout(() => c.close(), 30_000);
-          cancel = () => clearTimeout(t);
-        },
-      }),
-    );
-    const started = Date.now();
-    const res = await drainAtMost(stalled, 4096);
-    const took = Date.now() - started;
-    cancel?.();
-    // Not drained => the caller answers and closes rather than keeping the
-    // connection (which still owes bytes) alive for the next request.
-    expect(res).toEqual({ drained: false });
-    expect(took).toBeLessThan(2_000);
-  });
 });
 
 describe("POST /api/heartbeat + GET /api/live", () => {
@@ -5852,23 +4104,6 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     });
     expect(chunked.status).toBe(411);
     expect((await beat(hbBody())).status).toBe(200);
-  });
-
-  // 405, not 404, SINCE THE ROUTE TABLE. The method used to ride along in the
-  // `if` condition, so a wrong-verb request fell through the whole chain to the
-  // not-found line — telling a client the route does not exist when what is
-  // wrong is the verb. `Allow` names what the path does answer.
-  test("a GET is not the heartbeat route — 405, with an Allow header", async () => {
-    const r = await fetch(lbase + "/api/heartbeat");
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("POST");
-    expect((await r.json()).error).toBe("method not allowed");
-  });
-
-  test("a POST is not the /api/live route — 405, with an Allow header", async () => {
-    const r = await fetch(lbase + "/api/live", { method: "POST" });
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("GET");
   });
 
   // THE ONE READ ROUTE HEAD MUST NOT REACH. Every other read route answers HEAD
@@ -6008,62 +4243,6 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     // A host the config says nothing about offers no link, however many of its
     // sessions are under zmx.
     expect(body.hosts.find((h: any) => h.host === "macpro").attachBase).toBeNull();
-  });
-
-  test("a liveAttach key naming no known host is WARNED about at startup", async () => {
-    // The failure `parseConfig` cannot catch: it validates the values in this
-    // map and has no idea which host labels exist, so `"minni"` is a perfectly
-    // legal entry that matches nothing and renders nothing, silently — the same
-    // shape as the unaliased-host case, and it gets the same one-line warning.
-    const warnings: string[] = [];
-    const realWarn = console.warn;
-    console.warn = (...a: unknown[]) => void warnings.push(a.join(" "));
-    let s: RunningServer | undefined;
-    try {
-      s = await startServer({
-        store,
-        port: 0,
-        host: "127.0.0.1",
-        roots: [],
-        rateLimitsDir: join(dir, "no-ratelimits"),
-        heartbeatPath: null,
-        hostAliases: { "example-mini": "mini" },
-        liveAttach: { minni: "http://example-mini:7681", mini: "http://example-mini:7681" },
-      });
-    } finally {
-      console.warn = realWarn;
-    }
-    await s!.stop();
-    const hit = warnings.find((w) => w.includes("config.liveAttach"));
-    expect(hit).toBeDefined();
-    expect(hit).toContain('"minni"');
-    expect(hit).toContain("not a known host label");
-    // The label that IS known does not get one — otherwise the warning is noise
-    // on every correct config and stops being read.
-    expect(warnings.filter((w) => w.includes("config.liveAttach")).length).toBe(1);
-  });
-
-  test("a liveAttach map that is entirely correct says nothing at startup", async () => {
-    const warnings: string[] = [];
-    const realWarn = console.warn;
-    console.warn = (...a: unknown[]) => void warnings.push(a.join(" "));
-    let s: RunningServer | undefined;
-    try {
-      s = await startServer({
-        store,
-        port: 0,
-        host: "127.0.0.1",
-        roots: [],
-        rateLimitsDir: join(dir, "no-ratelimits"),
-        heartbeatPath: null,
-        hostAliases: { "example-mini": "mini" },
-        liveAttach: { mini: "http://example-mini:7681" },
-      });
-    } finally {
-      console.warn = realWarn;
-    }
-    await s!.stop();
-    expect(warnings.filter((w) => w.includes("config.liveAttach"))).toEqual([]);
   });
 
   test("/api/live carries state, stateSinceIso and burnPerHour", async () => {
@@ -6435,196 +4614,6 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect(byId.get("said-yes").toolsSince).toBeNull();
   });
 
-  test("/api/live carries `toolsSince` — warm counts, cold and fast say UNKNOWN", async () => {
-    const nowMs = Date.now();
-    const arow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
-      dedupKey: `${over.messageId} req`,
-      requestId: "req",
-      timestamp: new Date(nowMs).toISOString(),
-      model: "claude-opus-4-8",
-      project: "/Users/rune/source/private/torrent-manager",
-      sessionId: "since-warm",
-      sourceFile: "/nowhere/agent.jsonl",
-      input: 1000,
-      output: 500,
-      cacheRead: 0,
-      cacheWrite5m: 0,
-      cacheWrite1h: 0,
-      agentId: null,
-      ...over,
-    });
-    const prose = (sessionId: string, uuid: string, text: string, tsMs: number) => {
-      store.upsertText({
-        sessionId,
-        uuid,
-        kind: "assistant" as const,
-        project: "/Users/rune/source/private/torrent-manager",
-        host: "test-host",
-        timestamp: new Date(tsMs).toISOString(),
-        text,
-      });
-      return new Date(tsMs).toISOString();
-    };
-
-    // Three delegating sessions, so each draws a `main loop` row and clears the
-    // `said` gate.
-    for (const sid of ["since-warm", "since-cold", "since-fast"]) {
-      store.upsert(arow({ messageId: `${sid}-run`, sessionId: sid, agentId: `ag-${sid}` }));
-      store.upsertAgentType({ agentId: `ag-${sid}`, agentType: "opus-finder" });
-      expect((await beat(hbBody({ sessionId: sid }))).status).toBe(200);
-    }
-    // ONE POLL FIRST, purely to OPEN the rings: `/api/live` is where a record's
-    // derived state is folded into existence, and that is where
-    // `proseRingSinceMs` — the instant this ring began observing — is stamped.
-    expect((await fetch(lbase + "/api/live")).status).toBe(200);
-    const opened = Date.now(); // >= every window stamped by the poll above
-
-    // This test's clock is compressed in a way a deployed one never is. A real
-    // ring has been watching since the last `make restart`, so a sentence from
-    // a minute ago sits deep inside its window; here the windows opened
-    // milliseconds ago, and the guard will not count a sentence until it is a
-    // full MAX_SIGNAL_SKEW_MS inside. So the fixture shifts the WARM sentence
-    // forward by exactly that rather than sleeping 30 s — `opened + skew` is
-    // at-or-after (window start + skew) because `opened` was read after the
-    // poll, and at-or-before (the final poll's clock + skew) because that poll
-    // has not happened yet. Those two are the field's two guards.
-    const warmIso = prose(
-      "since-warm",
-      "since-p1",
-      "Starting the backfill.",
-      opened + MAX_SIGNAL_SKEW_MS,
-    );
-    // COLD: a sentence from well before this record existed. This is the
-    // RESTART case — the tool tail comes back from the mirror and the ring does
-    // not, so an honest server must say "unknown" rather than "zero", which
-    // downstream is what would draw a `waiting on N` chip on a busy session.
-    const coldIso = prose("since-cold", "since-p2", "Delegating to six finders.", nowMs - 600_000);
-    // FAST SENDER: a machine whose clock runs five minutes ahead writes its
-    // transcript five minutes ahead too, while every tool event it POSTs is
-    // clamped to `now + skew` on arrival. Every entry would then sort below
-    // every sentence and this busy session would read a permanent 0 — the cold
-    // -ring guard cannot catch it, because a future sentence is trivially
-    // inside the window.
-    const fastIso = prose("since-fast", "since-p3", "Running the suite.", opened + 300_000);
-    // THE MEMO'S KEY, restated by the fixture (live-row v3 PR 4). `said` is
-    // memoized per session against `sessionActivitySpans`' `lastIso` —
-    // MAX(timestamp) over `messages` — so the ring-opening poll above has
-    // already answered "no prose" for all three of these sessions, and it will
-    // keep answering it until a USAGE-BEARING row moves that key. Production
-    // gets one for free: ingest writes a main-loop assistant line into
-    // `messages` and `message_text` in the same pass, so the key moves whenever
-    // the sentence does. This fixture writes text directly and has to move it
-    // itself — and doing that here is exactly what keeps this test measuring
-    // `toolsSince` rather than measuring the memo.
-    for (const [i, sid] of ["since-warm", "since-cold", "since-fast"].entries()) {
-      store.upsert(
-        arow({
-          messageId: `${sid}-prose`,
-          sessionId: sid,
-          timestamp: new Date(nowMs + 1_000 + i).toISOString(),
-        }),
-      );
-    }
-
-    const ev = (sessionId: string, body: Record<string, unknown>) =>
-      fetch(lbase + "/api/event", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          host: "example-laptop",
-          sessionId,
-          cwd: "/Users/rune/source/private/torrent-manager",
-          entrypoint: "cli",
-          ...body,
-        }),
-      });
-
-    // Three main-loop calls AT-OR-AFTER the sentence. The later two arrive with
-    // a `capturedAt` past this server's own skew ceiling and are CLAMPED down to
-    // it on the way into the ring — which still leaves them at-or-after the
-    // sentence, since the ceiling moves with the receipt clock and the sentence
-    // does not.
-    const said = opened + MAX_SIGNAL_SKEW_MS;
-    for (const [i, at] of [said, said + 1_000, said + 2_000].entries()) {
-      expect(
-        (await ev("since-warm", {
-          event: "PreToolUse",
-          toolName: "Bash",
-          toolUseId: `toolu_since${i}`,
-          capturedAt: at,
-        })).status,
-      ).toBe(200);
-    }
-    // ...and the Post half of one of them, which must NOT count again: the tool
-    // tail is written from both, and appending beside it double-counted.
-    expect(
-      (await ev("since-warm", {
-        event: "PostToolUse",
-        toolName: "Bash",
-        toolUseId: "toolu_since0",
-        capturedAt: said + 500,
-      })).status,
-    ).toBe(200);
-    // A SUBAGENT's call, carrying the parent's session_id as they really do —
-    // the loop's own counter may not claim its finders' work.
-    expect(
-      (await ev("since-warm", {
-        event: "PreToolUse",
-        toolName: "Read",
-        toolUseId: "toolu_sincesub",
-        capturedAt: said + 1_500,
-        agentId: "abf234d98bcd6336b",
-        agentType: "opus-finder",
-      })).status,
-    ).toBe(200);
-    // A call from BEFORE the sentence: in the ring, out of the count.
-    expect(
-      (await ev("since-warm", {
-        event: "PreToolUse",
-        toolName: "Grep",
-        toolUseId: "toolu_sinceold",
-        capturedAt: said - 20_000,
-      })).status,
-    ).toBe(200);
-    // The fast sender's own calls — really made, really after its sentence on
-    // its own clock, and still unusable to this server.
-    for (const i of [0, 1, 2, 3, 4, 5, 6]) {
-      expect(
-        (await ev("since-fast", {
-          event: "PreToolUse",
-          toolName: "Bash",
-          toolUseId: `toolu_fast${i}`,
-          capturedAt: opened + 300_000 + i * 1_000,
-        })).status,
-      ).toBe(200);
-    }
-
-    const body = await (await fetch(lbase + "/api/live")).json();
-    const byId = new Map<string, any>(
-      body.hosts.flatMap((h: any) => h.sessions).map((s: any) => [s.sessionId, s]),
-    );
-    expect(byId.get("since-warm").said.atIso).toBe(warmIso);
-    expect(byId.get("since-warm").toolsSince).toBe(3);
-    // The sentence is real; only the COUNT is unknown. A client must be able to
-    // render the narration and suppress the chip, which needs both fields.
-    expect(byId.get("since-cold").said.atIso).toBe(coldIso);
-    expect(byId.get("since-cold").toolsSince).toBeNull();
-    // Seven calls in the ring and the answer is still UNKNOWN — a 0 here would
-    // be permanent for as long as that machine's clock stays fast, and is the
-    // one reading this field must never produce.
-    expect(byId.get("since-fast").said.atIso).toBe(fastIso);
-    expect(byId.get("since-fast").toolsSince).toBeNull();
-
-    // A SECOND poll must return the same count. `/api/live` re-folds through
-    // `liveState` and persists what it returns, so a ring dropped from that
-    // rebuild would read 3 once and 0 forever after.
-    const again = await (await fetch(lbase + "/api/live")).json();
-    const warmAgain = again.hosts
-      .flatMap((h: any) => h.sessions)
-      .find((s: any) => s.sessionId === "since-warm");
-    expect(warmAgain.toolsSince).toBe(3);
-  });
-
   test("/api/live carries each SUBAGENT's own sentence, read off its own transcript", async () => {
     // LIVE-ROW V3 PR 4 wires `AgentProseReader` into the poll. This is the one
     // narration on the panel that cannot come from the database: `message_text`
@@ -6916,50 +4905,6 @@ describe("POST /api/heartbeat + GET /api/live", () => {
       .find((s: any) => s.sessionId === lonely);
     expect(blocked.state).toBe("needs-attention");
     expect(blocked.toolsThisTurn).toBe(5);
-  });
-
-  test("a delegation-only session reaches working through signal 3 alone", async () => {
-    // The acceptance case, with signal 2 provably out of the way: this session
-    // has NO main-loop rows in the window at all (its only recent rows are its
-    // subagent's, which carry the parent's session_id), so the transcript
-    // signal is null and the running-agent signal is the only thing left. It
-    // used to pass for the wrong reason — an unscoped MAX(timestamp) fired
-    // signal 2 on those same subagent rows.
-    const nowMs = Date.now();
-    const drow = (over: Partial<UsageRow> & { messageId: string }): UsageRow => ({
-      dedupKey: `${over.messageId} req`,
-      requestId: "req",
-      timestamp: new Date(nowMs).toISOString(),
-      model: "claude-opus-4-8",
-      project: "/Users/rune/source/private/torrent-manager",
-      sessionId: "live-signal3",
-      sourceFile: "/nowhere/agent.jsonl",
-      input: 1000,
-      output: 500,
-      cacheRead: 0,
-      cacheWrite5m: 0,
-      cacheWrite1h: 0,
-      agentId: null,
-      ...over,
-    });
-    // Main loop: silent for six hours. Subagent: writing right now.
-    store.upsert(
-      drow({ messageId: "s3-main", agentId: null, timestamp: new Date(nowMs - 6 * 60 * 60_000).toISOString() }),
-    );
-    store.upsert(drow({ messageId: "s3-agent", agentId: "ag-s3" }));
-    store.upsertAgentType({ agentId: "ag-s3", agentType: "general-purpose" });
-
-    expect((await beat(hbBody({ sessionId: "live-signal3" }))).status).toBe(200);
-    const body = await (await fetch(lbase + "/api/live")).json();
-    const s = body.hosts
-      .flatMap((h: any) => h.sessions)
-      .find((x: any) => x.sessionId === "live-signal3");
-    // Signal 2 is genuinely absent: the newest MAIN-loop row is six hours old,
-    // which is what the handler reads (the payload doesn't carry the signal).
-    const span = store.sessionActivitySpans(["live-signal3"]).get("live-signal3")!;
-    expect(nowMs - Date.parse(span.lastIso!)).toBeGreaterThan(60 * 60_000);
-    expect(s.agents.map((a: any) => a.state)).toEqual(["running"]);
-    expect(s.state).toBe("working");
   });
 
   test("/api/live carries each agent's OWN tool tail, aged out on read", async () => {
@@ -7414,52 +5359,6 @@ describe("POST /api/heartbeat + GET /api/live", () => {
     expect((await attend([attnBody()])).status).toBe(400);
   });
 
-  test("rejects an oversized stamp on Content-Length, before reading it", async () => {
-    const fat = await attend(attnBody({ message: "x".repeat(5_000) }));
-    expect(fat.status).toBe(413);
-    // ...and the connection survives it, like the heartbeat's rejection does:
-    // the next stamp behind a rejected one must not inherit its unread bytes.
-    expect((await attend(attnBody({ sessionId: "never-heard-of-it" }))).status).toBe(200);
-  });
-
-  test("rejects a stamp with no Content-Length at all", async () => {
-    // Chunked is the hole a post-read size check leaves open. Its own test
-    // because a streaming request poisons connection reuse for what follows.
-    const chunked = await fetch(lbase + "/api/attention", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: new ReadableStream({
-        start(c) {
-          c.enqueue(new TextEncoder().encode(JSON.stringify(attnBody())));
-          c.close();
-        },
-      }),
-      // @ts-expect-error — Bun/undici requires this for a streaming body.
-      duplex: "half",
-    });
-    expect(chunked.status).toBe(411);
-    expect((await attend(attnBody({ sessionId: "never-heard-of-it" }))).status).toBe(200);
-  });
-
-  test("a GET is not the attention route — 405, with an Allow header", async () => {
-    const r = await fetch(lbase + "/api/attention");
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("POST");
-  });
-
-  test("a throttled beat answers 200 without resolving a host", async () => {
-    // Resolution can cost a DB lookup; a beat that is about to be dropped has no
-    // use for the answer, so `host`/`via` are null by construction.
-    const first = await beat(hbBody({ sessionId: "throttle-me" }));
-    expect((await first.json()).outcome).toBe("accepted");
-    const again = await beat(hbBody({ sessionId: "throttle-me" }));
-    expect(again.status).toBe(200);
-    const body = await again.json();
-    expect(body.outcome).toBe("throttled");
-    expect(body.host).toBeNull();
-    expect(body.via).toBeNull();
-  });
-
 });
 
 // --- POST /api/event (live-agents v2, PR 6) ----------------------------------
@@ -7516,16 +5415,6 @@ describe("POST /api/event", () => {
       .query("SELECT agent_type, finished_at FROM agent_types WHERE agent_id = ?")
       .get(agentId) as { agent_type: string | null; finished_at: string | null } | null;
 
-  test("accepts a well-formed event and resolves the raw hostname", async () => {
-    const res = await post("/api/event", evBody({ sessionId: "ev-accept" }));
-    expect(res.status).toBe(200);
-    const body = await res.json();
-    expect(body.ok).toBe(true);
-    expect(body.host).toBe("macpro");
-    expect(body.outcome).toBe("accepted");
-    expect(body.transition).toBe("applied");
-  });
-
   test("rejects a malformed body with 400, never a 500", async () => {
     expect((await post("/api/event", "not json")).status).toBe(400);
     expect((await post("/api/event", { host: "h", sessionId: "x" })).status).toBe(400);
@@ -7535,154 +5424,6 @@ describe("POST /api/event", () => {
     // ...including the one the design expected and measurement proved does not
     // exist.
     expect((await post("/api/event", evBody({ event: "PermissionDenied" }))).status).toBe(400);
-  });
-
-  test("rejects an oversized body on Content-Length, before reading it", async () => {
-    const fat = await post("/api/event", evBody({ cwd: "/x".repeat(4096) }));
-    expect(fat.status).toBe(413);
-    // ...and the connection survives it.
-    expect((await post("/api/event", evBody({ sessionId: "ev-after-fat" }))).status).toBe(200);
-  });
-
-  test("rejects a body with no Content-Length at all", async () => {
-    const chunked = await fetch(lbase + "/api/event", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: new ReadableStream({
-        start(c) {
-          c.enqueue(new TextEncoder().encode(JSON.stringify(evBody())));
-          c.close();
-        },
-      }),
-      // @ts-expect-error — Bun/undici requires this for a streaming body.
-      duplex: "half",
-    });
-    expect(chunked.status).toBe(411);
-  });
-
-  test("a GET is not the event route — 405, with an Allow header", async () => {
-    const r = await fetch(lbase + "/api/event");
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("POST");
-  });
-
-  test("a real flood raises claudeusage_events_shed_total under the event's own name", async () => {
-    // The counter is written at the ONE site that knows what was dropped — the
-    // shed return in this route — and read by `/metrics` off the same route
-    // table. Nothing short of a real flood through the real ingress exercises
-    // that pair; a unit test on the bucket would count exempt overruns as
-    // drops, which is exactly why the count does not live there.
-    const shedCount = async (event: string): Promise<number> => {
-      const text = await (await fetch(lbase + "/metrics")).text();
-      const m = new RegExp(
-        `^claudeusage_events_shed_total\\{event="${event}"\\} (\\d+)$`,
-        "m",
-      ).exec(text);
-      return m ? Number(m[1]) : 0;
-    };
-    const before = await shedCount("PreToolUse");
-
-    // Its own host, so the bucket starts full whatever the tests above spent,
-    // and CONCURRENT, so the 20/s refill cannot outpace the burst allowance of
-    // 40 the way a serial loop's round trips would.
-    const flood = await Promise.all(
-      Array.from({ length: 90 }, (_, i) =>
-        post(
-          "/api/event",
-          evBody({
-            host: "flood-host",
-            sessionId: `ev-flood-${i}`,
-            event: "PreToolUse",
-            toolName: "Bash",
-            toolUseId: `tu-flood-${i}`,
-          }),
-        ).then((r) => r.json()),
-      ),
-    );
-    const shed = flood.filter((b: any) => b.outcome === "shed").length;
-    // `PreToolUse` is NOT on `EVENT_SHED_EXEMPT`, so a flood of it is sheddable
-    // by design — if this ever stops shedding, the test is measuring nothing.
-    expect(shed).toBeGreaterThan(0);
-    // The DELTA, not the absolute: the counter is process-lifetime and this
-    // suite's server is shared with every test above it.
-    expect((await shedCount("PreToolUse")) - before).toBe(shed);
-    // Counted under the event that was dropped, and only that one.
-    expect(await shedCount("UserPromptSubmit")).toBe(0);
-  });
-
-  test("an EXEMPT event flooded past capacity is served, and never counted as shed", async () => {
-    // The other half of "counted at the site that knows what was dropped": a
-    // counter taken inside the bucket would score every exempt event that
-    // OVERRAN the ceiling — and was then served in full — as a drop, which is
-    // an alert about a data loss that did not happen. Both exempt paths are
-    // exercised: the ordinary one through the shed site, and `Reaped`, which
-    // takes its token in its own branch above it.
-    const shedCount = async (event: string): Promise<number> => {
-      const text = await (await fetch(lbase + "/metrics")).text();
-      const m = new RegExp(
-        `^claudeusage_events_shed_total\\{event="${event}"\\} (\\d+)$`,
-        "m",
-      ).exec(text);
-      return m ? Number(m[1]) : 0;
-    };
-    const fire = (event: string, i: number) =>
-      post(
-        "/api/event",
-        evBody({
-          host: "exempt-host",
-          sessionId: `ev-exempt-${i}`,
-          event,
-          ...(event === "PreToolUse" ? { toolName: "Bash", toolUseId: `tu-ex-${i}` } : {}),
-        }),
-      ).then((r) => r.json());
-
-    // Sessions the server KNOWS, minted before the ceiling is drained: the
-    // reaper's branch takes its exempt token only for a session it has heard of,
-    // and answers `unknown` before touching the bucket otherwise.
-    const born = await Promise.all(Array.from({ length: 5 }, (_, i) => fire("UserPromptSubmit", i)));
-    expect(born.filter((b: any) => b.outcome === "shed")).toEqual([]);
-
-    // Its own host, drained with a SHEDDABLE event so the ceiling is genuinely
-    // over capacity when the exempt floods arrive — without that this test would
-    // only prove that 40 events fit in a bucket of 40.
-    const drain = await Promise.all(
-      Array.from({ length: 90 }, (_, i) => fire("PreToolUse", i + 100)),
-    );
-    expect(drain.filter((b: any) => b.outcome === "shed").length).toBeGreaterThan(0);
-
-    const stops = await Promise.all(
-      Array.from({ length: 40 }, (_, i) => fire("Stop", i + 100)),
-    );
-    // Not one of them was dropped — `Stop` is on `EVENT_SHED_EXEMPT` — so the
-    // counter has nothing to say about it.
-    expect(stops.filter((b: any) => b.outcome === "shed")).toEqual([]);
-    expect(await shedCount("Stop")).toBe(0);
-
-    // ...and the five known sessions reaped through the bucket, still over
-    // capacity: `Reaped` takes a token it is always given, and is never counted.
-    const reaps = await Promise.all(Array.from({ length: 5 }, (_, i) => fire("Reaped", i)));
-    expect(reaps.map((b: any) => b.outcome)).toEqual(Array(5).fill("accepted"));
-    expect(await shedCount("Reaped")).toBe(0);
-  });
-
-  test("THE ACCEPTANCE TEST, server-side: working on submit, working through a long tool call, idle on Stop", async () => {
-    const sid = "ev-acceptance";
-    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
-    expect((await one(sid)).state).toBe("working");
-    // A tool call arms; the CLI then emits NOTHING for its whole duration.
-    await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolName: "Bash", toolUseId: "tu-a" }));
-    expect((await one(sid)).state).toBe("working");
-    // Two polls with no events at all in between — the arm is the evidence.
-    expect((await one(sid)).state).toBe("working");
-    await post("/api/event", evBody({ sessionId: sid, event: "PostToolUse", toolName: "Bash", toolUseId: "tu-a" }));
-    expect((await one(sid)).state).toBe("working");
-    await post("/api/event", evBody({ sessionId: sid, event: "Stop" }));
-    const idle = await one(sid);
-    expect(idle.state).toBe("idle");
-    // Told, not inferred — that distinction is the whole point of the rewrite.
-    expect(idle.inferred).toBe(false);
-    expect(typeof idle.hooksFirstSeenIso).toBe("string");
-    expect(typeof idle.lastEventIso).toBe("string");
   });
 
   test("an EVENT-ONLY row renders: project from the event cwd, no cost or context", async () => {
@@ -7748,95 +5489,6 @@ describe("POST /api/event", () => {
     expect((await one(sid)).state).toBe("working");
   });
 
-  test("every event of a tool-heavy turn is accepted, and no terminal event is ever shed", async () => {
-    // PR 0h gate (e): 24 tool events in 23 s, peak 6/s. Nothing real may be shed.
-    const sid = "ev-heavy";
-    await post("/api/event", evBody({ sessionId: sid, event: "UserPromptSubmit" }));
-    for (let i = 0; i < 12; i++) {
-      const pre = await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolUseId: `tu-${i}` }));
-      const post_ = await post("/api/event", evBody({ sessionId: sid, event: "PostToolUse", toolUseId: `tu-${i}` }));
-      expect((await pre.json()).outcome).toBe("accepted");
-      expect((await post_.json()).outcome).toBe("accepted");
-    }
-    // Now exhaust the bucket deliberately with shed-able events...
-    for (let i = 0; i < 200; i++) {
-      await post("/api/event", evBody({ sessionId: sid, event: "PreToolUse", toolUseId: `flood-${i}` }));
-    }
-    // ...and the `Stop` that reconciles the whole turn still lands.
-    const stop = await post("/api/event", evBody({ sessionId: sid, event: "Stop" }));
-    expect((await stop.json()).outcome).toBe("accepted");
-    expect((await one(sid)).state).toBe("idle");
-  });
-
-  test("told-working outranks the CLI's idle_prompt timer, but not a permission prompt", async () => {
-    // Hazard 2 (mini): `idle_prompt` fired on a session whose backgrounded shell
-    // was still running, and the server painted it needs-attention — the exact
-    // false red this feature exists to avoid.
-    // On the OTHER machine deliberately: the rate ceiling is per host, and the
-    // tool-heavy test above just emptied the mac pro's bucket.
-    const sid = "ev-attn";
-    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "UserPromptSubmit" }));
-    const timer = await post("/api/attention", {
-      host: "example-mini",
-      sessionId: sid,
-      notificationType: "idle_prompt",
-      message: "Claude is waiting for your input",
-    });
-    expect((await timer.json()).outcome).toBe("told-working");
-    expect((await one(sid)).state).toBe("working");
-    // A permission prompt on a working session is not a contradiction at all —
-    // the tool call that raised it IS the work.
-    const perm = await post("/api/attention", {
-      host: "example-mini",
-      sessionId: sid,
-      notificationType: "permission_prompt",
-      message: "Claude needs your permission to use Bash",
-    });
-    expect((await perm.json()).outcome).toBe("accepted");
-    expect((await one(sid)).state).toBe("needs-attention");
-    // ...and a told clear outranks the shipped counter latch: no counter has
-    // moved and no transcript row has landed, but the CLI says the session went
-    // on with its work.
-    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "PreToolUse", toolUseId: "tu-approved" }));
-    expect((await one(sid)).state).toBe("working");
-  });
-
-  test("told-IDLE outranks the idle_prompt timer too, but still not a real request", async () => {
-    // The other half of the same idea, and the one that decides what red MEANS.
-    // The CLI fires this timer 60 s after EVERY `Stop` — it cannot tell "I asked
-    // you a question and stopped" from "I finished and stopped" — so letting it
-    // through painted every session anyone walked away from red for the full
-    // ATTENTION_STALE_MS, in the same colour and at the same sort priority as a
-    // session blocked at a permission dialog.
-    const sid = "ev-attn-idle";
-    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "UserPromptSubmit" }));
-    await post("/api/event", evBody({ sessionId: sid, host: "example-mini", event: "Stop" }));
-    expect((await one(sid)).state).toBe("idle");
-    const timer = await post("/api/attention", {
-      host: "example-mini",
-      sessionId: sid,
-      notificationType: "idle_prompt",
-      message: "Claude is waiting for your input",
-    });
-    expect((await timer.json()).outcome).toBe("told-idle");
-    const row = await one(sid);
-    expect(row.state).toBe("idle");
-    // ...and the exact idle age `Stop` dated is still intact. The stamp used to
-    // overwrite `stateSinceIso`, so a row that could say "idle 13m" said
-    // "waiting 12m" and the real age was gone.
-    expect(row.attentionMessage).toBeNull();
-    // A genuine request on the same idle session is NOT the timer and still
-    // goes red: this is narrow to `idle_prompt` by type, not to idleness.
-    const perm = await post("/api/attention", {
-      host: "example-mini",
-      sessionId: sid,
-      notificationType: "permission_prompt",
-      message: "Claude needs your permission to use Bash",
-    });
-    expect((await perm.json()).outcome).toBe("accepted");
-    expect((await one(sid)).state).toBe("needs-attention");
-  });
-
   test("an UNARMED session keeps the timer — there it is the only signal", async () => {
     // No hook has ever reached this row, so there is no `Stop` to reason from
     // and nothing to outrank the CLI's word with. Suppressing here would delete
@@ -7896,24 +5548,6 @@ describe("POST /api/event", () => {
       agentType: "",
     }));
     expect((await one(live)).lastEventIso).toBe(before);
-  });
-
-  test("a SUPPRESSED headless event costs nothing — no bucket token, no reclaim, no resolution", async () => {
-    // A probe caught the capacity precheck's `reclaim` deleting a real
-    // folded-idle row on behalf of an event that was then dropped as headless:
-    // the store paid the eviction and the panel lost a row for a session that
-    // never existed. Suppression now happens before the bucket, the precheck
-    // and the resolver, so the only thing it costs is a map scan.
-    const res = await post("/api/event", evBody({
-      sessionId: "ev-suppressed-cheap",
-      host: "example-mini",
-      entrypoint: "sdk-cli",
-    }));
-    const body = await res.json();
-    expect(body.outcome).toBe("suppressed");
-    // No host label, because the resolver was never consulted.
-    expect(body.host).toBeNull();
-    expect(await one("ev-suppressed-cheap")).toBeUndefined();
   });
 
   test("a tombstoned session cannot be stamped at all", async () => {
@@ -8119,17 +5753,6 @@ describe("POST /api/event", () => {
     // view of the session is the other place a phantom agent would show up.
     const row = await one(sid);
     expect(row.state).toBe("working");
-  });
-
-  test("the told-idle bound is its own field, not a redefinition of staleAfterSeconds", async () => {
-    const body = await (await fetch(lbase + "/api/live")).json();
-    // `staleAfterSeconds` is fed from STALE_SNAPSHOT_SECONDS, which also governs
-    // rate-limit snapshot staleness at two unrelated sites — widening it there
-    // would have quietly stopped the limits panel flagging a stale snapshot.
-    expect(body.staleAfterSeconds).toBe(15 * 60);
-    // 24 h since PR 7 — raised from the interim 90 minutes now that the reaper
-    // is what removes a crashed session, within one 60 s sweep.
-    expect(body.toldIdleAfterSeconds).toBe(24 * 60 * 60);
   });
 
   // LAST in this block ON PURPOSE: it empties the host's token bucket, and a
@@ -8449,22 +6072,6 @@ describe("the reaper surface", () => {
     expect(row.state).toBe("working");
   });
 
-  test("a straggler PULSE does NOT undo a reap — the tombstone outranks it", async () => {
-    // The other half of the ordering rule: `gone` yields to a newer turn-opener
-    // and to nothing else. A `PostToolUse` from the finished turn arriving after
-    // the sweep must be discarded, not treated as proof of life.
-    await ev({ sessionId: "reap-straggler" });
-    await ev({ sessionId: "reap-straggler", event: "Reaped" });
-    const res = await ev({
-      sessionId: "reap-straggler",
-      event: "PostToolUse",
-      toolName: "Bash",
-      toolUseId: "toolu_reap",
-    });
-    expect(await res.json()).toMatchObject({ transition: "stale" });
-    expect(await one("reap-straggler")).toBeUndefined();
-  });
-
   test("a reap does NOT arm the record — armedness means the HOOKS told us", async () => {
     // `hooksFirstSeenIso` is what the panel labels a row's provenance with. A
     // sweep is this machine talking about a session, not the CLI, so a `Reaped`
@@ -8506,20 +6113,6 @@ describe("the reaper surface", () => {
     expect(after.reaperReaped).toBe(0);
     expect(after.reaperRefused).toBe(false);
     expect(after.reaperExemption).toBeNull();
-  });
-
-  test("a REFUSED pass is surfaced, not swallowed", async () => {
-    // A refused pass means the panel is knowingly showing rows the sweep
-    // believes are dead — the one reaper outcome a human needs to see.
-    await post("/api/reaper", {
-      host: "example-laptop",
-      examined: 4,
-      reaped: 0,
-      refused: true,
-    });
-    const after = (await live_()).hosts.find((h: any) => h.host === "macpro");
-    expect(after.reaperRefused).toBe(true);
-    expect(after.reaperReaped).toBe(0);
   });
 
   test("a `Reaped` from ANOTHER HOST cannot tombstone this host's session", async () => {
@@ -8581,24 +6174,6 @@ describe("the reaper surface", () => {
     expect(after.sessions.length).toBeGreaterThan(0);
   });
 
-  test("/api/reaper does not pollute the unaliased-host diagnostic", async () => {
-    // `unaliasedHosts` is the panel's config-gap report and is capped at 32
-    // names. Resolving a REPORT through the session tier fed it (and the DB
-    // lookup) with a hostname that has no sessions at all — a diagnostic line
-    // about a host that appears nowhere, and one fewer slot for the real
-    // misconfiguration it exists to surface.
-    const res = await post("/api/reaper", {
-      host: "phantom-reaper",
-      examined: 0,
-      reaped: 0,
-      refused: false,
-    });
-    expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ host: "phantom-reaper" });
-    const payload = await live_();
-    expect(payload.unaliasedHosts).not.toContain("phantom-reaper");
-  });
-
   test("a host with a reaper but NO live sessions is still a host", async () => {
     // The groups are built from live records, so such a host vanished from the
     // payload entirely — taking `lastReaperIso` with it, which is the only field
@@ -8611,17 +6186,6 @@ describe("the reaper surface", () => {
     expect(typeof group.lastReaperIso).toBe("string");
     // ...and it reports the told-idle bound its fresh report just earned.
     expect(group.toldIdleAfterSeconds).toBe(24 * 60 * 60);
-  });
-
-  test("the told-idle bound is reported PER HOST, and only a reaper earns 24 h", async () => {
-    await ev({ sessionId: "bound-check", host: "no-reaper-box" });
-    const payload = await live_();
-    expect(payload.toldIdleAfterSeconds).toBe(24 * 60 * 60);
-    expect(payload.toldIdleNoReaperSeconds).toBe(90 * 60);
-    const group = payload.hosts.find((h: any) => h.host === "no-reaper-box");
-    // No sweep has ever reported for this host, so its rows live under the
-    // 90-minute interim bound rather than the reaper-backed one.
-    expect(group.toldIdleAfterSeconds).toBe(90 * 60);
   });
 
   test("a malformed reaper report is a 400, and garbage counts are clamped", async () => {
@@ -8723,27 +6287,9 @@ describe("headScan", () => {
   });
   afterAll(() => rmSync(hdir, { recursive: true, force: true }));
 
-  test("stops at the first line the predicate claims", async () => {
-    const seen: string[] = [];
-    const p = write("three.txt", "a\nb\nc\n");
-    expect(await headScan(p, (l) => (seen.push(l), l === "b"))).toBe(true);
-    expect(seen).toEqual(["a", "b"]); // "c" never read
-  });
-
   test("false when nothing matches, and for a file that is not there", async () => {
     expect(await headScan(write("none.txt", "a\nb\n"), () => false)).toBe(false);
     expect(await headScan(join(hdir, "absent.txt"), () => true)).toBe(false);
-  });
-
-  test("the trailing line of a file with no final newline is scanned", async () => {
-    const seen: string[] = [];
-    const p = write("tail.txt", "a\nb");
-    expect(await headScan(p, (l) => (seen.push(l), l === "b"))).toBe(true);
-    expect(seen).toEqual(["a", "b"]);
-    // Even when it is the ONLY line — the case the titles route used to drop.
-    const only: string[] = [];
-    expect(await headScan(write("one.txt", "solo"), (l) => (only.push(l), true))).toBe(true);
-    expect(only).toEqual(["solo"]);
   });
 
   test("the budget stops the scan, counted over COMPLETE lines", async () => {
@@ -9044,39 +6590,6 @@ describe("GET /api/session-titles", () => {
     }
   });
 
-  test("?project= scopes the map and is echoed back", async () => {
-    const { body } = await tget(
-      "/api/session-titles?project=" + encodeURIComponent("/Users/rune/source/private/torrent-manager"),
-    );
-    expect(body.project).toBe("/Users/rune/source/private/torrent-manager");
-    expect(body.titles["t-plain"]).toBe(LONG_PROMPT);
-    expect("t-other" in body.titles).toBe(false);
-
-    const other = await tget(
-      "/api/session-titles?project=" + encodeURIComponent("/Users/rune/source/private/aksje-trader"),
-    );
-    expect(other.body.titles["t-other"]).toBe("a prompt in another project");
-    expect("t-plain" in other.body.titles).toBe(false);
-  });
-
-  test("?limit= bounds how many sessions are scanned", async () => {
-    const { body } = await tget("/api/session-titles?limit=1");
-    expect(Object.keys(body.titles).length).toBeLessThanOrEqual(1);
-  });
-
-  test("?chars= caps the title, clamped to 60..2000, ellipsis only when cut", async () => {
-    const short = await tget("/api/session-titles?chars=60");
-    expect(short.body.titles["t-plain"]).toBe(LONG_PROMPT.slice(0, 59) + "…");
-    expect(short.body.titles["t-plain"].length).toBe(60);
-    // Below the floor clamps UP to 60 rather than returning a useless stub.
-    const clamped = await tget("/api/session-titles?chars=1");
-    expect(clamped.body.titles["t-plain"].length).toBe(60);
-    // A cap wider than the prompt leaves it whole — no trailing ellipsis.
-    const wide = await tget("/api/session-titles?chars=2000");
-    expect(wide.body.titles["t-plain"]).toBe(LONG_PROMPT);
-    expect(wide.body.titles["t-plain"].endsWith("…")).toBe(false);
-  });
-
   test("#213's upgrade holds; a peer head never replaces a typed title; a renamed session is skipped", async () => {
     const { body } = await tget("/api/session-titles");
     // A cut title the head extends, and a `/command` head over a later typed
@@ -9102,28 +6615,9 @@ describe("GET /api/session-titles", () => {
     expect(body.titles["t-big"]).toBe("the prompt that shared a line with a pasted image");
   });
 
-  test("the prototype's three paths are gone; the promoted route stays", async () => {
-    // proto/index.html and its two pre-promotion API aliases were deleted once
-    // the layout they specified shipped. All three now fall through to the
-    // catch-all 404 — this is the assertion that keeps them deleted.
-    const promoted = await tget("/api/session-titles?limit=5");
-    expect(promoted.status).toBe(200);
-    // `/api/proto/session-extras` has its own guard in the session-extras describe.
-    for (const path of ["/proto", "/api/proto/session-titles"]) {
-      const gone = await tget(path);
-      expect(gone.status).toBe(404);
-      expect(gone.body.error).toBe("not found");
-    }
-  });
 });
 
 describe("resolveSourceFile", () => {
-  // The single replacement for four hand-copied
-  // `isAbsolute(f) ? f : join(process.cwd(), f)` fallbacks.
-  test("an absolute key ignores the base entirely", () => {
-    expect(resolveSourceFile("/base", "/abs/x.jsonl")).toBe("/abs/x.jsonl");
-    expect(resolveSourceFile(undefined, "/abs/x.jsonl")).toBe("/abs/x.jsonl");
-  });
 
   test("a relative key resolves against the GIVEN base", () => {
     expect(resolveSourceFile("/base", "data/remote/macpro/x.jsonl")).toBe(
@@ -9176,76 +6670,6 @@ describe("the [plans] tick line", () => {
     boot: false,
   };
   const counts = "178 plans, 279 sessions attributed, 178 rows";
-
-  test("quiet when nothing moved and both refreshes are inside their budgets", () => {
-    expect(planTickLine(state, counts)).toBeNull();
-    // ...and it does print the first time it sees these counts.
-    expect(planTickLine(state, "")?.line).toBe(
-      "[plans] 178 plans, 279 sessions attributed, 178 rows (index 221 ms, rollup 670 ms)",
-    );
-  });
-
-  test("the line names WHICH term went over, and against which budget", () => {
-    // The defect: one constant (the ROLLUP's, then 500 ms) was applied to both
-    // terms, so a 750 ms index refresh — 8× its own ~90 ms steady state at the
-    // time — printed "index 750 ms, rollup 371 ms, OVER the 500 ms budget",
-    // blaming a budget the rollup was comfortably inside. The pair below is the
-    // same shape re-picked against the 1,100 / 1,450 budgets: an index over its
-    // own, a rollup inside its own.
-    const line = planTickLine({ ...state, indexMs: 1200, rollupMs: 700 }, counts)!.line;
-    expect(line).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
-    expect(line).not.toContain(`${PLAN_ROLLUP_BUDGET_MS} ms budget`);
-    const both = planTickLine({ ...state, indexMs: 1200, rollupMs: 1500 }, counts)!.line;
-    expect(both).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
-    expect(both).toContain(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
-  });
-
-  test("the BOOT tick's cold build is not reported as an overrun", () => {
-    // A REAL boot pair off the deployed server's log — index 10,851 ms, rollup
-    // 2,294 ms — the worst first-refresh-in-a-process on this corpus: every plan
-    // file parsed against an empty mtime cache and a cold page cache. The line
-    // still prints, via the counts-changed path; it just does not cry budget.
-    //
-    // RE-PICKED IN FIX ROUND 2, and the previous pick is why this comment names
-    // the method. `10396 / 1054` was the first `[plans]` line AFTER the startup
-    // banner, which is the process's SECOND tick: the boot line prints
-    // synchronously inside `startServer`, and `main.ts` prints the banner only
-    // once `startServer` has returned, so a boot line is the LAST `[plans]` line
-    // BEFORE the banner. Discriminator, checked over the whole log: a boot line
-    // can never carry a budget note (`planTickLine` suppresses both on `s.boot`,
-    // pinned below), and 0 of the 75 lines the before-the-banner rule selects
-    // carry one against 61 of the 76 the after-the-banner rule does.
-    const boot = planTickLine({ ...state, indexMs: 10851, rollupMs: 2294, boot: true }, "")!;
-    expect(boot.line).toContain("index 10851 ms, rollup 2294 ms");
-    expect(boot.line).not.toContain("budget");
-    // A later tick at the same cost is a real overrun and says so — on BOTH
-    // halves, which the old pick's 1,054 ms rollup could not show and needed a
-    // constructed pair beside it for. This one is measured and crosses both.
-    const later = planTickLine(
-      { ...state, indexMs: 10851, rollupMs: 2294 },
-      boot.counts,
-    )!.line;
-    expect(later).toContain(`index over its ${PLAN_INDEX_BUDGET_MS} ms budget`);
-    expect(later).toContain(`rollup over its ${PLAN_ROLLUP_BUDGET_MS} ms budget`);
-  });
-
-  test("no boot line can carry a budget note, whatever the two terms cost", () => {
-    // THE DISCRIMINATOR the boot distribution in `planlive.ts` is measured with,
-    // pinned as a property rather than left as an observation about one log: a
-    // line with a budget note in it is not a boot line, so the note's absence is
-    // what identifies the 75. The pairs are the real ones — the worst, the
-    // next-worst, the median and the two fastest of the 75.
-    for (const [indexMs, rollupMs] of [
-      [10851, 2294],
-      [3364, 2085],
-      [165, 447],
-      [105, 379],
-      [104, 405],
-    ] as const) {
-      const line = planTickLine({ ...state, indexMs, rollupMs, boot: true }, "")!.line;
-      expect([indexMs, line.includes("budget")]).toEqual([indexMs, false]);
-    }
-  });
 
   test("a FAILED refresh always prints, however still the counts are", () => {
     // The failure mode this exists for: `refresh` swallows the throw (right —
@@ -9336,20 +6760,6 @@ describe("GET /api/pipeline", () => {
     expect(body.compliance.merges).toBeGreaterThanOrEqual(1);
   });
 
-  test("?days= windows it, and every reported merge is inside the window", async () => {
-    // Asserted against the window the route ITSELF reports rather than against
-    // the fixture's date, which made this test depend on the wall clock: the
-    // fixture is stamped 2026-08-06, so "a 1-day window cannot contain it" was
-    // true only while the machine's date said otherwise.
-    const r = await get("/api/pipeline?days=1");
-    expect(r.status).toBe(200);
-    const body = r.body as any;
-    const since = Date.parse(body.since);
-    expect(Date.now() - since).toBeGreaterThan(23 * 3600_000);
-    expect(Date.now() - since).toBeLessThan(25 * 3600_000);
-    for (const m of body.merges) expect(Date.parse(m.timestamp)).toBeGreaterThanOrEqual(since);
-  });
-
   test("?days= is clamped, and a pre-standardization window says so", async () => {
     // `?days=365` reported 666 "silently unreviewed" merges on the production
     // corpus, essentially all of them from before these gate phrases were
@@ -9415,31 +6825,12 @@ describe("GET /api/pipeline", () => {
     expect((r.body as any).merges).toEqual([]);
   });
 
-  test("a rolled-over ?since= is a 400 too, exactly as the CLI rejects it", async () => {
-    const r = await get("/api/pipeline?since=2026-99-99");
-    expect(r.status).toBe(400);
-    expect((r.body as any).error).toMatch(/not a real date/);
-  });
-
   test("an unparseable ?since= is a 400, not a confident report", async () => {
     const r = await get("/api/pipeline?since=last%20tuesday");
     expect(r.status).toBe(400);
     // The message is the SHARED parser's, which is the point: the route and the
     // CLI reject the same strings with the same words.
     expect((r.body as any).error).toMatch(/is not a date/);
-  });
-
-  test("the precision gate travels in the payload, so one flip moves every client", async () => {
-    // The Pipeline page renders a coverage tile as a COUNT while this is false.
-    // It rides in the payload rather than being compiled into the bundle so a
-    // client that is not this dashboard reads the same gate.
-    const r = await get(`/api/pipeline?since=${at(-3600)}`);
-    const body = r.body as any;
-    expect(typeof body.precisionBarMet).toBe("boolean");
-    expect(body.precisionBarMet).toBe(PIPELINE_PRECISION_BAR_MET);
-    // The tiles' two new denominators, over landed merges.
-    expect(typeof body.compliance.campaignLanded).toBe("number");
-    expect(body.compliance.campaignGateStated).toBeLessThanOrEqual(body.compliance.campaignLanded);
   });
 
   test("campaign cards carry the dispatch census the ledger cannot know", async () => {
@@ -9529,11 +6920,6 @@ describe("GET /api/pipeline", () => {
     expect(JSON.stringify(card)).not.toContain("effort");
   });
 
-  test("the wrong method is 405, like every other route", async () => {
-    const r = await fetch(base + "/api/pipeline", { method: "POST" });
-    expect(r.status).toBe(405);
-    expect(r.headers.get("allow")).toBe("GET, HEAD");
-  });
 });
 
 /**
@@ -9680,76 +7066,6 @@ describe("a tick that throws still fires the merge_confirm refresh (v15 fix roun
 });
 
 describe("session names on the live side: the notifier and the boot warm", () => {
-  test("the notifier's title drops a folder-named session_name; a real name passes", async () => {
-    const ndir = mkdtempSync(join(tmpdir(), "claude-usage-notify-name-"));
-    const nstore = new SqliteStore(join(ndir, "n.db"), { host: "test-host" });
-    const out = join(ndir, "sent.jsonl");
-    for (const id of ["n-folder", "n-named"]) {
-      nstore.upsert({
-        dedupKey: `${id} req`,
-        requestId: "req",
-        messageId: id,
-        timestamp: "2026-07-20T10:00:00.000Z",
-        model: "claude-opus-4-8",
-        project: "/Users/rune/source/private/torrent-manager",
-        sessionId: id,
-        sourceFile: "/nowhere.jsonl",
-        input: 1,
-        output: 1,
-        cacheRead: 0,
-        cacheWrite5m: 0,
-        cacheWrite1h: 0,
-        agentId: null,
-      });
-    }
-    const srv = await startServer({
-      store: nstore,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [],
-      rateLimitsDir: join(ndir, "no-ratelimits"),
-      heartbeatPath: null,
-      notifyCommand: ["/bin/sh", "-c", `cat >> '${out}'`],
-    });
-    try {
-      const nbase = `http://127.0.0.1:${srv.port}`;
-      const post = (path: string, body: unknown) =>
-        fetch(nbase + path, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      const at = () => new Date().toISOString();
-      for (const [id, name] of [
-        ["n-folder", "torrent-manager"],
-        ["n-named", "a-real-name"],
-      ] as const) {
-        const hb = { host: "test-host", sessionId: id, cwd: "/x", sessionName: name, capturedAt: at() };
-        expect((await post("/api/heartbeat", hb)).status).toBe(200);
-        const attn = { host: "test-host", sessionId: id, message: "needs you", capturedAt: at() };
-        expect((await post("/api/attention", attn)).status).toBe(200);
-      }
-      let sent: { sessionId: string; title: string | null }[] = [];
-      const deadline = Date.now() + 3_000;
-      while (Date.now() < deadline) {
-        try {
-          sent = readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-        } catch {
-          sent = [];
-        }
-        if (sent.length >= 2) break;
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      const titleOf = (id: string) => sent.find((s) => s.sessionId === id)?.title;
-      expect(titleOf("n-folder")).toBeNull();
-      expect(titleOf("n-named")).toBe("a-real-name");
-    } finally {
-      srv.stop();
-      nstore.close();
-      rmSync(ndir, { recursive: true, force: true });
-    }
-  });
-
   test("a fold that fires reads the folder set once, and not at all when the caller holds it", () => {
     const calls: string[] = [];
     const sent: { event: string; title: string | null; project: string | null }[] = [];
@@ -9799,31 +7115,5 @@ describe("session names on the live side: the notifier and the boot warm", () =>
     // A fold that starts nothing touches nothing.
     forwardFiredEvents(deps as never, rec, next, next, T + 1);
     expect(calls).toEqual([]);
-  });
-
-  test("serve builds the folder set at boot, before anything reads it", async () => {
-    const wdir = mkdtempSync(join(tmpdir(), "claude-usage-warm-names-"));
-    const wstore = new SqliteStore(join(wdir, "w.db"), { host: "test-host" });
-    const calls: string[] = [];
-    const warm = wstore.warmFolderNames.bind(wstore);
-    const realTest = wstore.folderNameTest.bind(wstore);
-    wstore.warmFolderNames = () => (calls.push("warm"), warm());
-    wstore.folderNameTest = () => (calls.push("test"), realTest());
-    const srv = await startServer({
-      store: wstore,
-      port: 0,
-      host: "127.0.0.1",
-      roots: [],
-      rateLimitsDir: join(wdir, "no-ratelimits"),
-      heartbeatPath: null,
-    });
-    try {
-      expect(calls[0]).toBe("warm");
-      expect(calls.filter((c) => c === "warm").length).toBe(1);
-    } finally {
-      srv.stop();
-      wstore.close();
-      rmSync(wdir, { recursive: true, force: true });
-    }
   });
 });

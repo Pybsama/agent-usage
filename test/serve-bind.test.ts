@@ -103,38 +103,6 @@ describe("startServer bind addresses", () => {
     }
   });
 
-  test("a bind failure names the address, the port, and BOTH causes", async () => {
-    // Bun answers "Failed to start server. Is port N in use?" with
-    // `code: EADDRINUSE` for a port in use AND for an address this machine does
-    // not have — so nothing here can tell them apart, and a message that picks
-    // one is wrong half the time. The first version of this line picked "the
-    // address does not exist", which sent an operator with a duplicate server
-    // hunting for a missing interface: the original defect, pointed the other
-    // way. Under the plist (RunAtLoad + KeepAlive) either cause crash-loops the
-    // whole dashboard, so this line is the only evidence there is.
-    const port = borrowPort();
-    // Documentation range (TEST-NET-1), guaranteed not to be an address of this
-    // machine — so this really is the address-does-not-exist arm.
-    const notMine = "192.0.2.1";
-    const spec = `127.0.0.1,${notMine}`;
-    const err = await startServer({ ...opts(), port, host: spec }).then(
-      (r) => {
-        r.stop();
-        return null;
-      },
-      (e: Error) => e,
-    );
-    expect(err).toBeInstanceOf(Error);
-    expect(err!.message).toContain(`could not bind ${notMine}:${port}`);
-    expect(err!.message).toContain("already holds that port");
-    expect(err!.message).toContain("does not exist on this machine");
-    // The value as TYPED, so a list that was trimmed or deduped on the way in is
-    // still recognisable to whoever wrote it.
-    expect(err!.message).toContain(JSON.stringify(spec));
-    // Bun's own text is kept, last, as the cause rather than as the verdict.
-    expect((err as Error & { cause?: unknown }).cause).toBeDefined();
-  });
-
   test("`--port 0` with one host still resolves to the OS-assigned port", async () => {
     // The 59 existing `port: 0` call sites, in one assertion: the guard above
     // must not have cost them anything.

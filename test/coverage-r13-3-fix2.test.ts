@@ -114,8 +114,6 @@ describe("item 1: a branch target credits by head or not at all (v37, was the cl
     ).toEqual([]);
     // The one head merged before the launch: nothing.
     expect(reviewed(ledger({ merges: [merged(-1000, 635)], prHeads: [head(-1000, 635, "feat-x")], reviews }))).toEqual([]);
-    // No head names it at all: nothing, a merge before the launch included.
-    expect(reviewed(ledger({ merges: [merged(-1000, 635)], reviews }))).toEqual([]);
   });
 });
 

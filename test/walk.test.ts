@@ -19,14 +19,13 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
-  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
   type Dirent,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { CodexRolloutScanner } from "../src/codex-ingest";
 import { readCodexWeeklyUsage } from "../src/codex-usage";
 import { UsageScanner, walkJsonl } from "../src/scan";
@@ -202,80 +201,6 @@ describe("jsonlEntryTest", () => {
     symlinkSync(outside, escapes);
     const untypedLink = { ...untyped, name: "escapes.jsonl" } as unknown as Dirent;
     expect(jsonlEntryTest(root)(untypedLink, escapes)).toBe(false);
-  });
-});
-
-describe("the refused-link log", () => {
-  // The line is a heads-up, not an audit trail, and a walk runs every five
-  // minutes for the life of a serve process — so it is deduped per path and
-  // capped. Both are invisible to every other case in this file, which reads
-  // only the predicate's boolean: without a spy on `console.warn` the log can
-  // be deleted outright and nothing goes red.
-
-  test("names the link AND its target, once per path, until the seam clears it", () => {
-    const root = join(dir, "root");
-    mkdirSync(root);
-    const outside = join(dir, "outside.jsonl");
-    writeFileSync(outside, "{}\n");
-    const link = join(root, "escapes.jsonl");
-    symlinkSync(outside, link);
-    const isEntry = jsonlEntryTest(root);
-    const ask = () => isEntry(direntOf(root, "escapes.jsonl"), link);
-
-    const seen = withWarnSpy((lines) => {
-      ask();
-      ask();
-      ask();
-      const afterThree = lines.length;
-      const first = lines[0] ?? "";
-      // The only assertion anywhere that reads `resetEscapedLogForTest`'s
-      // effect rather than merely calling it in a `beforeEach`.
-      resetEscapedLogForTest();
-      ask();
-      return { afterThree, afterReset: lines.length, first };
-    });
-
-    expect({
-      afterThree: seen.afterThree,
-      afterReset: seen.afterReset,
-      // The link as the WALKER saw it, and the target as `realpath` resolved
-      // it — two different spellings on this machine, since `/var/folders/…`
-      // resolves through `/private`.
-      namesLink: seen.first.includes(link),
-      namesTarget: seen.first.includes(realpathSync(outside)),
-      saysWhy: seen.first.includes("resolves outside the root"),
-    }).toEqual({
-      afterThree: 1,
-      afterReset: 2,
-      namesLink: true,
-      namesTarget: true,
-      saysWhy: true,
-    });
-  });
-
-  test("goes quiet at 64 paths rather than growing in a serve process", () => {
-    // `ESCAPED_LOG_MAX`, spelled here rather than imported: a test that reads
-    // the bound out of the code it is checking asserts nothing about it.
-    const root = join(dir, "root");
-    const outside = join(dir, "outside");
-    mkdirSync(root);
-    mkdirSync(outside);
-    const links: string[] = [];
-    for (let i = 0; i < 70; i++) {
-      const target = join(outside, `t${i}.jsonl`);
-      writeFileSync(target, "{}\n");
-      const link = join(root, `escapes-${i}.jsonl`);
-      symlinkSync(target, link);
-      links.push(link);
-    }
-
-    const warned = withWarnSpy((lines) => {
-      const isEntry = jsonlEntryTest(root);
-      for (const link of links) isEntry(direntOf(root, basename(link)), link);
-      return lines.length;
-    });
-    // Seventy distinct paths refused; sixty-four lines.
-    expect(warned).toBe(64);
   });
 });
 

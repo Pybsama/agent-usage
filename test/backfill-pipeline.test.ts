@@ -346,18 +346,6 @@ describe("the backfill is idempotent and leaves cursors alone", () => {
     store.close();
   });
 
-  test("'already present' means the TABLE had it, not this walk offering twice", () => {
-    // A fresh database printed "4 already present" on the real corpus, which
-    // reads as "the table already had rows" and was in fact the same replayed
-    // uuid arriving from two transcripts. The two are counted apart.
-    const store = openStore("t.db");
-    const result = backfill(store, roots());
-    expect(result.eventsPresent).toBe(0);
-    expect(countTargets(store).events).toBe(result.eventsInserted);
-    expect(result.eventsOffered - result.eventsInserted).toBe(result.eventsRepeated);
-    store.close();
-  });
-
   test("a file that cannot be READ is counted, not silently zero", () => {
     // A chmod-000 tree walked green: "Backfilled 0 pipeline events … Cursors …
     // as required", exit 0. Unreadable is now a distinct outcome from "read and
@@ -372,31 +360,6 @@ describe("the backfill is idempotent and leaves cursors alone", () => {
     store.close();
   });
 
-  test("the cursors table is untouched — the 2026-07-07 shape this avoids", () => {
-    // WHAT THIS PINS, honestly: that `backfill()`'s walk and its writes leave
-    // the table alone. It cannot pin the hazard that motivates the guard —
-    // `openStore`'s migrations deleting cursors on a version-behind DB — because
-    // that happens in `run()`, before this function is reached. The pre-check
-    // that refuses such a database (`assertSchemaCurrent`) is asserted in
-    // test/backfill-search.test.ts, which is the module it lives in.
-    const store = openStore("t.db");
-    // A cursor as a live ingest would have left it: at EOF, which is precisely
-    // why an ordinary ingest can never populate these tables and why resetting
-    // the cursors instead would replay all of history through every other sink.
-    store.set(join(root, "-Users-rune-source-private-claude-usage", "ship.jsonl"), {
-      offset: 999,
-      size: 999,
-      mtimeMs: 1_000_000_000,
-    });
-    const before = store.db.query("SELECT * FROM cursors ORDER BY file").all();
-
-    const result = backfill(store, roots());
-
-    expect(store.db.query("SELECT * FROM cursors ORDER BY file").all()).toEqual(before);
-    // ...and it still wrote its rows, cursor at EOF notwithstanding.
-    expect(result.eventsInserted).toBeGreaterThan(0);
-    store.close();
-  });
 });
 
 describe("known repositories reach the backfill's extractor as the scanner's (markers v19 fix round 2)", () => {

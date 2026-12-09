@@ -87,18 +87,6 @@ describe("the shared case table (test/fixtures/merge-verb-cases.json)", () => {
     });
   }
 
-  test("the table holds the C6 negatives and the C4 bypasses", () => {
-    const cmds = (mergeVerbCases as { command: string; isMerge: boolean }[]).map((c) => [c.command, c.isMerge]);
-    const has = (needle: string, isMerge: boolean) => cmds.some(([c, m]) => (c as string).includes(needle) && m === isMerge);
-    expect(has("comments/$cid/replies", false)).toBe(true);
-    expect(has("-X PATCH", false)).toBe(true);
-    expect(has("gh api --input q.json graphql", false)).toBe(true);
-    expect(has("--body --help", true)).toBe(true);
-    expect(has("--help=true --help=false", true)).toBe(true);
-    expect(has("-d=t", true)).toBe(true);
-    expect(has("&>", true)).toBe(true);
-    expect(has("--help $FLAGS", true)).toBe(true);
-  });
 });
 
 describe("queued merges mint merge-queued, not merge-ok", () => {
@@ -136,10 +124,6 @@ describe("queued merges mint merge-queued, not merge-ok", () => {
     ]);
   });
 
-  test("the help text's mid-line 'will be added to the merge queue' is no queue notice", () => {
-    const usage = "Merge a pull request.\n  the pull request will be added to the merge queue";
-    expect(kinds(run([bash("tu_h", "gh pr merge 5 --squash", 1), result("tu_h", usage, 2)]))).toEqual(["merge-cmd:tu_h", "merge-ok:tu_h"]);
-  });
 });
 
 describe("help (C4): only the bare probe is no merge", () => {
@@ -256,12 +240,6 @@ describe("rebuild equals incremental (SQLite sinks, the view's answer)", () => {
       { id: "tu_bg", pr: 3545, ok: 0, queued: 1 },
       { id: "tu_q", pr: 3543, ok: 0, queued: 1 },
     ]);
-  });
-
-  test("every single cut, and one increment per line, give the same rows", () => {
-    const whole = scanArm([]);
-    for (let k = 1; k < lines.length; k++) expect(scanArm([k])).toEqual(whole);
-    expect(scanArm(lines.map((_, i) => i + 1).slice(0, -1))).toEqual(whole);
   });
 
   test("a failure read outranks a queue read, in either order", () => {

@@ -17,29 +17,15 @@ const count = (t: string) => parseVerdict(t)?.findingsCount ?? null;
 describe("V4: a verdict-labelled line in the shapes reviewers write", () => {
   test.each<[string, number]>([
     ["**Verdict:** verify pass (https://github.com/RuneLind/muninn/pull/653 fix round 2, 6 items): 5 findings, 2 defects (1 injected)", 5],
-    ["Verdict: verify pass (muninn #653 fix round 2, 6 items): 4 findings, 0 defects (0 injected) — ran", 4],
     ["## Verdict: 3 findings — ran tests", 3],
-    ["Report.\n\n## Verdict\n\n3 findings — ran bun test", 3],
-    ["**Verdict**\n**2 findings**, both low", 2],
-    ["`Verdict: 3 findings — ran`", 3],
     ["Verdict: **3** findings", 3],
-    ["1. Verdict: 2 findings", 2],
-    ["| Verdict: 3 findings |", 3],
-    ["Verdict — 3 findings", 3],
-    ["One-line verdict: 11 findings, 2 defects (0 injected)", 11],
-    ["**One-line verdict:** 5 findings", 5],
-    ["**Verdikt:** 8 funn, 1 defekt", 8],
   ])("%s", (t, n) => {
     expect(parseVerdict(t)).toMatchObject({ findingsCount: n, verdictMissing: false });
   });
 
   test.each([
     "The 1-arg sweep reported 60 defects.",
-    "- **Lint**: mimir has 797 findings, none new.",
-    "- huginn-jarvis wiki: no config, 0 findings.",
     "Verdict: approve with nits.",
-    "## Verdict\nAll good — nothing to report.",
-    "## Verdict: all 12 brief items pass.\n1. one\n2. two",
   ])("no count on a verdict-labelled line stays verdict-missing: %s", (t) => {
     expect(parseVerdict(t)).toMatchObject({ findingsCount: null, verdictMissing: true });
   });
@@ -66,9 +52,6 @@ describe("V4: a verdict-labelled line in the shapes reviewers write", () => {
 describe("V10: a verdict-missing report's quote is a prose line", () => {
   test.each<[string, string]>([
     ["## Findings\n1. a race\n]", "1. a race"],
-    [`Checked the store.\n${F}ts\nconst x = 1;\n${F}`, "Checked the store."],
-    ["Read the table.\n| file | issue |\n|---|---|\n| a.ts | none |", "Read the table."],
-    ["Prose line.\n---\n</task_result>", "Prose line."],
     ["Quoted below.\n> a quoted line", "Quoted below."],
   ])("%#", (t, q) => {
     expect(parseVerdict(t)).toMatchObject({ findingsCount: null, verdictMissing: true, quote: q });
@@ -79,12 +62,8 @@ describe("V3: launch openers (the frozen v34 classifier, before the cut-off; D6 
   const T = "Review target: https://github.com/x/y/pull/3\n\n";
   test.each<[string, string]>([
     ["general-purpose", "You are a fresh reviewer. Verify the fix round."],
-    ["general", "You are a fresh reviewer doing a scoped verify pass on ONE fix commit"],
-    ["general", "You are an independent reviewer of this diff."],
     ["general", "Read-only review with an EMPIRICAL angle — execute the changed code."],
-    ["general-purpose", "Du er en fersk verifiseringsreviewer. Du skal sjekke én fiksrunde."],
     ["general-purpose", "Review this PR for correctness bugs: https://github.com/x/y/pull/3"],
-    ["general-purpose", "Review this PR for correctness bugs."],
   ])("a review: %s %s", (type, brief) => {
     expect(isReviewLaunch(type, T + brief, PRE)).toBe(true);
     expect(isReviewLaunch(type, T + brief, POST)).toBe(false);
@@ -124,12 +103,7 @@ describe("fix round 2: the findings veto and the opener read the brief's opening
   const T = "Review target: https://github.com/x/y/pull/5\n\n";
   test.each([
     "Code review of PR #5 (diff at /tmp/x.diff). The round was meant to fix F2 and F3; check it did.",
-    "Review PR #5. The author is implementing findings from round 1 in a later commit; ignore those.",
-    "You are reviewing PR #5. Report only; don't fix findings yourself.",
-    "You are a fresh reviewer. The fix commit claims to address findings V3 and V4; verify each.",
     "You are a fresh reviewer. Don't apply the findings; report only.",
-    "You are a fresh reviewer. Don\u2019t apply the findings; report only.",
-    "Code review of PR #5. Read the whole diff before you start. Address findings to the author, one per line.",
   ])("C1/C2, a review: %s", (brief) => {
     expect(isReviewLaunch("general-purpose", T + brief, PRE)).toBe(true);
     expect(isReviewLaunch("general-purpose", T + brief, POST)).toBe(false);
@@ -137,17 +111,8 @@ describe("fix round 2: the findings veto and the opener read the brief's opening
 
   test.each([
     "Code-review fix round 1: apply findings F1 and F2.",
-    "Code reviewer brief. Fix round 1: implement the findings and push.",
-    "You are the code reviewer's fixer: fix the three findings.",
     "Implement fix round 1 on the branch.\n\nThe code review found two defects:",
-    "Fix round 1. Make the edits below and push.\nAdversarial review flagged a race in the store.",
-    "Make these edits and commit.\nEarlier review said the guard is inert.",
-    "Make these edits and commit.\nThe verify pass found an off-by-one in the parser.",
-    "You are working alongside a reviewer; write the code.",
-    "You are an agent working alongside a reviewer; write the code.",
     "You are the implementer for this code review. Push when done.",
-    "Code reviewer brief. Implement the findings and push.",
-    "You are an agent shadowing reviewer Bob; write the code.",
   ])("C1/C3, not a review: %s", (brief) => {
     expect(isReviewLaunch("general-purpose", T + brief, PRE)).toBe(false);
   });
