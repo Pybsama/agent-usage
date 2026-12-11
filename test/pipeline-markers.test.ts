@@ -1351,11 +1351,13 @@ describe("the phrase shapes themselves", () => {
   });
 
   // Round-21 D3: a gate line names the CI run; only jobs that never started are "paused".
+  // Each carries the "only gate" tail a session writes (#342), so a widening
+  // of "paused" to any one of these status words turns that word's case red.
   test.each([
-    "Review floor: code-reviewer, 0 findings; CI green",
-    "Review floor: code-reviewer; CI red: F2 rename test, merged because review is the only gate on it",
-    "Review floor: code-reviewer; CI queued: 48397605659, merged because the runner never picked it up",
-    "review skipped: docs-only; no CI",
+    "Review floor: code-reviewer, 0 findings; CI green, merged because review is the only gate",
+    "Review floor: code-reviewer; CI red: F2 rename test, merged because review is the only gate",
+    "Review floor: code-reviewer; CI queued: 48397605659, merged because review is the only gate",
+    "review skipped: docs-only; no CI, merged because review is the only gate",
   ])("the CI-run forms are not ci-paused: %p", (line) => {
     expect(CI_PAUSED_RE.test(line)).toBe(false);
   });
@@ -2358,6 +2360,16 @@ describe("the merge command's leading `# gate:` comment (v13)", () => {
         "<mechanism, incl. empirical>\ngh pr merge 41 --squash",
     );
     expect(evs.map((e) => e.kind)).toEqual(["merge-cmd"]);
+  });
+
+  // #342: fable-orchestrate's campaign templates end in a `<ci run>` slot. The
+  // literal templates, and a line filled in all but that slot, mint no gate.
+  test.each([
+    "campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …; <ci run>",
+    "closing gate (campaign session): PR N/M — <repo> #X — reviewed by <mechanism, incl. empirical>; split check: 1 PR this session / ~Xh; <ci run>",
+    "campaign gate PR 2/3: reviewed by code-reviewer (incl. empirical); split check: 2 PRs / ~3h — continuing because on plan; <ci run>",
+  ])("a campaign template with its <ci run> slot mints no gate: %p", (line) => {
+    expect(eventsFor(`# gate: ${line}\ngh pr merge 41 --squash`).map((e) => e.kind)).toEqual(["merge-cmd"]);
   });
 
   test("a leading comment that states no gate mints only the merge", () => {

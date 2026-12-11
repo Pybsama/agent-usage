@@ -332,15 +332,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so, as it does for a repo with no CI; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "fable-orchestrate/SKILL.md",
-          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so, as it does for a repo with no CI."
         }
       ],
       "expectCount": 5,
@@ -354,15 +354,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so, as it does for a repo with no CI; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "fable-orchestrate/SKILL.md",
-          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so, as it does for a repo with no CI."
         }
       ],
       "expectCount": 5,
@@ -376,15 +376,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+          "text": "The review-floor statement names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so, as it does for a repo with no CI; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused"
         },
         {
           "file": "fable-orchestrate/SKILL.md",
-          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so, as it does for a repo with no CI."
         }
       ],
       "expectCount": 5,
@@ -878,6 +878,46 @@
       "name": "a branch renamed before its review; the ledger follows only a same-session, same-repo git branch -m/-M/--move that ran (opencode, v41, renamedBranches and the branch-rename kind)",
       "file": "opencode/review-floor.md",
       "text": "Rename a branch before its review, so the target names the head the push will use: the ledger follows a later rename only when it ran and succeeded in the same session and repo as `git branch -m`, `-M` or `--move` (markers v41)."
+    },
+    {
+      "name": "CI run: the campaign gate template ends with its <ci run> slot (fable-orchestrate, #342; a mutant back to no slot is red here, not in the CI-paused anchors)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "\"campaign gate PR N/M: reviewed by <mechanism, incl. empirical>; split check: N PRs / ~Xh — continuing because …; <ci run>\" (see the channel paragraph below for `<ci run>`)."
+    },
+    {
+      "name": "CI run: the PR-per-session template ends with <ci run>, and the slot's four forms (fable-orchestrate, #342; replaces \"(last clause when applicable)\")",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "*\"closing gate (campaign session): PR N/M — <repo> #X — reviewed by <mechanism, incl. empirical>; split check: 1 PR this session / ~Xh; <ci run>\"*, where `<ci run>` is \"CI green\", \"CI red: …\", \"CI queued: …\" or \"no CI\", and \"CI paused — review is the only gate\" only when the jobs never started"
+    },
+    {
+      "name": "CI run: all three campaign lines name it, anywhere on the line (fable-orchestrate, #342)",
+      "file": "fable-orchestrate/SKILL.md",
+      "text": "All three campaign lines (the per-merge line, the PR-per-session line and the last merge's enumerating form) name the CI run, anywhere on the line, in the forms and on the condition of the review-floor statement."
+    },
+    {
+      "name": "CI run: all three campaign lines name it, anywhere on the line (review-floor, #342)",
+      "file": "review-floor/SKILL.md",
+      "text": "All three campaign lines (the per-merge line, the PR-per-session line and the last merge's enumerating form) name the CI run, anywhere on the line, in the forms and on the condition of the review-floor statement."
+    },
+    {
+      "name": "CI run: the squash gate's four forms in one list (squash-pr-message, #342)",
+      "file": "squash-pr-message/SKILL.md",
+      "text": "names the CI run in one of four forms: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" for a merge while the run still waits, or \"no CI\" for a repo with no workflow."
+    },
+    {
+      "name": "CI run: a reviewer brief says so for a repo with no CI too (agents/code-reviewer.md, #342 item 5)",
+      "file": "agents/code-reviewer.md",
+      "text": "If the dispatch brief says CI is paused on the repo (its jobs never started) or that the repo has no CI, say so in the verdict line"
+    },
+    {
+      "name": "CI run: a reviewer brief says so for a repo with no CI too (opencode/agents/code-reviewer.md, #342 item 5)",
+      "file": "opencode/agents/code-reviewer.md",
+      "text": "If the brief says CI is paused (its jobs never started) or that the repo has no CI, say so"
+    },
+    {
+      "name": "CI run: the squash gate tells a dispatched reviewer for a repo with no CI too (squash-pr-message, #342 item 5)",
+      "file": "squash-pr-message/SKILL.md",
+      "text": "is told so in its brief, as it is for a repo with no CI;"
     }
   ]
 }

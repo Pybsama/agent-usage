@@ -337,9 +337,18 @@ export const PIPELINE_MARKERS_VERSION = 41;
  * per file from "The review-floor statement names the CI run:", plus
  * fable-orchestrate's "The line stating the review floor"; "closing gate"
  * 18 → 19.
+ *
+ * fc51275 → 4a3b3bd (still v41): #342. The CI-run sentence lists its four
+ * forms in one list in global/CLAUDE.md, review-floor and squash-pr-message;
+ * the six CI-paused anchors are re-pinned to it, and fable-orchestrate's three
+ * to its "as it does for a repo with no CI". Four clauses pin the campaign
+ * templates' `<ci run>` slot and the "All three campaign lines" sentence, one
+ * squash-pr-message's four-form list, and three the "no CI" reviewer cue
+ * (both code-reviewer agents, squash-pr-message). No phrase, regex or count
+ * moves.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ fc51275";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ 4a3b3bd";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus
