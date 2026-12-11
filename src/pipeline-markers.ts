@@ -330,9 +330,16 @@ export const PIPELINE_MARKERS_VERSION = 41;
  * anchors re-pinned. No count moves.
  *
  * eedd687 → b38b1b5 (v41): claude-skills #52's squash commit; no text change.
+ *
+ * b38b1b5 → fc51275 (still v41): round-21 D1/D2 (100d4d7: a fix checker opens
+ * as a verify pass; reviews stay on Agent) and D3, which rewords the CI-paused
+ * clause — same phrase, same regex. The three CI-paused shapes get one anchor
+ * per file from "The review-floor statement names the CI run:", plus
+ * fable-orchestrate's "The line stating the review floor"; "closing gate"
+ * 18 → 19.
  */
 export const PIPELINE_MARKERS_SOURCE =
-  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ b38b1b5";
+  "claude-skills global/CLAUDE.md + review-floor/SKILL.md + fable-orchestrate/SKILL.md @ fc51275";
 
 /**
  * THE MEASUREMENTS, all taken 2026-08-07 over the local transcript corpus

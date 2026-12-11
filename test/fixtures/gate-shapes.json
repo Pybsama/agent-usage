@@ -163,7 +163,7 @@
           "text": "The campaign additionally ends with a closing gate enumerating every landed PR + review mechanism; if the split trigger fires mid-campaign, that closing gate goes into the /checkpoint-handoff."
         }
       ],
-      "expectCount": 18,
+      "expectCount": 19,
       "kinds": ["gate-closing"],
       "channels": ["prose", "command"],
       "line": "closing gate: PR 1 #191, PR 2 #192 — both code-reviewer, empirical pass run."
@@ -181,7 +181,7 @@
           "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the ledger parses and, except for a `# verify:` line, the user reads*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge), except that a verify-pass line, or its skip, may instead open an opus-implementer launch's prompt as `# verify: <line>` (only leading lines count; blank lines between them are allowed)."
         }
       ],
-      "expectCount": 18,
+      "expectCount": 19,
       "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory); split check: 6 PRs / ~5h — continuing because this is the last merge; closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
@@ -199,7 +199,7 @@
           "text": "- **Channel rule, campaign and ad-hoc alike:** every ledger-parsed compliance line — campaign gate, split check, closing gate, review-floor statement, triviality line, ceremony check, verify-pass line — is *stated in a channel the ledger parses and, except for a `# verify:` line, the user reads*: the merge command's first line `# gate: <line>` for the lines a merge carries (review-floor statement, triviality line, campaign gate, split check at a merge, and the closing gate, which rides the campaign's last merge command in its enumerating form), and assistant prose for every other line (verify-pass line, ceremony check, class check, rebuild check, a split check away from a merge), except that a verify-pass line, or its skip, may instead open an opus-implementer launch's prompt as `# verify: <line>` (only leading lines count; blank lines between them are allowed)."
         }
       ],
-      "expectCount": 18,
+      "expectCount": 19,
       "kinds": ["gate-campaign", "gate-closing", "gate-split-check"],
       "channels": ["prose", "command"],
       "line": "campaign gate PR 6/6: reviewed by three opus-finders (empirical mandatory) — split check: 6 PRs / ~5h — continuing because this is the last merge — closing gate: PR 1/6 — claude-usage #201 — reviewed by code-reviewer (empirical); PR 2/6 — claude-usage #202 — reviewed by three opus-finders (empirical)"
@@ -332,11 +332,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+        },
+        {
+          "file": "fable-orchestrate/SKILL.md",
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
         }
       ],
       "expectCount": 5,
@@ -350,11 +354,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+        },
+        {
+          "file": "fable-orchestrate/SKILL.md",
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
         }
       ],
       "expectCount": 5,
@@ -368,11 +376,15 @@
       "anchors": [
         {
           "file": "global/CLAUDE.md",
-          "text": "When a repo's CI is paused, the review-floor statement adds \"CI paused — review is the only gate\"."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation); a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
         },
         {
           "file": "review-floor/SKILL.md",
-          "text": "When a repo's CI is paused/disabled, the review-floor statement adds \"CI paused — review is the only gate\" and every reviewer brief says so."
+          "text": "The review-floor statement names the CI run: \"CI green\", \"CI red: <test>, merged because …\", or \"no CI\" for a repo with no workflow. Write \"CI paused — review is the only gate\", word for word, only when the jobs never started (zero steps and the billing annotation), and then every reviewer brief says so; a red run whose tests ran is red, not paused, and a run the runner never picked up is rerun, not called paused, and a merge while it still waits says \"CI queued: <run>, merged because …\""
+        },
+        {
+          "file": "fable-orchestrate/SKILL.md",
+          "text": "The line stating the review floor (campaign and closing gates included) names the CI run as review-floor's bullet says: \"CI green\", \"CI red: <test>, merged because …\", \"CI queued: <run>, merged because …\" or \"no CI\"; only jobs that never started (zero steps and the billing annotation) make it \"CI paused — review is the only gate\", and then every finder/reviewer brief says so."
         }
       ],
       "expectCount": 5,

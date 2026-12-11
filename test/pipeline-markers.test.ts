@@ -1350,6 +1350,16 @@ describe("the phrase shapes themselves", () => {
     ).toBe(false);
   });
 
+  // Round-21 D3: a gate line names the CI run; only jobs that never started are "paused".
+  test.each([
+    "Review floor: code-reviewer, 0 findings; CI green",
+    "Review floor: code-reviewer; CI red: F2 rename test, merged because review is the only gate on it",
+    "Review floor: code-reviewer; CI queued: 48397605659, merged because the runner never picked it up",
+    "review skipped: docs-only; no CI",
+  ])("the CI-run forms are not ci-paused: %p", (line) => {
+    expect(CI_PAUSED_RE.test(line)).toBe(false);
+  });
+
   /**
    * The reviewer-brief shape, as an executable spec. The false cases are the
    * classes that cost the ledger its first round: a PLAN review is not a code
