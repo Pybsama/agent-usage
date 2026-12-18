@@ -279,6 +279,25 @@ describe("ensure-serve.sh", () => {
     expect(existsSync(stub.argvFile)).toBe(false);
   });
 
+  for (const [set, want] of [
+    [undefined, "127.0.0.1"], // saying nothing is loopback, like the service job
+    ["0.0.0.0", "0.0.0.0"], // and widening is still one explicit value away
+  ] as const) {
+    test(`CLAUDE_USAGE_HOST ${set ?? "unset"}: serve gets --host ${want}`, async () => {
+      const home = tempHome();
+      const stub = makeStubBun(home);
+      const env: Record<string, string> = { ...baseEnv(home, DEAD_PORT), CLAUDE_USAGE_BUN: stub.bin };
+      if (set !== undefined) env.CLAUDE_USAGE_HOST = set;
+      try {
+        await run(env);
+        const argv = await argvOf(stub);
+        expect(argv[argv.indexOf("--host") + 1]).toBe(want);
+      } finally {
+        reapStubs(home);
+      }
+    });
+  }
+
   test("CLAUDE_USAGE_HOST: passed through to serve", async () => {
     const home = tempHome();
     const stub = makeStubBun(home);
@@ -349,9 +368,8 @@ describe("ensure-serve.sh", () => {
   test("a CLAUDE_USAGE_HOST that names no address starts nothing — it does not widen", async () => {
     // The half of "fail loud, not open" that lives out here. Normalising per
     // element means `,` and `"   "` survive as nothing, and an empty BIND_HOST
-    // omits `--host` at the spawn — where serve's own default is 0.0.0.0. So the
-    // fat-fingered value would have started an unauthenticated dashboard on
-    // every interface by the one route `startServer`'s own check cannot see.
+    // is a value `startServer` refuses. So the hook stops before the spawn
+    // rather than starting a bun that can only die.
     // `""` FIRST, and it is not a fourth spelling of the same case: the guard
     // has to read set-ness rather than emptiness to see it (`${VAR+x}`, not
     // `${VAR:-}`), and a list of three non-empty degenerate values passed a

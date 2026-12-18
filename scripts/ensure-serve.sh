@@ -38,8 +38,8 @@
 #   CLAUDE_USAGE_PORT      port to probe and serve on          (default 8787)
 #   CLAUDE_USAGE_INTERVAL  serve's re-ingest interval, minutes (default 5)
 #   CLAUDE_USAGE_BUN       bun binary                          (default: PATH, then ~/.bun/bin/bun)
-#   CLAUDE_USAGE_HOST      bind address, or a comma list       (UNSET: serve's own, 0.0.0.0 —
-#                                                               set 127.0.0.1 to keep it off the LAN,
+#   CLAUDE_USAGE_HOST      bind address, or a comma list       (UNSET: 127.0.0.1, loopback only —
+#                                                               set 0.0.0.0 to serve every interface,
 #                                                               or 127.0.0.1,<tailscale ip> to reach
 #                                                               that one network and no other. Each
 #                                                               element is trimmed and `*` becomes
@@ -138,15 +138,32 @@ for _h in "${_hosts[@]}"; do
   [ "$_h" = "*" ] && _h="0.0.0.0"
   BIND_HOST="${BIND_HOST:+$BIND_HOST,}$_h"
 done
+# UNSET MEANS LOOPBACK — the default this script hands `serve` rather than the
+# one `serve` would pick for itself. Every other way to start an unattended
+# dashboard already resolves to 127.0.0.1: `make install-serve` renders it into
+# the LaunchAgent and the systemd unit, and `make run` binds `$SERVE_HOST`,
+# which defaults the same way (#151). This path did not, and it is the one that
+# runs unattended on hosts with no service manager at all — a container, WSL1,
+# any Linux box that never installed the unit — so it was the copy MOST likely
+# to be forgotten and the only one that served every interface.
+#
+# What that exposed is not a detail: `data/usage.db` holds verbatim prompt text,
+# tool inputs and tool results, and the server has no authentication. Binding
+# every interface publishes it to the whole LAN of whoever registers the hook.
+#
+# The escape hatch is unchanged and explicit — CLAUDE_USAGE_HOST=0.0.0.0 (or a
+# comma list naming a Tailscale address, which is the better answer) still
+# widens. What changes is which direction you get by saying nothing.
+if [ -z "${CLAUDE_USAGE_HOST+x}" ]; then
+  BIND_HOST="127.0.0.1"
+fi
+
 # SET BUT NAMING NOTHING is refused here, not widened. `,` and a stray space
 # survive the loop as nothing; `""` never enters it at all (measured: `read -a`
 # on an empty line leaves a ZERO-element array, not one empty element). Either
-# way $BIND_HOST ends up empty, which omits `--host` at the spawn below —
-# where serve's own default is 0.0.0.0. So a fat-fingered
-# CLAUDE_USAGE_HOST would start an unauthenticated dashboard on EVERY interface,
-# LAN included, which is the exact value `startServer` now refuses outright. The
-# two halves have to agree, so this one refuses too: not starting is the safe
-# direction, and the line is what keeps it from being silent.
+# way $BIND_HOST ends up empty, which `startServer` refuses outright. Refusing
+# here saves spawning a bun that can only die, every session, and the line is
+# what keeps it from being silent.
 # `+x`, not `:-`: the latter collapses UNSET and SET-TO-EMPTY into the same
 # empty string, so `CLAUDE_USAGE_HOST=` skipped this guard and took the widening
 # branch it exists to close. Set-ness is the question; emptiness is the answer.
@@ -335,24 +352,9 @@ BUN="${CLAUDE_USAGE_BUN:-$(command -v bun || true)}"
 args=(run "$REPO/src/main.ts" serve --port "$PORT" --interval "${CLAUDE_USAGE_INTERVAL:-5}")
 # A config file is optional (single-machine setups have none); pass it iff present.
 [ -f "$REPO/claude-usage.json" ] && args+=(--config "$REPO/claude-usage.json")
-# Omitted when CLAUDE_USAGE_HOST names nothing, which leaves serve on its OWN
-# default — 0.0.0.0 (`DEFAULT_HOST` in main.ts).
-#
-# THAT IS NOT WHAT THE SERVICE JOB DOES, and the comment that used to sit here
-# claimed it was. The plist and the systemd unit both render `--host` from
-# `$(SERVE_HOST)` unconditionally, and the Makefile's `require-host` REFUSES an
-# empty one rather than letting it render, so the installed job always names
-# addresses: the default is `127.0.0.1` and this host runs
-# `127.0.0.1,100.64.0.10` (loopback + Tailscale, #165). So this path is the
-# WIDER of the two — it is the one that disagrees, not the one that matches.
-#
-# It is left that way deliberately rather than defaulted to loopback here: this
-# is the no-service-manager fallback, and a host with no launchd/systemd has no
-# `SERVE_HOST` for this script to read. What bounds it instead is the guard
-# above — a CLAUDE_USAGE_HOST that is SET but names nothing refuses to start at
-# all, which is the fat-finger case; an operator who wants the service job's
-# bind here sets CLAUDE_USAGE_HOST to the same list.
-[ -n "$BIND_HOST" ] && args+=(--host "$BIND_HOST")
+# Always passed. Were it ever empty, serve refuses `--host ""`; leaving the flag
+# out would get serve's own default, every interface.
+args+=(--host "$BIND_HOST")
 
 # The server must outlive this hook process and the terminal the session runs
 # in. `nohup` buys SIGHUP immunity but NOT its own process group — measured: the

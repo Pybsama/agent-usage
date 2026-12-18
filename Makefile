@@ -451,8 +451,8 @@ assert-service-mgr:
 		echo "No $(SERVICE_MGR) on this host ($(UNAME_S)) — there is no service job here to install, restart or read logs from."; \
 		echo "Run the dashboard with \`make run\` (binds \$$SERVE_HOST, default $(SERVE_HOST)),"; \
 		echo "or start it from a Claude Code SessionStart hook with"; \
-		echo "scripts/ensure-serve.sh — which binds EVERY interface unless you set"; \
-		echo "CLAUDE_USAGE_HOST=127.0.0.1, and this database holds verbatim prompts."; \
+		echo "scripts/ensure-serve.sh — which binds loopback; CLAUDE_USAGE_HOST widens it,"; \
+		echo "and this database holds verbatim prompts, so name addresses, not 0.0.0.0."; \
 		exit 1; }
 
 ifeq ($(SERVICE_MGR),launchd)

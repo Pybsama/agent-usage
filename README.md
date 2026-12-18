@@ -35,8 +35,8 @@ No runtime dependencies, no framework — just Bun and the standard library.
 > `make preview` is the exception that cannot be talked out of loopback: it
 > hardcodes `127.0.0.1` and takes only a port (`make preview PREVIEW_PORT=8799`),
 > for looking at a page without restarting — or republishing — the installed
-> service. `scripts/ensure-serve.sh` does **not** — it takes `serve`'s own default and
-> binds every interface unless you set `CLAUDE_USAGE_HOST`.
+> service. `scripts/ensure-serve.sh` binds loopback too; set `CLAUDE_USAGE_HOST`
+> there to widen it (`0.0.0.0`, or a comma list naming a Tailscale address).
 > Both `make preview` and `make run` still open the checkout's database
 > read-write and run the checkout's migrations on it: in the main checkout that
 > is production `data/usage.db` (a worktree gets a fresh one). On a branch that

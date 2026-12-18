@@ -91,8 +91,15 @@ so the address probed and the address bound cannot disagree. The spawn goes
 through `setsid` on Linux so the server survives its session's process group
 being torn down (macOS has no `setsid`, and `nohup` covers the terminal-close
 case there). Tunables via env: `CLAUDE_USAGE_PORT`, `CLAUDE_USAGE_INTERVAL`,
-`CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = serve's own `0.0.0.0`; set
-`127.0.0.1` to keep a lazily-started dashboard off the LAN; a comma list is
+`CLAUDE_USAGE_BUN`, and `CLAUDE_USAGE_HOST` (unset = `127.0.0.1`, the same
+loopback default `make install-serve` and `make run` resolve to — this path used
+to take serve's own `0.0.0.0` instead, which published an unauthenticated
+dashboard of verbatim prompt text to the whole LAN of anyone who registered the
+hook; a dashboard that version started keeps its old bind until it is stopped,
+so after upgrading stop the pid in `ensure-serve.pid` once (it is in
+`~/Library/Logs/claude-usage` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/claude-usage` elsewhere);
+set `0.0.0.0` to widen it deliberately; a comma list is
 accepted and normalised **per element** — each is trimmed, blanks are dropped,
 and `*` becomes `0.0.0.0`, which is what `Bun.serve` will take — and the probe
 then asks the FIRST surviving address, the same one `serve` reports as its url.

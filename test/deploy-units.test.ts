@@ -292,6 +292,16 @@ describe("the templates and the Makefile that renders them", () => {
     expect(MAKEFILE_CMDS, "`enable --now` is not a redeploy").not.toContain("enable --now");
   });
 
+  test("a host with no service manager is pointed at ensure-serve.sh with its real bind", () => {
+    // Ask for the manager this platform does not have, so the message prints.
+    const missing = process.platform === "darwin" ? "systemd" : "launchd";
+    const r = Bun.spawnSync(["make", "-C", join(DEPLOY, ".."), "assert-service-mgr", `SERVICE_MGR=${missing}`]);
+    const out = r.stdout.toString();
+    expect(r.exitCode).not.toBe(0);
+    expect(out).toContain("scripts/ensure-serve.sh — which binds loopback");
+    expect(out).not.toContain("EVERY interface");
+  });
+
   // SCOPE, because the name used to claim more than the body checks: this reads
   // the LAST `ifeq` block only — the start/stop/status/logs/uninstall verbs.
   // `install-serve` and `restart` take `assert-service-mgr` too, but they live
