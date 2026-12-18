@@ -12,7 +12,7 @@
 # Wire it into ~/.claude/statusline.sh exactly like capture-ratelimits.sh — one
 # backgrounded line right after `input=$(cat)`, so it adds zero prompt latency:
 #
-#   printf '%s' "$input" | CLAUDE_USAGE_HEARTBEAT_URL="http://100.64.0.10:8787/api/heartbeat" \
+#   printf '%s' "$input" | CLAUDE_USAGE_HEARTBEAT_URL="http://<your-tailscale-ip>:8787/api/heartbeat" \
 #     /ABS/PATH/scripts/capture-session-heartbeat.sh >/dev/null 2>&1 &
 #
 # The `>/dev/null 2>&1` is not tidiness: backgrounding alone leaves the child
@@ -35,7 +35,7 @@
 # silently having done nothing.
 set -euo pipefail
 
-URL="${CLAUDE_USAGE_HEARTBEAT_URL:-http://100.64.0.10:8787/api/heartbeat}"
+URL="${CLAUDE_USAGE_HEARTBEAT_URL:-http://127.0.0.1:8787/api/heartbeat}"
 # Self-throttle. Claude Code's own render cadence is ~10s, so this trims a burst
 # of renders (resize, tab switch, several panes) down to roughly one POST. It is
 # a stamp file, not a lock: two renders in the same instant can both pass it. The

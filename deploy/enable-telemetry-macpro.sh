@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Enable Claude Code OpenTelemetry metrics export ON THE MAC PRO (example-laptop-otel).
+# Enable Claude Code OpenTelemetry metrics export ON THE MAC PRO (host.name from deploy/local.env).
 #
 # WHY THIS IS A MANUAL STEP: the mini cannot SSH into the Mac Pro (MDM forbids
 # Remote Login / sshd on it — same reason agent-usage collection is push-based).
@@ -32,9 +32,19 @@
 #
 set -euo pipefail
 
-MINI_TS_IP="100.64.0.10"          # mini's Tailscale IP (MagicDNS doesn't resolve here)
+# The two values below come from deploy/local.env (gitignored; copy
+# deploy/local.env.example), or from the environment, where a NON-EMPTY value
+# wins over the file. No default: a wrong one would split the Grafana series
+# and export to an address on someone else's tailnet. Loaded through the shared
+# loader so this script, the installer and `make render-hand-plists` cannot
+# drift about the rule.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=deploy/local-env.sh
+. "$REPO/deploy/local-env.sh"
+agent_usage_load_local_env "$REPO"
+MINI_TS_IP="${CLAUDE_USAGE_DASHBOARD_IP:?the Tailscale IP of the mini; set it in deploy/local.env (MagicDNS does not resolve here)}"
 OTLP_ENDPOINT="http://${MINI_TS_IP}:4318"
-HOST_NAME="example-laptop-otel"  # per-machine split label in Grafana (host_name)
+HOST_NAME="${CLAUDE_USAGE_OTEL_HOST_NAME:?per-machine split label in Grafana (host_name); set it in deploy/local.env}"
 SETTINGS="${HOME}/.claude/settings.json"
 
 command -v jq >/dev/null || { echo "ERROR: jq not found. brew install jq" >&2; exit 1; }

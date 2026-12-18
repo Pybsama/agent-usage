@@ -1,5 +1,15 @@
 # agent-usage
 
+**A fresh clone is `agent-usage`; the author's own checkouts are still
+`claude-usage`, the project's earlier name, on purpose.** Claude Code derives a
+project's slug from its directory, and four tables key on `project` —
+`messages`, `message_text`, `pipeline_event` and `merge_confirm` — with
+`message_text` backing an external-content FTS index whose row order is
+load-bearing. Renaming an existing checkout would split this tool's own history
+into two unrelated projects on its own dashboard. So on those machines the
+dashboard's own row reads `claude-usage`, and the hardcoded hook paths keep
+working; the paths and project names in the tests and docs spell it that way.
+
 **Desktop panel:** Show Claude Code and Codex quotas in Ubuntu's top panel or
 the macOS menu bar. [Install the desktop clients](desktop/README.md).
 
@@ -82,6 +92,13 @@ dashboard from a Claude Code `SessionStart` hook with `scripts/ensure-serve.sh`.
 The service targets say so rather than failing on a missing binary.
 
 ## Quick start
+
+**Before installing anything on a second machine**, copy
+`deploy/local.env.example` to `deploy/local.env` (gitignored) and fill in this
+deployment's real addresses. The capture installer and the telemetry script
+REFUSE to run without it rather than fall back to a default: a default address
+that is wrong is a heartbeat aimed at a stranger's tailnet that reports success.
+See [docs/cross-machine.md](./docs/cross-machine.md).
 
 ```bash
 bun install                        # dev types only (no runtime deps)

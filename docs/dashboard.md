@@ -22,7 +22,7 @@ bun run src/main.ts serve --db /path/to/usage.db --port 9000 \
 
 # Loopback + this host's Tailscale address, and NOTHING else — one listener per
 # address in the one process. This is the deployed dashboard host's setting.
-bun run src/main.ts serve --host 127.0.0.1,100.64.0.10
+bun run src/main.ts serve --host 127.0.0.1,<your-tailscale-ip>
 ```
 
 Defaults: `--port 8787`, `--host 0.0.0.0` (reachable over Tailscale from the
@@ -990,7 +990,7 @@ interval takes effect only after `make install` (re-renders the LaunchAgent), no
 `make restart`. `install` reaches `install-serve`, and `deploy` runs the suite
 and a smoke poll before doing the same — so both render the bind address, and on
 **this deployment's** dashboard host both need
-`SERVE_HOST=127.0.0.1,100.64.0.10` to keep the mac pro reaching it — set once
+`SERVE_HOST=127.0.0.1,<your-tailscale-ip>` to keep the mac pro reaching it — set once
 in a gitignored `local.mk` (`SERVE_HOST ?= …`), which the mini carries. On a host
 that serves only itself the default is what you want; see the warning at the top
 of the README before widening it.

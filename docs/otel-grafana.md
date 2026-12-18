@@ -16,7 +16,7 @@ lives in a separate repo (`netgate-monitoring` here); the setup, in short:
   network. Prometheus is *not* exposed — it only gained `--web.enable-remote-write-receiver`
   and stays `127.0.0.1`-only. Alloy's `:4318` is reachable over Tailscale.
 - **Producers:** each machine's `~/.claude/settings.json` `env` block enables
-  telemetry pointed at `http://100.64.0.10:4318` (the mini's Tailscale IP),
+  telemetry pointed at `http://<your-tailscale-ip>:4318` (the mini's Tailscale IP),
   with `host.name` set per machine, **delta** temporality (Alloy converts it to
   cumulative via `otelcol.processor.deltatocumulative`; delta is additive so concurrent
   same-label processes sum correctly — raw cumulative streams collide and break `increase()`),

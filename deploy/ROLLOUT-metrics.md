@@ -5,9 +5,9 @@ Deploy steps for this repo's `/metrics` endpoint (the `src/metrics.ts` render +
 feeding this repo's SQLite store into Grafana; the Prometheus scrape job and
 Grafana dashboard live in the netgate-monitoring repo and are gated on this.
 
-**Runs on:** the Mac mini `example-mini` (100.64.0.10) — the host running the
+**Runs on:** the Mac mini `example-mini` (<your-tailscale-ip>) — the host running the
 serve LaunchAgent (`com.rune.agent-usage-serve`). From the Mac Pro:
-`ssh rune@100.64.0.10` (MagicDNS doesn't resolve on the mini; use the
+`ssh rune@<your-tailscale-ip>` (MagicDNS doesn't resolve on the mini; use the
 Tailscale IP).
 
 **Risk:** low — purely additive (one new route). The existing dashboard,
@@ -55,7 +55,7 @@ tsc and never touches the network.
 > Only run `make install` / `make deploy` if the plist changed — it didn't here,
 > so `make restart` is correct. (Changing `--interval` is the case that needs
 > `install`, since it re-renders the LaunchAgent.) **On the mini, both of those
-> spellings need `SERVE_HOST=127.0.0.1,100.64.0.10`** — both reach `install-serve`, whose
+> spellings need `SERVE_HOST=127.0.0.1,<your-tailscale-ip>`** — both reach `install-serve`, whose
 > default renders `127.0.0.1`, and every check on this page stays green while the
 > mac pro loses the host entirely.
 

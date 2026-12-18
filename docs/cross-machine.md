@@ -641,19 +641,19 @@ run sshd — [`deploy/README.md`](../deploy/README.md) is the table.
 # SERVE_HOST IS NOT OPTIONAL ON THIS HOST. The default renders 127.0.0.1, which
 # is right for a machine that serves only itself and wrong for this one: drop
 # the argument and the mini answers loopback alone, every heartbeat, event and
-# reap POST the mac pro sends to 100.64.0.10:8787 is dropped in a backgrounded
+# reap POST the mac pro sends to <your-tailscale-ip>:8787 is dropped in a backgrounded
 # curl, and the phone stops loading the dashboard. Nothing says so — `make smoke`
 # curls 127.0.0.1 and passes, `make status` shows a live PID.
 #
 # A COMMA LIST, NOT 0.0.0.0: serve binds one listener per address in the one
 # process, so this reaches everything 0.0.0.0 did except the home LAN
-# (192.168.0.10), which had an unauthenticated view of verbatim prompt text.
+# (<your-lan-ip>), which had an unauthenticated view of verbatim prompt text.
 # Substitute this host's own Tailscale address (`tailscale ip -4`).
-make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # renders every placeholder, mkdirs, bootstraps
+make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>   # renders every placeholder, mkdirs, bootstraps
 
 # Better: say it once. A gitignored local.mk in the repo is read by every
 # install/deploy/run, so a bare `make install` keeps the Tailscale bind:
-echo 'SERVE_HOST ?= 127.0.0.1,100.64.0.10' > local.mk
+echo 'SERVE_HOST ?= 127.0.0.1,<your-tailscale-ip>' > local.mk
 
 # ...or the same thing by hand:
 mkdir -p ~/Library/Logs/agent-usage
@@ -686,7 +686,7 @@ a log is missing. `make install-serve` does it for you. Remove a job with
 `launchctl bootout gui/$(id -u)/<label>`.
 
 A **changed plist** needs bootout + bootstrap, not `make restart` (which only
-kickstarts the loaded job): `make install-serve SERVE_HOST=127.0.0.1,100.64.0.10` on the
+kickstarts the loaded job): `make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>` on the
 dashboard host — the argument for the reason above, and every re-render needs it,
 not just the first — and on the Mac Pro an `scp` **from** the mini (there is no
 sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See
@@ -715,13 +715,15 @@ the **Mac Pro**:
 4. **Back on the Mac Pro:** seed the mini's host key and prove auth works, then
    install + start the pusher:
    ```bash
-   ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
+   ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@<your-tailscale-ip> true
    mkdir -p ~/Library/Logs/agent-usage       # belt-and-braces; launchd creates it too
 
-   # Fetch the plist FROM the mini. There is no checkout on this machine to
-   # `cp` from, and no sshd here for the mini to push it into — macpro -> mini
-   # is the only direction that works, and it is the one the transport uses.
-   scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist \
+   # Fetch the RENDERED plist FROM the mini, after `make render-hand-plists`
+   # there has filled deploy/local.env's address into deploy/rendered/. There
+   # is no checkout on this machine to `cp` from, and no sshd here for the
+   # mini to push it into — macpro -> mini is the only direction that works,
+   # and it is the one the transport uses.
+   scp rune@<your-tailscale-ip>:/Users/rune/source/private/claude-usage/deploy/rendered/com.rune.agent-usage-push.plist \
        ~/Library/LaunchAgents/
 
    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push.plist
@@ -731,8 +733,9 @@ the **Mac Pro**:
 
 The push job needs neither bun nor a repo checkout on the Mac Pro — just
 `/usr/bin/rsync` and that one plist (which is why it has to be fetched rather
-than copied out of a clone). If the mini's Tailscale IP / username / home
-path differ from `rune@100.64.0.10:/Users/rune/...`, edit the plist target.
+than copied out of a clone). The mini's Tailscale IP comes from deploy/local.env
+through `make render-hand-plists`; if the username or home path differ from
+`rune@…:/Users/rune/...`, edit the plist's paths.
 The dashboard host still needs the same `cleanupPeriodDays` for its own local
 tree and the `serve` job — that's it. Every 10 minutes the Mac Pro pushes into
 `data/remote/macpro/` and the mini's `serve` ingests it within `--interval`.
@@ -881,7 +884,7 @@ off (fixed 2026-07-07):
    `accept` still requires the device to be authenticated on the tailnet; it
    only drops the per-session browser check, which is the right trade for
    unattended machine-to-machine jobs. Takes effect immediately, nothing to
-   restart. Verify: `ssh rune@100.64.0.10 'echo ok'` prints just `ok` with
+   restart. Verify: `ssh rune@<your-tailscale-ip> 'echo ok'` prints just `ok` with
    no `# Authentication checked with Tailscale SSH` banner.
 
 Disabling key expiry alone is **not** enough — the SSH check prompt comes back

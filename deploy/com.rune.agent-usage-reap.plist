@@ -31,16 +31,21 @@
   holds a handful of files — and it makes no network call at all when there is
   nothing to report beyond the pass report itself.
 
-  Install (per-user LaunchAgent, on the Mac Pro). No make target and no
-  __PLACEHOLDER__s — like the push job this is hand-installed on a machine the
-  dashboard's Makefile never runs on (see deploy/README.md):
+  Install (per-user LaunchAgent, on the Mac Pro). Unlike the push job, this one
+  RUNS out of a checkout on the host it is installed on — see ProgramArguments
+  below — so its dashboard address and port placeholders are rendered right
+  there. Both come from that checkout's deploy/local.env (gitignored,
+  per-deployment) or from the environment; `bash deploy/install-capture-scripts.sh`
+  prints this recipe with the values it resolved already filled in, and that
+  printed copy is the one to follow:
     mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
-    cp deploy/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/
+    CLAUDE_USAGE_DASHBOARD_IP=<your-tailscale-ip> CLAUDE_USAGE_DASHBOARD_PORT=<dashboard-port> make render-hand-plists
+    cp deploy/rendered/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-reap.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-reap   # run once now
 
   Verify it is alive (from either machine):
-    curl -s http://100.64.0.10:8787/api/live | jq '.hosts[] | {host, lastReaperIso, reaperExamined, reaperReaped, reaperRefused}'
+    curl -s http://<your-tailscale-ip>:<dashboard-port>/api/live | jq '.hosts[] | {host, lastReaperIso, reaperExamined, reaperReaped, reaperRefused}'
   `lastReaperIso` is what distinguishes "ran, saw zero" from "has not run since
   Tuesday" — a healthy pass reaps nothing and would otherwise leave no trace.
 
@@ -49,7 +54,8 @@
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.agent-usage-reap
 
-  If your home dir, checkout path, or the mini's Tailscale IP differ, edit below.
+  If your home dir or checkout path differ, edit below; the address and port
+  come from the render.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -68,7 +74,7 @@
     <!-- The dashboard host. The script derives both /api/event (where `gone`
          goes) and /api/reaper (the pass report) from this one base. -->
     <key>CLAUDE_USAGE_BASE_URL</key>
-    <string>http://100.64.0.10:8787</string>
+    <string>http://__DASHBOARD_IP__:__DASHBOARD_PORT__</string>
   </dict>
 
   <!-- One reaper interval. See the note above: this is the number the

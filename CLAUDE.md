@@ -126,3 +126,13 @@ separate deployment (`netgate-monitoring`); don't add OTel plumbing here.
   ordinary morning. See `docs/rate-limits.md#the-copilot-monthly-card`.
 - `claude-usage.json` is the real (gitignored) sync config; commit changes to
   `claude-usage.example.json` instead.
+- `deploy/local.env` holds this deployment's real addresses (gitignored;
+  `deploy/local.env.example` is tracked). The capture installer, the telemetry
+  script and `make render-hand-plists` all load it through `deploy/local-env.sh`
+  and REFUSE rather than default — there is no address default anywhere else in
+  the tree.
+- The author's checkouts keep the directory name `claude-usage` (README says
+  why), so the paths and rendered project names in tests and docs spell it that
+  way: one spelled `agent-usage`, or another repo's artifact renamed, is wrong.
+  `test/local-env.test.ts`'s rename guard catches the path shapes and a list of
+  known phrases (`BAD_IDIOMS`), not every spelling.

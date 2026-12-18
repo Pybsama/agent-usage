@@ -11,7 +11,7 @@
   otherwise), and a host that must be reachable over Tailscale from another
   machine says so out loud:
 
-    make install-serve SERVE_HOST=127.0.0.1,100.64.0.10
+    make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>
 
   A comma list binds one listener per address, which is how that host reaches
   Tailscale without also reaching the home LAN; 0.0.0.0 (every interface) still

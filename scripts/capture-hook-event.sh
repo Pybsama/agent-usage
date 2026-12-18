@@ -75,7 +75,7 @@ trap 'exit 0' EXIT
 # deliberately injecting context.
 exec >/dev/null 2>&1
 
-URL="${CLAUDE_USAGE_EVENT_URL:-http://100.64.0.10:8787/api/event}"
+URL="${CLAUDE_USAGE_EVENT_URL:-http://127.0.0.1:8787/api/event}"
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 
 command -v jq >/dev/null 2>&1 || exit 0

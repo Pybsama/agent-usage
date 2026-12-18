@@ -6,9 +6,10 @@
 // re-register anyone's tests three times.
 //
 // THE HYGIENE RULE THESE HELPERS EXIST TO ENFORCE. Two of the three scripts
-// POST, and their URL defaults point at the LIVE dashboard
-// (http://100.64.0.10:8787/api/…). A test that forgot to override one would
-// not fail — it would quietly write to production. So `oneShotServer()` below
+// POST. Their URL defaults are `http://127.0.0.1:8787` — which is NOT a safe
+// address here: on the dashboard host that is the live server, so the default
+// is production, and the installed hooks on every other host carry the real
+// dashboard's address. So `oneShotServer()` below
 // is the only way these tests are meant to obtain a URL, and every `run()`
 // helper seeds the env var with a refused loopback address before spreading the
 // caller's overrides on top, so the failure mode of forgetting is a connection

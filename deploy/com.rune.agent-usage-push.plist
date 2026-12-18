@@ -33,16 +33,18 @@
     3. Enable Remote Login on the MINI (System Settings > General > Sharing >
        Remote Login, or `sudo systemsetup -setremotelogin on` on the mini).
     4. Seed the mini's host key so the first unattended run doesn't block:
-         ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
+         ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@<your-tailscale-ip> true
 
-  Install (per-user LaunchAgent, on the Mac Pro). THERE IS NO make TARGET FOR
-  THIS: this machine has no checkout and no bun, which is also why the paths
-  below are hardcoded rather than __PLACEHOLDER__s — nothing here could render
-  them. FETCH the file from the mini (there is nothing local to `cp` from, and
-  no sshd here for the mini to push into — macpro -> mini is the direction that
-  works, and is the one the transport below already uses):
+  Install (per-user LaunchAgent, on the Mac Pro). The mini's address lives in
+  deploy/local.env, which is gitignored and per-deployment, and this deployment
+  keeps the filled-in copy on the MINI — so the file is RENDERED THERE (`make
+  render-hand-plists` fills the dashboard-IP placeholder below from
+  deploy/local.env into deploy/rendered/) and FETCHED from there (no sshd here
+  for the mini to push into — macpro -> mini is the direction that works, and is
+  the one the transport below already uses). The paths stay literal: nothing
+  here could render them.
     mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
-    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist ~/Library/LaunchAgents/
+    scp rune@<your-tailscale-ip>:/Users/rune/source/private/claude-usage/deploy/rendered/com.rune.agent-usage-push.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push   # run once now
   Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md);
@@ -52,8 +54,8 @@
   Uninstall:
     launchctl bootout gui/$(id -u)/com.rune.agent-usage-push
 
-  If your home dir / username / the mini's Tailscale IP differ, edit the paths
-  and the rune@100.64.0.10 target below.
+  If your home dir / username differ, edit the paths below; the mini's
+  Tailscale IP is deploy/local.env's CLAUDE_USAGE_DASHBOARD_IP.
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -102,7 +104,7 @@
       if /usr/bin/rsync -az --delete --timeout=120 \
           -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes" \
           /Users/rune/.claude/projects/ \
-          rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/remote/macpro/; then
+          rune@__DASHBOARD_IP__:/Users/rune/source/private/claude-usage/data/remote/macpro/; then
         mv "$T" "$S"
       else
         rm -f "$T"; exit 1

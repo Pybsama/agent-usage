@@ -28,3 +28,9 @@ __pycache__/
 
 # Per-host Makefile overrides (e.g. the dashboard host's SERVE_HOST). See Makefile.
 /local.mk
+
+# This deployment's real addresses: the Tailscale IP, the dashboard host's
+# name, the OTel split label. deploy/rendered/ holds the hand-installed plists
+# with those values rendered in.
+deploy/local.env
+deploy/rendered/

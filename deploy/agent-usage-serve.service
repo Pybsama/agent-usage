@@ -11,7 +11,7 @@
 # install-serve` renders unless told otherwise); a host that must be reachable
 # over Tailscale names that address too:
 #
-#   make install-serve SERVE_HOST=127.0.0.1,100.64.0.10
+#   make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>
 #
 # This unit had NO --host at all until the placeholder existed, and `serve`
 # defaults to 0.0.0.0 (DEFAULT_HOST in src/main.ts) — so it bound every

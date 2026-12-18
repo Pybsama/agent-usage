@@ -13,10 +13,10 @@ on a machine the dashboard's Makefile never runs on.
 | `com.rune.agent-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__`, `__CONFIG_FLAG__`, `__CONFIG_PATH__` | yes (it runs `bun run src/main.ts`) | `make install-serve` **on macOS** |
 | `agent-usage-serve.service` | a **Linux** dashboard host — the systemd counterpart of the plist above | `__BUN__`, `__REPO__`, `__HOST__`, `__CONFIG_ARGS__` | yes | `make install-serve` **on Linux** |
 | `com.rune.agent-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
-| `com.rune.agent-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
-| `com.rune.agent-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | none — hardcoded paths | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
+| `com.rune.agent-usage-push.plist` | the **source** machine (Mac Pro) | `__DASHBOARD_IP__` — rendered on the mini by `make render-hand-plists`, then fetched | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
+| `com.rune.agent-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | `__DASHBOARD_IP__` — rendered on the mini by `make render-hand-plists`, then fetched | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
 | `com.rune.agent-usage-confirm-export.plist` | the **laptop** (EMPLOYER checkouts + an SSO-authorized `gh`) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__CONFIG_PATH__`, `__HOME__` | **yes** — it runs `bun run src/main.ts confirm-export` | `make install-confirm-export` **on the laptop** |
-| `com.rune.agent-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
+| `com.rune.agent-usage-reap.plist` | any non-dashboard host | `__DASHBOARD_IP__`, `__DASHBOARD_PORT__` — rendered in that checkout by `make render-hand-plists` | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
 
 The serve job is **one job with two spellings**, not two jobs: `make
 install-serve` picks by `uname -s`, and `test/deploy-units.test.ts` fails the
@@ -115,7 +115,7 @@ picked up until the job is re-bootstrapped from the rendered file:
 ```bash
 cd /Users/rune/source/private/claude-usage
 git pull --ff-only origin main
-make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # mkdir logdir, re-render, bootout, bootstrap
+make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>   # mkdir logdir, re-render, bootout, bootstrap
 make status             # a live PID, not a non-zero exit code
 make logs               # startup line in the NEW location
 ```
@@ -128,9 +128,9 @@ alone — `make smoke` still passes, and the mac pro stops seeing it.
 
 The value is a **comma list, not `0.0.0.0`**: one listener per address in the one
 process. `127.0.0.1` keeps the smoke probe, `ensure-serve.sh` and the local
-browser; `100.64.0.10` (this host's Tailscale address — `tailscale ip -4`)
+browser; `<your-tailscale-ip>` (this host's Tailscale address — `tailscale ip -4`)
 keeps the mac pro and the phone. What it drops is the home LAN
-(`192.168.0.10`), which `0.0.0.0` served an unauthenticated dashboard of
+(`<your-lan-ip>`), which `0.0.0.0` served an unauthenticated dashboard of
 verbatim prompt text to. After re-rendering, check all four: loopback yes,
 Tailscale yes, LAN **refused**, phone over Tailscale yes.
 
@@ -139,7 +139,7 @@ order is load-bearing:
 
 ```bash
 make backup             # ~1.1 GiB snapshot; keeps the newest 3, see Backups below
-make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # the new code creates the (empty) table
+make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>   # the new code creates the (empty) table
 make backfill-search    # IMMEDIATELY after — see below
 ```
 
@@ -164,9 +164,12 @@ so `scp <plist> macpro:...` cannot work and never could. Pull it instead, from
 the Mac Pro, over the same mini-ward ssh the push transport already uses:
 
 ```bash
-# ON THE MAC PRO — pull the plist from the mini (macpro -> mini is the
+# ON THE MINI first: render the hand-installed plists from deploy/local.env
+# into deploy/rendered/ (gitignored):
+#   make render-hand-plists
+# ON THE MAC PRO — pull the RENDERED plist from the mini (macpro -> mini is the
 # direction that works; the reverse has no sshd to talk to):
-scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist \
+scp rune@<your-tailscale-ip>:/Users/rune/source/private/claude-usage/deploy/rendered/com.rune.agent-usage-push.plist \
     ~/Library/LaunchAgents/
 
 # still on the Mac Pro:
@@ -177,9 +180,10 @@ launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push
 tail -f ~/Library/Logs/agent-usage/agent-usage-push.err.log
 ```
 
-If that key is not set up for interactive use, fetching the file from GitHub (or
-pasting it into an editor) works just as well — the plist is text and carries no
-secret. What does not work is any instruction that ssh's *into* the Mac Pro.
+If that key is not set up for interactive use, pasting the rendered file into an
+editor works just as well — the plist is text and carries no secret. The copy
+on GitHub does not: it is the template, and its `__DASHBOARD_IP__` does not
+resolve. Nor does any instruction that ssh's *into* the Mac Pro.
 
 **Verifying the push job after a log-path change:** the push is *silent when
 idle by design* (it skips the ssh entirely when nothing changed), so an empty log

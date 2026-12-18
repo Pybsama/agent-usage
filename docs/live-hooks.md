@@ -161,7 +161,7 @@ filled in — for you to paste:
         "hooks": [
           {
             "type": "command",
-            "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://100.64.0.10:8787/api/attention\" \"/Users/rune/source/private/claude-usage/scripts/capture-needs-attention.sh\""
+            "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://<your-tailscale-ip>:8787/api/attention\" \"/Users/rune/source/private/claude-usage/scripts/capture-needs-attention.sh\""
           }
         ]
       }

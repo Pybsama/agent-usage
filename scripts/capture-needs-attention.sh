@@ -33,7 +33,7 @@
 #           "hooks": [
 #             {
 #               "type": "command",
-#               "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://100.64.0.10:8787/api/attention\" /ABS/PATH/scripts/capture-needs-attention.sh"
+#               "command": "CLAUDE_USAGE_ATTENTION_URL=\"http://<your-tailscale-ip>:8787/api/attention\" /ABS/PATH/scripts/capture-needs-attention.sh"
 #             }
 #           ]
 #         }
@@ -65,7 +65,7 @@
 # so a hook environment with a stripped PATH is not something it can survive.)
 set -euo pipefail
 
-URL="${CLAUDE_USAGE_ATTENTION_URL:-http://100.64.0.10:8787/api/attention}"
+URL="${CLAUDE_USAGE_ATTENTION_URL:-http://127.0.0.1:8787/api/attention}"
 # Self-throttle, mirroring the heartbeat capture's stamp-file design. The hook
 # fires once per prompt, so in normal operation this never trips; it is the
 # guard against a hook wired into something that loops. It is a stamp file, not

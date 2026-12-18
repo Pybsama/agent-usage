@@ -397,9 +397,11 @@ answers.
 Every one of them is **hermetic**: the URL and stamp/snapshot-dir env seams are
 overridden on every spawn. For the two that POST, `run()` seeds the URL with a
 refused loopback address *before* spreading the caller's overrides, because
-their defaults point at the live dashboard
-(`http://100.64.0.10:8787/api/…`) — a test that forgot to override one would
-not fail, it would quietly write to production. `capture-ratelimits.sh` makes no
+their defaults point at the loopback dashboard
+(`http://127.0.0.1:8787/api/…`) — on the dashboard host that is the live one,
+where a test that forgot to override one would not fail, it would quietly write
+to production. Elsewhere nothing usually listens there, and the capture
+scripts drop a refused post silently. `capture-ratelimits.sh` makes no
 network call at all; its hazard is the snapshot *directory*, whose default is
 `<repo>/data/ratelimits` — the very dir the running server reads — so `run()`
 there always points it at a fresh temp dir instead.

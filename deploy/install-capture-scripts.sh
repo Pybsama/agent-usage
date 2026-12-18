@@ -8,7 +8,7 @@
 #
 # ON A HOST THAT IS NOT THIS DEPLOYMENT'S, say which machine serves the
 # dashboard — see the CLAUDE_USAGE_DASHBOARD_* block below the header. The
-# default is `example-mini`, and a mismatch fails silently.
+# value comes from deploy/local.env, and a mismatch fails silently.
 #
 # WHAT IT WIRES
 #   1. capture-ratelimits.sh      -> the account's 5h / weekly usage-limit
@@ -55,8 +55,9 @@
 # heartbeat to a machine that already had the rate-limit capture works.
 set -euo pipefail
 
-# WHICH MACHINE SERVES THE DASHBOARD. The defaults are this deployment's, and
-# every other one has to say so — nothing here can infer it.
+# WHICH MACHINE SERVES THE DASHBOARD. There is NO default: the values come
+# from deploy/local.env (gitignored; copy deploy/local.env.example) or from the
+# environment, and nothing here can infer them.
 #
 # Getting it wrong is SILENT, which is why these are overridable rather than
 # merely documented. The branch below compares `hostname -s` against
@@ -81,14 +82,28 @@ set -euo pipefail
 # machine whose dashboard host is genuinely on another port. See
 # docs/live-hooks.md step 1 for the full table and for why ensure-serve.sh is
 # the one that turns a partial move into a second server on 8787.
-MINI_TS_IP="${CLAUDE_USAGE_DASHBOARD_IP:-100.64.0.10}"        # the dashboard host's Tailscale IP
-DASHBOARD_HOSTNAME="${CLAUDE_USAGE_DASHBOARD_HOSTNAME:-example-mini}"  # `hostname -s` of the machine serving :8787
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# deploy/local.env supplies the topology, through the one loader all three
+# callers share: a NON-EMPTY value in the environment wins over the file, a CR
+# from a CRLF file is stripped, and a value that cannot be an address or a node
+# name is refused by name.
+# shellcheck source=deploy/local-env.sh
+. "$REPO/deploy/local-env.sh"
+agent_usage_load_local_env "$REPO"
+MINI_TS_IP="${CLAUDE_USAGE_DASHBOARD_IP:-}"                    # the dashboard host's Tailscale IP
+DASHBOARD_HOSTNAME="${CLAUDE_USAGE_DASHBOARD_HOSTNAME:-}"      # `hostname -s` of the machine serving :8787
 DASHBOARD_PORT="${CLAUDE_USAGE_DASHBOARD_PORT:-8787}"  # where it ALREADY listens; see above
+if [ -z "$MINI_TS_IP" ] || [ -z "$DASHBOARD_HOSTNAME" ]; then
+  echo "ERROR: CLAUDE_USAGE_DASHBOARD_IP and CLAUDE_USAGE_DASHBOARD_HOSTNAME are not set." >&2
+  echo "  Put them in $REPO/deploy/local.env (copy deploy/local.env.example) or in the environment." >&2
+  echo "  There is no default: a guessed value aims every heartbeat at an address on someone else's tailnet, silently." >&2
+  exit 1
+fi
 
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 CLAUDE_DIR="${HOME}/.claude"
 STATUSLINE="${CLAUDE_DIR}/statusline.sh"
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 command -v jq >/dev/null || { echo "ERROR: jq not found. brew install jq" >&2; exit 1; }
 
@@ -357,7 +372,12 @@ else
   echo "REAPER — install the launchd job that notices sessions that died without"
   echo "saying so (kill -9 and Ctrl-C emit no SessionEnd on either machine):"
   echo "  mkdir -p ~/Library/Logs/agent-usage"
-  echo "  cp ${REPO}/deploy/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/"
+  # The IP and port are PASSED, not looked up again. `make render-hand-plists` reads
+  # deploy/local.env or the environment, and this script has already resolved
+  # which -- so handing it the value works on a host that has the file and on
+  # one that was given the values explicitly.
+  echo "  (cd ${REPO} && CLAUDE_USAGE_DASHBOARD_IP=${MINI_TS_IP} CLAUDE_USAGE_DASHBOARD_PORT=${DASHBOARD_PORT} make render-hand-plists)"
+  echo "  cp ${REPO}/deploy/rendered/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/"
   echo "  launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-reap.plist"
   echo "  launchctl kickstart -k gui/\$(id -u)/com.rune.agent-usage-reap"
   echo "TWO paths inside that plist are hardcoded and may need editing:"

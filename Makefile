@@ -72,7 +72,7 @@ endef
 # default is still 0.0.0.0 — this is the installed, unattended, restarts-forever
 # copy, which is the one worth making you say it:
 #
-#   make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # + Tailscale
+#   make install-serve SERVE_HOST=127.0.0.1,<your-tailscale-ip>   # + Tailscale
 #
 # A COMMA LIST, NOT 0.0.0.0, is the reachable spelling worth reaching for: serve
 # binds one listener per address in the one process, so naming loopback and this
@@ -87,13 +87,13 @@ endef
 # the failure this variable exists to make deliberate, and it does not care
 # which of the three names you reached it by:
 #
-#   make deploy SERVE_HOST=127.0.0.1,100.64.0.10
-#   make install SERVE_HOST=127.0.0.1,100.64.0.10
+#   make deploy SERVE_HOST=127.0.0.1,<your-tailscale-ip>
+#   make install SERVE_HOST=127.0.0.1,<your-tailscale-ip>
 #
 # A HOST THAT ALWAYS SERVES TAILSCALE says so once, in a gitignored local.mk
 # next to this file, and every re-render picks it up:
 #
-#   SERVE_HOST ?= 127.0.0.1,100.64.0.10
+#   SERVE_HOST ?= 127.0.0.1,<your-tailscale-ip>
 #
 # The mini lost its Tailscale bind on 2026-10-06 to an install run without the
 # argument. A SERVE_HOST on the command line or in the environment still wins
@@ -190,7 +190,8 @@ endif
 # NOT /tmp, which is where all
 # four plists pointed until this: macOS purges /tmp on boot and periodically
 # thereafter, so the log covering the crash was routinely gone before anyone
-# looked, and a stray `/tmp/agent-usage-*.log` owned by another user would make
+# looked, and a stray log file of the same name under /tmp, owned by another
+# user, would make
 # the job fail to start with no log to say so. `~/Library/Logs/<app>` is the
 # platform's own answer — per-user, permission-scoped, survives reboots, and it
 # is where Console.app already looks. Outside the repo on purpose: logs must not
@@ -527,6 +528,28 @@ install-confirm-export: ## Laptop only: render + load the 10-minute EMPLOYER mer
 	@launchctl bootout $(DOMAIN)/$(CONFIRM_EXPORT_LABEL) 2>/dev/null || true
 	@launchctl bootstrap $(DOMAIN) $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist
 	@echo "Loaded $(CONFIRM_EXPORT_LABEL); output in $(LOGDIR)/agent-usage-confirm-export.{out,err}.log"
+
+# The three HAND-INSTALLED plists (push, push-opencode, reap) are loaded by
+# hand on a producer host; no target here installs them. `make
+# render-hand-plists` renders them from deploy/local.env (or the environment)
+# into deploy/rendered/ (gitignored), on the checkout each plist's comment
+# block names, and they are copied or fetched from there. __DASHBOARD_IP__ is
+# the placeholder in all three, and
+# the reaper also takes __DASHBOARD_PORT__ (8787 unless the loader says
+# otherwise); the paths are literal.
+LOCAL_ENV := $(REPO)/deploy/local.env
+HAND_PLISTS := com.rune.agent-usage-push.plist com.rune.agent-usage-push-opencode.plist com.rune.agent-usage-reap.plist
+.PHONY: render-hand-plists
+render-hand-plists: ## Render the hand-installed plists from deploy/local.env into deploy/rendered/
+	@test -f "$(LOCAL_ENV)" || test -n "$$CLAUDE_USAGE_DASHBOARD_IP" || { echo "make: $(LOCAL_ENV) is missing — copy deploy/local.env.example and fill in the real values" >&2; exit 1; }
+	@. "$(REPO)/deploy/local-env.sh"; agent_usage_load_local_env "$(REPO)" || exit 1; \
+	test -n "$$CLAUDE_USAGE_DASHBOARD_IP" || { echo "make: CLAUDE_USAGE_DASHBOARD_IP is empty in $(LOCAL_ENV) and unset in the environment" >&2; exit 1; }; \
+	mkdir -p "$(REPO)/deploy/rendered"; \
+	for p in $(HAND_PLISTS); do \
+	  sed -e "s#__DASHBOARD_IP__#$$CLAUDE_USAGE_DASHBOARD_IP#g" -e "s#__DASHBOARD_PORT__#$${CLAUDE_USAGE_DASHBOARD_PORT:-8787}#g" "$(REPO)/deploy/$$p" > "$(REPO)/deploy/rendered/$$p" || exit 1; \
+	  if grep -q '__[A-Z_][A-Z_]*__' "$(REPO)/deploy/rendered/$$p"; then echo "make: unrendered placeholder in $$p: $$(grep -o '__[A-Z_][A-Z_]*__' "$(REPO)/deploy/rendered/$$p" | sort -u | tr '\n' ' ')" >&2; exit 1; fi; \
+	  echo "rendered deploy/rendered/$$p"; \
+	done
 
 # Kept as the old spelling: the README and deploy/ROLLOUT-metrics.md both say
 # `make install`, and the muscle memory on both hosts is older than either.

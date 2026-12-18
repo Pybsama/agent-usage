@@ -74,7 +74,7 @@
 # only thing that could ever notice the session again.
 set -uo pipefail
 
-BASE="${CLAUDE_USAGE_BASE_URL:-http://100.64.0.10:8787}"
+BASE="${CLAUDE_USAGE_BASE_URL:-http://127.0.0.1:8787}"
 EVENT_URL="${CLAUDE_USAGE_EVENT_URL:-${BASE}/api/event}"
 REAPER_URL="${CLAUDE_USAGE_REAPER_URL:-${BASE}/api/reaper}"
 REG_DIR="${CLAUDE_USAGE_REGISTRY_DIR:-$HOME/.local/state/agent-usage/sessions}"

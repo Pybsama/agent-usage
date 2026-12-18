@@ -93,19 +93,20 @@
     1-4. Already done by com.rune.agent-usage-push — the same key, the same
          authorized_keys entry, the same seeded host key.
     5. Make the landing dir on the MINI:
-         ssh rune@100.64.0.10 mkdir -p /Users/rune/source/private/claude-usage/data/opencode
+         ssh rune@<your-tailscale-ip> mkdir -p /Users/rune/source/private/claude-usage/data/opencode
     6. On the MINI, point the config at it WITH THE HOST LABEL:
          "opencodeDb": { "path": "data/opencode/macpro.db", "host": "macpro" }
        The object form is what files the rows under the machine that RAN
        opencode; a bare string would file them under the mini (see
        src/config.ts's opencodeDb and main.ts's opencodeSource).
 
-  Install (per-user LaunchAgent, on the Mac Pro). THERE IS NO make TARGET FOR
-  THIS, for com.rune.agent-usage-push's reason: this machine has no checkout and
-  no bun, which is also why the paths below are hardcoded rather than
-  __PLACEHOLDER__s.
+  Install (per-user LaunchAgent, on the Mac Pro), the way com.rune.agent-usage-push
+  is installed: RENDERED on the mini (`make render-hand-plists` fills the
+  dashboard-IP placeholder below from deploy/local.env into deploy/rendered/)
+  and FETCHED from there. The paths stay literal: nothing here could render
+  them.
     mkdir -p ~/Library/Logs/agent-usage
-    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push-opencode.plist ~/Library/LaunchAgents/
+    scp rune@<your-tailscale-ip>:/Users/rune/source/private/claude-usage/deploy/rendered/com.rune.agent-usage-push-opencode.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push-opencode.plist
     launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push-opencode   # run once now
   Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md).
@@ -205,7 +206,7 @@
       if /usr/bin/rsync -az --timeout=300 \
           -e "ssh -i /Users/rune/.ssh/id_ed25519_claude_usage_push -o IdentitiesOnly=yes -o UseKeychain=yes -o AddKeysToAgent=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o BatchMode=yes" \
           "$SNAP" \
-          rune@100.64.0.10:/Users/rune/source/private/claude-usage/data/opencode/macpro.db; then
+          rune@__DASHBOARD_IP__:/Users/rune/source/private/claude-usage/data/opencode/macpro.db; then
         mv "$T" "$S"
       else
         rm -f "$T"; exit 1
