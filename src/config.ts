@@ -158,7 +158,7 @@ export interface SyncConfig {
    * It used to say opencode was macpro-local forever: the database was never
    * rsynced and the mini must never grow a row with `provider <> 'claude'`. It
    * now is rsynced — one `.backup` snapshot pushed by a LaunchAgent of its own
-   * (`deploy/com.rune.claude-usage-push-opencode.plist`), because MDM forbids
+   * (`deploy/com.rune.agent-usage-push-opencode.plist`), because MDM forbids
    * an SSH server on the laptop so the mini cannot pull — and the dashboard host
    * serves both corpora.
    *

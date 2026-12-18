@@ -9,7 +9,7 @@ const SCRIPT = join(import.meta.dir, "..", "scripts", "verify-counts.ts");
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-verify-counts-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-verify-counts-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

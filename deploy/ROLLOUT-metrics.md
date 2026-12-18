@@ -1,12 +1,12 @@
 # Rollout checklist — `/metrics` Prometheus endpoint
 
 Deploy steps for this repo's `/metrics` endpoint (the `src/metrics.ts` render +
-`/metrics` route on the serve process). This is the claude-usage half of
+`/metrics` route on the serve process). This is the agent-usage half of
 feeding this repo's SQLite store into Grafana; the Prometheus scrape job and
 Grafana dashboard live in the netgate-monitoring repo and are gated on this.
 
 **Runs on:** the Mac mini `example-mini` (100.64.0.10) — the host running the
-serve LaunchAgent (`com.rune.claude-usage-serve`). From the Mac Pro:
+serve LaunchAgent (`com.rune.agent-usage-serve`). From the Mac Pro:
 `ssh rune@100.64.0.10` (MagicDNS doesn't resolve on the mini; use the
 Tailscale IP).
 

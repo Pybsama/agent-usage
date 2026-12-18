@@ -26,7 +26,7 @@ let dir: string;
 let root: string;
 let file: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-review-sinks-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-review-sinks-"));
   root = join(dir, "projects");
   const sub = join(root, "-repo", SESSION, "subagents");
   mkdirSync(sub, { recursive: true });

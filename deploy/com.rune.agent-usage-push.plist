@@ -2,7 +2,7 @@
 <!--
   launchd job: PUSH this machine's Claude transcripts to the dashboard host.
 
-  This is the inverse of com.rune.claude-usage-sync (the pull). It exists because
+  This is the inverse of com.rune.agent-usage-sync (the pull). It exists because
   MDM compliance forbids running an SSH server (Remote Login) on the MacBook
   Pro ("Mac Pro"), so the always-on mini can no longer pull from it. Instead this
   machine acts as an *outbound* rsync/ssh client and pushes into the mini's
@@ -41,16 +41,16 @@
   them. FETCH the file from the mini (there is nothing local to `cp` from, and
   no sshd here for the mini to push into — macpro -> mini is the direction that
   works, and is the one the transport below already uses):
-    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
-    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
-    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
+    mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
+    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push   # run once now
   Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md);
   the mini's `make restart` cannot touch this job.
 
-  Logs: ~/Library/Logs/claude-usage/claude-usage-push.{out,err}.log
+  Logs: ~/Library/Logs/agent-usage/agent-usage-push.{out,err}.log
   Uninstall:
-    launchctl bootout gui/$(id -u)/com.rune.claude-usage-push
+    launchctl bootout gui/$(id -u)/com.rune.agent-usage-push
 
   If your home dir / username / the mini's Tailscale IP differ, edit the paths
   and the rune@100.64.0.10 target below.
@@ -59,7 +59,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-push</string>
+  <string>com.rune.agent-usage-push</string>
 
   <!-- The guard: skip the SSH connection entirely when nothing under
        ~/.claude/projects changed since the last successful push. The stamp is
@@ -123,8 +123,8 @@
        belt-and-braces for the mode, not a prerequisite. On this host the err
        log is the only thing that reports a broken push. -->
   <key>StandardOutPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push.out.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-push.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push.err.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-push.err.log</string>
 </dict>
 </plist>

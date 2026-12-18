@@ -16,7 +16,7 @@ import { PIPELINE_MARKERS_VERSION, type PipelineEvent } from "../src/pipeline-ma
 import { SqliteStore } from "../src/store";
 import { startServer } from "../src/server";
 
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r13-3-fix1-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r13-3-fix1-"));
 const E2E = "/acme/meadow-e2e-tests";
 const FAKT = "/acme/billing-component";
 const API = "/acme/meadow-api";

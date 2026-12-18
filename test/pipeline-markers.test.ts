@@ -815,7 +815,7 @@ describe("pipeline marker events", () => {
   });
 
   test("a re-scan from byte 0 writes no second row", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pipeline-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-pipeline-"));
     try {
       const store = new SqliteStore(join(dir, "p.db"), { host: "h" });
       makeScanner(store, isProjectRoot).scan([hosted]);
@@ -1827,7 +1827,7 @@ describe("the mandated statements still mint (markers v12)", () => {
    *
    * The repo qualifier is `[A-Za-z][\w./-]{0,30}` — 31 characters, which holds
    * every repo coordinate the corpus and the mandate use (`muninn`,
-   * `claude-usage`, `acme/meadow-api`) and is bounded so the qualifier cannot
+   * `agent-usage`, `acme/meadow-api`) and is bounded so the qualifier cannot
    * itself become the free-text slot the grammar just closed. It is also not
    * load-bearing on its own: whatever it admits still has to be followed by
    * `#\d`.

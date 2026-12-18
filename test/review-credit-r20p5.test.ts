@@ -24,7 +24,7 @@ const E2E = "example-org/meadow-e2e-tests";
 const COMPOSE = "example-org/meadow-docker-compose";
 const API = "example-org/meadow-api";
 const ctx = { sourceFile: "main", isProjectRoot: () => false, fallbackProject: "/Users/rune/source/acme/meadow-api", host: "h" };
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r20p5-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r20p5-"));
 
 /** One tool_use block through the real extractor. */
 function extract(

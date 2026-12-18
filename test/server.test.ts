@@ -60,7 +60,7 @@ let running: RunningServer;
 let base: string;
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-server-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-server-"));
   store = new SqliteStore(join(dir, "srv.db"), { host: "test-host" });
   const scanner = new UsageScanner({
     isProjectRoot: (p) => ROOTS.has(p),
@@ -322,7 +322,7 @@ describe("GET /api/recent-series?window=fivehour with a snapshot", () => {
     resetsAt: number,
     capturedAgoSec: number,
   ): Promise<string> => {
-    const dir = mkdtempSync(join(tmpdir(), `claude-usage-5h-${tag}-`));
+    const dir = mkdtempSync(join(tmpdir(), `agent-usage-5h-${tag}-`));
     dirs.push(dir);
     const st = new SqliteStore(join(dir, "f.db"), { host: "test-host" });
     stores.push(st);
@@ -458,7 +458,7 @@ describe("GET /api/concurrency", () => {
   };
 
   beforeAll(async () => {
-    cdir = mkdtempSync(join(tmpdir(), "claude-usage-conc-"));
+    cdir = mkdtempSync(join(tmpdir(), "agent-usage-conc-"));
     cstore = new SqliteStore(join(cdir, "c.db"), { host: "test-host" });
     // Session A's main loop runs continuously from 50 to 20 minutes ago (rows
     // every 2 min, inside the 5-min gap), with two subagents overlapping it
@@ -583,7 +583,7 @@ describe("GET /metrics", () => {
 
 describe("newestFileMtimeMs (transport freshness probe)", () => {
   test("finds the newest file at any depth, and null for an empty/absent tree", () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-mtime-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-mtime-"));
     expect(newestFileMtimeMs(join(d, "does-not-exist"))).toBeNull();
     expect(newestFileMtimeMs(d)).toBeNull(); // exists, holds no file
 
@@ -608,8 +608,8 @@ describe("newestFileMtimeMs (transport freshness probe)", () => {
     // only real file was from 2020 and a link to a 2026 file elsewhere: the
     // probe reported 2026, i.e. "the transport is current" about a transport
     // that had landed nothing in six years.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-symlink-"));
-    const outside = mkdtempSync(join(tmpdir(), "claude-usage-outside-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-symlink-"));
+    const outside = mkdtempSync(join(tmpdir(), "agent-usage-outside-"));
 
     const stale = join(d, "really-landed.jsonl");
     writeFileSync(stale, "x");
@@ -636,7 +636,7 @@ describe("newestFileMtimeMs (transport freshness probe)", () => {
     // makes `time() - metric` negative — permanently under any threshold, so
     // the staleness alert is not merely wrong, it is DISARMED, and stays
     // disarmed until someone finds and deletes the file.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-future-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-future-"));
     const f = join(d, "skewed.jsonl");
     writeFileSync(f, "x");
     const year2096 = new Date("2096-01-01T00:00:00Z");
@@ -957,7 +957,7 @@ describe("GET /api/session-prompts", () => {
     });
 
   beforeAll(async () => {
-    pdir = mkdtempSync(join(tmpdir(), "claude-usage-prompts-"));
+    pdir = mkdtempSync(join(tmpdir(), "agent-usage-prompts-"));
     pstore = new SqliteStore(join(pdir, "p.db"), { host: "test-host" });
 
     // The shared multi-turn fixture, referenced by a RELATIVE path so the
@@ -1670,7 +1670,7 @@ describe("GET /api/session-tools", () => {
     });
 
   beforeAll(async () => {
-    tdir = mkdtempSync(join(tmpdir(), "claude-usage-tools-"));
+    tdir = mkdtempSync(join(tmpdir(), "agent-usage-tools-"));
     tstore = new SqliteStore(join(tdir, "t.db"), { host: "test-host" });
 
     // Main session: multi-block lines, a repeated tool, a prototype-poisoning
@@ -1927,7 +1927,7 @@ describe("GET /api/session-extras", () => {
     });
 
   beforeAll(async () => {
-    xdir = mkdtempSync(join(tmpdir(), "claude-usage-extras-"));
+    xdir = mkdtempSync(join(tmpdir(), "agent-usage-extras-"));
     xstore = new SqliteStore(join(xdir, "x.db"), { host: "test-host" });
 
     // The main fixture: a mixed-effort session, two ai-title lines (the LAST
@@ -2352,7 +2352,7 @@ describe("GET /api/session-agent", () => {
   const tool = (name: string) => ({ type: "tool_use", id: "tu", name, input: {} });
 
   beforeAll(async () => {
-    adir = mkdtempSync(join(tmpdir(), "claude-usage-agent-"));
+    adir = mkdtempSync(join(tmpdir(), "agent-usage-agent-"));
     astore = new SqliteStore(join(adir, "a.db"), { host: "test-host" });
 
     // 1. Session-nested layout: …/<sessionId>/subagents/agent-<id>.jsonl.
@@ -2717,7 +2717,7 @@ describe("GET /api/session-agent?steps=1 and /api/session-agent-step", () => {
   const WT = "/Users/rune/source/private/claude-usage/.claude/worktrees/agent-b1";
 
   beforeAll(async () => {
-    sdir = mkdtempSync(join(tmpdir(), "claude-usage-steps-"));
+    sdir = mkdtempSync(join(tmpdir(), "agent-usage-steps-"));
     sstore = new SqliteStore(join(sdir, "s.db"), { host: "test-host" });
 
     // The numbering below is SHARED with the `/api/session-agent` suite above and
@@ -3589,7 +3589,7 @@ describe("GET /api/session-agent?agent=main", () => {
   ];
 
   beforeAll(async () => {
-    mdir = mkdtempSync(join(tmpdir(), "claude-usage-mainloop-"));
+    mdir = mkdtempSync(join(tmpdir(), "agent-usage-mainloop-"));
     mstore = new SqliteStore(join(mdir, "m.db"), { host: "test-host" });
 
     // 1. `k1` — one file. Everything the main-loop filter has to decide is in
@@ -6283,7 +6283,7 @@ describe("headScan", () => {
   };
 
   beforeAll(() => {
-    hdir = mkdtempSync(join(tmpdir(), "claude-usage-headscan-"));
+    hdir = mkdtempSync(join(tmpdir(), "agent-usage-headscan-"));
   });
   afterAll(() => rmSync(hdir, { recursive: true, force: true }));
 
@@ -6367,7 +6367,7 @@ describe("GET /api/session-titles", () => {
   const LONG_PROMPT = "Refactor the session list ".repeat(10).trim().slice(0, 250);
 
   beforeAll(async () => {
-    tdir = mkdtempSync(join(tmpdir(), "claude-usage-titles-"));
+    tdir = mkdtempSync(join(tmpdir(), "agent-usage-titles-"));
     tstore = new SqliteStore(join(tdir, "t.db"), { host: "test-host" });
 
     // A plain session with one long typed prompt.
@@ -6932,7 +6932,7 @@ describe("GET /api/pipeline", () => {
  */
 describe("serve writes merge_confirm off its ingest tick (v15)", () => {
   test("a server start confirms a merge from the local checkout", async () => {
-    const sdir = mkdtempSync(join(tmpdir(), "claude-usage-serveconfirm-"));
+    const sdir = mkdtempSync(join(tmpdir(), "agent-usage-serveconfirm-"));
     const repo = join(sdir, "repo");
     mkdirSync(repo);
     const git = (...args: string[]) => {
@@ -6993,7 +6993,7 @@ describe("serve writes merge_confirm off its ingest tick (v15)", () => {
  */
 describe("a tick that throws still fires the merge_confirm refresh (v15 fix round 1)", () => {
   test("the refresh runs in the tick's finally", async () => {
-    const sdir = mkdtempSync(join(tmpdir(), "claude-usage-throwconfirm-"));
+    const sdir = mkdtempSync(join(tmpdir(), "agent-usage-throwconfirm-"));
     const repo = join(sdir, "repo");
     mkdirSync(repo);
     const git = (...args: string[]) => {

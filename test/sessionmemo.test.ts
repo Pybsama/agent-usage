@@ -17,7 +17,7 @@ let dir: string;
 let path: string;
 let store: SqliteStore;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-sessionmemo-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-sessionmemo-"));
   path = join(dir, "u.db");
   store = new SqliteStore(path, { host: "h" });
 });
@@ -193,7 +193,7 @@ describe("a foreign commit landing DURING a memoized read", () => {
 describe("dirt sinks are released", () => {
 
   test("refreshing with A, B, A leaves A's memo fed by A's local writes", () => {
-    const fixDir = mkdtempSync(join(tmpdir(), "claude-usage-sessionmemo-aba-"));
+    const fixDir = mkdtempSync(join(tmpdir(), "agent-usage-sessionmemo-aba-"));
     const a = new SqliteStore(join(fixDir, "a.db"), { host: "mini" });
     const b = new SqliteStore(join(fixDir, "b.db"), { host: "mini" });
     try {
@@ -232,7 +232,7 @@ describe("dirt sinks are released", () => {
 
 describe("PlanRollupIndex wiring, over a real SqliteStore", () => {
   test("the second refresh reads no clean session, and the payload equals the memo-off one", () => {
-    const fixDir = mkdtempSync(join(tmpdir(), "claude-usage-sessionmemo-wire-"));
+    const fixDir = mkdtempSync(join(tmpdir(), "agent-usage-sessionmemo-wire-"));
     const real = new SqliteStore(join(fixDir, "u.db"), { host: "mini" });
     try {
       seedPlanStore(real);

@@ -24,7 +24,7 @@ import {
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-provenance-facts-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-provenance-facts-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

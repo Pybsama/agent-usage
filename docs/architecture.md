@@ -1,6 +1,6 @@
 # Layout: every file and what it is for
 
-> Part of the [claude-usage docs](../README.md#documentation).
+> Part of the [agent-usage docs](../README.md#documentation).
 
 
 | File | Purpose |
@@ -99,7 +99,7 @@
 | `scripts/capture-ratelimits.sh` | Status-line hook: write a rate-limit snapshot per refresh |
 | `scripts/capture-session-heartbeat.sh` | Status-line hook: POST this session's live heartbeat to `/api/heartbeat` |
 | `scripts/capture-needs-attention.sh` | **Notification** hook: POST a stamp saying this session is waiting for a human, to `/api/attention` |
-| `scripts/capture-hook-event.sh` | **Ten hook events** (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`, `SessionEnd`, `PreCompact`, `PostCompact`): POST a ~350-byte told-state event to `/api/event`, including the row's tool tail (one capped scalar out of `tool_input` — never the object), and write/refresh this session's entry in the host-local registry at `~/.local/state/claude-usage/sessions/<sessionId>` (deleted on `SessionEnd`). Always exits 0 — a non-zero `PreToolUse` hook blocks the user's tool call |
+| `scripts/capture-hook-event.sh` | **Ten hook events** (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, `SubagentStop`, `SessionEnd`, `PreCompact`, `PostCompact`): POST a ~350-byte told-state event to `/api/event`, including the row's tool tail (one capped scalar out of `tool_input` — never the object), and write/refresh this session's entry in the host-local registry at `~/.local/state/agent-usage/sessions/<sessionId>` (deleted on `SessionEnd`). Always exits 0 — a non-zero `PreToolUse` hook blocks the user's tool call |
 | `scripts/live-attach.sh` | **Attach server**: one `ttyd` on the tailnet IP serving `zmx attach <name>` via `?arg=`, which is what the live panel's per-row **attach** link opens. Basic auth from `TTYD_CREDENTIAL` (`user:pass`) is **required** — it serves a writable shell that will attach to any session named in the URL, so with no credential it **refuses to start** (exit 1); `TTYD_ALLOW_NOAUTH=1` is the explicit, typed opt-out |
 | `scripts/reap-sessions.sh` | **Pid reaper** (every 60 s under launchd on a push-only host): read the session registry, ask the OS which claude pids are still alive, POST `gone` for the dead and a pass report to `/api/reaper`. The dashboard host runs the same sweep in-process |
 | `deploy/opencode-wiki-stamp.js` | The opencode half of the wiki stamp, one `export default { id, setup, server }` object for both generations: `server()` gives v1 (measured on 1.19.0) a `tool.execute.after` hook for `edit`/`write`/`apply_patch`, and `setup()` registers v2's `ctx.tool.hook("execute.after")` for `edit`/`write`/`patch` (returning early on 1.19's reduced ctx). Both walk `parentID` to the root session — `client.session.get` on v1, `ctx.session.get` on v2 — and shell out to `scripts/wiki-stamp.ts`. Copied to `~/.config/opencode/plugins/` by hand. **The default object is its only export** — when the default is not an object with `id`/`server`, v1 loads every exported function as a plugin of its own, and on 1.18.30 a named helper took out a whole session; with this object default 1.19.0 calls only `default.server()`, and the rule stays for loaders that fall back to walking the exports |

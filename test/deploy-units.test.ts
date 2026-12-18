@@ -1,7 +1,7 @@
 // The two service definitions must not drift.
 //
-// `deploy/com.rune.claude-usage-serve.plist` (launchd, macOS) and
-// `deploy/claude-usage-serve.service` (systemd, Linux) describe the SAME job,
+// `deploy/com.rune.agent-usage-serve.plist` (launchd, macOS) and
+// `deploy/agent-usage-serve.service` (systemd, Linux) describe the SAME job,
 // and the Makefile renders whichever one this host uses. Nothing else compares
 // them: CI runs `plutil -lint` on the plist and has no systemd to check the
 // unit with — `systemd-analyze verify` does not exist on the macOS runner — so
@@ -21,8 +21,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const DEPLOY = join(import.meta.dir, "..", "deploy");
-const PLIST = readFileSync(join(DEPLOY, "com.rune.claude-usage-serve.plist"), "utf8");
-const UNIT = readFileSync(join(DEPLOY, "claude-usage-serve.service"), "utf8");
+const PLIST = readFileSync(join(DEPLOY, "com.rune.agent-usage-serve.plist"), "utf8");
+const UNIT = readFileSync(join(DEPLOY, "agent-usage-serve.service"), "utf8");
 const MAKEFILE = readFileSync(join(import.meta.dir, "..", "Makefile"), "utf8");
 // Read for ONE claim: that `serve`'s no-flag default really is 0.0.0.0, which is
 // what makes an absent `--host` in either template a LAN exposure rather than a
@@ -360,14 +360,14 @@ describe("the serve job's PATH (round-12 PR A, fix round 1)", () => {
 });
 
 describe("the laptop's confirm-export job", () => {
-  const EXPORT = readFileSync(join(DEPLOY, "com.rune.claude-usage-confirm-export.plist"), "utf8").replace(
+  const EXPORT = readFileSync(join(DEPLOY, "com.rune.agent-usage-confirm-export.plist"), "utf8").replace(
     /<!--[\s\S]*?-->/g,
     "",
   );
   const args = [...EXPORT.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => m[1]!);
 
   test("it writes the export INSIDE the tree the push job rsyncs, under the name the mini reads", () => {
-    const push = readFileSync(join(DEPLOY, "com.rune.claude-usage-push.plist"), "utf8");
+    const push = readFileSync(join(DEPLOY, "com.rune.agent-usage-push.plist"), "utf8");
     expect(push).toContain("/Users/rune/.claude/projects/ \\");
     expect(args).toContain("confirm-export");
     expect(args[args.indexOf("--out") + 1]).toBe("__HOME__/.claude/projects/.claude-usage-confirm-export.json");

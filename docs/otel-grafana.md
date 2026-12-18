@@ -1,6 +1,6 @@
 # The companion live-metrics setup (OpenTelemetry → Grafana)
 
-> Part of the [claude-usage docs](../README.md#documentation). The stack
+> Part of the [agent-usage docs](../README.md#documentation). The stack
 > described first is not built or deployed from this repo — it is the other half
 > of the picture, recorded here because the two are read together. The last
 > section *is* this repo: the `/metrics` endpoint the dashboard serves itself.

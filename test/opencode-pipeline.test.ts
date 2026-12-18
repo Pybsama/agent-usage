@@ -31,7 +31,7 @@ let db: Database;
 let n = 0;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-opencode-pipeline-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-opencode-pipeline-"));
   ocPath = join(dir, "opencode.db");
   db = new Database(ocPath, { create: true });
   db.exec(`CREATE TABLE session (id text PRIMARY KEY, parent_id text, directory text, title text,

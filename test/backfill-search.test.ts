@@ -31,7 +31,7 @@ const line = (obj: object) => JSON.stringify(obj) + "\n";
 let dir: string;
 let root: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-backfill-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-backfill-"));
   root = join(dir, "projects");
   mkdirSync(root, { recursive: true });
 });

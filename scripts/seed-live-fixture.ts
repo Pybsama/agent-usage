@@ -99,7 +99,7 @@ const busy = {
   sessionCostUSD: 8.64,
   sessionDurationMs: 20 * 60_000,
   sessionName: "Improve the live view on iPhone 15",
-  zmxSession: "claude-usage",
+  zmxSession: "agent-usage",
   capturedAt: now,
 };
 

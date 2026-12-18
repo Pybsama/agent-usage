@@ -29,7 +29,7 @@ import type { UsageRow } from "../src/parse";
 
 const dirs: string[] = [];
 function tmp(tag: string): string {
-  const d = mkdtempSync(join(tmpdir(), `claude-usage-${tag}-`));
+  const d = mkdtempSync(join(tmpdir(), `agent-usage-${tag}-`));
   dirs.push(d);
   return d;
 }

@@ -24,7 +24,7 @@ const composed = (events: PipelineEvent[]) => events.filter((e) => e.kind === "s
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-v31-fix1-b3-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-v31-fix1-b3-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

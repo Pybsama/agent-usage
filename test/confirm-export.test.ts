@@ -28,7 +28,7 @@ import { PIPELINE_MARKERS_VERSION, type PipelineEvent } from "../src/pipeline-ma
 import { SqliteStore } from "../src/store";
 import { parseConfig } from "../src/config";
 
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-confirm-export-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-confirm-export-"));
 
 const ghList = (prs: { number: number; title: string; oid: string | null }[]) =>
   JSON.stringify(

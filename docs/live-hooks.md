@@ -1,6 +1,6 @@
 # Live-session rollout: hooks, forwarding and the pid reaper
 
-> Part of the [claude-usage docs](../README.md#documentation). What the panel
+> Part of the [agent-usage docs](../README.md#documentation). What the panel
 > does with these events is [live-sessions.md](./live-sessions.md).
 
 Do this on **every machine** whose sessions should appear in the LIVE panel,
@@ -38,7 +38,7 @@ including the dashboard host — the capture scripts are what produce the signal
    |---|---|
    | `Makefile` `run` | `--port 8787` |
    | `Makefile` `SMOKE_URL` | `http://127.0.0.1:8787/api/summary` |
-   | `deploy/com.rune.claude-usage-serve.plist` | `<string>8787</string>` |
+   | `deploy/com.rune.agent-usage-serve.plist` | `<string>8787</string>` |
    | `src/main.ts` | `const DEFAULT_PORT = 8787` — what a bare `serve` uses |
    | `scripts/ensure-serve.sh` | `PORT="${CLAUDE_USAGE_PORT:-8787}"` |
 
@@ -74,7 +74,7 @@ including the dashboard host — the capture scripts are what produce the signal
    warning). See [cross-machine.md](./cross-machine.md#config).
 
 4. **On a push-only host only**, install the reaper job
-   (`deploy/com.rune.claude-usage-reap.plist`) — the dashboard host sweeps
+   (`deploy/com.rune.agent-usage-reap.plist`) — the dashboard host sweeps
    in-process and needs nothing. See
    [The pid reaper](#the-pid-reaper-sessions-that-die-without-saying-so) for
    what it does and [`deploy/README.md`](../deploy/README.md) for the per-host
@@ -330,7 +330,7 @@ every `make restart`.
 Every hook event writes a tiny file naming the claude pid that owns the session:
 
 ```
-~/.local/state/claude-usage/sessions/<sessionId>
+~/.local/state/agent-usage/sessions/<sessionId>
   pid=43437                          $CLAUDE_PID, verified `comm == claude`
   start=Fri Jul  3 22:26:02 2026     ps -o lstart= — the pid-reuse guard
   boot=1783110258                    kern.boottime's sec — the reboot guard
@@ -345,7 +345,7 @@ id, never by pid**: `/clear` mints a new session id on the same claude process
 (both ids measured on pid 43437), so a pid names no single session.
 
 Every 60 s — in-process on the dashboard host, under launchd
-(`deploy/com.rune.claude-usage-reap.plist`) on a push-only one — the sweep judges
+(`deploy/com.rune.agent-usage-reap.plist`) on a push-only one — the sweep judges
 each entry and POSTs `gone` for the dead — **one batched `ps` and one `pgrep`
 per pass**, off the event loop, never one probe per entry. A pid is dead if its
 boot generation is stale (after a reboot every recorded pid is a coincidence —

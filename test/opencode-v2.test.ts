@@ -70,7 +70,7 @@ function open(tables: { v1: boolean; v2: boolean }) {
 }
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-opencode-v2-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-opencode-v2-"));
   path = join(dir, "opencode.db");
   seq = 0;
 });

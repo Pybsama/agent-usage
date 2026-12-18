@@ -34,7 +34,7 @@
 // It used to be LOCAL-ONLY BY RULING — never synced to the dashboard host.
 // RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup` snapshot
 // of the opencode database IS now pushed to the dashboard host by
-// `deploy/com.rune.claude-usage-push-opencode.plist`, and
+// `deploy/com.rune.agent-usage-push-opencode.plist`, and
 // `config.opencodeDb`'s object form `{ path, host }` is what files its rows
 // under the machine that RAN opencode rather than the one ingesting them. The
 // consequence for this module is narrow and worth stating: on a host

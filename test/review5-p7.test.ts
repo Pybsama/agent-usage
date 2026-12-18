@@ -74,9 +74,9 @@ describe("D5 guard: --rebuild refuses while a serve may write the target", () =>
 
   test("served DB with the job loaded and the port silent: refused, naming the job", async () => {
     const db = join(dir, "usage.db");
-    const job = () => ({ loaded: true, name: "gui/501/com.rune.claude-usage-serve", db });
+    const job = () => ({ loaded: true, name: "gui/501/com.rune.agent-usage-serve", db });
     await expect(assertRebuildNotServed(db, db, 8787, probes({ job }))).rejects.toThrow(
-      /job loaded: gui\/501\/com\.rune\.claude-usage-serve serves/,
+      /job loaded: gui\/501\/com\.rune\.agent-usage-serve serves/,
     );
     // Arguments unreadable: the job is taken to serve this config's DB.
     const blind = () => ({ loaded: true, name: "j", db: null });

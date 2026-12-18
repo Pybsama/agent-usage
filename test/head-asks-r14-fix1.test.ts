@@ -19,7 +19,7 @@ import { SqliteStore } from "../src/store";
 
 const MUNINN = "/Users/rune/source/private/muninn";
 const REPO_URLS = { [MUNINN]: "RuneLind/muninn" };
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r14-fix1-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r14-fix1-"));
 const HOUR = 3_600_000;
 
 describe("V6: a read-only open of a pre-18 database", () => {

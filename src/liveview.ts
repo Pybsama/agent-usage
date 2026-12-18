@@ -3214,7 +3214,7 @@ export function liveRow(
   //
   // `/api/live`'s title precedence ends in the basename of the session's cwd
   // (routes.ts), which is the string `projectLabel` just rendered one cell to
-  // the left — so an UNTITLED session drew `claude-usage  claude-usage` and
+  // the left — so an UNTITLED session drew `agent-usage  agent-usage` and
   // told the reader nothing twice. Untitled is rarer than it was — a command
   // WITH arguments and a leading `<pasted_content …>` envelope are both titles
   // now (`firstUserTextFromEntry`), which is 113 sessions' worth of the corpus

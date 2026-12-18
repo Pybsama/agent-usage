@@ -2482,7 +2482,7 @@ export async function tailScan(
  * exactly `handoff`. This module is the other end of that contract: the Handoff
  * panel in the session drill-down reads the fence back out and offers it for
  * exact-formatting copy, which is why the clipboard copy was retired from the
- * skill (2026-08-25) — claude-usage gives handoffs history instead of one
+ * skill (2026-08-25) — agent-usage gives handoffs history instead of one
  * overwritable slot.
  *
  * SO THE INFO STRING IS A VERSIONED CONTRACT, same discipline as the gate

@@ -1,12 +1,12 @@
 {
-  "name": "claude-usage",
+  "name": "agent-usage",
   "version": "0.1.0",
   "type": "module",
   "description": "Parse ~/.claude/projects transcripts into per-project Claude Code token usage and cost.",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/RuneLind/claude-usage.git"
+    "url": "git+https://github.com/RuneLind/agent-usage.git"
   },
   "author": "Rune Lind <rulind@gmail.com>",
   "module": "src/index.ts",

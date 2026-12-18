@@ -24,7 +24,7 @@ import {
 } from "../src/pipeline-ledger";
 import { SqliteStore } from "../src/store";
 
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r13-3-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r13-3-"));
 
 const ghPr = (number: number, author: string | null, mergedBy: string | null, headRefName = `b${number}`) => ({
   number,

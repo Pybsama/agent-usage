@@ -46,7 +46,7 @@ function usage(sessionId: string, ts: string, model: string, input: number, outp
 }
 
 beforeEach(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-jira-keys-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-jira-keys-"));
   s = new SqliteStore(join(dir, "usage.db"), { host: "macpro", knownHosts: ["mini", "macpro"] });
 
   // `shared` names TESTLOOP-1 and TESTLOOP-2 and counts in full under both.

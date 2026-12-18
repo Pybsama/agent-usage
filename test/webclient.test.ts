@@ -3167,7 +3167,7 @@ describe("the card's used-% resolution", () => {
 // mimir-shaped plan directory — the same code path `/api/live` runs — and only
 // the surrounding session row (state, cost, model) is fixture.
 describe("the live panel's plan strip", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-strip-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-strip-"));
   let store: SqliteStore;
   let index: LivePlanIndex;
   /** The same index with no muninn base — the strip that has nothing to click. */

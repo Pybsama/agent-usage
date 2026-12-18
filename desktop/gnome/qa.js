@@ -50,7 +50,7 @@ async function check() {
     const monitor = Main.layoutManager.primaryMonitor;
     if (x < monitor.x || y < monitor.y || x + actor.width > monitor.x + monitor.width || y + actor.height > monitor.y + monitor.height)
         throw new Error('Popup extends beyond the display');
-    const file = Gio.File.new_for_path(GLib.getenv('USAGE_SCREENSHOT') ?? '/tmp/claude-usage-gnome.png');
+    const file = Gio.File.new_for_path(GLib.getenv('USAGE_SCREENSHOT') ?? '/tmp/agent-usage-gnome.png');
     const stream = file.replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
     await new Shell.Screenshot().screenshot(false, stream);
     stream.close(null);
@@ -99,7 +99,7 @@ async function check() {
             if (JSON.stringify([color.red, color.green, color.blue]) !== JSON.stringify(expectedColors[i]))
                 throw new Error(`Wrong computed bar color at ${percentages[i]}%`);
         }
-        const colorStream = Gio.File.new_for_path('/tmp/claude-usage-gnome-colors.png').replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        const colorStream = Gio.File.new_for_path('/tmp/agent-usage-gnome-colors.png').replace(null, false, Gio.FileCreateFlags.REPLACE_DESTINATION, null);
         await new Shell.Screenshot().screenshot(false, colorStream);
         colorStream.close(null);
         print('PASS: computed GNOME bar colors at 49%, 50%, 80%, 84%; screenshot saved');

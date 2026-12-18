@@ -8,7 +8,7 @@ import { API_SESSION, REAL_JIRA, writeApiRequestTranscript } from "./api-request
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-api-ingest-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-api-ingest-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

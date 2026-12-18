@@ -1,6 +1,6 @@
 # Tests and CI
 
-> Part of the [claude-usage docs](../README.md#documentation).
+> Part of the [agent-usage docs](../README.md#documentation).
 
 `test/codex-ingest.test.ts` uses a sanitized structurally realistic golden
 rollout. It covers repeat/increase and component-specific reset accounting,

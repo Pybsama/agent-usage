@@ -384,7 +384,7 @@ function estimateLimit(costUsed: number, tokensUsed: number, usedPct: number) {
 //      the spans that contain it.
 //   2. `PRAGMA data_version` (same mark) — SQLite's own flag for "another
 //      CONNECTION committed". The serve job is NOT the only writer to this file:
-//      `deploy/com.rune.claude-usage-sync.plist` runs `main.ts sync` in its own
+//      `deploy/com.rune.agent-usage-sync.plist` runs `main.ts sync` in its own
 //      process every 600 s, and delivering the sleeping Mac Pro's backlog is its
 //      entire purpose. The whole mark costs 10-25 µs, and in the steady state
 //      this number never moves.

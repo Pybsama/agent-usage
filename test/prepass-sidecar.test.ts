@@ -51,7 +51,7 @@ let root: string;
 let side: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-sidecar-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-sidecar-"));
   root = join(dir, "remote");
   mkdirSync(root);
   side = join(dir, "prepass-memo.json");

@@ -1,4 +1,4 @@
-# claude-usage
+# agent-usage
 
 **Desktop panel:** Show Claude Code and Codex quotas in Ubuntu's top panel or
 the macOS menu bar. [Install the desktop clients](desktop/README.md).
@@ -117,8 +117,8 @@ inside the Makefile.
 
 `bun test` transpiles but does **not** type-check; `make test` is the gate.
 Restart the dashboard with `make restart`, never `pkill` + `bun run` — it runs
-as a managed job (`com.rune.claude-usage-serve` under launchd,
-`claude-usage-serve` under systemd), and a hand-started process is not it.
+as a managed job (`com.rune.agent-usage-serve` under launchd,
+`agent-usage-serve` under systemd), and a hand-started process is not it.
 
 ## What it does
 

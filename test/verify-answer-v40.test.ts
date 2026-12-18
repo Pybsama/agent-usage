@@ -51,7 +51,7 @@ const contentFor = (c: { channel: string; text: string }) =>
 const verifyRows = (c: { channel: string; text: string }) =>
   pipelineEventsFromEntry(entry(contentFor(c)), ctx, newPipelineScanState()).filter((e) => e.kind === "gate-verify");
 
-const dir = mkdtempSync(join(tmpdir(), "claude-usage-v40-"));
+const dir = mkdtempSync(join(tmpdir(), "agent-usage-v40-"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const REFUSAL =
   "PreToolUse:Agent hook error: [bash ~/.claude/skills/hooks/verify-gate-deny.sh]: Launch DENIED — a verify pass handed back with no verify line stated since: P3 fix round 1.";

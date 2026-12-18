@@ -8,7 +8,7 @@ import type { UsageRow } from "../src/parse";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-sync-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-sync-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

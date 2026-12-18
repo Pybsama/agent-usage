@@ -175,7 +175,7 @@ extract() { # $1 key, $2 budget
 
 record() { # $1 reason, $2 session ref (may be empty)
   local state ts
-  state="${WIKI_STAMP_STATE_DIR:-${HOME:-}/.local/state/claude-usage}"
+  state="${WIKI_STAMP_STATE_DIR:-${HOME:-}/.local/state/agent-usage}"
   mkdir -p "$state" 2>/dev/null || return 0
   ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ -n "$2" ]; then

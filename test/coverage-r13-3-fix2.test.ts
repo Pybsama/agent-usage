@@ -172,7 +172,7 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
   };
 
   test("GET /api/plans and GET /api/pipeline read the same remote export's heads", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-r13-3-fix2-srv-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-r13-3-fix2-srv-"));
     const store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
     seedReview(store);
     const remoteRoot = join(dir, "remote");
@@ -217,7 +217,7 @@ describe("item 2: the plan rollup reads the head refs /api/pipeline reads", () =
   });
 
   test("a branch-target review in another session credits #41 on the plan page and on the ledger alike", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-r13-3-fix2-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-r13-3-fix2-"));
     try {
       const store = new SqliteStore(join(dir, "usage.db"), { host: "mini" });
       seedReview(store);

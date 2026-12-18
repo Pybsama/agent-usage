@@ -9203,7 +9203,7 @@ if (typeof document !== "undefined") {
   if (document.getElementById("app")) mount();
   else
     console.warn(
-      "claude-usage: no #app element in the document — the dashboard did not " +
+      "agent-usage: no #app element in the document — the dashboard did not " +
         "boot. Expected only when this module is imported outside the browser " +
         "shell (a test); on the page it means the shell HTML is broken.",
     );

@@ -73,7 +73,7 @@ describe("seriesBucketMinutes: the shared bucket ladder", () => {
 // field never emitted, the gate consulted on the wrong signal — and none of
 // those is visible to a test that hands a `plan` object to a renderer.
 describe("GET /api/live: the plan strip", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-live-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-live-"));
   let store: SqliteStore;
   let running: RunningServer;
   let unconfigured: RunningServer;
@@ -220,7 +220,7 @@ describe("GET /api/live: the plan strip", () => {
 // warmed on the tick, a window silently defaulted to a fortnight, a PR link
 // guessed), and none of that is visible to a test of the pure builder.
 describe("GET /api/plans: the rollup route", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plans-route-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plans-route-"));
   let store: SqliteStore;
   let running: RunningServer;
   let unconfigured: RunningServer;

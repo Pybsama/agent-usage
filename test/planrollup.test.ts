@@ -176,7 +176,7 @@ describe("the payload types live in the browser-safe module", () => {
 });
 
 describe("the rollup, built the way the ingest tick builds it", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-rollup-"));
   let store: SqliteStore;
   let index: LivePlanIndex;
   let rollup: PlanRollupIndex;
@@ -460,7 +460,7 @@ describe("the rollup, built the way the ingest tick builds it", () => {
 describe("the operator's to-do list, the census fold and the configured flag", () => {
   // Its own store: these rows change the slated plan's merge and leg counts,
   // and the describe above pins those.
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-2-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-rollup-2-"));
   let store: SqliteStore;
   let index: LivePlanIndex;
   let payload: PlansPayload;
@@ -530,7 +530,7 @@ describe("the operator's to-do list, the census fold and the configured flag", (
 });
 
 describe("a refresh that THROWS, and the two queries it should not repeat", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-3-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-rollup-3-"));
   let store: SqliteStore;
   let index: LivePlanIndex;
   let planDir = "";
@@ -694,7 +694,7 @@ describe("a refresh that THROWS, and the two queries it should not repeat", () =
 });
 
 describe("verdict-missing reviews ride the rollup beside the findings (ruling E3)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-vm-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-rollup-vm-"));
   let store: SqliteStore;
   let payload: PlansPayload;
 
@@ -743,7 +743,7 @@ describe("verdict-missing reviews ride the rollup beside the findings (ruling E3
 });
 
 describe("a renamed leg: the label is the display name, the join stays on the prompt title", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-plan-rollup-names-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-plan-rollup-names-"));
   const MERGER = "renamed-merger-0001";
   let store: SqliteStore;
 

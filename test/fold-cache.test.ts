@@ -118,7 +118,7 @@ function manySessions(store: SqliteStore, n: number): void {
 }
 
 async function fixture(seed?: (store: SqliteStore) => void): Promise<Fixture> {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-foldcache-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-foldcache-"));
   dirs.push(dir);
   const store = new SqliteStore(join(dir, "fold.db"), { host: "mini" });
   stores.push(store);

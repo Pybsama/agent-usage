@@ -519,8 +519,8 @@ export function assertRebuildScope(args: { roots: string[]; force: boolean }): v
 
 /** serve's default `--port` (`DEFAULT_PORT`, src/main.ts); the guard takes the same flag. */
 export const SERVE_DEFAULT_PORT = 8787;
-const SERVE_LAUNCHD_LABEL = "com.rune.claude-usage-serve";
-const SERVE_SYSTEMD_UNIT = "claude-usage-serve";
+const SERVE_LAUNCHD_LABEL = "com.rune.agent-usage-serve";
+const SERVE_SYSTEMD_UNIT = "agent-usage-serve";
 
 export type PortProbe = "bound" | "closed" | "timeout" | `error:${string}`;
 

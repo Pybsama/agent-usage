@@ -153,7 +153,7 @@ join them in PR 4a/PR 5.
 - Never touches git, and **never restores the file's mtime** — see below.
 
 Skips are recorded one JSON line each in
-`~/.local/state/claude-usage/wiki-stamp-skipped.jsonl`
+`~/.local/state/agent-usage/wiki-stamp-skipped.jsonl`
 (`WIKI_STAMP_STATE_DIR` moves it):
 
 ```json

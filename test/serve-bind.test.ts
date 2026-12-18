@@ -59,7 +59,7 @@ describe("startServer bind addresses", () => {
   let store: SqliteStore;
 
   beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-bind-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-bind-"));
     store = new SqliteStore(join(dir, "bind.db"), { host: "test-host" });
   });
 

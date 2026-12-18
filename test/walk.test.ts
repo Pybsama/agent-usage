@@ -34,7 +34,7 @@ import { jsonlEntryTest, resetEscapedLogForTest } from "../src/walk";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-walk-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-walk-"));
   resetEscapedLogForTest();
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));

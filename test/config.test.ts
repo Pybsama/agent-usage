@@ -353,7 +353,7 @@ describe("absolutizeConfig / loadConfig", () => {
   });
 
   test("loadConfig uses THE CONFIG FILE'S directory, not the process cwd", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-cfg-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-cfg-"));
     try {
       const sub = join(dir, "nested");
       mkdirSync(sub, { recursive: true });

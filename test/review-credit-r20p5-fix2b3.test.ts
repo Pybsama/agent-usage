@@ -23,7 +23,7 @@ const ctx = { sourceFile: "main", isProjectRoot: (p: string) => p === API_DIR, f
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-r20p5-fix2b3-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-r20p5-fix2b3-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

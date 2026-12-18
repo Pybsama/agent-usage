@@ -1,6 +1,6 @@
 # Realtime usage limits (5-hour / weekly / Fable 5)
 
-> Part of the [claude-usage docs](../README.md#documentation).
+> Part of the [agent-usage docs](../README.md#documentation).
 
 The 5-hour and weekly (7-day) usage-limit percentages are **not** in the
 transcripts — the only machine-readable source is the JSON blob Claude Code pipes

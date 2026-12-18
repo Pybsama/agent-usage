@@ -87,7 +87,7 @@ describe("UsageScanner over fixtures", () => {
 describe("self-declared agent types (attributionAgent)", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -315,7 +315,7 @@ describe("incremental offset tracking", () => {
     }) + "\n";
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -390,7 +390,7 @@ describe("the LIVE scan path excludes subagent transcripts from the search corpu
   // different code: `scanFile` decides once per file, before a line is read.
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-scan-text-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-scan-text-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });

@@ -289,7 +289,7 @@ describe("a review launch that reached no row goes to the landed-unledgered row 
 
 describe("the store loads launches naming an exported merge from a session that merged nothing", () => {
   test("meadow-api #3556's session merged nothing; its launch reaches the ledger", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-r16-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-r16-"));
     try {
       const store = new SqliteStore(join(dir, "s.db"), { host: "macpro" });
       const base = { host: "macpro", seq: 0, project: "/acme/meadow-api", markersVersion: 36 };

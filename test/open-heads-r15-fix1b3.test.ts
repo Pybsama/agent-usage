@@ -11,7 +11,7 @@ const T0 = "2026-10-19T12:00:00.000Z";
 const openEntry = (pr: number, login: string) => ({ number: pr, state: "OPEN", headRefName: `b${pr}`, author: { login } });
 
 async function exportWith(openCount: number) {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-r15-fix1b3-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-r15-fix1b3-"));
   try {
     const out = join(dir, CONFIRM_EXPORT_FILE);
     // Colleagues' PRs fill the list: the limit cuts gh's raw answer, before the user filter.

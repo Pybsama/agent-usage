@@ -40,8 +40,8 @@ describe("item 1: a named slice and one slice token are one scope", () => {
     expect(read(q)).toEqual([["meadow-kode-wiki m", 1, 2, false, 4, 1, 1]]);
   });
   test.each([
-    ["claude-usage P3", "claude-usage p3"],
-    ["claude-usage P12a", "claude-usage p12a"],
+    ["agent-usage P3", "agent-usage p3"],
+    ["agent-usage P12a", "agent-usage p12a"],
     ["meadow-kode-wiki M", "meadow-kode-wiki m"],
   ])("`%s` is the scope", (scope, want) => {
     const l = `verify pass (${scope} fix round 2, 3 items): 1 finding, 0 defects (0 injected) — ok`;

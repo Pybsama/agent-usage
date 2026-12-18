@@ -55,7 +55,7 @@ Requires GNOME Shell with headless automation support, `gnome-extensions`,
 `dbus-run-session` and `timeout`. The runner creates separate D-Bus, XDG settings,
 data and runtime directories, times out after 30 seconds (forced termination
 after another 5 seconds if needed), and never restarts
-the user's compositor. Screenshot: `/tmp/claude-usage-gnome.png`.
+the user's compositor. Screenshot: `/tmp/agent-usage-gnome.png`.
 Omit `DESKTOP_QA_PORT` for a read-only smoke test against the running local
 dashboard. With a test port, the harness only changes the synthetic scenarios;
 it refuses production port 8787. The sandbox desktop logs incidental Clutter
@@ -68,7 +68,7 @@ during desktop startup; the dedicated bounded runner avoids that startup gate.
 The GNOME, GTK and web bars use the main dashboard's thresholds: orange at 50%
 used and red at 80%. Boundary tests cover just below and exactly at each
 threshold, including 84% as red, and guard against drift from `limitspanel.ts`.
-GNOME QA checks computed colours and captures `/tmp/claude-usage-gnome-colors.png`.
+GNOME QA checks computed colours and captures `/tmp/agent-usage-gnome-colors.png`.
 GTK can additionally check actual rendered pixels with the synthetic server:
 
 ```sh

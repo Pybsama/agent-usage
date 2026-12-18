@@ -58,7 +58,7 @@ exec >/dev/null 2>&1
 # `cd "/.."` SUCCEEDED, and `|| exit 0` never fired — every session then spawned
 # `bun run //src/main.ts`, which cannot start, leaving a pidfile pointing at a
 # corpse. Silent, permanent, and invisible behind the exit-code invariant.
-# Follow symlinks first: registering `~/bin/claude-usage-serve -> <checkout>` is
+# Follow symlinks first: registering `~/bin/agent-usage-serve -> <checkout>` is
 # an obvious thing to do, and BASH_SOURCE is the path as invoked, so without
 # this the guard below fires and the hook is a silent no-op forever.
 _self="${BASH_SOURCE[0]}"
@@ -90,8 +90,8 @@ REPO="$(CDPATH='' cd "$_dir/.." && pwd)" || exit 0
 # a `git clean` or a moved checkout must not eat them): the platform's per-user
 # log dir on macOS, XDG state dir elsewhere.
 case "$(uname -s)" in
-  Darwin) STATE="$HOME/Library/Logs/claude-usage" ;;
-  *) STATE="${XDG_STATE_HOME:-$HOME/.local/state}/claude-usage" ;;
+  Darwin) STATE="$HOME/Library/Logs/agent-usage" ;;
+  *) STATE="${XDG_STATE_HOME:-$HOME/.local/state}/agent-usage" ;;
 esac
 mkdir -p "$STATE" || exit 0
 
@@ -285,7 +285,7 @@ alive() {
   # Both the resolved path and the path as invoked. `ps` reports argv, which
   # holds whatever was handed to bash, so under the symlinked registration the
   # README advertises the two DIFFER: a sibling session's claim shows up as
-  # `/bin/bash ~/bin/claude-usage-serve` while $_self is the resolved path in the
+  # `/bin/bash ~/bin/agent-usage-serve` while $_self is the resolved path in the
   # checkout. Without BASH_SOURCE here that claim reads as foreign, gets broken,
   # and BOTH sessions spawn — measured 5/5 claim-broken against 5/5 deferred, and
   # 2 servers against 1 in the concurrent form. Do not remove it.

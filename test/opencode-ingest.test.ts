@@ -120,7 +120,7 @@ let dir: string;
 let dbPath: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-opencode-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-opencode-"));
   dbPath = join(dir, "opencode.db");
   const db = new Database(dbPath, { create: true });
   db.exec(readFileSync(FIXTURE, "utf8"));

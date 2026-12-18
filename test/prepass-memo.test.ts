@@ -50,7 +50,7 @@ class MemCursors implements CursorStore {
 let dir: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-prepass-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-prepass-"));
   resetStartCwdMemo();
 });
 

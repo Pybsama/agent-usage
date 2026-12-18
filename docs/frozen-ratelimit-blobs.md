@@ -66,7 +66,7 @@ The mini's read-side filter already discards the MacBook's frozen writes, but
 its capture script keeps producing them until the checkout there is updated.
 Paste this prompt into a Claude Code session on the MacBook:
 
-> In ~/source/private/claude-usage (or wherever the claude-usage repo is
+> In ~/source/private/claude-usage (or wherever the agent-usage repo is
 > checked out — find it if not there): git pull origin main. The pull brings
 > in a fix to scripts/capture-ratelimits.sh that rejects "frozen" rate-limit
 > blobs — idle Claude sessions re-render their status line with rate_limits

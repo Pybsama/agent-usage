@@ -118,9 +118,9 @@ const STALE_MS = 10_000;
 export const LOCK_BASENAME = ".wiki-write.lock";
 export const SKIPPED_BASENAME = "wiki-stamp-skipped.jsonl";
 
-/** `~/.local/state/claude-usage`, overridable so a test can read the record. */
+/** `~/.local/state/agent-usage`, overridable so a test can read the record. */
 export function stateDir(env: Env = process.env): string {
-  return env.WIKI_STAMP_STATE_DIR || join(env.HOME || homedir(), ".local", "state", "claude-usage");
+  return env.WIKI_STAMP_STATE_DIR || join(env.HOME || homedir(), ".local", "state", "agent-usage");
 }
 
 /**

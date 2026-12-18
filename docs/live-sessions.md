@@ -1,6 +1,6 @@
 # Live sessions
 
-> Part of the [claude-usage docs](../README.md#documentation). Installing the
+> Part of the [agent-usage docs](../README.md#documentation). Installing the
 > hooks that feed this panel: [live-hooks.md](./live-hooks.md).
 
 Everything else in this repo is **retrospective**: transcripts land on disk, the scanner
@@ -51,7 +51,7 @@ whole TTL and then came back as a *new* record with none of its history.
    condenses it to ~300 bytes (`session_id`, cwd, model, context %, session cost,
    and `session_name` — the real session title, straight from the blob) and POSTs
    it to the dashboard's `/api/heartbeat`. It self-throttles with a per-session
-   stamp file under `${TMPDIR:-/tmp}/claude-usage-hb-$(id -u)` (uid-suffixed, so
+   stamp file under `${TMPDIR:-/tmp}/agent-usage-hb-$(id -u)` (uid-suffixed, so
    a foreign owner in a shared `/tmp` can't silently disable the throttle) —
    **not** under `~/.claude/projects/`, where a file
    rewritten every 10 s would keep the rsync push job's idle guard from ever
@@ -1341,7 +1341,7 @@ every plan file (the mtime cache starts empty) and pays whatever the page cache
 is missing — **median 165 ms and worst 10,851 ms** over the 75 boots in the
 2026-09-05 log (5 of them over the 1,100 ms budget, next-worst
 3,364 ms), a tail rather than the "0.1-1 s" range this page used to give. A boot
-line is identified as the last `[plans]` line **before** a `Claude Usage
+line is identified as the last `[plans]` line **before** an `Agent Usage
 dashboard on …` banner — the boot tick runs synchronously inside `startServer`
 and the banner is printed after it returns, so the first line *after* a banner is
 the process's second tick; `PLAN_INDEX_BUDGET_MS` owns the rule, the

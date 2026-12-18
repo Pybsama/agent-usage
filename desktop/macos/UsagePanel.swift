@@ -142,7 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         panelFailed = true
         webView.loadHTMLString("""
         <html lang="nb"><meta name="color-scheme" content="light dark"><body style="font:15px -apple-system;padding:28px;line-height:1.7">
-        <h2>Dashbordet er frakoblet</h2><p>Start claude-usage på denne maskinen. Høyreklikk på menylinjen og velg Oppdater når dashbordet kjører.</p></body></html>
+        <h2>Dashbordet er frakoblet</h2><p>Start agent-usage på denne maskinen. Høyreklikk på menylinjen og velg Oppdater når dashbordet kjører.</p></body></html>
         """, baseURL: nil)
     }
 

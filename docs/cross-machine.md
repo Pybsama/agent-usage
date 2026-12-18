@@ -1,6 +1,6 @@
 # Cross-machine collection
 
-> Part of the [claude-usage docs](../README.md#documentation).
+> Part of the [agent-usage docs](../README.md#documentation).
 
 The dashboard runs on one host (the "dashboard host") and gathers every other
 machine's transcripts with rsync over Tailscale. The default is a **pull** (the
@@ -424,7 +424,7 @@ server. In that case invert the transport: the source machine acts as an
 host's `data/remote/<host>/`, and the **dashboard host** runs sshd instead. No
 code changes — the dashboard's `serve` job already ingests `data/remote/<host>/`
 on its `--interval`, so once the pushed files land they're picked up
-automatically. Retire the pull job (`com.rune.claude-usage-sync`) on the
+automatically. Retire the pull job (`com.rune.agent-usage-sync`) on the
 dashboard host; its `sshTarget` in the config becomes unused (only the `root` is
 read for ingest).
 
@@ -432,12 +432,12 @@ The push mirrors the pull — `rsync -az --delete
 ~/.claude/projects/ <dashUser>@<dashIP>:<repo>/data/remote/<host>/`, plus ssh
 keepalives and `--timeout` so a dead link cannot hang the job — installed
 as a LaunchAgent **on the source machine**:
-`deploy/com.rune.claude-usage-push.plist` (its header has the full one-time key +
+`deploy/com.rune.agent-usage-push.plist` (its header has the full one-time key +
 Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
 needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
 
 **A second push job carries the opencode database** —
-`deploy/com.rune.claude-usage-push-opencode.plist`, installed the same way on the
+`deploy/com.rune.agent-usage-push-opencode.plist`, installed the same way on the
 same machine, reusing the same key and the same dead-link guards. It is separate
 rather than bolted onto the transcript job because the two disagree on every
 parameter that matters:
@@ -600,7 +600,7 @@ host keeps that host.
 ## launchd (and systemd) — which jobs run where
 
 > **On Linux, `make install-serve` installs a systemd user unit
-> (`deploy/claude-usage-serve.service`) instead of a LaunchAgent, and every
+> (`deploy/agent-usage-serve.service`) instead of a LaunchAgent, and every
 > other verb — `restart`, `start`, `stop`, `status`, `logs`, `uninstall` —
 > dispatches on `uname -s` the same way.** The rest of this section describes
 > the macOS spelling of the **serve** job; the unit is its counterpart and
@@ -618,7 +618,7 @@ host keeps that host.
 
 Five LaunchAgent plists live in `deploy/`. Two are **templates** — fill in
 `__BUN__` (from `which bun`), `__REPO__` (this checkout's absolute path) and
-`__LOGDIR__` (`~/Library/Logs/claude-usage`), plus — on the **serve** plist,
+`__LOGDIR__` (`~/Library/Logs/agent-usage`), plus — on the **serve** plist,
 which is the only one that listens — `__HOST__` (the bind address) and the
 `__CONFIG_FLAG__` / `__CONFIG_PATH__` pair, which becomes `--config` and the
 config path on a multi-machine host and is **deleted outright** on one with no
@@ -656,29 +656,29 @@ make install-serve SERVE_HOST=127.0.0.1,100.64.0.10   # renders every placeholde
 echo 'SERVE_HOST ?= 127.0.0.1,100.64.0.10' > local.mk
 
 # ...or the same thing by hand:
-mkdir -p ~/Library/Logs/claude-usage
-cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
+mkdir -p ~/Library/Logs/agent-usage
+cp deploy/com.rune.agent-usage-serve.plist ~/Library/LaunchAgents/
 #    edit __BUN__ / __REPO__ / __LOGDIR__ / __HOST__ in the copy
 #    __HOST__ left unrendered is not a silent failure: the job dies at bind, and
 #    serve names the address it could not bind, so the log says __HOST__ back.
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-serve.plist
 ```
 
 **Then pick a transport per source machine:**
 
 - *Source can run sshd* → install the **pull** job on the dashboard host
-  (`com.rune.claude-usage-sync.plist`) and enable Remote Login on the source.
+  (`com.rune.agent-usage-sync.plist`) and enable Remote Login on the source.
   See ["Config"](#config) / ["Sync"](#sync) above.
 - *Source can't run sshd* (e.g. a MDM-managed laptop) → install the **push**
-  job on the *source* (`com.rune.claude-usage-push.plist`) and run sshd on the
+  job on the *source* (`com.rune.agent-usage-push.plist`) and run sshd on the
   dashboard host instead. See ["Push mode"](#push-mode-when-the-source-cant-run-sshd-eg-mdm).
 
 > **This deployment (2026-07):** the Mac Pro is MDM-managed and cannot run
 > sshd, so it uses **push**. The pull job on the mini is retired (booted out,
 > its LaunchAgent renamed `.plist.disabled`). The mini runs only `serve` + sshd;
-> the Mac Pro runs `com.rune.claude-usage-push`.
+> the Mac Pro runs `com.rune.agent-usage-push`.
 
-Logs go to `~/Library/Logs/claude-usage/claude-usage-{serve,sync,push,reap}.{out,err}.log`
+Logs go to `~/Library/Logs/agent-usage/agent-usage-{serve,sync,push,reap}.{out,err}.log`
 (`make logs` tails the dashboard's pair). launchd **does** create that directory
 if it is missing (verified on Darwin 25.5.0), so a `mkdir -p` is belt-and-braces
 — worth doing for the `0755` rather than launchd's `0744`, but never the reason
@@ -716,17 +716,17 @@ the **Mac Pro**:
    install + start the pusher:
    ```bash
    ssh -i ~/.ssh/id_ed25519_claude_usage_push rune@100.64.0.10 true
-   mkdir -p ~/Library/Logs/claude-usage       # belt-and-braces; launchd creates it too
+   mkdir -p ~/Library/Logs/agent-usage       # belt-and-braces; launchd creates it too
 
    # Fetch the plist FROM the mini. There is no checkout on this machine to
    # `cp` from, and no sshd here for the mini to push it into — macpro -> mini
    # is the only direction that works, and it is the one the transport uses.
-   scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist \
+   scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist \
        ~/Library/LaunchAgents/
 
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
-   launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push   # run once now
-   tail -f ~/Library/Logs/claude-usage/claude-usage-push.err.log    # watch it
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push.plist
+   launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push   # run once now
+   tail -f ~/Library/Logs/agent-usage/agent-usage-push.err.log    # watch it
    ```
 
 The push job needs neither bun nor a repo checkout on the Mac Pro — just
@@ -744,7 +744,7 @@ checkout, from `gh pr view`. Neither works for EMPLOYER repos there: the mini ha
 example-org checkout and its `gh` is not authorized for example-org SAML SSO (ruled
 2026-10-03: it never will be). The laptop has both, so it does the asking:
 
-1. **Laptop** — `com.rune.claude-usage-confirm-export` (`make
+1. **Laptop** — `com.rune.agent-usage-confirm-export` (`make
    install-confirm-export`) runs every 10 minutes:
    ```bash
    bun run src/main.ts confirm-export --config claude-usage.json \
@@ -861,7 +861,7 @@ off (fixed 2026-07-07):
 2. **Tailscale SSH check mode** — the push transport is plain ssh, and if the
    tailnet ACL's `"ssh"` rule uses `"action": "check"`, every SSH session past
    the check period (default 12 h) demands a fresh browser auth, independent of
-   node keys. The symptom in `~/Library/Logs/claude-usage/claude-usage-push.err.log`:
+   node keys. The symptom in `~/Library/Logs/agent-usage/agent-usage-push.err.log`:
    ```
    # Tailscale SSH requires an additional check.
    # To authenticate, visit: https://login.tailscale.com/a/...

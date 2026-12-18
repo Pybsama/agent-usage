@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Wire claude-usage's status-line capture scripts into ~/.claude/statusline.sh.
+# Wire agent-usage's status-line capture scripts into ~/.claude/statusline.sh.
 # HOST-AGNOSTIC — run this on EVERY machine that should feed the dashboard,
 # including the dashboard host itself.
 #
@@ -120,7 +120,7 @@ mkdir -p "$CLAUDE_DIR"
 install_script() {
   local src="$1" dst="$2"
   if [ ! -f "$src" ]; then
-    echo "WARNING: ${src} not found — run this from a claude-usage checkout." >&2
+    echo "WARNING: ${src} not found — run this from an agent-usage checkout." >&2
     return 1
   fi
   # Always a symlink into the checkout, so `git pull` updates the capture. Never
@@ -238,10 +238,10 @@ wire() {
 }
 
 wire "capture-ratelimits.sh" \
-  "# claude-usage: capture the rate-limit snapshot for the dashboard (backgrounded)." \
+  "# agent-usage: capture the rate-limit snapshot for the dashboard (backgrounded)." \
   "$RL_LINE"
 wire "capture-session-heartbeat.sh" \
-  "# claude-usage: send this session's live heartbeat to the dashboard (backgrounded)." \
+  "# agent-usage: send this session's live heartbeat to the dashboard (backgrounded)." \
   "$HB_LINE"
 
 [ "$backed_up" = 1 ] && echo "(backup of the previous status line saved alongside it)"
@@ -356,17 +356,17 @@ if [ "$HOST" = "$DASHBOARD_HOSTNAME" ]; then
 else
   echo "REAPER — install the launchd job that notices sessions that died without"
   echo "saying so (kill -9 and Ctrl-C emit no SessionEnd on either machine):"
-  echo "  mkdir -p ~/Library/Logs/claude-usage"
-  echo "  cp ${REPO}/deploy/com.rune.claude-usage-reap.plist ~/Library/LaunchAgents/"
-  echo "  launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-reap.plist"
-  echo "  launchctl kickstart -k gui/\$(id -u)/com.rune.claude-usage-reap"
+  echo "  mkdir -p ~/Library/Logs/agent-usage"
+  echo "  cp ${REPO}/deploy/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/"
+  echo "  launchctl bootstrap gui/\$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-reap.plist"
+  echo "  launchctl kickstart -k gui/\$(id -u)/com.rune.agent-usage-reap"
   echo "TWO paths inside that plist are hardcoded and may need editing:"
   echo "  - the checkout path, if it is not ${REPO} (the job runs"
   echo "    scripts/reap-sessions.sh out of a clone, so one must be present here)"
   echo "  - StandardOutPath/StandardErrorPath, which say /Users/rune/Library/Logs/..."
   echo "    literally; under any other account edit them to \$HOME. (Same for the"
   echo "    push plist, which hardcodes the same log paths.)"
-  echo "It reads ~/.local/state/claude-usage/sessions/, which the hooks block above"
+  echo "It reads ~/.local/state/agent-usage/sessions/, which the hooks block above"
   echo "is what fills — so paste that first or the reaper sweeps an empty dir."
 fi
 

@@ -27,7 +27,7 @@ const ctx = {
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-r20p5-fix1-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-r20p5-fix1-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

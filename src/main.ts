@@ -1419,7 +1419,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
   // The RESOLVED path, not the flag: with a config and no `--db` those differ,
   // and the banner naming a file the process never opened is how you spend an
   // afternoon looking at the wrong DB.
-  console.log(`Claude Usage dashboard on ${running.url}  (db: ${dbPath})`);
+  console.log(`Agent Usage dashboard on ${running.url}  (db: ${dbPath})`);
   console.log(serveCommitLine(build));
   // "BETWEEN TICKS", because that is what the number now means: the loop arms
   // the next tick `interval` minutes after the previous one returns, so on a

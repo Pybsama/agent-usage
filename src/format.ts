@@ -2160,7 +2160,7 @@ export function boundMarkdown(src: string): { head: string; tail: string } {
  *     w1 e11 r8     66px  →  28
  *     w9 e99 r99    75px  →  27
  *
- * At 34 the four `deploy/com.rune.claude-usage-*.plist` rows of the acceptance
+ * At 34 the four `deploy/com.rune.agent-usage-*.plist` rows of the acceptance
  * agent overflowed by 2px and CSS added its own tail ellipsis — so a path cut
  * from the FRONT to save its file name lost that file name anyway, which is the
  * one thing this cut exists to prevent. 28 is the budget for the tally in this

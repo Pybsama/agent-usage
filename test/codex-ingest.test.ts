@@ -24,7 +24,7 @@ const CLAUDE_FIXTURES = join(import.meta.dir, "fixtures", "projects");
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-codex-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-codex-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

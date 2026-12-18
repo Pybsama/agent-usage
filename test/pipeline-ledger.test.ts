@@ -1221,7 +1221,7 @@ describe("the shared since parser", () => {
 describe("the SQL half: views and pipelineLedgerInput", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-ledger-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-ledger-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -1743,7 +1743,7 @@ describe("the SQL half: views and pipelineLedgerInput", () => {
 describe("merge confirmation from git", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-confirm-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-confirm-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -1949,7 +1949,7 @@ describe("merge confirmation from git", () => {
 describe("the serve tick fires the merge_confirm refresh (v15)", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-serveconfirm-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-serveconfirm-"));
     mkdirSync(join(dir, ".git"), { recursive: true });
   });
   afterEach(() => {
@@ -2449,7 +2449,7 @@ describe("the gated verdict (R7-4)", () => {
 describe("the #438 incident, scanned", () => {
   const muninn = "/Users/rune/source/private/muninn";
   const scan438 = <T>(use: (l: ReturnType<typeof buildPipelineLedger>) => T): T => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pr438-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-pr438-"));
     try {
       const store = new SqliteStore(join(dir, "p.db"), { host: "mini" });
       makeScanner(store, (p) => p === muninn).scan([
@@ -2531,7 +2531,7 @@ describe("the #438 incident, scanned", () => {
  */
 describe("the #119 incident, scanned", () => {
   test("the merge row is exempt (floorStatedBy 'skip'), not silently unreviewed", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-pr119-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-pr119-"));
     try {
       const store = new SqliteStore(join(dir, "p.db"), { host: "mini" });
       makeScanner(store, (p) => p === "/Users/rune/source/private/claude-usage").scan([
@@ -4297,7 +4297,7 @@ describe("repo keys: sibling worktrees and slugs", () => {
   test("the CONFIGURED checkout is a fold root even when no session worked in it", () => {
     // The two halves of `repoFoldRoots` are OR'd, so a fixture whose project IS
     // the checkout cannot say which half supplied it. Here the session worked
-    // somewhere else entirely — the R10-4 shape, a claude-usage worktree merged
+    // somewhere else entirely — the R10-4 shape, an agent-usage worktree merged
     // from a muninn session — and only `repoPaths` names the base.
     const l = ledger({
       repoAliases: aliases,
@@ -5334,7 +5334,7 @@ describe("fix round 1 — the sibling worktree regex", () => {
 describe("fix round 1 — store-side repo keys", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-repokey-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-repokey-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -6041,7 +6041,7 @@ describe("fix round 3 — every subject spelling inside a compound", () => {
 describe("merge_confirm writes only what changed (v15 fix round 1)", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-fr1-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-fr1-"));
     mkdirSync(join(dir, ".git"), { recursive: true });
   });
   afterEach(() => {
@@ -6124,7 +6124,7 @@ describe("the pending-merge seed (v15 fix round 1)", () => {
   ];
 
   test("in SQLite", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-seed-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-seed-"));
     const store = new SqliteStore(join(dir, "s.db"), { host: "h" });
     try {
       for (const r of rows) store.upsertPipelineEvent(r);
@@ -6848,7 +6848,7 @@ describe("review-4 PR 6: the subject fallback confirms a non-repo key without mo
 describe("review-4 PR 6: /api/merges and the ledger agree on a fallback confirmation", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-fallback-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-fallback-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -7453,7 +7453,7 @@ describe("round-12 C fix round 2 — pins for rules round 1 left unguarded", () 
 describe("round-12 C fix round 1 — the store reads runs, forks and orphans route-independently", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-c2f1-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-c2f1-"));
   });
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true });
@@ -7734,7 +7734,7 @@ describe("v21: class and rebuild checks in the compliance block", () => {
   });
 
   test("the store feeds both kinds and the verify timestamp", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-v21-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-v21-"));
     try {
       const store = new SqliteStore(join(dir, "t.db"), { host: "mini" });
       const base = { host: "mini", seq: 0, project: "/repo", prNumber: null as number | null, repo: "/repo", markersVersion: 21, sessionId: "s1", toolUseId: "" };
@@ -8333,7 +8333,7 @@ describe("v19: merge confirmation through gh, for a repo with no checkout", () =
   });
 
   test("the store lists unconfirmed merges by canonical key, and the gh row joins the ledger", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-ghconfirm-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-ghconfirm-"));
     const store = new SqliteStore(join(dir, "gh.db"), { host: "mini" });
     try {
       const pe = (over: Partial<PipelineEvent>): PipelineEvent => ({

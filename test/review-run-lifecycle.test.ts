@@ -25,7 +25,7 @@ let dir: string;
 let sub: string;
 let roots: RootConfig[];
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-review-lifecycle-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-review-lifecycle-"));
   const root = join(dir, "projects");
   sub = join(root, "-repo", SESSION, "subagents");
   mkdirSync(sub, { recursive: true });

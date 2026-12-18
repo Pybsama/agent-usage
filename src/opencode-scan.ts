@@ -10,7 +10,7 @@
 // it and the dashboard host never saw a row with `provider <> 'claude'`.
 // RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup` snapshot
 // of the opencode database IS now pushed to the dashboard host by
-// `deploy/com.rune.claude-usage-push-opencode.plist`, and
+// `deploy/com.rune.agent-usage-push-opencode.plist`, and
 // `config.opencodeDb`'s object form `{ path, host }` is what files its rows
 // under the machine that RAN opencode rather than the one ingesting them. So
 // the label comes from `opencodeSource(cfg)` in `main.ts` — which still

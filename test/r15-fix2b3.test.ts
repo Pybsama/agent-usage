@@ -20,7 +20,7 @@ const view = (state: string) =>
 
 describe("item 1: the serve trigger re-asks stored OPEN head rows", () => {
   test("an OPEN row with no pipeline event behind it is asked, and a CLOSED answer drops it", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-r15-fix2b3-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-r15-fix2b3-"));
     const store = new SqliteStore(join(dir, "s.db"), { host: "mini" });
     try {
       expect(store.upsertPrHeadOpen({ repo: "RuneLind/huginn", prNumber: 7, headRef: "feat-x" }, at(-DAY))).toBe(true);

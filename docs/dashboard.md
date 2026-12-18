@@ -1,6 +1,6 @@
 # Web dashboard
 
-> Part of the [claude-usage docs](../README.md#documentation). Deeper pages:
+> Part of the [agent-usage docs](../README.md#documentation). Deeper pages:
 > [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md),
 > [rate limits](./rate-limits.md), [JSON API](./api.md).
 
@@ -79,8 +79,8 @@ necessarily one spawn: the pidfile collapses them and the port bind decides,
 since a redundant `serve` loses the bind and exits. No exact spawn count is
 promised in either direction — see the note in the script for what was measured
 and what four attempts to make it exact cost. Logs land outside the repo:
-`~/Library/Logs/claude-usage/ensure-serve.{out,err}.log` on macOS,
-`${XDG_STATE_HOME:-~/.local/state}/claude-usage/` elsewhere.
+`~/Library/Logs/agent-usage/ensure-serve.{out,err}.log` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/agent-usage/` elsewhere.
 
 The probe is `curl` where there is one (with `--noproxy` and `-q`, or an
 `http_proxy` in the environment answers for the loopback, or a `fail` line in
@@ -97,8 +97,8 @@ to take serve's own `0.0.0.0` instead, which published an unauthenticated
 dashboard of verbatim prompt text to the whole LAN of anyone who registered the
 hook; a dashboard that version started keeps its old bind until it is stopped,
 so after upgrading stop the pid in `ensure-serve.pid` once (it is in
-`~/Library/Logs/claude-usage` on macOS,
-`${XDG_STATE_HOME:-~/.local/state}/claude-usage` elsewhere);
+`~/Library/Logs/agent-usage` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/agent-usage` elsewhere);
 set `0.0.0.0` to widen it deliberately; a comma list is
 accepted and normalised **per element** — each is trimmed, blanks are dropped,
 and `*` becomes `0.0.0.0`, which is what `Bun.serve` will take — and the probe
@@ -982,7 +982,7 @@ different span — see [The provider switch](#the-provider-switch) below. The ep
 single **scratchpad** bar here rather than scattering as many near-identical rows.
 Freshness is bounded by ingest cadence: the dashboard's
 `serve` job re-ingests **1 minute after each tick ends** (`--interval 1` in
-`deploy/com.rune.claude-usage-serve.plist`), so local-host activity lags ~1 min
+`deploy/com.rune.agent-usage-serve.plist`), so local-host activity lags ~1 min
 plus the tick's own duration (2.07 s on a quiet box);
 remote-host (Mac Pro) rows arrive only via the ~10-min push/sync job, so remote
 activity can lag up to ~10 min. The panel labels this honestly. Changing the
@@ -1205,7 +1205,7 @@ dashboard that survived a reload with nothing on the page saying why. (The
 dashboard host used to be such a host permanently — opencode was macpro-local
 by ruling. RULING RETRACTED (PR: session provenance, 2026-09-15): a `.backup`
 snapshot of the opencode database IS now pushed to the dashboard host by
-`deploy/com.rune.claude-usage-push-opencode.plist`, and `config.opencodeDb`'s
+`deploy/com.rune.agent-usage-push-opencode.plist`, and `config.opencodeDb`'s
 object form `{ path, host }` is what files its rows under the machine that RAN
 opencode rather than the one ingesting them. So the switch is drawn there
 once that key is set.)

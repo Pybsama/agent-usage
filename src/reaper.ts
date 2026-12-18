@@ -12,7 +12,7 @@
 // the thing whose arrival lets it go to 24 h.
 //
 // THE SHAPE. Every hook event writes a tiny file to
-// `~/.local/state/claude-usage/sessions/<sessionId>` naming the claude pid that
+// `~/.local/state/agent-usage/sessions/<sessionId>` naming the claude pid that
 // owns that session. A sweep (this module in-process on the dashboard host, and
 // `scripts/reap-sessions.sh` under launchd on a push-only host) reads that
 // registry every 60 s, asks the OS whether each pid is still a live `claude`, and
@@ -84,7 +84,7 @@ export const DEFAULT_SESSION_REGISTRY_DIR = join(
   homedir(),
   ".local",
   "state",
-  "claude-usage",
+  "agent-usage",
   "sessions",
 );
 

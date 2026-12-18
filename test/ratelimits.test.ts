@@ -60,7 +60,7 @@ describe("readSnapshots / selection", () => {
   const NOW = SNAP.five_hour.resets_at - 60;
   let dir: string;
   beforeAll(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-rl-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-rl-"));
     writeFileSync(join(dir, "mini.json"), JSON.stringify({ ...SNAP, ts: 100, host: "mini" }));
     writeFileSync(join(dir, "macpro.json"), JSON.stringify({ ...SNAP, ts: 200, host: "macpro" }));
     writeFileSync(join(dir, "broken.json"), "{ not json");

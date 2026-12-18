@@ -5,32 +5,32 @@
 
   NOTE: this PULL requires Remote Login (sshd) on every source machine. For a
   source that can't run sshd (e.g. a MDM-managed laptop), use the inverse
-  com.rune.claude-usage-push.plist instead, installed on that source. In the
+  com.rune.agent-usage-push.plist instead, installed on that source. In the
   current deployment the Mac Pro pushes and this pull job is retired — kept only
   as a template for sources that can accept SSH.
 
   Template. Before installing, replace the __PLACEHOLDERS__:
     __BUN__    absolute path to the bun binary   (run: which bun)
     __REPO__   absolute path to this checkout     (e.g. /Users/rune/source/private/claude-usage)
-    __LOGDIR__ absolute path to the log dir       (~/Library/Logs/claude-usage)
+    __LOGDIR__ absolute path to the log dir       (~/Library/Logs/agent-usage)
 
   Install (per-user LaunchAgent) — there is no make target for this one; the
   pull is retired in this deployment (see deploy/README.md):
-    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
-    cp deploy/com.rune.claude-usage-sync.plist ~/Library/LaunchAgents/
+    mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
+    cp deploy/com.rune.agent-usage-sync.plist ~/Library/LaunchAgents/
     # edit the three placeholders in the copy, then:
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-sync.plist
-    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-sync   # run once now
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-sync.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-sync   # run once now
 
-  Logs: ~/Library/Logs/claude-usage/claude-usage-sync.{out,err}.log
+  Logs: ~/Library/Logs/agent-usage/agent-usage-sync.{out,err}.log
   Uninstall:
-    launchctl bootout gui/$(id -u)/com.rune.claude-usage-sync
+    launchctl bootout gui/$(id -u)/com.rune.agent-usage-sync
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-sync</string>
+  <string>com.rune.agent-usage-sync</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -57,8 +57,8 @@
        25.5.0, recursively, at 0744); the mkdir in the install block above is
        belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>__LOGDIR__/claude-usage-sync.out.log</string>
+  <string>__LOGDIR__/agent-usage-sync.out.log</string>
   <key>StandardErrorPath</key>
-  <string>__LOGDIR__/claude-usage-sync.err.log</string>
+  <string>__LOGDIR__/agent-usage-sync.err.log</string>
 </dict>
 </plist>

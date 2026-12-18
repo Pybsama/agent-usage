@@ -63,7 +63,7 @@ const MERGE = "# gate: Review floor: code-reviewer, empirical pass ran the suite
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-v39-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-v39-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

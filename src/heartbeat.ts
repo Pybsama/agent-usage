@@ -147,7 +147,7 @@ export const TOLD_IDLE_MAX_MS = 24 * 60 * 60_000;
  * THE 24 H BOUND IS PAID FOR PER HOST, NOT GLOBALLY, and that is the whole
  * reason this constant still exists. The reaper is installed per machine: the
  * mini runs it in-process inside `serve`, and the mac pro's copy is a launchd
- * job a human has to install (`deploy/com.rune.claude-usage-reap.plist`) —
+ * job a human has to install (`deploy/com.rune.agent-usage-reap.plist`) —
  * WHICH IS STILL NOT INSTALLED, re-checked 2026-09-05 against the deployed
  * dashboard: macpro had never reported a sweep (`lastReaperIso: null` on
  * `/api/live` in a 10-minute-old serve process), and the moment the startup

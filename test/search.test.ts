@@ -75,7 +75,7 @@ const usage = (over: Partial<UsageRow> = {}): UsageRow => ({
 });
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-search-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-search-"));
   store = new SqliteStore(join(dir, "search.db"), { host: "mini" });
 
   // s-alpha — the session that touched src/store.ts, on mini/PROJ_A. Its
@@ -645,7 +645,7 @@ describe("GET /api/search when the query itself fails", () => {
   // Its own store and server: this one breaks the DB under the running index,
   // which nothing else in the file may see.
   test("a SQLite failure is a 503, not a raw 500", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-search-fail-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-search-fail-"));
     const s = new SqliteStore(join(d, "fail.db"), { host: "mini" });
     s.upsertText(text({ text: "a row to search for before the table goes away" }));
     const srv = await startServer({

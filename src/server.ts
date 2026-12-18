@@ -1835,7 +1835,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
       reaperReports.record(hostResolver.aliasOrRaw(localRawHost).host, report);
     };
     // NOT ON STARTUP, and the push-only host's launchd job (RunAtLoad in
-    // deploy/com.rune.claude-usage-reap.plist) deliberately IS — the two
+    // deploy/com.rune.agent-usage-reap.plist) deliberately IS — the two
     // policies differ because the two hosts start from different states, which
     // is worth stating in both places:
     //
@@ -1895,7 +1895,7 @@ export const INDEX_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Claude Usage</title>
+<title>Agent Usage</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📊</text></svg>" />
 <style>${stylesheet}</style>
 </head>
@@ -1908,7 +1908,7 @@ export const INDEX_HTML = `<!doctype html>
        project page still writes the project name into it, and every desktop
        width still shows both lines. -->
   <div class="htitle">
-    <h1>Claude Usage</h1>
+    <h1>Agent Usage</h1>
     <div class="sub" id="sub">loading…</div>
   </div>
   <div class="hwindow" id="hwindow"></div>

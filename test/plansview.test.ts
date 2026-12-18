@@ -88,7 +88,7 @@ afterAll(async () => {
 });
 
 // ------------------------------------------------------------- the real payload
-const dir = mkdtempSync(join(tmpdir(), "claude-usage-plansview-"));
+const dir = mkdtempSync(join(tmpdir(), "agent-usage-plansview-"));
 let store: SqliteStore;
 let payload: PlansPayload;
 

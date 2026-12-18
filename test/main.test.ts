@@ -67,7 +67,7 @@ const CLI_TIMEOUT_MS = 30_000;
 let dir: string;
 let root: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-main-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-main-"));
   root = writeIngestFixture(dir);
 });
 afterEach(() => {

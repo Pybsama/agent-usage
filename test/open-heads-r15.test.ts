@@ -21,7 +21,7 @@ import { SqliteStore } from "../src/store";
 
 const HUGINN = "/Users/rune/source/private/huginn";
 const T0 = Date.parse("2026-10-16T12:00:00Z");
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r15-open-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r15-open-"));
 const view = (state: string, head = "feat-x") =>
   JSON.stringify({ state, mergedAt: state === "MERGED" ? "2026-10-16T13:00:00Z" : null, mergeCommit: state === "MERGED" ? { oid: "abc1234" } : null, title: "T", headRefName: head });
 

@@ -712,7 +712,7 @@ export function formatExportAge(e: Pick<RemoteExportFile, "generatedAt">, nowMs:
 export function staleExportCheck(host: string): string {
   return (
     `check whether ${host} is asleep (a closed lid: the export resumes on wake) or its confirm-export job is ` +
-    `failing (claude-usage-confirm-export.{out,err}.log in ~/Library/Logs/claude-usage/ on ${host})`
+    `failing (agent-usage-confirm-export.{out,err}.log in ~/Library/Logs/agent-usage/ on ${host})`
   );
 }
 

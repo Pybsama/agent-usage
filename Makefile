@@ -1,8 +1,8 @@
-# claude-usage — build/deploy/restart helpers.
+# agent-usage — build/deploy/restart helpers.
 #
 # The dashboard runs as a per-user background job, and the two platforms spell
 # that differently: a launchd LaunchAgent on macOS (deploy/*.plist), a systemd
-# user unit on Linux (deploy/claude-usage-serve.service). Both are templates
+# user unit on Linux (deploy/agent-usage-serve.service). Both are templates
 # with __BUN__ / __REPO__ placeholders; the install target renders one of them
 # with real paths and loads the job. Every verb below — install, restart,
 # start, stop, status, logs, uninstall — is the same verb on both, so
@@ -166,7 +166,7 @@ DB_ARGS := $(if $(wildcard $(CONFIG)),,--db $(REPO)/data/usage.db)
 
 ifeq ($(SERVICE_MGR),launchd)
 AGENTS    := $(HOME)/Library/LaunchAgents
-LABEL     := com.rune.claude-usage-serve
+LABEL     := com.rune.agent-usage-serve
 # $(REPO)-anchored like every other path in this file: `make -f
 # path/to/Makefile install-serve` keeps the CALLER's working directory, and a
 # cwd-relative source would render an empty plist there.
@@ -174,7 +174,7 @@ PLIST_SRC := $(REPO)/deploy/$(LABEL).plist
 PLIST_DST := $(AGENTS)/$(LABEL).plist
 DOMAIN    := gui/$(UID)
 else
-UNIT      := claude-usage-serve
+UNIT      := agent-usage-serve
 UNIT_SRC  := $(REPO)/deploy/$(UNIT).service
 UNIT_DIR  := $(HOME)/.config/systemd/user
 UNIT_DST  := $(UNIT_DIR)/$(UNIT).service
@@ -190,7 +190,7 @@ endif
 # NOT /tmp, which is where all
 # four plists pointed until this: macOS purges /tmp on boot and periodically
 # thereafter, so the log covering the crash was routinely gone before anyone
-# looked, and a stray `/tmp/claude-usage-*.log` owned by another user would make
+# looked, and a stray `/tmp/agent-usage-*.log` owned by another user would make
 # the job fail to start with no log to say so. `~/Library/Logs/<app>` is the
 # platform's own answer — per-user, permission-scoped, survives reboots, and it
 # is where Console.app already looks. Outside the repo on purpose: logs must not
@@ -203,7 +203,7 @@ endif
 # missing directory is therefore never the explanation for a missing log. We
 # still mkdir because it costs nothing and gets 0755 rather than the 0744
 # launchd creates.
-LOGDIR    := $(HOME)/Library/Logs/claude-usage
+LOGDIR    := $(HOME)/Library/Logs/agent-usage
 
 # The DB `make backup` snapshots, and where the dated copies land. Overridable
 # so the target can be exercised against a scratch copy: make backup DB=/tmp/x.db
@@ -421,7 +421,7 @@ preview: ## Throwaway dashboard on 127.0.0.1:8799 (Ctrl-C to stop)
 	$(BUN) run $(REPO)/src/main.ts serve $(CONFIG_ARGS) $(DB_ARGS) --host 127.0.0.1 --port $(PREVIEW_PORT)
 
 # THIS TARGET INSTALLS ONE JOB — the dashboard's `serve`. It always did (LABEL
-# is com.rune.claude-usage-serve), but it was called `install`, which reads like
+# is com.rune.agent-usage-serve), but it was called `install`, which reads like
 # "install the deployment" and is not what any host wants:
 #
 #   * serve   — dashboard host only. This target. Templated (__BUN__, __REPO__,
@@ -512,7 +512,7 @@ endif
 # existing push job carries to the dashboard host. Run on the LAPTOP only, and
 # only with a claude-usage.json that names those repos in repoPaths. macOS only;
 # the job never touches the push job or the dashboard's own.
-CONFIRM_EXPORT_LABEL := com.rune.claude-usage-confirm-export
+CONFIRM_EXPORT_LABEL := com.rune.agent-usage-confirm-export
 
 .PHONY: install-confirm-export
 install-confirm-export: ## Laptop only: render + load the 10-minute EMPLOYER merge-confirm export job
@@ -526,7 +526,7 @@ install-confirm-export: ## Laptop only: render + load the 10-minute EMPLOYER mer
 	@echo "Wrote $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist (BUN=$(BUN) REPO=$(REPO) CONFIG=$(CONFIG))"
 	@launchctl bootout $(DOMAIN)/$(CONFIRM_EXPORT_LABEL) 2>/dev/null || true
 	@launchctl bootstrap $(DOMAIN) $(AGENTS)/$(CONFIRM_EXPORT_LABEL).plist
-	@echo "Loaded $(CONFIRM_EXPORT_LABEL); output in $(LOGDIR)/claude-usage-confirm-export.{out,err}.log"
+	@echo "Loaded $(CONFIRM_EXPORT_LABEL); output in $(LOGDIR)/agent-usage-confirm-export.{out,err}.log"
 
 # Kept as the old spelling: the README and deploy/ROLLOUT-metrics.md both say
 # `make install`, and the muscle memory on both hosts is older than either.
@@ -627,8 +627,8 @@ status: assert-service-mgr ## Show whether the job is loaded (PID / exit code)
 .PHONY: logs
 logs: assert-service-mgr ## Tail the dashboard stdout+stderr logs
 	@mkdir -p $(LOGDIR)
-	@touch $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
-	@tail -n 40 -f $(LOGDIR)/claude-usage-serve.out.log $(LOGDIR)/claude-usage-serve.err.log
+	@touch $(LOGDIR)/agent-usage-serve.out.log $(LOGDIR)/agent-usage-serve.err.log
+	@tail -n 40 -f $(LOGDIR)/agent-usage-serve.out.log $(LOGDIR)/agent-usage-serve.err.log
 else
 .PHONY: start
 start: assert-service-mgr ## Load/start the service (no re-render)

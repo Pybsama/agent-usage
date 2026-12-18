@@ -1,6 +1,6 @@
 # Ingest: transcripts → SQLite
 
-> Part of the [claude-usage docs](../README.md#documentation). What reads the
+> Part of the [agent-usage docs](../README.md#documentation). What reads the
 > result: [dashboard](./dashboard.md), [JSON API](./api.md).
 
 ## What it does
@@ -129,7 +129,7 @@ predicate is the real filesystem.
 It used to be **machine-local by ruling** — never synced, and the dashboard
 host never growing a row with `provider <> 'claude'`. RULING RETRACTED (PR:
 session provenance, 2026-09-15): a `.backup` snapshot of the opencode database
-IS now pushed to the dashboard host by `deploy/com.rune.claude-usage-push-opencode.plist`, and `config.opencodeDb`'s object form `{ path, host }` is
+IS now pushed to the dashboard host by `deploy/com.rune.agent-usage-push-opencode.plist`, and `config.opencodeDb`'s object form `{ path, host }` is
 what files its rows under the machine that RAN opencode rather than the one
 ingesting them. The label therefore comes from `opencodeSource(cfg)`, which
 answers `opencodeHostLabel` for the bare-string spelling and the config's own
@@ -2278,8 +2278,8 @@ D5), before anything is opened or deleted, and names which condition fired:
 - **job loaded** — the service job runs or may start on its own, and its own
   `--db`/`--config` arguments open the target (or cannot be read and the
   target is the config's DB). launchd: `launchctl print` finds
-  `com.rune.claude-usage-serve` (bootstrapped, so KeepAlive restarts it).
-  systemd: `systemctl --user show claude-usage-serve` reads an `ActiveState`
+  `com.rune.agent-usage-serve` (bootstrapped, so KeepAlive restarts it).
+  systemd: `systemctl --user show agent-usage-serve` reads an `ActiveState`
   other than `inactive`/`failed`, or a `SubState` of `auto-restart` — a unit
   waiting out `RestartSec` is not `active` but restarts by itself. `failed` outside `auto-restart` will not start again on
   its own (stopped with a failing exit status, or past its start limit, which

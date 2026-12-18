@@ -77,7 +77,7 @@ const target = (over: Partial<AgentProseTarget> = {}): AgentProseTarget => ({
 });
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-prose-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-prose-"));
 });
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });

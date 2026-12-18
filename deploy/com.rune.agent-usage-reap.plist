@@ -17,7 +17,7 @@
 
   WHAT IT NEEDS ALREADY IN PLACE: the hooks block from
   `bash deploy/install-capture-scripts.sh` pasted into ~/.claude/settings.json.
-  That is what writes ~/.local/state/claude-usage/sessions/<sessionId>, which is
+  That is what writes ~/.local/state/agent-usage/sessions/<sessionId>, which is
   this job's entire input. With no registry the script exits 0 having done
   nothing, so installing it before the paste is harmless but pointless.
 
@@ -34,20 +34,20 @@
   Install (per-user LaunchAgent, on the Mac Pro). No make target and no
   __PLACEHOLDER__s — like the push job this is hand-installed on a machine the
   dashboard's Makefile never runs on (see deploy/README.md):
-    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
-    cp deploy/com.rune.claude-usage-reap.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-reap.plist
-    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-reap   # run once now
+    mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
+    cp deploy/com.rune.agent-usage-reap.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-reap.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-reap   # run once now
 
   Verify it is alive (from either machine):
     curl -s http://100.64.0.10:8787/api/live | jq '.hosts[] | {host, lastReaperIso, reaperExamined, reaperReaped, reaperRefused}'
   `lastReaperIso` is what distinguishes "ran, saw zero" from "has not run since
   Tuesday" — a healthy pass reaps nothing and would otherwise leave no trace.
 
-  Logs: ~/Library/Logs/claude-usage/claude-usage-reap.{out,err}.log
+  Logs: ~/Library/Logs/agent-usage/agent-usage-reap.{out,err}.log
         (the script itself is silent, so an empty log is the healthy case)
   Uninstall:
-    launchctl bootout gui/$(id -u)/com.rune.claude-usage-reap
+    launchctl bootout gui/$(id -u)/com.rune.agent-usage-reap
 
   If your home dir, checkout path, or the mini's Tailscale IP differ, edit below.
 -->
@@ -55,7 +55,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-reap</string>
+  <string>com.rune.agent-usage-reap</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -95,8 +95,8 @@
        25.5.0, recursively, at 0744); the mkdir in the install block above is
        belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-reap.out.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-reap.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-reap.err.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-reap.err.log</string>
 </dict>
 </plist>

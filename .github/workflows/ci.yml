@@ -1,4 +1,4 @@
-# CI for claude-usage.
+# CI for agent-usage.
 #
 # macos-latest, not ubuntu: this repo is macOS-COUPLED, not merely
 # macOS-developed. `plutil` is an Apple tool with no Linux equivalent, and

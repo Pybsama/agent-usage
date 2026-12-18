@@ -18,7 +18,7 @@ import { SqliteStore } from "../src/store";
 
 const dirs: string[] = [];
 function configFile(body: Record<string, unknown>): string {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-jira-prefixes-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-jira-prefixes-"));
   dirs.push(dir);
   const path = join(dir, "claude-usage.json");
   writeFileSync(path, JSON.stringify(body));
@@ -68,7 +68,7 @@ describe("fix round 1: the list in force follows the config an entry point read"
   test("a backfill run with --root and no --config scans with the default config's list (finding 1)", async () => {
     const { prepareBackfill } = await import("../scripts/backfill-search");
     const path = configFile({ jiraKeyPrefixes: ["ZZTEST"] });
-    const root = mkdtempSync(join(tmpdir(), "claude-usage-jira-prefixes-root-"));
+    const root = mkdtempSync(join(tmpdir(), "agent-usage-jira-prefixes-root-"));
     dirs.push(root);
     const before = process.env.CLAUDE_USAGE_CONFIG;
     process.env.CLAUDE_USAGE_CONFIG = path;
@@ -85,7 +85,7 @@ describe("fix round 1: the list in force follows the config an entry point read"
 // Fix round 2 (verify of round 1 batch 1): the three defects it found.
 describe("fix round 2", () => {
   test("both Jira routes answer an underscore key the config allows", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-jira-prefixes-us-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-jira-prefixes-us-"));
     dirs.push(dir);
     const store = new SqliteStore(join(dir, "usage.db"), { host: "macpro", knownHosts: ["mini", "macpro"] });
     const running = await startServer({ store, port: 0, host: "127.0.0.1", roots: [], heartbeatPath: null, intervalMinutes: 0 });
@@ -105,7 +105,7 @@ describe("fix round 2", () => {
 
   test("an invalid default config stops a config-less backfill with an error naming the file", async () => {
     const { prepareBackfill } = await import("../scripts/backfill-search");
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-jira-prefixes-bad-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-jira-prefixes-bad-"));
     dirs.push(dir);
     const path = join(dir, "claude-usage.json");
     writeFileSync(path, "{ not json");

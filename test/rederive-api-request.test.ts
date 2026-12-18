@@ -21,7 +21,7 @@ function freePort(): number {
   return n;
 }
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-rederive-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-rederive-"));
   root = join(dir, "projects");
   db = join(dir, "usage.db");
   port = freePort();

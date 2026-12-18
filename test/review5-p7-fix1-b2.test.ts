@@ -122,7 +122,7 @@ console.log(JSON.stringify(out));
       }),
       "linux",
     );
-    expect(up).toEqual({ loaded: true, name: "claude-usage-serve (systemd --user)", db: "/d/x.db" });
+    expect(up).toEqual({ loaded: true, name: "agent-usage-serve (systemd --user)", db: "/d/x.db" });
   });
 });
 

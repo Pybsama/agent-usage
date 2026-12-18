@@ -1,4 +1,4 @@
-# claude-usage
+# agent-usage
 
 Bun + TypeScript, **zero runtime dependencies**. Parses `~/.claude/projects/**/*.jsonl`
 into per-message usage rows in SQLite, and serves a dashboard as a per-user service
@@ -27,8 +27,8 @@ bun test test/search.test.ts   # single suite
 as a green build — use `make test` or `./node_modules/.bin/tsc --noEmit`.
 
 Restart the dashboard with `make restart`, never `pkill` + `bun run` — it runs as a
-service job (launchd `com.rune.claude-usage-serve` on macOS, systemd user unit
-`claude-usage-serve` on Linux), and a hand-started process is not it. Every service
+service job (launchd `com.rune.agent-usage-serve` on macOS, systemd user unit
+`agent-usage-serve` on Linux), and a hand-started process is not it. Every service
 verb — `install`, `restart`, `start`, `stop`, `status`, `logs` — dispatches on
 `uname -s`; a host with neither manager uses `scripts/ensure-serve.sh` instead.
 

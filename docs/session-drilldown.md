@@ -1,6 +1,6 @@
 # Session drill-down and the agent sheet
 
-> Part of the [claude-usage docs](../README.md#documentation). Reached from the
+> Part of the [agent-usage docs](../README.md#documentation). Reached from the
 > [web dashboard](./dashboard.md); the routes behind it are in [api.md](./api.md).
 
 Clicking a session opens its detail page: a

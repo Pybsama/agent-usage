@@ -13,7 +13,7 @@ import { collectFiles } from "../scripts/backfill-search";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-backfill-peer-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-backfill-peer-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

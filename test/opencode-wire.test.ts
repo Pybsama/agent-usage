@@ -44,7 +44,7 @@ let dir: string;
 let ocPath: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-opencode-wire-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-opencode-wire-"));
   ocPath = join(dir, "opencode.db");
   const db = new Database(ocPath, { create: true });
   db.exec(readFileSync(FIXTURE, "utf8"));

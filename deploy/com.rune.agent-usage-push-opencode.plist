@@ -2,7 +2,7 @@
 <!--
   launchd job: PUSH this machine's opencode database to the dashboard host.
 
-  THE SECOND PUSH JOB, beside com.rune.claude-usage-push. Same machine, same
+  THE SECOND PUSH JOB, beside com.rune.agent-usage-push. Same machine, same
   direction and the same reason for the direction: MDM compliance forbids an
   SSH server on the MacBook Pro, so the mini cannot pull and this machine pushes.
   What it carries is different enough that bolting it onto the transcript job
@@ -90,7 +90,7 @@
   2h44m hang they were added for), so setup here is only steps 5-6 below.
 
   One-time setup on the Mac Pro:
-    1-4. Already done by com.rune.claude-usage-push — the same key, the same
+    1-4. Already done by com.rune.agent-usage-push — the same key, the same
          authorized_keys entry, the same seeded host key.
     5. Make the landing dir on the MINI:
          ssh rune@100.64.0.10 mkdir -p /Users/rune/source/private/claude-usage/data/opencode
@@ -101,24 +101,24 @@
        src/config.ts's opencodeDb and main.ts's opencodeSource).
 
   Install (per-user LaunchAgent, on the Mac Pro). THERE IS NO make TARGET FOR
-  THIS, for com.rune.claude-usage-push's reason: this machine has no checkout and
+  THIS, for com.rune.agent-usage-push's reason: this machine has no checkout and
   no bun, which is also why the paths below are hardcoded rather than
   __PLACEHOLDER__s.
-    mkdir -p ~/Library/Logs/claude-usage
-    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push-opencode.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push-opencode.plist
-    launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push-opencode   # run once now
+    mkdir -p ~/Library/Logs/agent-usage
+    scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push-opencode.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push-opencode.plist
+    launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push-opencode   # run once now
   Updating it later is bootout + bootstrap on THIS machine (see deploy/README.md).
 
-  Logs: ~/Library/Logs/claude-usage/claude-usage-push-opencode.{out,err}.log
+  Logs: ~/Library/Logs/agent-usage/agent-usage-push-opencode.{out,err}.log
   Uninstall:
-    launchctl bootout gui/$(id -u)/com.rune.claude-usage-push-opencode
+    launchctl bootout gui/$(id -u)/com.rune.agent-usage-push-opencode
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-push-opencode</string>
+  <string>com.rune.agent-usage-push-opencode</string>
 
   <!-- The sweep, the guard, the snapshot and the push, in that order.
 
@@ -146,7 +146,7 @@
        success, so writes that land mid-push are picked up by the next tick and
        a failed push (mini asleep/offline) retries. It is mktemp'd NEXT TO its
        destination so the `mv` is a real rename on one filesystem, for
-       com.rune.claude-usage-push's reason. The stamp BASENAME and the sweep glob
+       com.rune.agent-usage-push's reason. The stamp BASENAME and the sweep glob
        are BYTE-IDENTICAL to that job's; what keeps the two from clearing each
        other is the DIRECTORY — that one works in ~/.claude, this one in
        ~/.local/share/opencode, and neither sweep names the other's path.
@@ -223,8 +223,8 @@
   <true/>
 
   <key>StandardOutPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push-opencode.out.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-push-opencode.out.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/rune/Library/Logs/claude-usage/claude-usage-push-opencode.err.log</string>
+  <string>/Users/rune/Library/Logs/agent-usage/agent-usage-push-opencode.err.log</string>
 </dict>
 </plist>

@@ -24,7 +24,7 @@ import { seedPlanStore, writePlanDir } from "./plan-fixture";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-review5-p6-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-review5-p6-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

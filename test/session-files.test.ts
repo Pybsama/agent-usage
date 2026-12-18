@@ -58,7 +58,7 @@ import { appendFileSync, chmodSync, renameSync, symlinkSync, utimesSync } from "
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-session-files-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-session-files-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
@@ -2322,7 +2322,7 @@ describe("fix round 2 — what `=`, `<` and `>` mean in a target position", () =
 
 describe("fix round 2 — the push job retries immutable=1 only when it is SAFE", () => {
   const body = readFileSync(
-    join(import.meta.dir, "../deploy/com.rune.claude-usage-push-opencode.plist"),
+    join(import.meta.dir, "../deploy/com.rune.agent-usage-push-opencode.plist"),
     "utf8",
   )
     .replace(/&amp;/g, "&")

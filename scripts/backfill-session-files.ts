@@ -134,7 +134,7 @@ export interface SessionFilesBackfillResult {
    * The reachable case is not hypothetical: a `.backup` snapshot INHERITS the
    * source's journal mode, so a copy taken without the
    * `PRAGMA journal_mode=DELETE` the push job applies
-   * (deploy/com.rune.claude-usage-push-opencode.plist) cannot be opened
+   * (deploy/com.rune.agent-usage-push-opencode.plist) cannot be opened
    * read-only at all.
    */
   opencodeError: string | null;

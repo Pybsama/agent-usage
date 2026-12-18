@@ -122,7 +122,7 @@ describe("bucketFor", () => {
   });
 
   test("leaves unrelated repos alone", () => {
-    for (const name of ["muninn", "huginn", "acme-api", "claude-usage"]) {
+    for (const name of ["muninn", "huginn", "acme-api", "agent-usage"]) {
       expect(bucketFor(name)).toBeNull();
     }
   });

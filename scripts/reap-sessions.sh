@@ -1,8 +1,8 @@
 #!/bin/bash
-# Tell the claude-usage dashboard which sessions on THIS machine are dead.
+# Tell the agent-usage dashboard which sessions on THIS machine are dead.
 #
 # The host-local pid reaper (live-agents v2, PR 7). Runs every 60 s under launchd
-# (deploy/com.rune.claude-usage-reap.plist) on a PUSH-ONLY host; the dashboard
+# (deploy/com.rune.agent-usage-reap.plist) on a PUSH-ONLY host; the dashboard
 # host runs the identical algorithm in-process inside `serve` (src/reaper.ts) and
 # does not need this script.
 #
@@ -13,7 +13,7 @@
 # panel as a healthy idle row for the whole told-idle bound, which PR 7 has just
 # raised from 90 minutes to 24 hours precisely BECAUSE this exists.
 #
-# WHAT IT READS. `~/.local/state/claude-usage/sessions/<sessionId>`, one file per
+# WHAT IT READS. `~/.local/state/agent-usage/sessions/<sessionId>`, one file per
 # session, written and refreshed by capture-hook-event.sh on every hook event:
 #
 #     pid=43437                          $CLAUDE_PID, comm-verified when written
@@ -77,7 +77,7 @@ set -uo pipefail
 BASE="${CLAUDE_USAGE_BASE_URL:-http://100.64.0.10:8787}"
 EVENT_URL="${CLAUDE_USAGE_EVENT_URL:-${BASE}/api/event}"
 REAPER_URL="${CLAUDE_USAGE_REAPER_URL:-${BASE}/api/reaper}"
-REG_DIR="${CLAUDE_USAGE_REGISTRY_DIR:-$HOME/.local/state/claude-usage/sessions}"
+REG_DIR="${CLAUDE_USAGE_REGISTRY_DIR:-$HOME/.local/state/agent-usage/sessions}"
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 # The hostname is INTERPOLATED INTO JSON below, so it is held to the same charset
 # and length the server's `HOST_RE` enforces. An unvalidated one with a quote in

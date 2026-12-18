@@ -10,13 +10,13 @@ on a machine the dashboard's Makefile never runs on.
 
 | file | Runs on | Placeholders | Needs a checkout there? | Installed by |
 |---|---|---|---|---|
-| `com.rune.claude-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__`, `__CONFIG_FLAG__`, `__CONFIG_PATH__` | yes (it runs `bun run src/main.ts`) | `make install-serve` **on macOS** |
-| `claude-usage-serve.service` | a **Linux** dashboard host — the systemd counterpart of the plist above | `__BUN__`, `__REPO__`, `__HOST__`, `__CONFIG_ARGS__` | yes | `make install-serve` **on Linux** |
-| `com.rune.claude-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
-| `com.rune.claude-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
-| `com.rune.claude-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | none — hardcoded paths | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
-| `com.rune.claude-usage-confirm-export.plist` | the **laptop** (EMPLOYER checkouts + an SSO-authorized `gh`) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__CONFIG_PATH__`, `__HOME__` | **yes** — it runs `bun run src/main.ts confirm-export` | `make install-confirm-export` **on the laptop** |
-| `com.rune.claude-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
+| `com.rune.agent-usage-serve.plist` | dashboard host (the mini) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__HOST__`, `__CONFIG_FLAG__`, `__CONFIG_PATH__` | yes (it runs `bun run src/main.ts`) | `make install-serve` **on macOS** |
+| `agent-usage-serve.service` | a **Linux** dashboard host — the systemd counterpart of the plist above | `__BUN__`, `__REPO__`, `__HOST__`, `__CONFIG_ARGS__` | yes | `make install-serve` **on Linux** |
+| `com.rune.agent-usage-sync.plist` | dashboard host — the **pull**, retired in this deployment | `__BUN__`, `__REPO__`, `__LOGDIR__` | yes | by hand (`sed` + `bootstrap`) |
+| `com.rune.agent-usage-push.plist` | the **source** machine (Mac Pro) | none — hardcoded paths | **no** — `/usr/bin/rsync` and the plist, nothing else | by hand, on that machine |
+| `com.rune.agent-usage-push-opencode.plist` | the **source** machine (Mac Pro) — the opencode database, beside the transcript push | none — hardcoded paths | **no** — `/usr/bin/sqlite3`, `/usr/bin/rsync` and the plist | by hand, on that machine |
+| `com.rune.agent-usage-confirm-export.plist` | the **laptop** (EMPLOYER checkouts + an SSO-authorized `gh`) | `__BUN__`, `__REPO__`, `__LOGDIR__`, `__CONFIG_PATH__`, `__HOME__` | **yes** — it runs `bun run src/main.ts confirm-export` | `make install-confirm-export` **on the laptop** |
+| `com.rune.agent-usage-reap.plist` | any non-dashboard host | none — hardcoded paths | **yes** — it runs `scripts/reap-sessions.sh` out of the checkout | by hand, on that machine |
 
 The serve job is **one job with two spellings**, not two jobs: `make
 install-serve` picks by `uname -s`, and `test/deploy-units.test.ts` fails the
@@ -57,7 +57,7 @@ cd /Users/rune/source/private/claude-usage && git pull --ff-only
 # holds, in repoPaths, repoUrls or confirmExportRepos
 bun run src/main.ts confirm-export --config claude-usage.json --out /tmp/confirm-export.json
 make install-confirm-export
-tail ~/Library/Logs/claude-usage/claude-usage-confirm-export.out.log
+tail ~/Library/Logs/agent-usage/agent-usage-confirm-export.out.log
 ```
 
 On the mini, `claude-usage.json` **must** carry `"ghConfirmOwners":
@@ -71,12 +71,12 @@ See [`docs/cross-machine.md`](../docs/cross-machine.md#employer-merge-confirmati
 
 ## Logs
 
-Every job writes to **`~/Library/Logs/claude-usage/`**:
+Every job writes to **`~/Library/Logs/agent-usage/`**:
 
 ```
-claude-usage-serve.{out,err}.log     claude-usage-push.{out,err}.log
-claude-usage-sync.{out,err}.log      claude-usage-reap.{out,err}.log
-claude-usage-confirm-export.{out,err}.log   (laptop)
+agent-usage-serve.{out,err}.log     agent-usage-push.{out,err}.log
+agent-usage-sync.{out,err}.log      agent-usage-reap.{out,err}.log
+agent-usage-confirm-export.{out,err}.log   (laptop)
 ```
 
 They were in `/tmp` until 2026-08, which lost them on every reboot and on
@@ -166,15 +166,15 @@ the Mac Pro, over the same mini-ward ssh the push transport already uses:
 ```bash
 # ON THE MAC PRO — pull the plist from the mini (macpro -> mini is the
 # direction that works; the reverse has no sshd to talk to):
-scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.claude-usage-push.plist \
+scp rune@100.64.0.10:/Users/rune/source/private/claude-usage/deploy/com.rune.agent-usage-push.plist \
     ~/Library/LaunchAgents/
 
 # still on the Mac Pro:
-mkdir -p ~/Library/Logs/claude-usage
-launchctl bootout   gui/$(id -u)/com.rune.claude-usage-push
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-push.plist
-launchctl kickstart -k gui/$(id -u)/com.rune.claude-usage-push
-tail -f ~/Library/Logs/claude-usage/claude-usage-push.err.log
+mkdir -p ~/Library/Logs/agent-usage
+launchctl bootout   gui/$(id -u)/com.rune.agent-usage-push
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-push.plist
+launchctl kickstart -k gui/$(id -u)/com.rune.agent-usage-push
+tail -f ~/Library/Logs/agent-usage/agent-usage-push.err.log
 ```
 
 If that key is not set up for interactive use, fetching the file from GitHub (or

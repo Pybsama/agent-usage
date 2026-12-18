@@ -1,4 +1,4 @@
-# systemd user unit: the LINUX counterpart of com.rune.claude-usage-serve.plist
+# systemd user unit: the LINUX counterpart of com.rune.agent-usage-serve.plist
 # — keep the web dashboard running on the dashboard host, re-ingesting every
 # --interval minutes. The two files describe the SAME service and must not
 # drift; test/deploy-units.test.ts compares their arguments and fails if they
@@ -30,16 +30,16 @@
 #
 # Install (per-user unit) — `make install-serve` does all of this:
 #   mkdir -p ~/.config/systemd/user
-#   sed -e 's#__BUN__#...#g' ... deploy/claude-usage-serve.service \
-#     > ~/.config/systemd/user/claude-usage-serve.service
+#   sed -e 's#__BUN__#...#g' ... deploy/agent-usage-serve.service \
+#     > ~/.config/systemd/user/agent-usage-serve.service
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now claude-usage-serve
+#   systemctl --user enable --now agent-usage-serve
 #
 # The dashboard is then at http://127.0.0.1:8787/ — loopback only, which is what
 # __HOST__ renders to unless you named something else. It is reachable at
 # http://<this-host>:8787/ and over Tailscale only if you put that address in
 # SERVE_HOST at install time.
-# Logs: `journalctl --user -u claude-usage-serve` (`make logs`).
+# Logs: `journalctl --user -u agent-usage-serve` (`make logs`).
 # Uninstall: `make uninstall`.
 #
 # LINGERING. A user unit stops when the user's last session ends and does not
@@ -58,8 +58,8 @@
 # at all (README, "Auto-start with the first Claude session").
 
 [Unit]
-Description=claude-usage dashboard (Claude Code token usage and cost)
-Documentation=https://github.com/RuneLind/claude-usage
+Description=agent-usage dashboard (Claude Code token usage and cost)
+Documentation=https://github.com/RuneLind/agent-usage
 # NO `network-online.target` here, tempting though it is: that target lives in
 # the SYSTEM manager and there is no such unit in the per-user one, so a user
 # unit naming it gets a "Unit network-online.target not found" in the journal on
@@ -101,7 +101,7 @@ RestartSec=5
 # (This is the default for a user unit; stated so the choice is visible.)
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=claude-usage-serve
+SyslogIdentifier=agent-usage-serve
 
 [Install]
 # The plist's `RunAtLoad`, deferred to `systemctl --user enable`: start with the

@@ -39,8 +39,8 @@ const DEAD_PORT = "1";
  */
 function stateDir(home: string): string {
   return process.platform === "darwin"
-    ? join(home, "Library", "Logs", "claude-usage")
-    : join(home, "state", "claude-usage");
+    ? join(home, "Library", "Logs", "agent-usage")
+    : join(home, "state", "agent-usage");
 }
 
 const cleanups: string[] = [];

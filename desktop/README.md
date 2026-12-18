@@ -11,7 +11,7 @@ by these clients. All connections are to `127.0.0.1`.
 
 ## Ubuntu: install without logging out
 
-Keep your existing claude-usage dashboard running, then:
+Keep your existing agent-usage dashboard running, then:
 
 ```sh
 bash desktop/install.sh
@@ -61,7 +61,7 @@ A different port can be set with
 ## What the numbers mean
 
 Quota bars use the provider colour below 50% used, orange from 50%, and red from
-80%, matching the main claude-usage dashboard's warning/danger thresholds and
+80%, matching the main agent-usage dashboard's warning/danger thresholds and
 warning colours. This applies independently to each weekly
 and five-hour window. Older readings keep their colour and remain marked as old;
 missing or expired readings have no filled bar.

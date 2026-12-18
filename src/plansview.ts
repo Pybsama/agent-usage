@@ -1721,7 +1721,7 @@ function interleave(nodes: (HTMLElement | string)[]): (HTMLElement | string)[] {
  * slates from 2 (`muninn-factcheck-inline-annotation` is 2/3/4 with merges
  * #401-#404) and 16 landed more merges than the plan has steps — the first two
  * are a subset of those 16, so 16 rows in all fail the first two conditions.
- * The third excludes 2 more, both claude-usage's own, for 33 paired rows.
+ * The third excludes 2 more, both agent-usage's own, for 33 paired rows.
  *
  * THE THIRD CONDITION IS THE ONE THAT IS NOT ABOUT COUNTING. `done` on a tile is
  * `i < row.landed` — an index into the merges that LANDED — while `prs[i]`

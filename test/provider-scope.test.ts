@@ -31,7 +31,7 @@ import type { UsageRow } from "../src/parse";
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-provider-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-provider-"));
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 

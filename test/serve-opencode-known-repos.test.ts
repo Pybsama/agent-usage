@@ -18,7 +18,7 @@ let dir: string;
 let ocPath: string;
 
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-serve-oc-known-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-serve-oc-known-"));
   ocPath = join(dir, "opencode.db");
   const db = new Database(ocPath, { create: true });
   db.exec(`CREATE TABLE session (id text PRIMARY KEY, parent_id text, directory text, title text, time_created int);

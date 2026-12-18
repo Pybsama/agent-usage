@@ -50,7 +50,7 @@ function row(id: string): UsageRow {
 let dir: string;
 let db: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-backup-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-backup-"));
   db = join(dir, "usage.db");
   const store = new SqliteStore(db, { host: "mini" });
   for (const id of ["m1", "m2", "m3"]) store.upsert(row(id));

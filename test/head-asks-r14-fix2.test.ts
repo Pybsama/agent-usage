@@ -19,7 +19,7 @@ import { SqliteStore } from "../src/store";
 const HUGINN = "/Users/rune/source/private/huginn";
 const HOUR = 3_600_000;
 const T0 = Date.parse("2026-10-10T00:00:00Z");
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r14-fix2-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r14-fix2-"));
 const answer = (state: string, head = "feat") =>
   JSON.stringify({ state, mergedAt: "2026-10-08T12:00:00Z", mergeCommit: { oid: "abc" }, title: "T", headRefName: head });
 type Answer = Awaited<ReturnType<GhRunner>>;

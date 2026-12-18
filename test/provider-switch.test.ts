@@ -227,7 +227,7 @@ function seedMixed(): void {
 }
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-provider-switch-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-provider-switch-"));
   store = new SqliteStore(join(dir, "srv.db"), { host: "mini" });
   seed();
   seedMixed();

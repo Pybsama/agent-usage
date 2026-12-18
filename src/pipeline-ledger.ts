@@ -2141,7 +2141,7 @@ function normalizeSubject(s: string): string {
  * whole row — claude-usage #88 was merged as `cd /private/tmp/claude-501/…/
  * scratchpad/ci-lint-fix && gh pr merge 88`, so the ledger keyed the merge on
  * `ci-lint-fix`, reported it as a repo of that name and could not confirm it
- * against claude-usage's git history. A `-R owner/repo` coordinate and an
+ * against agent-usage's git history. A `-R owner/repo` coordinate and an
  * ordinary checkout path are both ANCHORED; a path under a temp root names a
  * directory that no longer exists and never named a repository.
  *

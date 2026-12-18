@@ -152,7 +152,7 @@ describe("fix round 2 item 2: the ledger does not read the process clock", () =>
 
 });
 
-const scratch = () => mkdtempSync(join(tmpdir(), "claude-usage-r15-fix1-"));
+const scratch = () => mkdtempSync(join(tmpdir(), "agent-usage-r15-fix1-"));
 const view = (state: string) =>
   JSON.stringify({ state, mergedAt: null, mergeCommit: null, title: "T", headRefName: "feat-x" });
 const NOT_FOUND = { ok: false, out: "", error: "GraphQL: Could not resolve to a PullRequest with the number of 7." };

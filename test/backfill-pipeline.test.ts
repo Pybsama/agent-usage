@@ -44,7 +44,7 @@ const roots = (): RootConfig[] => [{ dir: root, host: "macpro" }];
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-backfill-pipeline-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-backfill-pipeline-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

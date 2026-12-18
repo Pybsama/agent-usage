@@ -35,7 +35,7 @@ const scanOpts = { isProjectRoot: (p: string) => ROOTS.has(p) };
 
 let dir: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-store-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-store-"));
 });
 afterEach(() => {
   rmSync(dir, { recursive: true, force: true });

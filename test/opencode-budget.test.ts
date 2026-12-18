@@ -73,7 +73,7 @@ function inZone<T>(tz: string, body: () => T): T {
 let dir: string;
 
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-ocbudget-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-ocbudget-"));
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 

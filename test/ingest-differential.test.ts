@@ -43,7 +43,7 @@ const isProjectRoot = (p: string) => p === FIXTURE_CWD;
 let dir: string;
 let root: string;
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-differential-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-differential-"));
   root = writeIngestFixture(dir);
 });
 afterEach(() => {

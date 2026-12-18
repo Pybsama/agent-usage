@@ -30,7 +30,7 @@ const ROOT = "/Users/rune/source/private/torrent-manager";
 
 let dir: string;
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-handoff-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-handoff-"));
 });
 afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
@@ -365,7 +365,7 @@ describe("/api/session-handoff", () => {
   let srvDir: string;
 
   beforeAll(async () => {
-    srvDir = mkdtempSync(join(tmpdir(), "claude-usage-handoff-srv-"));
+    srvDir = mkdtempSync(join(tmpdir(), "agent-usage-handoff-srv-"));
     const projects = join(srvDir, "projects");
     const proj = join(projects, "-Users-rune-source-private-torrent-manager");
     mkdirSync(proj, { recursive: true });

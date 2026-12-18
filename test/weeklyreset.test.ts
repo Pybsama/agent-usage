@@ -166,7 +166,7 @@ describe("parse / load / save", () => {
   });
 
   test("a missing or unreadable file loads as empty; save round-trips", () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-wr-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-wr-"));
     try {
       const p = join(d, "weekly-reset.json");
       expect(loadWeeklyResetHistory(p)).toEqual({ resets: [] });

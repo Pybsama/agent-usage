@@ -1,6 +1,6 @@
 # JSON API
 
-> Part of the [claude-usage docs](../README.md#documentation). The pages that
+> Part of the [agent-usage docs](../README.md#documentation). The pages that
 > consume these routes: [dashboard](./dashboard.md),
 > [session drill-down](./session-drilldown.md), [live sessions](./live-sessions.md).
 
@@ -153,7 +153,7 @@ with the feature configured, and a host without `opencodeDb` serves exactly what
 **RULING RETRACTED (PR: session provenance, 2026-09-15):** that used to be the
 dashboard host permanently — opencode was machine-local by ruling and nothing
 rsynced a non-Claude row. A `.backup` snapshot is pushed there now
-(`deploy/com.rune.claude-usage-push-opencode.plist`), so the drill-down's
+(`deploy/com.rune.agent-usage-push-opencode.plist`), so the drill-down's
 opencode arm is live on the dashboard host once `opencodeDb` is set.
 Differences worth knowing at the wire: `filesMissing` is always 0, and on the
 agent routes `filesRead` is always 1 — there is one source and it was read, and

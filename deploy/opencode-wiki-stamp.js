@@ -182,7 +182,7 @@ function setting(file, key) {
 /** Same file, same shape and same key names as the CLI and the shell hook. */
 function recordSkip(stateDir, session, path, reason) {
   try {
-    const dir = stateDir || join(process.env.HOME || homedir(), ".local", "state", "claude-usage");
+    const dir = stateDir || join(process.env.HOME || homedir(), ".local", "state", "agent-usage");
     mkdirSync(dir, { recursive: true });
     appendFileSync(
       join(dir, "wiki-stamp-skipped.jsonl"),

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tell the claude-usage dashboard what THIS session just did.
+# Tell the agent-usage dashboard what THIS session just did.
 #
 # One script for the whole hook registration set — `SessionStart`,
 # `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`,
@@ -162,7 +162,7 @@ entrypoint="${CLAUDE_CODE_ENTRYPOINT:-}"
 # stripped env, and every test harness that spawns this script) would abort the
 # script before the event it exists to send. An empty HOME yields an unwritable
 # path, which the registry section below already degrades on.
-REG_DIR="${CLAUDE_USAGE_REGISTRY_DIR:-${HOME:-}/.local/state/claude-usage/sessions}"
+REG_DIR="${CLAUDE_USAGE_REGISTRY_DIR:-${HOME:-}/.local/state/agent-usage/sessions}"
 REG_FILE="${REG_DIR}/${sid}"
 
 # `ps` for one pid: echoes "<lstart>|<comm basename>", or nothing.

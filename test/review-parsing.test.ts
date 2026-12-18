@@ -274,7 +274,7 @@ describe("#245: is_fork refills when the meta file arrives, whatever the verdict
   let root: string;
   let file: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-late-meta-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-late-meta-"));
     root = join(dir, "projects");
     const sub = join(root, "-repo", SESSION, "subagents");
     mkdirSync(sub, { recursive: true });
@@ -511,7 +511,7 @@ describe("C3: a branch target credits the PR whose head that branch was", () => 
 describe("C3 and the fork filter, read through the store", () => {
   let dir: string;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "claude-usage-branch-store-"));
+    dir = mkdtempSync(join(tmpdir(), "agent-usage-branch-store-"));
   });
   afterEach(() => rmSync(dir, { recursive: true, force: true }));
   const pipe = (store: SqliteStore, over: Partial<PipelineEvent> & { uuid: string; kind: PipelineEvent["kind"] }) =>

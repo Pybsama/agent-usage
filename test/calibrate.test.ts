@@ -238,7 +238,7 @@ describe("saveCalibrationHistory (atomic write)", () => {
   };
 
   test("leaves no temp file behind, and creates the parent dir on first save", () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave2-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-calsave2-"));
     const p = join(d, "nested", "deeper", "cal.json");
     saveCalibrationHistory(p, historyWith(25));
     saveCalibrationHistory(p, historyWith(30));
@@ -258,7 +258,7 @@ describe("saveCalibrationHistory (atomic write)", () => {
     // arrived at by the other door, so the temp is fsync'ed before the rename.
     // The crash itself is not reproducible here; what is checkable is that the
     // fsync'ed write path still publishes complete, well-formed content.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calsave3-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-calsave3-"));
     const p = join(d, "cal.json");
     saveCalibrationHistory(p, historyWith(42));
 

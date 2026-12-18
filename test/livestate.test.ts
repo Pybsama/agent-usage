@@ -872,7 +872,7 @@ describe("agentLiveState", () => {
 
 describe("derived state across a mirror reload", () => {
   test("a restart resumes the state machine instead of resetting every clock", () => {
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-livestate-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-livestate-"));
     const path = join(dir, "heartbeats.json");
     try {
       const nowMs = Date.now();
@@ -915,7 +915,7 @@ describe("derived state across a mirror reload", () => {
     // is a field of heartbeats.json unless it is taken out on the way. This one
     // is: 64 numbers per session in a file rewritten on a timer and re-read by
     // every deploy, holding observations a new process cannot vouch for.
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-toolring-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-toolring-"));
     const path = join(dir, "heartbeats.json");
     try {
       const nowMs = Date.now();

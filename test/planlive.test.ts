@@ -72,7 +72,7 @@ function counting(store: SqliteStore): Counted {
 }
 
 describe("LivePlanIndex", () => {
-  const dir = mkdtempSync(join(tmpdir(), "claude-usage-planlive-"));
+  const dir = mkdtempSync(join(tmpdir(), "agent-usage-planlive-"));
   const opened: SqliteStore[] = [];
   let planDir: string;
   let n = 0;
@@ -434,7 +434,7 @@ describe("LivePlanIndex", () => {
 // THE INCREMENTAL INDEX against a from-scratch join over the same store: every
 // refresh must publish exactly the refs a full unnarrowed scan computes now.
 describe("LivePlanIndex incremental refresh", () => {
-  const root = mkdtempSync(join(tmpdir(), "claude-usage-planlive-incr-"));
+  const root = mkdtempSync(join(tmpdir(), "agent-usage-planlive-incr-"));
   afterAll(() => rmSync(root, { recursive: true, force: true }));
 
   const plain = (m: ReadonlyMap<string, PlanRef[]>) =>

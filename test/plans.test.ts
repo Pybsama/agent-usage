@@ -920,7 +920,7 @@ describe("the plan file parse", () => {
         "---",
         'title: "Plan overview — one row per plan"',
         "plan_status: ready",
-        "tags: [claude-usage, mimir]",
+        "tags: [agent-usage, mimir]",
         "---",
         "",
         "# Plan overview",
@@ -934,7 +934,7 @@ describe("the plan file parse", () => {
     expect(rec.relPath).toBe("plans/claude-usage-plan-overview.mdx");
     expect(rec.title).toBe("Plan overview — one row per plan");
     expect(rec.planStatus).toBe("ready");
-    expect(rec.tags).toEqual(["claude-usage", "mimir"]);
+    expect(rec.tags).toEqual(["agent-usage", "mimir"]);
     expect(rec.total).toBe(2);
 
     const old = parsePlanFile("huginn-r6-dismantling.md", "# Dismantle R6\n\nbody\n", "2026-07-01T00:00:00.000Z");

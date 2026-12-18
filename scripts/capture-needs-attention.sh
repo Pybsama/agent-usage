@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tell the claude-usage dashboard that THIS session is waiting for a human.
+# Tell the agent-usage dashboard that THIS session is waiting for a human.
 #
 # Claude Code's `Notification` hook fires when the CLI needs you: a permission
 # prompt ("Claude needs your permission to use Bash"), and a turn that has sat
@@ -77,7 +77,7 @@ MIN_SECONDS="${CLAUDE_USAGE_ATTENTION_MIN_SECONDS:-5}"
 # heartbeat's — outside ~/.claude/projects/ so it never rides the transcript
 # rsync, and uid-suffixed so a foreign owner in a shared /tmp cannot silently
 # disable the throttle by making every write fail.
-STAMP_DIR="${CLAUDE_USAGE_ATTENTION_STAMP_DIR:-${TMPDIR:-/tmp}/claude-usage-attn-$(id -u)}"
+STAMP_DIR="${CLAUDE_USAGE_ATTENTION_STAMP_DIR:-${TMPDIR:-/tmp}/agent-usage-attn-$(id -u)}"
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 
 command -v jq >/dev/null 2>&1 || exit 0

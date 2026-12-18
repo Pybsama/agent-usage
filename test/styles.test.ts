@@ -364,7 +364,7 @@ describe("every selector survives a real CSS parse", () => {
     // Bun's bundler parses CSS natively — no new dependency, and it is a real
     // spec parser rather than the regex walk above, so the two disagree in
     // exactly the interesting cases.
-    const dir = mkdtempSync(join(tmpdir(), "claude-usage-styles-"));
+    const dir = mkdtempSync(join(tmpdir(), "agent-usage-styles-"));
     dirs.push(dir);
     const file = join(dir, "sheet.css");
     writeFileSync(file, stylesheet);

@@ -12,7 +12,7 @@
   example-org, plus `confirmExportRepos`), limited to the PRs you authored or merged,
   and writes the merged PRs to
   ~/.claude/projects/.claude-usage-confirm-export.json, atomically. That file is
-  INSIDE the tree com.rune.claude-usage-push already rsyncs to the mini's
+  INSIDE the tree com.rune.agent-usage-push already rsyncs to the mini's
   data/remote/<host>/, so the push job needs no change and no dependency: the
   next push tick sees the newer mtime and carries it. It is not a .jsonl, so no
   transcript walker on either machine reads it, and the mini's transport gauge
@@ -31,7 +31,7 @@
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-confirm-export</string>
+  <string>com.rune.agent-usage-confirm-export</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -62,8 +62,8 @@
   <true/>
 
   <key>StandardOutPath</key>
-  <string>__LOGDIR__/claude-usage-confirm-export.out.log</string>
+  <string>__LOGDIR__/agent-usage-confirm-export.out.log</string>
   <key>StandardErrorPath</key>
-  <string>__LOGDIR__/claude-usage-confirm-export.err.log</string>
+  <string>__LOGDIR__/agent-usage-confirm-export.err.log</string>
 </dict>
 </plist>

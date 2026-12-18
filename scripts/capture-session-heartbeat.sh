@@ -1,5 +1,5 @@
 #!/bin/bash
-# Send a LIVE heartbeat for this Claude Code session to the claude-usage dashboard.
+# Send a LIVE heartbeat for this Claude Code session to the agent-usage dashboard.
 #
 # Claude Code pipes a JSON blob to the status-line command on every render — about
 # every 10 seconds per open session, whether or not that session is doing anything.
@@ -48,7 +48,7 @@ MIN_SECONDS="${CLAUDE_USAGE_HEARTBEAT_MIN_SECONDS:-8}"
 # Suffixed with the uid because with TMPDIR unset this lands in world-shared
 # /tmp: an existing dir owned by another user would make every stamp write fail
 # into `|| true`, silently disabling the throttle for good.
-STAMP_DIR="${CLAUDE_USAGE_HEARTBEAT_STAMP_DIR:-${TMPDIR:-/tmp}/claude-usage-hb-$(id -u)}"
+STAMP_DIR="${CLAUDE_USAGE_HEARTBEAT_STAMP_DIR:-${TMPDIR:-/tmp}/agent-usage-hb-$(id -u)}"
 HOST="$(hostname -s 2>/dev/null || echo unknown)"
 
 command -v jq >/dev/null 2>&1 || exit 0

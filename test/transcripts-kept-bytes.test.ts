@@ -47,7 +47,7 @@ const bytes = (s: string) => Buffer.byteLength(s, "utf8");
 
 let dir: string;
 beforeAll(() => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-keptbytes-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-keptbytes-"));
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 

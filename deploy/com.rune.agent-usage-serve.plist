@@ -17,14 +17,14 @@
   Tailscale without also reaching the home LAN; 0.0.0.0 (every interface) still
   works and is still the blunter answer.
 
-  The LINUX counterpart is deploy/claude-usage-serve.service (systemd user
+  The LINUX counterpart is deploy/agent-usage-serve.service (systemd user
   unit). The two describe the SAME service and must not drift;
   test/deploy-units.test.ts compares their arguments and fails if they do.
 
   Template. Before installing, replace the __PLACEHOLDERS__:
     __BUN__    absolute path to the bun binary   (run: which bun)
     __REPO__   absolute path to this checkout
-    __LOGDIR__ absolute path to the log dir      (~/Library/Logs/claude-usage)
+    __LOGDIR__ absolute path to the log dir      (~/Library/Logs/agent-usage)
     __HOST__   bind address, or a comma list     (127.0.0.1[,<tailscale ip>])
     __CONFIG_FLAG__ / __CONFIG_PATH__
                `--config` and the config path — or both lines DELETED on a
@@ -33,25 +33,25 @@
                them hardcoded installs a job that only crash-loops.
 
   Install (per-user LaunchAgent) — `make install-serve` does all of this:
-    mkdir -p ~/Library/Logs/claude-usage    # belt-and-braces (launchd creates it too, at 0744)
-    cp deploy/com.rune.claude-usage-serve.plist ~/Library/LaunchAgents/
+    mkdir -p ~/Library/Logs/agent-usage    # belt-and-braces (launchd creates it too, at 0744)
+    cp deploy/com.rune.agent-usage-serve.plist ~/Library/LaunchAgents/
     # edit every placeholder in the copy (six now: the config pair is deleted
     # rather than filled when there is no claude-usage.json) — and note that a
     # __HOST__ left in place is not
     # a silent failure: the job dies at bind, and since serve now names the
     # address it could not bind, the log says __HOST__ back to you. Then:
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.claude-usage-serve.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.rune.agent-usage-serve.plist
 
   The dashboard is then at http://<this-host>:8787/ (and over Tailscale).
-  Logs: ~/Library/Logs/claude-usage/claude-usage-serve.{out,err}.log  (`make logs`)
+  Logs: ~/Library/Logs/agent-usage/agent-usage-serve.{out,err}.log  (`make logs`)
   Uninstall:
-    launchctl bootout gui/$(id -u)/com.rune.claude-usage-serve
+    launchctl bootout gui/$(id -u)/com.rune.agent-usage-serve
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.rune.claude-usage-serve</string>
+  <string>com.rune.agent-usage-serve</string>
 
   <key>ProgramArguments</key>
   <array>
@@ -97,8 +97,8 @@
        25.5.0, recursively, at 0744); `make install-serve` mkdir's it anyway,
        which is belt-and-braces for the mode, not a prerequisite. -->
   <key>StandardOutPath</key>
-  <string>__LOGDIR__/claude-usage-serve.out.log</string>
+  <string>__LOGDIR__/agent-usage-serve.out.log</string>
   <key>StandardErrorPath</key>
-  <string>__LOGDIR__/claude-usage-serve.err.log</string>
+  <string>__LOGDIR__/agent-usage-serve.err.log</string>
 </dict>
 </plist>

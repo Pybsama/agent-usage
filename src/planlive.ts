@@ -110,7 +110,7 @@ export type PlanLiveStore = Pick<
  * **HOW A BOOT LINE IS IDENTIFIED IN THE LOG**, because fix round 1 got this
  * wrong and measured the next tick instead. The boot `[plans]` line is printed
  * SYNCHRONOUSLY inside `startServer` — the first tick runs before it returns —
- * and `main.ts` prints its `Claude Usage dashboard on …` banner only after that
+ * and `main.ts` prints its `Agent Usage dashboard on …` banner only after that
  * `await` resolves. So a boot line is the LAST `[plans]` line BEFORE a banner,
  * never the first one after it; the first line after the banner is the process's
  * SECOND tick. The discriminator, if the ordering is ever in doubt, is in

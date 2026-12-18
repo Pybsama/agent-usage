@@ -3,7 +3,7 @@
 # Enable Claude Code OpenTelemetry metrics export ON THE MAC PRO (example-laptop-otel).
 #
 # WHY THIS IS A MANUAL STEP: the mini cannot SSH into the Mac Pro (MDM forbids
-# Remote Login / sshd on it — same reason claude-usage collection is push-based).
+# Remote Login / sshd on it — same reason agent-usage collection is push-based).
 # So unlike the mini, whose settings.json we edited directly, the Mac Pro has to be
 # configured from the Mac Pro. Telemetry itself needs no inbound access: Claude Code
 # pushes OTLP *outbound* over Tailscale to the mini's receiver — the same allowed
@@ -26,7 +26,7 @@
 # Idempotent — safe to re-run. Backs up settings.json and statusline.sh first. Env
 # values mirror the mini exactly except host.name (see docs/otel-grafana.md).
 #
-# RUN IT (on the Mac Pro, from a claude-usage checkout):
+# RUN IT (on the Mac Pro, from an agent-usage checkout):
 #   bash deploy/enable-telemetry-macpro.sh
 # then start a NEW `claude` session (existing ones keep the old env until restarted).
 #
@@ -94,7 +94,7 @@ echo
 # hook snippet you have to paste into settings.json — used to be swallowed by
 # this script's own epilogue scrolling past it. Keeping the output lets us
 # re-print that block LAST, where it is the thing still on screen.
-INSTALL_LOG="$(mktemp -t claude-usage-install)"
+INSTALL_LOG="$(mktemp -t agent-usage-install)"
 trap 'rm -f "$INSTALL_LOG"' EXIT
 bash "${REPO}/deploy/install-capture-scripts.sh" 2>&1 | tee "$INSTALL_LOG"
 

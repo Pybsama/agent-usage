@@ -100,7 +100,7 @@ const typed = (text: string, i: number) =>
   });
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-oc-routes-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-oc-routes-"));
   ocPath = join(dir, "opencode.db");
   const oc = new Database(ocPath, { create: true });
   oc.exec(readFileSync(join(FIXTURES, "opencode-sanitized.sql"), "utf8"));

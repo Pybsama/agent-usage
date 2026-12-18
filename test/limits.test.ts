@@ -52,7 +52,7 @@ const nowSec = Math.floor(Date.now() / 1000);
 const nowIso = new Date().toISOString();
 
 beforeAll(async () => {
-  dir = mkdtempSync(join(tmpdir(), "claude-usage-limits-"));
+  dir = mkdtempSync(join(tmpdir(), "agent-usage-limits-"));
   store = new SqliteStore(join(dir, "l.db"), { host: "test" });
   // 1000 Fable output tokens ($50/1M = $0.05) + 1000 Opus ($25/1M = $0.025),
   // both timestamped now so they land inside the weekly window.
@@ -185,7 +185,7 @@ describe("GET /api/limits pacing", () => {
   test("pacing is absent for a window that has no live reset to pace against", async () => {
     // A snapshot carrying only a weekly window: no five_hour => no 5h pacing,
     // and no snapshot-derived reset for Fable either way.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-pace-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-pace-"));
     writeFileSync(
       join(d, "wk.json"),
       JSON.stringify({
@@ -277,7 +277,7 @@ describe("GET /api/limits without a Fable calibration", () => {
 
 describe("GET /api/limits marks a snapshot stale", () => {
   test("a snapshot older than 15 min reads as stale", async () => {
-    const staleDir = mkdtempSync(join(tmpdir(), "claude-usage-stale-"));
+    const staleDir = mkdtempSync(join(tmpdir(), "agent-usage-stale-"));
     writeFileSync(
       join(staleDir, "old.json"),
       JSON.stringify({
@@ -305,7 +305,7 @@ describe("GET /api/limits marks a snapshot stale", () => {
 
 describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
   test("an older live snapshot beats a fresher frozen one", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-frozen-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-frozen-"));
     // Live: captured 10 min ago, windows reset in the future.
     writeFileSync(
       join(d, "live.json"),
@@ -348,7 +348,7 @@ describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
   });
 
   test("an all-frozen pool serves the freshest frozen blob, marked stale", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-allfrozen-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-allfrozen-"));
     writeFileSync(
       join(d, "frozen.json"),
       JSON.stringify({
@@ -381,7 +381,7 @@ describe("GET /api/limits ignores frozen blobs from idle sessions", () => {
 
 describe("GET /api/limits rolls an expired weekly reset forward", () => {
   test("cost window pins to the new week; the stale % is dropped", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-rollover-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-rollover-"));
     // Captured 10 min ago, just before a weekly rollover 5 min ago: live blob
     // (five_hour fine), but the seven_day window it describes has ended.
     writeFileSync(
@@ -420,7 +420,7 @@ describe("GET /api/limits rolls an expired weekly reset forward", () => {
 
 describe("POST /api/limits/calibrate (GUI calibration)", () => {
   test("records a point, refits, persists, and overrides the config seed", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-cal-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-cal-"));
     const calPath = join(d, "fable-calibration.json");
     const codexDir = join(d, "codex", "2026", "08", "09");
     mkdirSync(codexDir, { recursive: true });
@@ -494,7 +494,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
   });
 
   test("a first point below the single-point floor is refused, with a reason", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calfloor-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-calfloor-"));
     const calPath = join(d, "fable-calibration.json");
     const r = await startServer({
       heartbeatPath: null,
@@ -545,7 +545,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
   });
 
   test("a corrupt calibration file degrades to the config seed and self-repairs", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calcorrupt-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-calcorrupt-"));
     const calPath = join(d, "cal.json");
     writeFileSync(calPath, '{"weeks": [truncated'); // mid-write / bad edit
     const r = await startServer({
@@ -581,7 +581,7 @@ describe("POST /api/limits/calibrate (GUI calibration)", () => {
   });
 
   test("rejects bad input and unconfigured persistence", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-calbad-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-calbad-"));
     const r = await startServer({
       heartbeatPath: null,
       store,
@@ -645,7 +645,7 @@ describe("GET /api/limits folds in remote-host snapshots", () => {
     // The dashboard host's own dir has an older snapshot; a push-only machine's
     // snapshot rides its transcript rsync into
     // data/remote/<host>/.claude-usage-ratelimits/ and, being fresher, wins.
-    const local = mkdtempSync(join(tmpdir(), "claude-usage-local-"));
+    const local = mkdtempSync(join(tmpdir(), "agent-usage-local-"));
     writeFileSync(
       join(local, "mini.json"),
       JSON.stringify({
@@ -657,7 +657,7 @@ describe("GET /api/limits folds in remote-host snapshots", () => {
       }),
     );
 
-    const remoteRoot = mkdtempSync(join(tmpdir(), "claude-usage-remote-"));
+    const remoteRoot = mkdtempSync(join(tmpdir(), "agent-usage-remote-"));
     const remoteSnap = join(remoteRoot, ".claude-usage-ratelimits");
     mkdirSync(remoteSnap, { recursive: true });
     writeFileSync(
@@ -703,7 +703,7 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
   const derivedStartSec = nowSec + 86400 - 7 * 86400;
 
   beforeAll(() => {
-    d = mkdtempSync(join(tmpdir(), "claude-usage-wstart-"));
+    d = mkdtempSync(join(tmpdir(), "agent-usage-wstart-"));
     s = new SqliteStore(join(d, "w.db"), { host: "test" });
     // $0.05 of Fable 3 days ago: inside the derived window, before the reset.
     s.upsert(row("claude-fable-5", "pre", 1000, new Date((nowSec - 3 * 86400) * 1000).toISOString()));
@@ -777,7 +777,7 @@ describe("weeklyWindowStartISO (out-of-band reset override)", () => {
     // discarded pre-reset spend, so the weekly gauge paced hotter than the
     // percentage it sits under. With the override putting the reset 1h ago, the
     // slice must see only that 1h — the 12h-ago row is pre-reset and gone.
-    const dir2 = mkdtempSync(join(tmpdir(), "claude-usage-wcap-"));
+    const dir2 = mkdtempSync(join(tmpdir(), "agent-usage-wcap-"));
     const store2 = new SqliteStore(join(dir2, "w.db"), { host: "test" });
     // $0.10 of Opus now (post-reset), $10 of Opus 12h ago (pre-reset).
     store2.upsert(row("claude-opus-4-8", "post", 4000, nowIso));
@@ -907,7 +907,7 @@ describe("the weekly window's hour-by-hour projection", () => {
   let s: SqliteStore;
 
   beforeAll(() => {
-    d = mkdtempSync(join(tmpdir(), "claude-usage-proj-"));
+    d = mkdtempSync(join(tmpdir(), "agent-usage-proj-"));
     s = projStore(d, "proj.db");
   });
   afterAll(() => {
@@ -1546,7 +1546,7 @@ describe("the Fable gauge's hour-by-hour projection", () => {
   const OFFSET = 10;
 
   beforeAll(() => {
-    d = mkdtempSync(join(tmpdir(), "claude-usage-fableproj-"));
+    d = mkdtempSync(join(tmpdir(), "agent-usage-fableproj-"));
     // The account's rigid 09-11 habit (Opus, $5/h), plus Fable in exactly ONE
     // of those three hours each day, at $3. So inside the window: 12 account
     // running hours against 4 Fable ones, and $12 of Fable spend.
@@ -1733,7 +1733,7 @@ describe("the /api/limits hourly cache", () => {
   let d: string;
 
   beforeAll(() => {
-    d = mkdtempSync(join(tmpdir(), "claude-usage-hourly-"));
+    d = mkdtempSync(join(tmpdir(), "agent-usage-hourly-"));
   });
   afterAll(() => rmSync(d, { recursive: true, force: true }));
 
@@ -2044,7 +2044,7 @@ describe("per-window snapshot selection", () => {
   let pwStore: SqliteStore;
 
   beforeAll(() => {
-    pwDir = mkdtempSync(join(tmpdir(), "claude-usage-perwindow-"));
+    pwDir = mkdtempSync(join(tmpdir(), "agent-usage-perwindow-"));
     pwStore = new SqliteStore(join(pwDir, "pw.db"), { host: "test" });
     pwStore.upsert(row("claude-opus-4-8", "pw1", 1000, nowIso));
   });
@@ -2055,7 +2055,7 @@ describe("per-window snapshot selection", () => {
 
   /** A snapshot dir holding exactly `blobs`, one file each. */
   function snapDir(name: string, blobs: Record<string, unknown>[]): string {
-    const d = mkdtempSync(join(tmpdir(), `claude-usage-pw-${name}-`));
+    const d = mkdtempSync(join(tmpdir(), `agent-usage-pw-${name}-`));
     blobs.forEach((b, i) => writeFileSync(join(d, `s${i}.json`), JSON.stringify(b)));
     return d;
   }
@@ -2260,7 +2260,7 @@ describe("per-window snapshot selection", () => {
 // with the suite green.
 describe("GET /metrics rate-limit gauges are selected per window", () => {
   test("both windows are emitted when they come from different blobs", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-metrics-pw-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-metrics-pw-"));
     // Weekly source: true reading, five_hour already reset (idle across the
     // boundary), fresh capture ts.
     writeFileSync(
@@ -2313,7 +2313,7 @@ describe("GET /metrics rate-limit gauges are selected per window", () => {
     // history could not even show the outage. The gauge exported is the gauge
     // shown, `stale` included: it rides with the weekly winner and goes to 1
     // here because that winner is 17 h old.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-metrics-reset-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-metrics-reset-"));
     const weeklyResetsAt = nowSec + 2 * 86400;
     const declaredReset = nowSec - 36 * 3600;
     writeFileSync(
@@ -2373,7 +2373,7 @@ describe("consumers read the source belonging to their own window", () => {
   let cDir: string;
 
   beforeAll(() => {
-    cDir = mkdtempSync(join(tmpdir(), "claude-usage-consumers-"));
+    cDir = mkdtempSync(join(tmpdir(), "agent-usage-consumers-"));
     d = join(cDir, "ratelimits");
     mkdirSync(d, { recursive: true });
     // Weekly source: live weekly window, five_hour already reset.
@@ -2506,7 +2506,7 @@ describe("consumers read the source belonging to their own window", () => {
 describe("the meta line describes only the windows that shipped", () => {
   /** The 15-minute grace band after a 5-hour reset, two ordinary hosts. */
   function graceBandDir(): string {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-graceband-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-graceband-"));
     // Fresh, and the only blob that supplies anything: a live weekly 90%.
     writeFileSync(
       join(d, "mini.json"),
@@ -2573,7 +2573,7 @@ describe("the meta line describes only the windows that shipped", () => {
     // Both windows dead. Rather than dropping to "no rate-limit snapshot yet",
     // the card keeps saying "as of <when> · <host>", flagged — which is what it
     // said before the per-window split.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-alldead-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-alldead-"));
     writeFileSync(
       join(d, "dead.json"),
       JSON.stringify({
@@ -2600,7 +2600,7 @@ describe("the meta line describes only the windows that shipped", () => {
     // five_hour. That is the macpro shape the whole incident is about, and it
     // is why the badge holds the anchor rule rather than selection's
     // per-window one, which would read this blob's window and say nothing.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-weeklyonly-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-weeklyonly-"));
     writeFileSync(
       join(d, "macpro.json"),
       JSON.stringify({
@@ -2625,7 +2625,7 @@ describe("the meta line describes only the windows that shipped", () => {
 describe("the shipped gate matches win()'s rule and reads its own source", () => {
   /** 5h from macpro, weekly from mini, with mini in the neutral band. */
   function splitDir(): string {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-shipped-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-shipped-"));
     writeFileSync(
       join(d, "mini.json"),
       JSON.stringify({
@@ -2674,7 +2674,7 @@ describe("the shipped gate matches win()'s rule and reads its own source", () =>
     // {false, false}, the fallback puts the two-hour-old mini back, and the
     // badge ages by two hours and flags stale over a card showing one live
     // 5-hour reading.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-gatecross-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-gatecross-"));
     writeFileSync(
       join(d, "macpro.json"),
       JSON.stringify({
@@ -2711,7 +2711,7 @@ describe("the shipped gate matches win()'s rule and reads its own source", () =>
     // `win()` is `resetsAt <= nowSec -> null`, so `resetsAt === nowSec` does NOT
     // ship. The hoisted `ships`/`emits` must use the same boundary; `>=` there
     // would credit a source for a window nobody rendered.
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-boundary-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-boundary-"));
     writeFileSync(
       join(d, "edge.json"),
       JSON.stringify({
@@ -2768,7 +2768,7 @@ describe("the shipped gate matches win()'s rule and reads its own source", () =>
 // `/metrics` and the card part company on one point, deliberately.
 describe("/metrics emits nothing rather than a bare stale sample", () => {
   test("an all-dead pool produces no rate-limit gauges at all", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-nogauge-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-nogauge-"));
     writeFileSync(
       join(d, "fossil.json"),
       JSON.stringify({
@@ -2799,7 +2799,7 @@ describe("/metrics emits nothing rather than a bare stale sample", () => {
   });
 
   test("a window resetting exactly now emits no gauge and no stale flag", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-edgegauge-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-edgegauge-"));
     // Its 5-hour window reaches its reset exactly now, so no gauge comes from
     // it — and a two-hour-old capture must not flag stale on the strength of a
     // window nobody rendered.
@@ -2873,7 +2873,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     calibrationPath?: string;
     store?: SqliteStore;
   }) {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-reset-"));
     const gaugePath = join(d, "weekly-gauge.json");
     writeFileSync(gaugePath, JSON.stringify(opts.record ?? record));
     // The production pair (2026-09-05): a live host whose five-hour window
@@ -2917,7 +2917,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   }
 
   test("GET suggests the recorded drop; POST declares it and every weekly figure follows", async () => {
-    const resetPath = join(mkdtempSync(join(tmpdir(), "claude-usage-reset-file-")), "weekly-reset.json");
+    const resetPath = join(mkdtempSync(join(tmpdir(), "agent-usage-reset-file-")), "weekly-reset.json");
     const { d, r, b } = await serverWithRecord({ resetPath });
     try {
       let body = await (await fetch(b + "/api/limits")).json();
@@ -2999,7 +2999,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     // 2026-11-16: Anthropic restarted the Fable meter alone; the all-models
     // counter fell by Fable's share. Fable spend $0.05 before the reset and
     // $0.05 after, against a $0.10 budget: 100% before, 50% after.
-    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-reset-"));
+    const d0 = mkdtempSync(join(tmpdir(), "agent-usage-fable-reset-"));
     const own = new SqliteStore(join(d0, "f.db"), { host: "test" });
     own.upsert(row("claude-fable-5", "pre", 1000, iso(basisSec - 1800)));
     own.upsert(row("claude-fable-5", "post", 1000, iso(nowSec - 60)));
@@ -3064,7 +3064,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
     // Confirmation is the route's: a Fable reset declared at or after the
     // recorded drop's basis explains it. One declared BEFORE the basis does
     // not, so the all-models counter is not known to have lost anything.
-    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-confirm-"));
+    const d0 = mkdtempSync(join(tmpdir(), "agent-usage-fable-confirm-"));
     const own = new SqliteStore(join(d0, "f.db"), { host: "test" });
     own.upsert(row("claude-fable-5", "early", 1000, iso(basisSec - 5400)));
     own.upsert(row("claude-fable-5", "pre", 1000, iso(basisSec - 1800)));
@@ -3118,7 +3118,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   });
 
   test("a Fable reset an all-models reset already covers is refused, not a silent no-op", async () => {
-    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-covered-"));
+    const d0 = mkdtempSync(join(tmpdir(), "agent-usage-fable-covered-"));
     const resetPath = join(d0, "weekly-reset.json");
     const fableResetPath = join(d0, "fable-reset.json");
     writeFileSync(
@@ -3148,7 +3148,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   });
 
   test("a Fable reset from a PAST window lapses, and no path means no Fable scope", async () => {
-    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-fable-stale-"));
+    const d0 = mkdtempSync(join(tmpdir(), "agent-usage-fable-stale-"));
     const fableResetPath = join(d0, "fable-reset.json");
     const old = iso(windowStartSec - 3 * 86400);
     writeFileSync(fableResetPath, JSON.stringify({ resets: [{ at: old, declaredAt: old, resetsAt: null }] }));
@@ -3175,7 +3175,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   });
 
   test("a declaration from a PAST window is history, not this window's clamp", async () => {
-    const d0 = mkdtempSync(join(tmpdir(), "claude-usage-reset-stale-"));
+    const d0 = mkdtempSync(join(tmpdir(), "agent-usage-reset-stale-"));
     const resetPath = join(d0, "weekly-reset.json");
     writeFileSync(
       resetPath,
@@ -3199,7 +3199,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   });
 
   test("a recorded drop whose instant has no zone is refused, not read as local time", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-nozone-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-reset-nozone-"));
     const zoneless = {
       weeks: record.weeks.map((w) => ({
         ...w,
@@ -3208,7 +3208,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
       })),
     };
     rmSync(d, { recursive: true, force: true });
-    const resetPath = join(mkdtempSync(join(tmpdir(), "claude-usage-reset-nozone-file-")), "weekly-reset.json");
+    const resetPath = join(mkdtempSync(join(tmpdir(), "agent-usage-reset-nozone-file-")), "weekly-reset.json");
     // The same live/idle snapshot pair as the siblings, so the check is made
     // on the production shape and not on the no-snapshot trailing window.
     const { d: d2, r, b } = await serverWithRecord({ resetPath, record: zoneless });
@@ -3224,7 +3224,7 @@ describe("POST /api/limits/reset (declared mid-window counter reset)", () => {
   });
 
   test("with no weekly snapshot there is no window to suggest a reset in", async () => {
-    const d = mkdtempSync(join(tmpdir(), "claude-usage-reset-nosnap-"));
+    const d = mkdtempSync(join(tmpdir(), "agent-usage-reset-nosnap-"));
     const gaugePath = join(d, "weekly-gauge.json");
     // The record's window is keyed where a TRAILING seven days would land, so
     // the window-key match alone would find the drop-run; only the "no
