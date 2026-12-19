@@ -911,3 +911,10 @@ that reads the second:
   `--no-force -m` and the other `--no-` forms, `--set-upstream -m`, `-m
   --end-of-options a b`). A table of 176 spellings is checked against real
   git and the extractor.
+
+42 — scoped verify briefs (#4). After the optional review target block,
+`Adversarial scoped verify of … fix round` now counts alongside
+`Adversarial verify of … fix round` for review launches, reviewer runs and
+the ledger's `verify-unstated` check. The frozen v34 classifier keeps its
+original openings. Existing rows retain their marker version. A pipeline
+rebuild picks up launches missed by the previous extractor.

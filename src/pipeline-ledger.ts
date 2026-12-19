@@ -4192,10 +4192,17 @@ export function leadingTargetBlock(text: string): { refs: string[]; lines: strin
  * grammar, or one bare word — so a strong slice scope is named in the opening
  * `silenceFlags` reads. The scopeless opening still reads.
  */
-export const VERIFY_TEMPLATE_OPEN_RE = new RegExp(
-  String.raw`^[ \t*_]*(?:Adversarial verify of (?:${VERIFY_ROUND_SCOPE}|[A-Za-z][\w-]{0,40}[ \t]+)?fix round|Scoped verify pass|Closing verify pass)\b`,
-  "i",
-);
+function verifyTemplateOpenRe(allowScoped: boolean): RegExp {
+  const prefix = allowScoped ? "Adversarial(?: scoped)?" : "Adversarial";
+  return new RegExp(
+    String.raw`^[ \t*_]*(?:${prefix} verify of (?:${VERIFY_ROUND_SCOPE}|[A-Za-z][\w-]{0,40}[ \t]+)?fix round|Scoped verify pass|Closing verify pass)\b`,
+    "i",
+  );
+}
+
+export const VERIFY_TEMPLATE_OPEN_RE = verifyTemplateOpenRe(true);
+// The pre-cut-off classifier keeps the v34 wording on historical replays.
+export const LEGACY_VERIFY_TEMPLATE_OPEN_RE = verifyTemplateOpenRe(false);
 
 /**
  * A VERIFY LAUNCH's opening for `silenceFlags`: the template, or the two E4
