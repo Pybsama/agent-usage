@@ -947,7 +947,8 @@ original openings. Existing rows retain their marker version. No version 42
 shipped.
 - Stored rows: a launch sent to a reviewer agent type is stored already, so its
   `verify-unstated` flag and v43's equal-tally rule read the new opening at
-  once. A launch sent to another type needs a pipeline rebuild.
+  once. A current launch sent to another type, implementers apart, needs a
+  pipeline rebuild.
 - Other copies, both in claude-skills #70: the verify-gate hook
   (`hooks/verify-gate-deny.sh`), which already counted such a brief when the
   opening gave the round's number, and `review-floor/scripts/review-findings.ts`.
