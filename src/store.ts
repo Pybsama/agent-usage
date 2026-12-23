@@ -2269,6 +2269,14 @@ export const notHookRefused = (alias: string): string =>
                   AND ${alias}.tool_use_id <> '' AND h.session_id IS ${alias}.session_id)`;
 
 /**
+ * The review launches whose brief can be a verify pass: a superset of the two
+ * openings `readVerifyLines` applies. The session read and the launch read both
+ * use it, so a session with such a launch in the window is loaded with its merges.
+ */
+const maybeVerifyBrief = (alias: string): string =>
+  `${alias}.kind = 'review-launch' AND (${alias}.quote LIKE '%verif%' OR ${alias}.quote LIKE '%fix%round%')`;
+
+/**
  * How long that checkpoint waits for other readers, in ms.
  *
  * NAMED rather than inline because a test has to be able to say what the close
@@ -6464,7 +6472,7 @@ export class SqliteStore
       return iso(ms);
     };
 
-    // THE SESSIONS, four sources, and a session added needlessly is harmless:
+    // THE SESSIONS, five sources, and a session added needlessly is harmless:
     // its rows are windowed like any other's (by `windowAt`), and the more of
     // the corpus a window loads the closer it is to the open-ended run it must
     // equal on the rows it reports (round-20 P4).
@@ -6529,11 +6537,26 @@ export class SqliteStore
       iso(sinceMs - 14 * DAY),
       untilSql(NUMBERLESS_MERGE_REACH_BEFORE_MS + windowMs),
     );
-    // 4. ...and every session holding a merge event of a PR number those
-    //    sessions name: the cross-session absorb reads one PR across
-    //    sessions, so a window must load the PR's other sessions to give a
-    //    row the state, gates and reviews the open-ended run gives it.
-    const first = [...new Set([...byEvent, ...byConfirm, ...numberless])];
+    // 4. A verify line or a verify launch in the window: whether a line opens
+    //    a round depends on its session's passes, lines and merges before it,
+    //    however old. A day of margin on both ends, since these bounds compare
+    //    strings (see `DAY` above).
+    const winFrom = iso(sinceMs - DAY);
+    const winTo = untilSql(DAY);
+    const byVerify = sessionsOf(
+      `SELECT DISTINCT session_id AS s FROM pipeline_event p
+        WHERE (p.kind = 'gate-verify' OR (${maybeVerifyBrief("p")}))
+          AND session_id IS NOT NULL AND timestamp >= ?1 AND timestamp < ?2`,
+      winFrom,
+      winTo,
+    );
+    // 5. ...and every other session holding a merge event of a PR number those
+    //    sessions (1 to 4) name: the cross-session absorb reads one PR across
+    //    sessions, so without them a compose here can stand as a merge the
+    //    open-ended run gives to another session, and a merge decides which
+    //    verify skips are one. One step only: the PRs that the sessions this
+    //    adds name are not followed further.
+    const first = [...new Set([...byEvent, ...byConfirm, ...numberless, ...byVerify])];
     const firstPrs = first.length
       ? (this.db
           .query(
@@ -6558,11 +6581,12 @@ export class SqliteStore
     // a row moved to its merge's window keeps a verify line stated before its
     // compose, and a launch just before `until` sees a statement just after
     // it. A silence is a fact about one session's launches, statements and
-    // merges (`silenceFlags`), so a session read whole is read exactly as the
-    // open-ended run reads it. The evidence sessions are the loaded ones, the
-    // sessions of every review launch loaded, and every session with a verify
-    // launch in the window. The counts (`verifyRounds`, the class and rebuild
-    // checks) stay the window's own statements: the ledger cuts them.
+    // merges (`silenceFlags`), and the merges' states can also depend on another
+    // session holding the same PR, which source 5 loads for every session of
+    // sources 1 to 4. The evidence sessions are the loaded ones and
+    // the sessions of every review launch loaded. The counts (`verifyRounds`,
+    // the class and rebuild checks) stay the window's own statements: the
+    // ledger cuts them.
     //
     // `gate-verify` is not in `pipeline_gate_event` (it is never associated
     // with a merge), and the fix round of a PR-per-session campaign lands in
@@ -6572,20 +6596,8 @@ export class SqliteStore
     // round 1): the dedup takes the LAST statement of a key, and a recap
     // restates several rounds inside one turn, so `seq` and `rowid` break the
     // ties `timestamp` leaves.
-    const winFrom = iso(sinceMs - DAY);
-    const winTo = untilSql(DAY);
     const evidence = [
-      ...new Set([
-        ...sessionIds,
-        ...base.reviews.map((r) => r.sessionId).filter((x): x is string => !!x),
-        ...sessionsOf(
-          `SELECT DISTINCT session_id AS s FROM pipeline_event
-            WHERE kind = 'review-launch' AND session_id IS NOT NULL AND timestamp >= ?1 AND timestamp < ?2
-              AND quote LIKE '%verif%'`,
-          winFrom,
-          winTo,
-        ),
-      ]),
+      ...new Set([...sessionIds, ...base.reviews.map((r) => r.sessionId).filter((x): x is string => !!x)]),
     ];
     const evHoles = evidence.map(() => "?").join(", ");
     const scoped = (alias: string) =>
@@ -6619,11 +6631,14 @@ export class SqliteStore
       )
       .all(winFrom, winTo) as LedgerRecheckEvent[];
     // ...and the verify-brief launches (v31) — see `LedgerInput.verifyLaunches`.
-    // Prefiltered on the word; `silenceFlags` applies the template itself.
     const verifyLaunches = this.db
       .query(
-        `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp, p.quote FROM pipeline_event p
-          WHERE p.kind = 'review-launch' AND ${scoped("p")} AND p.quote LIKE '%verif%'
+        `SELECT p.tool_use_id AS toolUseId, p.session_id AS sessionId, p.timestamp, p.quote,
+                r.timestamp AS handedBackAt
+           FROM pipeline_event p
+           LEFT JOIN agent_links l ON l.tool_use_id = p.tool_use_id
+           LEFT JOIN review_run r ON r.agent_id = l.agent_id
+          WHERE ${maybeVerifyBrief("p")} AND ${scoped("p")}
             AND ${notHookRefused("p")}
           ORDER BY p.timestamp, p.seq, p.rowid`,
       )
@@ -6788,7 +6803,7 @@ export class SqliteStore
               l.agent_id AS agentId,
               r.findings_count AS findingsCount, r.empirical AS empiricalInt,
               COALESCE(r.verdict_quote, '') AS verdictQuote,
-              r.agent_id IS NOT NULL AS hasVerdictInt, p.quote AS quote
+              r.agent_id IS NOT NULL AS hasVerdictInt, r.timestamp AS handedBackAt, p.quote AS quote
          FROM pipeline_event p
          LEFT JOIN agent_links l ON l.tool_use_id = p.tool_use_id
          LEFT JOIN review_run r ON r.agent_id = l.agent_id`;
@@ -7129,6 +7144,7 @@ export class SqliteStore
       verdictQuote: r.verdictQuote,
       hasVerdict: !!r.hasVerdictInt,
       parentAgentId: r.parentAgentId ?? null,
+      handedBackAt: r.handedBackAt ?? null,
       quote: r.quote ?? null,
       ...(r.isForkInt ? { isFork: true } : {}),
     }));
