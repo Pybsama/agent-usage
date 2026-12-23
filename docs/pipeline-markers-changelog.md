@@ -943,10 +943,14 @@ contiguous.
 `Adversarial scoped verify of … fix round` now counts alongside
 `Adversarial verify of … fix round` for review launches, reviewer runs and
 the ledger's `verify-unstated` check. The frozen v34 classifier keeps its
-original openings. Existing rows retain their marker version. A pipeline
-rebuild picks up launches missed by the previous extractor.
-v43's equal-tally rule reads the same opening. The verify-gate hook
-(claude-skills `hooks/verify-gate-deny.sh`) takes the word too. It already
-counted such a brief when the opening gave the round's number, and now counts
-one without. Two rows in `verify-statement-cases.json` hold both sides. No
-version 42 shipped.
+original openings. Existing rows retain their marker version. No version 42
+shipped.
+- Stored rows: a launch sent to a reviewer agent type is stored already, so its
+  `verify-unstated` flag and v43's equal-tally rule read the new opening at
+  once. A launch sent to another type needs a pipeline rebuild.
+- Other copies, both in claude-skills #70: the verify-gate hook
+  (`hooks/verify-gate-deny.sh`), which already counted such a brief when the
+  opening gave the round's number, and `review-floor/scripts/review-findings.ts`.
+- Fixtures: a row in `verify-statement-cases.json` for two scoped briefs that
+  state no round number holds the ledger and the hook to the word. The numbered
+  row beside it is a control that passed before too.

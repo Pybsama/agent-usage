@@ -5607,7 +5607,7 @@
     "rounds": 2
   },
   {
-    "note": "v44: ...and so are two that state round 1, 200 s apart",
+    "note": "v44: a control: two that state round 1, 200 s apart, were two passes before v44 too",
     "lines": [
       {
         "channel": "pass",
