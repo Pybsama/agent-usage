@@ -762,6 +762,7 @@ describe("the client's entry seam", () => {
       thisWeek: some,
       thisMonth: some,
       unknownModel: [],
+      claudeCoverage: { usageFrom: "2026-07-02", historyFrom: "2025-12-18" },
     },
     "/api/projects": {
       projects: [
@@ -1124,6 +1125,15 @@ describe("the client's entry seam", () => {
 
     expect(app.querySelector(".layout")).not.toBeNull();
     expect(app.textContent).toContain("claude-usage");
+    // The header explains the limits of the recorded total.
+    const note = app.querySelector('a[href*="cross-machine.md#"]')!;
+    expect(note).not.toBeNull();
+    expect(note.parentElement!.textContent).toContain("2026-07-02");
+    expect(note.parentElement!.textContent).toContain("2025-12-18");
+    expect(note.textContent).toContain("cleanupPeriodDays");
+    const allTime = document.querySelector<HTMLElement>("#hstats .hstat.dim")!;
+    expect(allTime.textContent).toContain("All time");
+    expect(allTime.title).toContain("2026-07-02");
     // The live panel came up too, from the payload that rides the overview.
     expect(app.querySelector('.live-row[data-session="s1"]')).not.toBeNull();
     // …and the preferences that could not be read fell back to their defaults:

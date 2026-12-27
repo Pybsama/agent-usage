@@ -514,6 +514,7 @@ interface Summary {
   host: string;
   generatedAt: string;
   allTime: Totals;
+  claudeCoverage?: { historyFrom: string; usageFrom: string };
   /** Served, and no longer read here — see `renderHeader` on the dropped stat. */
   today: Totals;
   thisWeek: Totals;
@@ -617,10 +618,34 @@ function renderHeader(s: Summary): HTMLElement {
   hstats.replaceChildren(
     stat("Week", s.thisWeek, "Calendar week: Monday to today"),
     stat("Month", s.thisMonth, "Calendar month: 1st to today"),
-    stat("All time", s.allTime, "All recorded usage", true),
+    stat(
+      "All time",
+      s.allTime,
+      s.claudeCoverage ? `Recorded Claude usage since ${s.claudeCoverage.usageFrom}` : "All recorded usage",
+      true,
+    ),
   );
 
   const wrap = el("div", {});
+  if (s.claudeCoverage) {
+    const { usageFrom, historyFrom } = s.claudeCoverage;
+    wrap.append(
+      el(
+        "div",
+        { class: "warn" },
+        `Local prompt history starts on ${historyFrom}. All time counts Claude usage ` +
+          `from ${usageFrom} onward. `,
+        el(
+          "a",
+          {
+            class: "coverage-advice",
+            href: "https://github.com/RuneLind/agent-usage/blob/main/docs/cross-machine.md#cleanup-period",
+          },
+          "Keep transcripts longer with cleanupPeriodDays",
+        ),
+      ),
+    );
+  }
   if (s.unknownModel.length) {
     const total = s.unknownModel.reduce((n, u) => n + u.tokens, 0);
     const names = s.unknownModel.map((u) => u.model).join(", ");

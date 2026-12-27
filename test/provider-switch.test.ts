@@ -683,3 +683,60 @@ test("`hiddenProviders` drops a provider from providersPresent and from nothing 
   }
 });
 
+test("All time explains an older local prompt history only on the Claude summary", async () => {
+  const history = join(dir, "history.jsonl");
+  const first = new Date(store.firstMessageIso()!);
+  const earlier = new Date(first);
+  earlier.setDate(earlier.getDate() - 20);
+  const row = (timestamp: number) =>
+    JSON.stringify({ display: "PRIVATE-PROMPT", timestamp });
+  writeFileSync(history, [
+    "malformed",
+    JSON.stringify({ timestamp: null }),
+    JSON.stringify({ display: { timestamp: 1700000000000 } }),
+    row(1700000000),
+    row(first.getTime() + 1),
+    row(earlier.getTime()),
+    '{"timestamp":',
+  ].join("\n"));
+
+  async function summary(provider: string) {
+    const server = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      claudeHistoryPath: history,
+    });
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/summary?provider=${provider}`,
+      );
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).not.toContain("PRIVATE-PROMPT");
+      expect(body).not.toContain(history);
+      return JSON.parse(body);
+    } finally {
+      server.stop();
+    }
+  }
+
+  const claude = await summary("claude");
+  expect(claude.claudeCoverage).toEqual({
+    usageFrom: todayStr(first),
+    historyFrom: todayStr(earlier),
+  });
+  expect(claude.allTime).toEqual((await get("/api/summary")).body.allTime);
+  expect((await summary("opencode")).claudeCoverage).toBeUndefined();
+
+  // The first prompt normally precedes its reply by seconds on the same day.
+  const sameDay = new Date(first);
+  sameDay.setHours(0, 0, 0, 0);
+  writeFileSync(history, row(sameDay.getTime()));
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+  rmSync(history);
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+});

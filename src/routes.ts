@@ -98,7 +98,7 @@ import {
 } from "./providers";
 import type { RootConfig } from "./scan";
 import { jiraKeyPrefixesInUse } from "./session-files";
-import { monthStartStr, todayStr, weekStartStr } from "./format";
+import { monthStartStr, todayStr, weekStartStr, ymd } from "./format";
 import {
   type AgentTypeRecord,
   firstUserTitleFromEntry,
@@ -634,6 +634,8 @@ export interface ServerContext {
    * still answers.
    */
   readonly hiddenProviders?: readonly string[];
+  /** Earliest local prompt day, if history.jsonl exists and has a usable timestamp. */
+  readonly firstClaudePrompt?: Promise<string | null>;
   /**
    * The opencode monthly allowance the budget gauge divides by, in list-price
    * dollars (`SyncConfig.opencodeMonthlyBudgetUSD`). Absent on every host but
@@ -951,6 +953,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     codexSessionsDir,
     opencodeDbPath,
     hiddenProviders = [],
+    firstClaudePrompt,
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,
     fableWeeklyBudgetUSD,
@@ -1170,6 +1173,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
+      // The stored Claude floor can move earlier as transcripts are backfilled.
+      // Compare days: a first prompt normally precedes its first billed reply.
+      const historyFrom = provider === "claude" ? await firstClaudePrompt : null;
+      const first = historyFrom ? store.firstMessageIso() : null;
+      const usageFrom = first && ymd(new Date(first));
       // The two whole-corpus scans, from one query and behind the fold cache.
       // Everything else on this payload is a windowed or metadata read that
       // costs a few milliseconds, and stays live.
@@ -1180,6 +1188,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         host: store.host,
         generatedAt: now.toISOString(),
         allTime: allTime.totals,
+        ...(historyFrom && usageFrom && historyFrom < usageFrom
+          ? { claudeCoverage: { historyFrom, usageFrom } }
+          : {}),
         today: store.totalsForDate(todayStr(now), provider),
         // CALENDAR week and CALENDAR month, under every provider. These two are
         // not the "Since reset" window — that one is `?window=weekly` on the

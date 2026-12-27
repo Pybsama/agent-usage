@@ -704,12 +704,20 @@ not just the first — and on the Mac Pro an `scp` **from** the mini (there is n
 sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See
 [`deploy/README.md`](../deploy/README.md) for the per-host sheet.
 
+## What the All time total covers
+
+When serving the local `~/.claude/projects` tree, the dashboard checks
+`~/.claude/history.jsonl` once at startup for the earliest prompt timestamp.
+If that local date precedes the first Claude usage day in the database,
+the overview shows both dates. No prompt text is kept or displayed for
+this check, and no usage is estimated for the missing days.
+
 ## Mac Pro (source machine) setup, end to end — push transport
 
 The Mac Pro is MDM-managed, so it **pushes** (it can't accept the pull). On
 the **Mac Pro**:
 
-1. **Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
+1. <a id="cleanup-period"></a>**Stop history loss** — set `cleanupPeriodDays` in `~/.claude/settings.json`
    so transcripts aren't deleted after ~30 days (do this on every machine, before
    anything else — nothing here can recover a transcript Claude Code has removed):
    ```json

@@ -39,6 +39,7 @@ import {
 // `import.meta.main` — see the note there.
 import {
   IDLE_INGEST_LOG_MS,
+  localClaudeHistoryPath,
   makeIngestLogger,
   opencodeHostLabel,
   opencodeLine,
@@ -1001,4 +1002,14 @@ describe("opencodeLine (the CLI's one opencode line)", () => {
     expect(line).not.toContain("99");
   });
 
+});
+
+test("only the local Claude projects root opts in to reading local prompt timestamps", () => {
+  const projects = join(homedir(), ".claude", "projects");
+  const history = join(homedir(), ".claude", "history.jsonl");
+  expect(localClaudeHistoryPath([projects])).toBe(history);
+  expect(localClaudeHistoryPath([{ dir: projects + "/", host: "mini" }])).toBe(history);
+  expect(localClaudeHistoryPath([{ dir: projects, host: "macpro", remote: true }])).toBeUndefined();
+  expect(localClaudeHistoryPath(["/srv/example/projects"])).toBeUndefined();
+  expect(localClaudeHistoryPath([])).toBeUndefined();
 });
