@@ -150,6 +150,26 @@ const GATED_MERGE =
 const read = () => readOpencodePipeline(ocPath, { host: "macpro", isProjectRoot: ROOTS });
 const kinds = (events: { kind: string }[]) => events.map((e) => e.kind).sort();
 
+describe("readOpencodePipeline: current branch moves", () => {
+  const later = T0 + 2 * 60 * 60 * 1000;
+  const resumed = () => readOpencodePipeline(ocPath, { host: "macpro", isProjectRoot: ROOTS, sinceTimeUpdated: later });
+  test("a status before the read window identifies the old branch just as on a full scan", () => {
+    bash("ses_root", T0, "git status", { output: "On branch topic/old\n" });
+    bash("ses_root", later, "git branch -m final");
+    for (const { events } of [read(), resumed()]) {
+      expect(kinds(events)).toEqual(["branch-rename", "branch-rename-ok"]);
+      expect(events.find((e) => e.kind === "branch-rename")?.repo).toBe("topic/old:final /repo/app");
+    }
+  });
+
+  test("a failed status cannot identify a branch on either scan", () => {
+    bash("ses_root", T0, "git status", { output: "On branch other", exit: 1 });
+    bash("ses_root", later, "git branch -m final");
+    expect(kinds(read().events)).toEqual([]);
+    expect(kinds(resumed().events)).toEqual([]);
+  });
+});
+
 describe("readOpencodePipeline: merges", () => {
   test("a gated merge mints merge-cmd, its command gates and merge-ok, as opencode", () => {
     const id = bash("ses_root", T0, GATED_MERGE, { output: "✓ Squashed and merged" });

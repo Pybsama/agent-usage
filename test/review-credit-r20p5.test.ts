@@ -53,14 +53,14 @@ const bash = (command: string, opts: Parameters<typeof extract>[1] = {}) =>
  * mints the `branch-rename-ok` the store requires before it follows the
  * rename (fix round 1 F1).
  */
-function ranRename(command: string, opts: Parameters<typeof extract>[1] = {}): PipelineEvent[] {
+function ranRename(command: string, opts: Parameters<typeof extract>[1] = {}, gitBranch?: string): PipelineEvent[] {
   const state = newPipelineScanState();
   const sessionId = opts.sessionId ?? "s1";
   const timestamp = opts.timestamp ?? "2026-11-20T10:16:26.841Z";
   const id = opts.id ?? "tu1";
   return [
     ...pipelineEventsFromEntry(
-      { type: "assistant", uuid: opts.uuid ?? "u1", sessionId, timestamp, message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } },
+      { type: "assistant", uuid: opts.uuid ?? "u1", sessionId, timestamp, gitBranch, message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] } },
       ctx,
       state,
     ),
@@ -194,7 +194,7 @@ describe("the branch-rename kind", () => {
     expect(new Set(two.map((x) => x.seq)).size).toBe(2);
   });
 
-  test("no rename: the one-argument form, a quoted mention, an expansion, other branch verbs", () => {
+  test("no rename: the one-argument form without a known branch, a quoted mention, an expansion, other branch verbs", () => {
     for (const c of [
       "git branch -m MEADOW-1-new",
       'echo "git branch -m a b"',
@@ -205,6 +205,71 @@ describe("the branch-rename kind", () => {
       "gh pr view 1 && git checkout -b a b",
     ]) {
       expect(bash(c)).toEqual([]);
+    }
+  });
+});
+
+describe("one-name branch moves", () => {
+  const common = { sessionId: "s1", cwd: ctx.fallbackProject, timestamp: "2026-11-16T11:32:55.000Z" };
+  const call = (id: string, command: string, gitBranch?: string) => ({
+    ...common, uuid: id, type: "assistant", gitBranch,
+    message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input: { command } }] },
+  });
+  const result = (id: string, content: string, is_error = false) => ({
+    ...common, uuid: id + "r", type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content, is_error }] },
+  });
+  function rows(entries: unknown[], split = 0) {
+    const prior = entries.slice(0, split).map((x) => JSON.stringify(x)).join("\n");
+    const state = newPipelineScanState([], split ? () => prior : undefined);
+    return entries.slice(split).flatMap((e) => pipelineEventsFromEntry(e, ctx, state))
+      .filter((e) => e.kind === "branch-rename" || e.kind === "branch-rename-ok");
+  }
+  const move = call("m", "git branch -m final");
+  const checkedOut = [call("c", "git switch topic/old"), result("c", "Switched to branch 'topic/old'")];
+
+  test("uses the branch on this entry, but still needs a successful result", () => {
+    for (const flag of ["-m", "-M", "--move"]) {
+      const cmd = call("m", `git branch ${flag} final`, "topic/old");
+      const events = rows([cmd, result("m", "")]);
+      expect(events.map((e) => e.kind)).toEqual(["branch-rename", "branch-rename-ok"]);
+      expect(events[0]!.repo).toBe(`topic/old:final ${ctx.fallbackProject}`);
+      expect(rows([cmd, result("m", "fatal: branch already exists", true)]).map((e) => e.kind)).toEqual(["branch-rename"]);
+    }
+  });
+
+  test("a successful checkout or status works across scan boundaries", () => {
+    for (const evidence of [
+      checkedOut,
+      [call("c", "git checkout -b topic/old"), result("c", "Switched to a new branch 'topic/old'")],
+      [call("c", "git status"), result("c", "On branch topic/old\nYour branch is up to date")],
+      [call("c", "git status -sb"), result("c", "## topic/old...origin/topic/old [ahead 2]")],
+    ]) {
+      for (const split of [0, 1, 2]) {
+        expect(rows([...evidence, move], split).map((e) => e.repo)).toEqual([`topic/old:final ${ctx.fallbackProject}`]);
+      }
+    }
+  });
+
+  test("no guess across sessions, worktrees, conflicting evidence or intervening shell commands", () => {
+    for (const entry of [
+      { ...move, sessionId: "s2" },
+      { ...move, cwd: "/another/tree" },
+      { ...move, gitBranch: "other" },
+      { ...move, gitBranch: "HEAD" },
+      call("m", "git -C ../other branch -m final", "topic/old"),
+      call("m", "cd ../other && git branch -m final", "topic/old"),
+      call("m", "git switch other && git branch -m final", "topic/old"),
+    ]) expect(rows([...checkedOut, entry])).toEqual([]);
+    expect(rows([...checkedOut, call("d", "git switch --detach"), result("d", ""), move])).toEqual([]);
+    expect(rows([call("c", "git checkout -b old"), result("c", "fatal: bad ref", true), move])).toEqual([]);
+    expect(rows([call("c", "git status"), result("other", "On branch old"), move])).toEqual([]);
+    expect(rows([call("c", "echo 'On branch old'"), result("c", "On branch old"), move])).toEqual([]);
+    expect(rows([call("c", "git status -sb"), result("c", "## HEAD (no branch)"), move])).toEqual([]);
+    expect(rows([call("c", "git switch topic"), result("c", "Switched to branch 'other'"), move])).toEqual([]);
+    expect(rows([call("c", "git status"), { ...result("c", "On branch old"), toolUseResult: { interrupted: true } }, move])).toEqual([]);
+    for (const gitBranch of ["a:b", "HEAD", "(detached)", "bad name", "a/../b", "a.lock", "-d"]) {
+      expect(rows([{ ...move, gitBranch }])).toEqual([]);
     }
   });
 });
@@ -231,15 +296,16 @@ describe("renamedBranches: the chain a reviewed branch was renamed through", () 
 
 describe("#3626 end to end: a branch renamed after its review", () => {
   const REVIEW = "Review target: example-org/meadow-api@utstedt-a1-admin-hoppet-over\n\nReview the single commit `adbc3cd6d9` on branch `utstedt-a1-admin-hoppet-over`.";
-  const RENAME = "git branch -m utstedt-a1-admin-hoppet-over MEADOW-8420-a1-admin-hoppet-over && git status --short";
+  const OLD = "utstedt-a1-admin-hoppet-over";
   const HEAD = { repo: API, prNumber: 3626, headRef: "MEADOW-8420-a1-admin-hoppet-over", mergedAt: "2026-11-21T15:43:53Z" };
-  const run = (renameOpts: Parameters<typeof extract>[1] | null, mergeSession = "s1") => {
+  const run = (renameOpts: Parameters<typeof extract>[1] | null, mergeSession = "s1", current = false) => {
     const dir = scratch();
     try {
       const store = new SqliteStore(join(dir, "s.db"), { host: "macpro" });
+      const command = `git branch -m ${current ? "" : OLD + " "}${HEAD.headRef} && git status --short`;
       const events = [
         ...launch(REVIEW, { timestamp: "2026-11-16T11:16:31.063Z", id: "tl", uuid: "ul" }),
-        ...(renameOpts ? ranRename(RENAME, { id: "tr", uuid: "ur", ...renameOpts }) : []),
+        ...(renameOpts ? ranRename(command, { id: "tr", uuid: "ur", ...renameOpts }, current ? OLD : undefined) : []),
       ];
       seedStore(store, [{ pr: 3626, repo: API, at: "2026-11-21T15:43:53.000Z", session: mergeSession }], events);
       store.upsertPrHeadRef(HEAD);
@@ -251,6 +317,10 @@ describe("#3626 end to end: a branch renamed after its review", () => {
 
   test("the rename in the launch's session after it: #3626 reviewed, placed by head", () => {
     expect(run({ timestamp: "2026-11-16T11:32:55.000Z" })).toEqual([[3626, { head: 1 }]]);
+  });
+
+  test("a current-branch move carries the earlier review to the new PR head", () => {
+    expect(run({ timestamp: "2026-11-16T11:32:55.000Z" }, "s1", true)).toEqual([[3626, { head: 1 }]]);
   });
 
   test("...and when another session merged it (the cross-session branch reach)", () => {

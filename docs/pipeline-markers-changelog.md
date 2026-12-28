@@ -955,3 +955,11 @@ shipped.
 - Fixtures: a row in `verify-statement-cases.json` for two scoped briefs that
   state no round number holds the ledger and the hook to the word. The numbered
   row beside it is a control that passed before too.
+
+45 — one-name branch moves (#11). A review can follow `git branch -m new`
+when the transcript identifies the current branch. Use the entry's `gitBranch`
+or the previous Bash call's confirmed checkout or status in the same session
+and directory. Skip conflicting names and commands that may run elsewhere.
+The rename still needs its own successful result. Append reads recover the
+same evidence from the head, including an opencode status before the window.
+Rebuild the pipeline to recover previously missed renames.

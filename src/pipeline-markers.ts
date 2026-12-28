@@ -94,7 +94,7 @@ import { dirname, join } from "node:path";
  * current one — is in `docs/pipeline-markers-changelog.md`. A bump adds its
  * entry there.
  */
-export const PIPELINE_MARKERS_VERSION = 44;
+export const PIPELINE_MARKERS_VERSION = 45;
 
 /**
  * The other end of the contract, pinned to a commit — PROVENANCE, not the alarm.
@@ -689,7 +689,8 @@ export type PipelineEventKind =
   | "review-target-malformed"
   /**
    * A Bash block that renamed a branch (v41, round-20 P5): `git [-C <dir>]
-   * branch -m|-M|--move <old> <new>` at command position, both names literal.
+   * branch -m|-M|--move [<old>] <new>` at command position, names literal.
+   * An omitted old name needs independent evidence (`currentBranch`, v45).
    * `repo` holds `<old>:<new> <repo key>` (a ref name cannot contain `:` or a
    * space; the key is where it ran, `renameRepo`, fix round 1 F2), or
    * `<old>:<new>` when that cannot be read; `pr_number` is null. The quote
@@ -3107,10 +3108,9 @@ function gitBranchLong(spelled: string): { name: string; unset: boolean } | null
  * unique prefix, short ones bundled (`-mf`), a value never a name, and a
  * `--no-` form clearing what its option set (`-d --no-delete -m a b` renames).
  * A move left beside another action, an unknown option, a value git refuses,
- * or any count of names but two is null: the one-name form renames the current
- * branch, which the command does not name, and three names is a git error.
+ * or a missing old name without a confirmed current branch yields null.
  */
-function branchMoveArgs(rest: readonly string[]): [string, string] | null {
+function branchMoveArgs(rest: readonly string[], current?: () => string | null): [string, string] | null {
   const acts = new Set<string>();
   const names: string[] = [];
   const apply = (name: string, unset: boolean) => {
@@ -3154,19 +3154,96 @@ function branchMoveArgs(rest: readonly string[]): [string, string] | null {
     }
   }
   const moves = ["move", "move!"].filter((a) => acts.has(a)).length;
-  if (!moves || acts.size !== moves || names.length !== 2) return null;
+  if (!moves || acts.size !== moves) return null;
+  if (names.length === 1) {
+    const from = current?.();
+    return from ? [from, names[0]!] : null;
+  }
+  if (names.length !== 2) return null;
   return [names[0]!, names[1]!];
+}
+
+/** Only the last Bash call can tell us the branch. Any other shell command
+ * could have changed it, including one we cannot parse. Never fold worktrees. */
+interface BranchProbe {
+  id: string;
+  session: string;
+  cwd: string;
+  target?: string;
+  branch?: string;
+}
+
+function branchProbe(obj: any, block: any): BranchProbe | undefined {
+  const cmd = block.input?.command;
+  if (typeof cmd !== "string" || block.input.workdir || block.input.run_in_background) return;
+  if (!block.id || !obj.sessionId || !obj.cwd) return;
+  const checkout = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+)$/.exec(cmd.trim());
+  if (!checkout && !/^git[ \t]+status(?:[ \t]+(?:-sb|-bs|--short|--branch))*$/.test(cmd.trim())) return;
+  return { id: block.id, session: obj.sessionId, cwd: obj.cwd, target: checkout?.[1] };
+}
+
+function noteBranchResult(obj: any, state: PipelineScanState): void {
+  const content = obj?.message?.content;
+  if ((!state.branchProbe && !state.seedBranch) || !Array.isArray(content)) return;
+  for (const b of content) {
+    if (b?.type !== "tool_result" || b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
+    if (typeof obj.toolUseResult === "string" && /^Error\b/i.test(obj.toolUseResult)) continue;
+    if (state.branchProbe && state.branchProbe.id !== b.tool_use_id) continue;
+    const text = messageContentText(b.content, false) ?? "";
+    const status = /^(?:On branch |## )([\w./-]+?)(?:\.\.\.|\r?\n|$)/.exec(text)?.[1];
+    const switched = /^(?:Switched to (?:a new )?branch|Already on) '([\w./-]+)'(?:\r?\n|$)/.exec(text)?.[1];
+    if (!status && !switched) continue;
+    const probe = readBranchProbe(state);
+    if (!probe || probe.id !== b.tool_use_id || probe.session !== obj.sessionId || probe.cwd !== obj.cwd) continue;
+    if (probe.target !== undefined) {
+      if (probe.target === switched) probe.branch = switched;
+    } else if (status) probe.branch = status;
+  }
+}
+
+// A call and its result can straddle an append. Replay just this evidence,
+// and only if the tail needs it before its first Bash call.
+function readBranchProbe(state: PipelineScanState): BranchProbe | undefined {
+  if (!state.seedBranch) return state.branchProbe;
+  const head = state.seedBranch();
+  delete state.seedBranch;
+  for (const line of head.split("\n")) {
+    if ((!line.includes('"Bash"') && !(state.branchProbe && line.includes(state.branchProbe.id))) || isApiRequestLine(line)) continue;
+    let obj: any;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!obj?.uuid || !obj.timestamp || !Array.isArray(obj.message?.content)) continue;
+    noteBranchResult(obj, state);
+    for (const b of obj.message.content) {
+      if (b?.type === "tool_use" && b.name === "Bash") state.branchProbe = branchProbe(obj, b);
+    }
+  }
+  return state.branchProbe;
+}
+
+function currentBranch(obj: any, state: PipelineScanState): string | null {
+  const probe = readBranchProbe(state);
+  const prior = probe && probe.session === obj.sessionId && probe.cwd === obj.cwd ? probe.branch : undefined;
+  const branch = obj.gitBranch ?? prior;
+  if (typeof branch !== "string" || (prior && branch !== prior)) return null;
+  if (branch === "HEAD" || branch.includes("..") || !/^\w[\w./-]*$/.test(branch)) return null;
+  if (branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock") || part.endsWith("."))) return null;
+  return branch;
 }
 
 /**
  * The branch renames one lexed command runs (v41, the `branch-rename` kind):
- * `git branch -m|-M|--move <old> <new>` at command position, git's global
+ * `git branch -m|-M|--move [<old>] <new>` at command position, git's global
  * options (`-C <dir>`) allowed before `branch` and the arguments parsed as git
  * parses them (`branchMoveArgs`). Every word must be literal. Found the way the merge verb is (`commandStarts` on the lexer's
  * view), so a rename quoted in an `echo` or a commit message is none.
  */
 export function branchRenames(
   reading: Pick<ShellReading, "view" | "code" | "quotedNl">,
+  current?: () => string | null,
 ): { from: string; to: string; at: number; dirs: string[] | null }[] {
   const out: { from: string; to: string; at: number; dirs: string[] | null }[] = [];
   const { view, code, quotedNl } = reading;
@@ -3193,7 +3270,10 @@ export function branchRenames(
     if (words[i] !== "branch") continue;
     const rest = words.slice(i + 1);
     if (rest.some((w) => w === null)) continue;
-    const pair = branchMoveArgs(rest as string[]);
+    // The entry describes the starting directory, before a cd, another
+    // command or git's own repository overrides could have changed it.
+    const here = i === 0 && !code.slice(0, p).trim();
+    const pair = branchMoveArgs(rest as string[], here ? current : undefined);
     if (!pair) continue;
     const [from, to] = pair;
     if (!from || !to || from.startsWith("-") || to.startsWith("-") || from.includes(":") || to.includes(":") || from === to) continue;
@@ -4307,6 +4387,8 @@ export interface PipelineScanState {
    * rename in the call ran (`renameResultRan`, fix round 2).
    */
   pendingRenames: Map<string, PendingRename[]>;
+  branchProbe?: BranchProbe;
+  seedBranch?: () => string;
   /**
    * On an append-resume read whose head is still unread: `created` hints of
    * results whose call this read has not seen, by tool_use id (v38). A
@@ -4479,7 +4561,7 @@ export function newPipelineScanState(
     backgroundMerges,
     outputReads,
     repoHints: [],
-    ...(prior ? { priorText: prior } : {}),
+    ...(prior ? { priorText: prior, seedBranch: prior } : {}),
     createCalls: new Set(),
     orphanCreated: new Map(),
     pendingRenames: seedRenames(renameSeed),
@@ -6504,6 +6586,7 @@ export function pipelineEventsFromEntry(
   const content = obj?.message?.content;
   // A `gh pr create` result names the PR's repo (v38) — see `RepoHint`.
   noteCreatedHints(obj, state);
+  noteBranchResult(obj, state);
   if (Array.isArray(content) && (state.pendingMerges.size || state.backgroundMerges.size)) {
     let seq = -1;
     for (const block of content) {
@@ -6930,7 +7013,8 @@ export function pipelineEventsFromEntry(
     // (fix round 1 F2, `renameRepo`); the command is remembered so its result
     // can say it ran (`branch-rename-ok`, fix round 1 F1).
     if (id) {
-      branchRenames(reading).forEach((r, k) => {
+      const current = block.input.workdir ? undefined : () => currentBranch(obj, state);
+      branchRenames(reading, current).forEach((r, k) => {
         const key = renameRepo(r, reading, ctx, obj.cwd, project());
         const rc = renameContext(reading, r.at);
         push("branch-rename", seq + k * LAUNCH_REF_SEQ_STRIDE, renameContextTag(rc) + quoteAround(outside, r.at), {
@@ -6942,6 +7026,9 @@ export function pipelineEventsFromEntry(
         state.pendingRenames.set(id, list);
       });
     }
+
+    delete state.seedBranch;
+    state.branchProbe = branchProbe(obj, block);
 
     // A composed squash message: BOTH rules, and each rejects a different real
     // class. The SHAPE rejects the clipboard-handoff prompts this pipeline

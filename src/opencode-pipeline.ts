@@ -287,16 +287,28 @@ function priorHintText(
         },
       }),
     );
-    // ...and a result that names a PR, for the `created` hint (markers v38).
+    // Results naming a PR (v38) or showing the branch before a one-name
+    // move (v45). Keep just the first line for the latter, as on a full scan.
     const output = data?.state?.output;
-    if (typeof output !== "string" || !output.includes("/pull/")) continue;
+    if (typeof output !== "string") continue;
+    const created = output.includes("/pull/");
+    if (!created && !/^(?:On branch |## |Switched to |Already on )/.test(output)) continue;
     lines.push(
       JSON.stringify({
         sessionId: sid,
+        ...(cwd ? { cwd } : {}),
         type: "user",
         uuid: `${r.id}/result`,
         timestamp: iso(timestampMs(data?.state?.time?.end) ?? start),
-        message: { role: "user", content: [{ type: "tool_result", tool_use_id: r.id, content: output }] },
+        message: {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            tool_use_id: r.id,
+            content: created ? output : output.split("\n", 1)[0],
+            is_error: data.state.status !== "completed" || bashFailed(data.state),
+          }],
+        },
       }),
     );
   }
