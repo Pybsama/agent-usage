@@ -79,6 +79,18 @@ cp claude-usage.example.json claude-usage.json
   dashboard shows the **local** Claude rows only, so it is the opencode view
   while the dashboard host stays the Claude view — do not read its Claude totals
   as the account total.
+- `accountRoots` (optional) — transcript trees billed to another Claude
+  subscription, one object per tree: `{ "account": "work", "host": "macpro",
+  "root": "data/remote/macpro-work" }`. `host` is the machine that produced it
+  and must be `localHost` or a `remotes[].host`. Its rows count in plans, the
+  pipeline ledger and the drill-down, but not in the personal totals or limit
+  cards, and its rate-limit snapshot is not read yet. The root may not overlap
+  another root: the push job mirrors `data/remote/<host>` with `--delete`. Write
+  it absolute or relative to the config file; `~` is not expanded. Two limits:
+  `claudeusage_remote_transport_timestamp_seconds` watches the personal tree
+  only, and each remote tree derives its own project roots, so a directory can
+  get a different project name in each when only one of them has a session that
+  started there.
 - `hiddenProviders` (optional, default `[]`) — providers this host's dashboard
   does not offer in the header's provider switch, though its database holds
   them: `["opencode"]` on a dashboard host that ingests another machine's
