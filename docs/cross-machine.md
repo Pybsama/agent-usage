@@ -79,6 +79,19 @@ cp claude-usage.example.json claude-usage.json
   dashboard shows the **local** Claude rows only, so it is the opencode view
   while the dashboard host stays the Claude view — do not read its Claude totals
   as the account total.
+- `accountRoots` (optional) — transcript trees billed to another Claude
+  subscription, one object per tree: `{ "account": "work", "host": "macpro",
+  "root": "data/remote/macpro-work" }`. `host` is the machine that produced it
+  and must be `localHost` or a `remotes[].host`. Its rows count in plans, the
+  pipeline ledger and the drill-down, but not in the personal totals or limit
+  cards: the dashboard shows them, with that subscription's own limits, under
+  [Claude work](./dashboard.md#the-provider-switch) in the header switch. The root may not overlap
+  another root: the push job mirrors `data/remote/<host>` with `--delete`. Write
+  it absolute or relative to the config file; `~` is not expanded. Two limits:
+  `claudeusage_remote_transport_timestamp_seconds` watches the personal tree
+  only (this one has `claudeusage_account_transport_timestamp_seconds`), and each remote tree derives its own project roots, so a directory can
+  get a different project name in each when only one of them has a session that
+  started there.
 - `hiddenProviders` (optional, default `[]`) — providers this host's dashboard
   does not offer in the header's provider switch, though its database holds
   them: `["opencode"]` on a dashboard host that ingests another machine's
@@ -443,7 +456,30 @@ as a LaunchAgent **on the source machine**:
 Remote-Login setup). This keeps the byte-for-byte mirror (deletions included) and
 needs neither bun nor a repo checkout on the source — just `/usr/bin/rsync`.
 
-**A second push job carries the opencode database** —
+**A twin of that job carries the work profile** —
+`deploy/com.rune.agent-usage-push-work.plist` pushes `~/.claude-work/projects/`
+to `data/remote/macpro-work/`, installed the same way with the same key. It is
+the personal command with other folders, and `test/work-push.test.ts` fails if
+the two differ in anything else. The dashboard host needs the matching
+[`accountRoots`](#config) entry; without it the files land and
+are ignored. Its freshness is
+`claudeusage_account_transport_timestamp_seconds{account,host}`, which ages both
+when the push is dead and when the work profile is idle.
+
+The work profile's rate-limit capture is wired by hand, since
+`install-capture-scripts.sh` only knows `~/.claude`. Give the profile a status
+line of its own and add this after its `input=$(cat)`:
+
+```bash
+printf '%s' "$input" | CLAUDE_USAGE_RATELIMITS_DIR="$HOME/.claude-work/projects/.claude-usage-ratelimits" "/ABS/PATH/scripts/capture-ratelimits.sh" >/dev/null 2>&1 &
+```
+
+It must not share, copy or call the personal status line: that one writes to the
+personal folder, and the personal limit cards would show the work account. Its live
+sessions are wired the same way; see [A second
+profile](./live-hooks.md#a-second-profile-the-work-subscription).
+
+**A third push job carries the opencode database** —
 `deploy/com.rune.agent-usage-push-opencode.plist`, installed the same way on the
 same machine, reusing the same key and the same dead-link guards. It is separate
 rather than bolted onto the transcript job because the two disagree on every
@@ -616,14 +652,14 @@ host keeps that host.
 > `127.0.0.1` on both. Logs go to journald there (`make logs` reads it), and a
 > user unit needs `sudo loginctl enable-linger $USER` to survive logout and
 > start at boot — `make install-serve` reports whether that is on rather than
-> doing it. The **other** jobs below (sync, push, push-opencode, reap and
+> doing it. The **other** jobs below (sync, push, push-work, push-opencode, reap and
 > confirm-export) remain macOS-only: they are this deployment's two Macs.
 >
 > A host with **neither** service manager (a container, WSL1, a minimal image)
 > installs nothing — use [`scripts/ensure-serve.sh`](../scripts/ensure-serve.sh)
 > and its `SessionStart` hook instead.
 
-Six LaunchAgent plists live in `deploy/`. Three (**serve**, **sync** and
+Seven LaunchAgent plists live in `deploy/`. Three (**serve**, **sync** and
 **confirm-export**) are templates for the checkout they run out of: `make
 install-serve` and `make install-confirm-export` render and load theirs, and
 **sync** has no target, so you fill it in by hand. All three take `__BUN__` (from
@@ -634,10 +670,10 @@ pair, which becomes `--config` and the config path on a multi-machine host and i
 **deleted outright** on one with no `claude-usage.json` (`serve` exits 1 on a
 `--config` that is not there, so leaving those two in place installs a job that
 only crash-loops). The **confirm-export** plist adds `__CONFIG_PATH__`, which it
-always needs, and `__HOME__` (your home directory). The other three
-(**push**, **push-opencode** and **reap**) hardcode their paths and take only the
+always needs, and `__HOME__` (your home directory). The other four
+(**push**, **push-work**, **push-opencode** and **reap**) hardcode their paths and take only the
 dashboard's address, from `make render-hand-plists`, because they are installed by
-hand on another machine. (Only the two **push** jobs need no checkout on that
+hand on another machine. (Only the three **push** jobs need no checkout on that
 machine — the **reap** job runs
 `scripts/reap-sessions.sh` out of one and needs the repo present, just not bun.)
 Which ones you install depends on the machine's role and whether the source can
@@ -708,7 +744,7 @@ sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See
 
 When serving the local `~/.claude/projects` tree, the dashboard checks
 `~/.claude/history.jsonl` once at startup for the earliest prompt timestamp.
-If that local date precedes the first Claude usage day in the database,
+If that local date precedes the first personal Claude usage day in the database,
 the overview shows both dates. No prompt text is kept or displayed for
 this check, and no usage is estimated for the missing days.
 

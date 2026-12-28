@@ -89,8 +89,8 @@ function rawInsert(store: SqliteStore, r: RawRow): void {
       `INSERT INTO messages
          (message_id, request_id, timestamp, local_date, model, provider, host,
           project, session_id, source_file,
-          input, output, cache_read, cache_write_5m, cache_write_1h, agent_id)
-       VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
+          input, output, cache_read, cache_write_5m, cache_write_1h, agent_id, corpus)
+       VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?)`,
     )
     .run(
       r.messageId,
@@ -105,6 +105,7 @@ function rawInsert(store: SqliteStore, r: RawRow): void {
       r.input,
       r.output,
       r.agentId,
+      r.provider,
     );
 }
 
@@ -827,7 +828,7 @@ test("migration 9 re-covers them on a DB carrying the two-column indexes", () =>
   expect(planFor(s, LAST_MESSAGE_BY_HOST_SQL)).toContain(
     "COVERING INDEX idx_messages_host_timestamp",
   );
-  expect(planFor(s, MESSAGE_COUNT_BETWEEN_SQL, [WIDE.from, WIDE.to])).toContain(
+  expect(planFor(s, MESSAGE_COUNT_BETWEEN_SQL, ["claude", WIDE.from, WIDE.to])).toContain(
     "COVERING INDEX idx_messages_timestamp",
   );
 
@@ -841,8 +842,8 @@ test("migration 9 re-covers them on a DB carrying the two-column indexes", () =>
   const fresh = fixture();
   for (const store of [s, fresh]) {
     const defs = hotIndexDefs(store);
-    expect(defs["idx_messages_host_timestamp"]).toContain("(host, timestamp, provider)");
-    expect(defs["idx_messages_timestamp"]).toContain("(timestamp, provider)");
+    expect(defs["idx_messages_host_timestamp"]).toContain("(host, timestamp, corpus)");
+    expect(defs["idx_messages_timestamp"]).toContain("(timestamp, corpus, provider)");
   }
   fresh.close();
   s.close();
