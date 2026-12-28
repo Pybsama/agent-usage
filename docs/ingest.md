@@ -2589,12 +2589,13 @@ What the events MEAN together is derived, not stored — see
 P4). `GET /api/pipeline?since=&until=` and `report --pipeline --since --until`
 report a row when its `windowAt` is in `[since, until)`: its confirmation's
 `merged_at` when it has one, else its own `timestamp`. A PR composed on the
-16th and merged on the 21st is in the window holding the 21st; the row's
-`timestamp` still orders its session (review reach, split counts, rebuild
-checks), and every display surface still reads it: the newest-first sort of
-`merges`, the CLI table's date column, the `/pipeline` When column, campaign
-cards' `startedAt`/`endedAt` and plans' `PlanPr.mergedAt`, so a row moved to
-its merge's window shows its compose time there. The CLI's `--until
+16th and merged on the 21st is in the window holding the 21st. A
+`squash-composed` row with a confirmed merge date uses that date for
+`timestamp` and the end of its review window. Its `composedAt` retains the
+original time so a caller can compare it with the last commit on the PR.
+Gates, split checks and rebuild checks still use the original session events.
+An undated composition or a merge command keeps its event time.
+The CLI's `--until
 YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
 `review-findings.ts` and `escape-rate.ts` read `--until D` as including UTC
 day D: same flag name, different end. A closed window reports what the open-ended run reports for the

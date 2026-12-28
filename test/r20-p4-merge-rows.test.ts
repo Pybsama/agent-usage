@@ -517,6 +517,58 @@ describe("finding 13: the backfill survives a missing gh", () => {
   });
 });
 
+describe("a compose confirmed later (#14)", () => {
+  test("the merge window credits a targeted launch after the compose, through the merge only", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "author", day(19), { prNumber: 40, quote: "Ship it (#40)" });
+      const target = { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: https://github.com/x/skatt/pull/40" };
+      put("review-launch", "reviewer", day(20), target);
+      put("review-launch", "reviewer", day(21), target);
+      put("review-launch", "reviewer", day(21, 12, 0, 1), target);
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21)));
+      const [row] = win(s, day(21, 0), day(22, 0)).merges;
+      expect(row!.review.launchedNoVerdict).toBe(2);
+      expect(row).toMatchObject({ timestamp: day(21), windowAt: day(21), composedAt: day(19) });
+      expect(win(s, day(19, 0), day(21, 0)).merges).toEqual([]);
+    } finally {
+      done();
+    }
+  });
+
+  test("an undated confirmation and a dated merge command keep their event times", () => {
+    const { merges } = ledger({
+      merges: [
+        ev("squash-composed", day(19), { prNumber: 40, quote: "First (#40)" }),
+        ev("merge-cmd", day(20), { prNumber: 41 }),
+      ],
+      confirms: [confirm(40, "First (#40)", null), confirm(41, "Second (#41)", day(21))],
+    });
+    expect(merges.map((m) => [m.timestamp, m.windowAt, m.composedAt])).toEqual([
+      [day(20), day(21), undefined],
+      [day(19), day(19), undefined],
+    ]);
+  });
+
+  test("a later composition can land first", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "author", day(19), { prNumber: 40, quote: "First (#40)" });
+      put("squash-composed", "author", day(20), { prNumber: 41, quote: "Second (#41)" });
+      s.upsertMergeConfirm(confirm(40, "First (#40)", day(22)));
+      s.upsertMergeConfirm(confirm(41, "Second (#41)", day(21)));
+      put("review-launch", "author", day(20, 18), { quote: "Review this change" });
+      put("review-typed", "author", day(22, 11, 59), { quote: "/code-review" });
+      const rows = win(s, day(19, 0)).merges;
+      expect(rows.map((m) => m.prNumber)).toEqual([40, 41]);
+      expect(rows[0]!.review.typedDeltaSec).toBe(-60);
+      expect(rows[1]!.review.launchedNoVerdict).toBe(1);
+    } finally {
+      done();
+    }
+  });
+});
+
 /** FINDING 2: a re-windowed row keeps its rebuild flag, in exactly one window. */
 describe("finding 2: a row moved to its merge's window keeps rebuild-check-missing", () => {
   test("a campaign compose on the 16th with a fix round on the 15th, merged on the 21st: flagged in the merge's window, nowhere else", () => {
