@@ -4418,6 +4418,12 @@ let concurrency: Concurrency | null = null;
  */
 let liveData: Live | null = null;
 let liveNode: HTMLElement | null = null;
+/**
+ * The view the overview on screen was drawn for. It differs from
+ * `overviewProvider` while a switch loads, and stays different when that load
+ * fails without a redraw, so the poll must repaint this one.
+ */
+let liveView: Provider = overviewProvider;
 
 /**
  * Accept a /api/live payload only if it is not OLDER than the one on screen.
@@ -5704,7 +5710,7 @@ async function renderRoute(): Promise<void> {
     // sets its roles at render time and nothing repaints it on a crossing, so
     // that trade (stated in its own comment) stands, unchanged and separate
     // from this one.
-    const livePanel = livePanelNode();
+    const livePanel = livePanelNode(overviewProvider);
     topRow.append(
       ...(livePanel ? [livePanel] : []),
       // The other half of `.row-top`, and the overview owns `seriesError`.
@@ -5807,6 +5813,7 @@ async function renderRoute(): Promise<void> {
     setWindowBar({ showProvider: true }); // the shared window toggle sits in the header
     app.replaceChildren(renderHeader(summary!), layout);
     liveNode = livePanel; // only now is it the node actually on screen
+    liveView = overviewProvider;
     restoreFocus(spot);
   } catch (err) {
     if (token !== routeReq) return;
@@ -9066,14 +9073,12 @@ const LIVE_POLL_MS = 10_000;
  * in the document, so a poll that lands after a navigation paints nothing.
  */
 async function refreshLive(): Promise<void> {
-  // NOT EVEN FETCHED under a provider whose panel is suppressed (see
-  // `livePanelNode`). This runs every ten seconds for as long as the tab is
-  // open, and `/api/live` is the dashboard's most expensive poll — a request
-  // whose only possible use is to feed a panel that will not be drawn.
-  // `loadOverview`'s own `/api/live` is deliberately NOT gated the same way, so
-  // that switching back to Claude paints a live panel on the first batch rather
-  // than up to ten seconds later.
-  if (overviewProvider !== DEFAULT_PROVIDER) return;
+  // NOT EVEN FETCHED under a view with no live rows (see `livePanelNode`). This
+  // runs every ten seconds for as long as the tab is open, and `/api/live` is
+  // the dashboard's most expensive poll. `loadOverview`'s own `/api/live` is
+  // deliberately NOT gated the same way, so that switching back to a Claude view
+  // paints a live panel on the first batch rather than up to ten seconds later.
+  if (!hasClaudeQuota(liveView)) return;
   let next: Live;
   try {
     next = await getJSON<Live>("/api/live");
@@ -9087,25 +9092,22 @@ async function refreshLive(): Promise<void> {
 }
 
 /**
- * The live panel, or NOTHING under a provider the live layer cannot speak for.
+ * The live panel for the view on screen, or NOTHING under opencode.
  *
- * THE ONE PANEL THE SWITCH REMOVES INSTEAD OF RE-POINTING, and the reason is
- * that there is nothing to re-point it at. Everything on it comes from the
- * heartbeat registry and the hook capture (`/api/live`), both of which are
- * Claude Code's own instrumentation and PROVIDER-BLIND — they do not record a
- * provider because until PR 1 there was only one. Left in place under opencode
- * it would not go empty; it would show CLAUDE sessions, live, on a page whose
- * every other number is about a different corpus. That is the worst of the three
- * possible answers, worse than an empty panel and much worse than none.
+ * Every row comes from Claude Code's own instrumentation (the heartbeat registry
+ * and the hook capture), so the two Claude views each draw their own
+ * subscription's rows and opencode has none to draw. Left in place there it
+ * would show CLAUDE sessions, live, on a page whose every other number is about
+ * a different corpus.
  *
  * ABSENT, NOT EMPTY, and the layout already knows how: `.row-top` collapses to
  * one column when the chart is its only child, which is exactly the shape the
  * overview takes when every session has gone stale. So this is the same null the
  * panel already returns on a quiet machine, and no call site learns a new case.
  */
-function livePanelNode(): HTMLElement | null {
-  if (overviewProvider !== DEFAULT_PROVIDER) return null;
-  return renderLivePanel(liveData, limits, phoneViewport());
+function livePanelNode(view: Provider): HTMLElement | null {
+  if (!hasClaudeQuota(view)) return null;
+  return renderLivePanel(liveData, limits, phoneViewport(), view);
 }
 
 /**
@@ -9127,7 +9129,7 @@ function repaintLive(): void {
   // would repaint a phone's panel at the DESKTOP default ten seconds after the
   // route render drew it folded, and the reader would watch every fan-out
   // spring open by itself.
-  const panel = livePanelNode();
+  const panel = livePanelNode(liveView);
   if (liveNode?.isConnected) {
     // Since the panel became a scroll container in the top row (the 460px cap
     // in styles.ts), the swap has a scroll position to lose: swapLivePanel ends

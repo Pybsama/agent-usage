@@ -434,6 +434,16 @@ describe("the money rail", () => {
 // --- the per-session collapse twisty -----------------------------------------
 
 describe("the per-session collapse twisty", () => {
+  test("drawing the other subscription's view keeps what was opened in this one", () => {
+    liveTreeOpen.set("mine", false);
+    const l = live([
+      session({ sessionId: "mine", corpus: "claude" }),
+      session({ sessionId: "work-1", corpus: "claude-work" }),
+    ]);
+    expect(renderLivePanel(l, null, false, "claude-work")).not.toBeNull();
+    expect(liveTreeOpen.get("mine")).toBe(false);
+  });
+
   const running = (id: string) => agent({ agentId: id, state: "running" });
   const finished = (id: string) => agent({ agentId: id, state: "just-finished" });
 
@@ -1403,6 +1413,122 @@ describe("the client's entry seam", () => {
       expect(document.querySelector(".layout")!.textContent).toContain("share of the weekly budget");
       const history = [...document.querySelectorAll("details.panel")].map((d) => d.textContent).join();
       expect(history).toContain("calibrate the personal subscription");
+    });
+
+    // LIVE ROWS. Each payload is stamped later than the last: the client refuses
+    // one older than what it holds.
+    const heldLive = API["/api/live"];
+    let liveAt = Date.now() + 60_000;
+    const serveLive = (...s: LiveSession[]) => {
+      API["/api/live"] = { ...live(s), generatedAt: new Date((liveAt += 1000)).toISOString() };
+    };
+    afterEach(() => {
+      API["/api/live"] = heldLive;
+    });
+    const row = (sessionId: string, corpus?: string) => session({ sessionId, corpus });
+    const liveRows = () =>
+      [...document.querySelectorAll<HTMLElement>(".live-row[data-session]")].map((r) => r.dataset.session).sort();
+    const liveTitle = () => document.querySelector(".live-panel h2")?.textContent;
+    /** Run one live poll to the end, whether or not it is allowed to fetch. */
+    async function pollLive(): Promise<void> {
+      tickFns.get(10_000)!();
+      await pause();
+    }
+
+    test("each view draws its own live sessions, and the poll keeps them apart", async () => {
+      serveLive(row("mine", "claude"), row("old-server"), row("work-1", "claude-work"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine", "old-server"]]);
+
+      await showWork();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
+
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"), row("work-2", "claude-work"));
+      await pollLive();
+      expect(liveRows()).toEqual(["work-1", "work-2"]);
+
+      // No work session left: the panel goes, though a personal one is running.
+      serveLive(row("mine", "claude"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+    });
+
+    test("opencode draws no live panel and does not poll for one", async () => {
+      present = ["claude", "claude-work", "opencode"];
+      // A row the opencode view would draw if nothing but the row filter stopped it.
+      serveLive(row("oc", "opencode"));
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("opencode") !== undefined);
+      viewButton("opencode")!.click();
+      await settle(() => activeView() === "opencode");
+      expect(activeView()).toBe("opencode");
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+      asked = [];
+      await pollLive();
+      expect(asked).toEqual([]);
+    });
+
+    test("a live poll during a switch leaves the panel on the view still drawn", async () => {
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/summary" ? slow.promise : undefined);
+      viewButton("Claude work")!.click();
+      await pause();
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      asked = [];
+      await pollLive();
+      expect(asked).toContain("/api/live");
+      expect(heading()).toBe("Usage limits");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine"]]);
+      slow.resolve();
+      await settle(() => heading() === "Usage limits · Claude work");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
+    });
+
+    test("the live rows keep moving while a switch to opencode loads", async () => {
+      present = ["claude", "claude-work", "opencode"];
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("opencode") !== undefined);
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/summary" ? slow.promise : undefined);
+      viewButton("opencode")!.click();
+      await pause();
+      serveLive(row("mine-3", "claude"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine-3"]]);
+      slow.resolve();
+      await settle(() => activeView() === "opencode");
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+    });
+
+    test("after a switch that never loads, the drawn view's live rows keep moving", async () => {
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      // The minute refresh supersedes a slow switch and then fails, so nothing
+      // redraws the page: it still shows the personal view.
+      const slow = deferred();
+      let summaries = 0;
+      gate = (u) =>
+        u.pathname !== "/api/summary" ? undefined
+        : ++summaries === 1 ? slow.promise
+        : Promise.reject(new Error("down"));
+      viewButton("Claude work")!.click();
+      await pause();
+      tickFns.get(60_000)!();
+      await pause();
+      slow.resolve();
+      await pause();
+      expect(heading()).toBe("Usage limits");
+
+      serveLive(row("mine-2", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine-2"]]);
+
+      gate = () => undefined;
+      tickFns.get(60_000)!();
+      await settle(() => heading() === "Usage limits · Claude work");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
     });
 
     test("a host with all three kinds of rows offers all three views", async () => {
