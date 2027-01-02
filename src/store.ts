@@ -8786,8 +8786,11 @@ export class SqliteStore
    * `HourlyCost.startMs` to it: a database three days old must not let the
    * projection's learners read four weeks of absent history as four weeks of
    * measured idleness.
+   *
+   * `host` narrows it to one machine's rows (the overview's coverage note), off
+   * `idx_messages_host_timestamp`.
    */
-  firstMessageIso(provider: string = DEFAULT_PROVIDER): string | null {
+  firstMessageIso(provider: string = DEFAULT_PROVIDER, host?: string): string | null {
     // CLAUDE-ONLY, FIXED. It is the CALIBRATION FLOOR: `limits.ts` clamps the
     // projection learners' history to it so absent history is not read as
     // measured idleness. An older opencode row would move the floor back and
@@ -8796,8 +8799,8 @@ export class SqliteStore
     // the work account began months after the personal one, and the personal
     // floor would read those months as idle work weeks.
     const r = this.db
-      .query("SELECT MIN(timestamp) AS t FROM messages WHERE corpus = ?")
-      .get(provider) as {
+      .query(`SELECT MIN(timestamp) AS t FROM messages WHERE ${host === undefined ? "" : "host = ? AND "}corpus = ?`)
+      .get(...(host === undefined ? [provider] : [host, provider])) as {
       t: string | null;
     } | null;
     return r?.t ?? null;

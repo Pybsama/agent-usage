@@ -941,6 +941,14 @@ export async function handleRequest(
 }
 
 /**
+ * How far this machine's prompt history must predate its usage before the
+ * overview says so. A few days is somebody trying Claude Code out, or the gap
+ * between a first prompt and the first reply; a deleted month is the finding.
+ */
+const COVERAGE_GAP_DAYS = 7;
+const daysBetween = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 86_400_000;
+
+/**
  * Build the route table for one server.
  *
  * The context is destructured ONCE, here, and the handler bodies below are
@@ -1189,10 +1197,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
-      // The stored Claude floor can move earlier as transcripts are backfilled.
-      // Compare days: a first prompt normally precedes its first billed reply.
+      // The stored floor can move earlier as transcripts are backfilled. This
+      // machine's rows only: the history file is its own, and another machine's
+      // older rows would hide the gap.
       const historyFrom = provider === "claude" ? await firstClaudePrompt : null;
-      const first = historyFrom ? store.firstMessageIso() : null;
+      const first = historyFrom ? store.firstMessageIso(provider, store.host) : null;
       const usageFrom = first && ymd(new Date(first));
       // The two whole-corpus scans, from one query and behind the fold cache.
       // Everything else on this payload is a windowed or metadata read that
@@ -1204,7 +1213,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         host: store.host,
         generatedAt: now.toISOString(),
         allTime: allTime.totals,
-        ...(historyFrom && usageFrom && historyFrom < usageFrom
+        ...(historyFrom && usageFrom && daysBetween(historyFrom, usageFrom) > COVERAGE_GAP_DAYS
           ? { claudeCoverage: { historyFrom, usageFrom } }
           : {}),
         today: store.totalsForDate(todayStr(now), provider),

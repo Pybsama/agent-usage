@@ -739,6 +739,33 @@ test("All time explains an older local prompt history only on the Claude summary
   sameDay.setHours(0, 0, 0, 0);
   writeFileSync(history, row(sameDay.getTime()));
   expect((await summary("claude")).claudeCoverage).toBeUndefined();
+  // Installing a few days after the first prompt is no lost history: over 7 days is.
+  const daysBefore = (n: number) => {
+    const d = new Date(first);
+    d.setDate(d.getDate() - n);
+    return d;
+  };
+  writeFileSync(history, row(daysBefore(7).getTime()));
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+  writeFileSync(history, row(daysBefore(8).getTime()));
+  expect((await summary("claude")).claudeCoverage).toEqual({
+    usageFrom: todayStr(first),
+    historyFrom: todayStr(daysBefore(8)),
+  });
+
+  // Another machine's older rows do not fill this machine's gap.
+  const copied = store.db.query("SELECT * FROM messages WHERE message_id = 'cl-0'").get() as Record<string, unknown>;
+  const other = { ...copied, message_id: "cl-other-host", host: "other-host", timestamp: daysBefore(30).toISOString(), local_date: todayStr(daysBefore(30)) };
+  const cols = Object.keys(other);
+  store.db
+    .query(`INSERT INTO messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+    .run(...(Object.values(other) as string[]));
+  try {
+    expect((await summary("claude")).claudeCoverage?.usageFrom).toBe(todayStr(first));
+  } finally {
+    store.db.query("DELETE FROM messages WHERE message_id = 'cl-other-host'").run();
+  }
+
   rmSync(history);
   expect((await summary("claude")).claudeCoverage).toBeUndefined();
 });
