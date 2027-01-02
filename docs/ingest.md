@@ -2593,12 +2593,13 @@ report a row when its `windowAt` is in `[since, until)`: its confirmation's
 `merged_at` when it has one, else its own `timestamp`. A PR composed on the
 16th and merged on the 21st is in the window holding the 21st. A
 `squash-composed` row with a confirmed merge date uses that date for
-`timestamp` and the end of its review window. Its `composedAt` retains the
-original time so a caller can compare it with the last commit on the PR.
-Gates, split checks and rebuild checks still use the original session events.
-An undated composition or a merge command keeps its event time.
-The CLI's `--until
-YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
+`timestamp`. Its `composedAt` retains the original time so a caller can compare
+it with the last commit on the PR. A review that names the PR reaches the row by
+its compose first, and after the compose until the merge (the last compose, when
+two sessions composed the PR). A review that names no PR, gates, split checks
+and rebuild checks use the compose only, and a flag in `silences[]` keeps the
+compose's `timestamp`, with the merge in its `windowAt`. An undated composition
+or a merge command keeps its event time. The CLI's `--until YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
 `review-findings.ts` and `escape-rate.ts` read `--until D` as including UTC
 day D: same flag name, different end. A closed window reports what the open-ended run reports for the
 rows and flags inside it: `SqliteStore.pipelineLedgerInput` loads the
