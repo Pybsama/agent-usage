@@ -745,8 +745,8 @@ export interface LedgerInput {
    */
   untilIso?: string;
   /**
-   * Merge events of the PRs the loaded launches name, from ANY session within
-   * reach (markers v16, fix round 1) — association targets only, never
+   * Merge events of the PRs the loaded launches name, from ANY session and any
+   * time (markers v16, fix round 1) — association targets only, never
    * reported. What makes a row's review verdict independent of which sessions
    * the caller loaded: the rule picks THE row of a (repo, PR), and it has to
    * see the rows it is choosing between. See `associateReviews`.
@@ -5905,8 +5905,8 @@ function placeOnUnledgered(
  * A LAUNCH THAT NAMES A PR goes to THE merge row of that (repo, PR) within
  * reach — the row LANDED (`MergeRow.landMs`: its first `merge-ok`, else its
  * latest attempt or composition) inside `[launch, launch +
- * PIPELINE_REVIEW_CROSS_SESSION_DAYS]`, or else a composition before the
- * launch whose confirmed merge is (#14) — in whichever session it is: the
+ * PIPELINE_REVIEW_CROSS_SESSION_DAYS]`, or else (but for a weak ref, below) a
+ * composition before the launch whose confirmed merge is (#14) — in whichever session it is: the
  * earliest LANDED row (merge-ok or git-confirmed) if one exists, else the LAST
  * attempt. No session gets a preference, so a launch naming `huginn #5` in a
  * session that merged `muninn #5` still reaches huginn's row, and a failed

@@ -648,6 +648,20 @@ describe("a compose confirmed later (#14)", () => {
     }
   });
 
+  test("a PR marked, or named with a repo, after its compose takes the review", () => {
+    for (const repo of ["skatt PR", "skatt", "acme/skatt"]) {
+      const { s, put, done } = scratchStore();
+      try {
+        put("squash-composed", "author", day(19), { prNumber: 40, quote: "Ship it (#40)" });
+        put("review-launch", "reviewer", day(20), { prNumber: 40, repo, quote: "Review PR #40" });
+        s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21)));
+        expect([repo, win(s, day(18)).merges[0]!.review.launchedNoVerdict]).toEqual([repo, 1]);
+      } finally {
+        done();
+      }
+    }
+  });
+
   test("two sessions composing one PR: the first compose after the launch, else the last one before it", () => {
     for (const [first, second] of [["a", "z"], ["z", "a"]] as const) {
       const at = (when: string) => {
