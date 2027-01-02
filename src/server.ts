@@ -26,6 +26,7 @@
 // this module's public surface: `src/main.ts` and three test files import them
 // from here, and this decomposition is meant to be invisible to them.
 
+import type { FormerRepos } from "./former-repos";
 import { join } from "node:path";
 import { firstPromptDay } from "./claude-history";
 import type { OpencodeReportedReading } from "./config";
@@ -292,6 +293,8 @@ export interface StartServerOptions {
    * coordinate. See `SyncConfig.repoUrls`.
    */
   repoUrls?: Record<string, string>;
+  /** `config.formerRepos`, for the merge-confirm refresh. */
+  formerRepos?: FormerRepos;
   /**
    * `config.ghConfirmOwners` — the owners the merge-confirm `gh` path may
    * ask. Absent, any owner no pushed confirm export speaks for.
@@ -1465,6 +1468,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         store,
         repoPaths: opts.repoPaths,
         repoUrls: opts.repoUrls,
+        ...(opts.formerRepos ? { formerRepos: opts.formerRepos } : {}),
         // The confirm exports other machines push into their remote trees
         // (`confirm-export.ts`), read only when the refresh is due.
         loadRemoteExports: () =>
