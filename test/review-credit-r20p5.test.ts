@@ -264,10 +264,9 @@ describe("one-name branch moves", () => {
       ["git switch a", "M\tsrc/x.ts\nSwitched to branch 'a'"],
       ["git switch -C a", "Switched to a new branch 'a'"],
       ["git checkout -b a", "Switched to a new branch 'a'"],
-      // The two real one-name moves on record followed calls like these.
-      ["git add x.ts && git commit -m \"$(cat <<'EOF'\nFreeze `x`; git checkout b\n\n$(y)\nEOF\n)\"", "[a 1234567] Freeze\n 1 file changed"],
+      // A real one-name move followed a call like this one.
       ['git branch --show-current && echo "=== status ===" && git status && git diff --stat | tail -3', "a\n=== status ===\nOn branch a\n x.ts | 2 +-"],
-      ["git commit -qm x; git branch --show-current", "a"],
+      ["git add x.ts && git commit -qm x; git branch --show-current", "a"],
       ["git commit -m 'switch to b'", "[a (root-commit) 1234567] switch to b"],
       ["git log -1 --format=%B\ngit status | head -1", "Fix\n\n## Summary\n\nOn branch a"],
       ["git push -q -u origin HEAD && git branch -vv && git status", "* a 1234567 x\nOn branch a"],
@@ -303,6 +302,7 @@ describe("one-name branch moves", () => {
   test("a call with any command not known to be harmless is no evidence, whatever it printed", () => {
     for (const command of [
       "git status && git checkout -q b",
+      "git switch a && git checkout -q b",
       "git status; git switch -q b",
       "git status && git -C . status",
       "cd ../w && git status",
@@ -339,6 +339,11 @@ describe("one-name branch moves", () => {
       "git status && cat <<'EOF'\nx\nEOF",
       "git status && git commit -m \"$(cat <<'EOF'\nx\nEOF\ngit checkout -q b\n)\"",
       "git status && git commit -m \"$(cat <<'EOF' && git checkout -q b\nx\nEOF\n)\"",
+      // A quoted heredoc message alone runs nothing, but telling it from these takes a shell.
+      "git status && git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\"",
+      "git status && git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\n\nRefs #1\" && git checkout -q b && git commit -m \"$(cat <<'EOF'\ny\nEOF\n)\"",
+      "git status && git commit -m \"$(cat <<'EOF'\nx\nEOF\ngit checkout -q b\nEOF\n)\"",
+      "git status # see \"$(cat <<'EOF'\ngit checkout -q b\necho \"x\nEOF\n)\"",
       "git status && git commit -m \"$(cat <<'EOF' | xargs git checkout\nb\nEOF\n)\"",
       "git status; >/dev/null git checkout -q b",
       "git status; 2>&1 git checkout -q b",

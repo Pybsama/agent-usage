@@ -3187,18 +3187,18 @@ const BRANCH_LINE_RE =
 const GIT_HARMLESS = new Set(["add", "branch", "commit", "diff", "fetch", "log", "push", "show", "status"]);
 const HARMLESS = new Set(["cat", "echo", "grep", "head", "printf", "tail", "wc"]);
 
-/** A commit message, `"$(cat <<'EOF'`: a quoted heredoc and nothing else, so the shell runs none of it. */
-const MESSAGE_RE = /"\$\(cat <<'(\w+)'\n(?:[^]*?\n)?\1\n[ \t]*\)"/g;
+/** An output sent to `/dev/null` or to the other stream. */
 const MUTED_RE = /(?<=[\s;|&])[12]?>(?:&1|[ \t]*\/dev\/null)(?![^\s;|&)])/g;
 
 /**
- * Whether every command of a call is on the two lists above. Beyond a commit
- * message and a muted output, no heredoc, substitution or redirect is read:
- * each can run or hide a command, so a call with one is not harmless.
+ * Whether every command of a call is on the two lists above. A heredoc, a
+ * substitution or a redirect can run or hide a command, so a call with one is
+ * not harmless, except for a muted output. That costs the credit after a commit
+ * whose message is a heredoc.
  */
 function isHarmless(raw: string): boolean {
   if (raw.length > MAX_MARKER_TEXT_LEN) return false;
-  const { code, view, quotedNl } = lexCommand(raw.replace(MESSAGE_RE, '""').replace(MUTED_RE, " "));
+  const { code, view, quotedNl } = lexCommand(raw.replace(MUTED_RE, " "));
   if (/`|\$\(/.test(code) || /[<>]/.test(view)) return false;
   const text = new ShellWords(code);
   return commandStarts(view, text, quotedNl).every((p) => {
@@ -3218,7 +3218,7 @@ function noteBranchResult(obj: any, state: PipelineScanState): void {
   const content = obj?.message?.content;
   if (!Array.isArray(content)) return;
   for (const b of content) {
-    if (b?.type !== "tool_result" || !b.tool_use_id || b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
+    if (b?.type !== "tool_result" || !b.tool_use_id || b.is_error || obj.toolUseResult?.interrupted) continue;
     if (typeof obj.toolUseResult === "string" && /^Error\b/i.test(obj.toolUseResult)) continue;
     const call = state.priorCall;
     if (call ? call.block.id !== b.tool_use_id : !state.seedBranch) continue;
