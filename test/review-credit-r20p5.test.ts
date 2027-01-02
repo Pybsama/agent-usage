@@ -298,6 +298,9 @@ describe("one-name branch moves", () => {
       [stale("c", "git stash branch b"), result("c", "")],
       [stale("c", "git switch a && git switch b"), result("c", "Switched to branch 'a'\nSwitched to branch 'b'")],
       [stale("c", "git status"), result("c", "On branch b"), stale("l", "ls"), result("l", "x")],
+      // A status of another checkout, or one sent before the switch, does not settle it.
+      [stale("c", "git checkout -q b"), result("c", ""), stale("s", "git -C ../w status"), result("s", "On branch a")],
+      [stale("s", "git status"), stale("c", "git checkout -q b"), result("s", "On branch a"), result("c", "")],
     ]) all([...before, stale("m", "git branch -m final")], []);
   });
 
@@ -309,7 +312,62 @@ describe("one-name branch moves", () => {
       [stale("l", 'git commit -m "Let the user switch branch"'), result("l", "[a 1234567] Let")],
       [...unread, stale("c", "git checkout a && bun install"), result("c", "M\tsrc/x.ts\nSwitched to branch 'a'")],
       [...unread, stale("c", "git status"), result("c", "On branch a"), stale("l", "ls"), result("l", "x")],
+      [stale("n", "git branch --show-current"), result("n", "b"), stale("c", "git switch a"), result("c", "Switched to branch 'a'")],
     ]) all([...before, stale("m", "git branch -m final")], to);
+  });
+
+  test("the entry's branch is no evidence in another directory than the last call's", () => {
+    const there = <T,>(e: T) => ({ ...e, cwd: "/r/app-wt-b" });
+    const mv = stale("m", "git branch -m final");
+    const cd = [stale("d", "cd ../app-wt-b && ls"), there(result("d", "x"))];
+    all([...cd, there(mv)], []);
+    all([stale("s", "git status"), result("s", "On branch a"), ...cd, there(mv)], []);
+    all([...cd, there(stale("l", "ls")), there(result("l", "x")), there(mv)], []);
+    // There and back: the field may name either directory's branch.
+    all([...cd, there(stale("e", "cd /r/app")), result("e", ""), mv], []);
+    // A status in the new directory settles it.
+    const at = (e: unknown[]) => rows(e).filter((x) => x.kind === "branch-rename").map((x) => x.repo!.split(" ")[0]);
+    expect(at([...cd, there(stale("s", "git status")), there(result("s", "On branch a")), there(mv)])).toEqual(["a:final"]);
+    expect(at([...cd, there(stale("s", "git status")), there(result("s", "On branch b")), there(mv)])).toEqual([]);
+  });
+
+  test("output that names another branch than the entry's makes that no evidence", () => {
+    const mv = stale("m", "git branch -m final");
+    const ls = [stale("l", "ls"), result("l", "x")];
+    for (const [command, output] of [
+      ["git branch --show-current", "b\n"],
+      ["git rev-parse --abbrev-ref HEAD", "b"],
+      ["git status && git log --oneline -3", "On branch b\nnothing to commit\n1234567 x"],
+      ["git fetch -q; git status -sb | head -3", "## b...origin/b"],
+      ["git log -1 --oneline && git status", "1234567 x\nOn branch b"],
+      ["git add -A && git commit -qm x && git commit --amend", "[b 1234567] x"],
+      ["git commit -m x", "[b (root-commit) 1234567] x"],
+      ["git status | head -2", "HEAD detached at 1234567"],
+    ] as const) {
+      const named = [stale("n", command), result("n", output)];
+      all([...named, mv], []);
+      all([...named, ...ls, mv], []);
+      // A later status that agrees with the entry settles it.
+      all([...named, stale("s", "git status"), result("s", "On branch a"), mv], [`a:final ${ctx.fallbackProject}`]);
+    }
+    // Text in some other command's output is no branch, and a name that agrees changes nothing.
+    for (const [command, output] of [
+      ["cat notes.txt", "On branch b"],
+      ["git branch --show-current", "a"],
+      ["git commit -m x", "[a 1234567] x"],
+      ["git log --format=%s", "b\n[wip 1] x"],
+    ] as const) all([stale("n", command), result("n", output), mv], [`a:final ${ctx.fallbackProject}`]);
+    // Sent together, the answers come after both calls.
+    all([stale("n", "git branch --show-current"), stale("l", "ls"), result("n", "b"), result("l", "x"), mv], []);
+  });
+
+  test("two checkouts in one call prove nothing: the last may be the quiet one", () => {
+    const mv = stale("m", "git branch -m final");
+    for (const command of [
+      "git checkout a && git pull -q && git checkout -q -b b",
+      "git checkout a; git rebase main b",
+      "git switch a && git switch -q b",
+    ]) all([stale("c", command), result("c", "Already on 'a'"), mv], []);
   });
 
   test("a checkout and a move sent together: the move cannot know the branch", () => {

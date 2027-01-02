@@ -981,7 +981,9 @@ as a paraphrase; a command is stored word for word.
 when the transcript identifies the current branch. That is the entry's
 `gitBranch`, unless a checkout since then named another branch or its result
 could not be read: on real transcripts the field still held the old branch on
-the next Bash call after 21 of 864 checkouts. Without the field (opencode),
+the next Bash call after 21 of 864 checkouts. Nor does it count after a
+changed directory until a `git status` there, or when later git output names
+another branch. Without the field (opencode),
 only the Bash call just before counts, a confirmed checkout or status in the
 same session and directory. The rename still needs its own successful result.
 Append reads recover the same evidence from the head, including an opencode

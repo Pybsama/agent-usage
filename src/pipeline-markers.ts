@@ -3173,6 +3173,8 @@ function branchMoveArgs(rest: readonly string[], current?: () => string | null):
  * `branch` is what its result proved, and stays undefined until it does.
  */
 interface BranchCall {
+  /** Its place among the calls: a result is no news about a move sent after its call. */
+  n: number;
   id: string;
   session: string;
   cwd: string;
@@ -3182,20 +3184,35 @@ interface BranchCall {
   target?: string;
   /** It may have changed the branch: a checkout in any form, a move, a rebase. */
   moves: boolean;
+  /** It is the only such command in the call, so the branch its output names is the last one. */
+  once: boolean;
+  /** Another git command, whose output can name a branch (`printedBranch`). */
+  git: boolean;
+  /** It opens with a command that prints the branch alone on a line. */
+  shows: boolean;
   branch?: string;
 }
 
 /** What a branch's name can be read from: the calls, and results whose call is in the unread head. */
 interface BranchTrail {
+  n: number;
+  /** The first call this read saw, to tell whether the directory changed since the head. */
+  first?: BranchCall;
   /** The last Bash call. Without a `gitBranch`, only it counts: any later command could have moved the branch. */
   last?: BranchCall;
-  /** The last call that moved the branch or named it. An entry's `gitBranch` can lag behind it by several calls. */
+  /** The last call that moved the branch, named it or changed directory. An entry's `gitBranch` can lag behind it by several calls. */
   moved?: BranchCall;
+  /** The branch some other git output named since. It can refute `gitBranch`, never stand for it: it may be another checkout's. */
+  printed?: string;
+  /** Git calls with no result yet. */
+  open: Map<string, BranchCall>;
   orphans: any[];
 }
 
+const newBranchTrail = (): BranchTrail => ({ n: 0, open: new Map(), orphans: [] });
+
 const GIT_MOVES_RE =
-  /\bgit(?:[\s\\]+(?:-[cC][\s\\]+(?:"[^"]*"|'[^']*'|\S+)|--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?))*[\s\\]+(?:(?:checkout|switch|co|rebase|bisect|stash[\s\\]+branch)(?![\w-])|branch\b[^\n;|&]*[ \t](?:-[a-z]*[mM]\b|--move\b))|\bgh[\s\\]+pr[\s\\]+(?:(?:checkout|co)\b|merge\b[^\n;|&]*[ \t](?:-[a-z]*d\b|--delete-branch\b))/;
+  /\bgit(?:[\s\\]+(?:-[cC][\s\\]+(?:"[^"]*"|'[^']*'|\S+)|--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?))*[\s\\]+(?:(?:checkout|switch|co|rebase|bisect|stash[\s\\]+branch)(?![\w-])|branch\b[^\n;|&]*[ \t](?:-[a-z]*[mM]\b|--move\b))|\bgh[\s\\]+pr[\s\\]+(?:(?:checkout|co)\b|merge\b[^\n;|&]*[ \t](?:-[a-z]*d\b|--delete-branch\b))/g;
 const BRANCH_STATUS_RE = /^(?:On branch |## )([\w./-]+?)(?:\.\.\.|\r?\n|$)/;
 const BRANCH_SWITCHED_RE = /^(?:Switched to (?:a new )?branch|Already on) '([^'\n]+)'\r?$/gm;
 
@@ -3212,39 +3229,69 @@ function branchCall(obj: any, block: any): BranchCall {
   const here = block.id && obj.sessionId && obj.cwd && !block.input?.workdir && !block.input?.run_in_background;
   const target = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+)$/.exec(cmd)?.[1];
   const plain = !!here && (target !== undefined || /^git[ \t]+status(?:[ \t]+(?:-sb|-bs|--short|--branch))*$/.test(cmd));
-  return { id: block.id ?? "", session: obj.sessionId ?? "", cwd: obj.cwd ?? "", plain, target, moves: GIT_MOVES_RE.test(cmd) };
+  const moves = cmd.match(GIT_MOVES_RE)?.length ?? 0;
+  return {
+    n: 0, id: block.id ?? "", session: obj.sessionId ?? "", cwd: obj.cwd ?? "", plain, target,
+    moves: moves > 0, once: moves === 1, git: /\bgit\b/.test(cmd),
+    shows: /^git[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD)\b/.test(cmd),
+  };
+}
+
+const sameShell = (a: BranchCall, b: { session: string; cwd: string }) => a.session === b.session && a.cwd === b.cwd;
+
+/** The branch a git command's output names last, in any of git's own forms. */
+function printedBranch(text: string, shows: boolean): string | undefined {
+  const last = [
+    ...text.matchAll(/^(?:On branch (\S+)|(HEAD) detached |## (\S+?)(?:\.\.\.|[ \r]|$)|\[(\S+|detached HEAD)(?: \(root-commit\))? [0-9a-f]{7,}\])/gm),
+  ].at(-1);
+  return last?.slice(1).find(Boolean) ?? (shows ? /^(\S+)\r?$/m.exec(text.split("\n", 1)[0]!)?.[1] : undefined);
 }
 
 function noteBranchCall(obj: any, block: any, trail: BranchTrail): void {
   const call = branchCall(obj, block);
+  const elsewhere = !!trail.last && !sameShell(trail.last, call);
+  // A changed directory is a move nobody read: the field may still name the
+  // branch of the directory before.
+  if (elsewhere) trail.moved = { ...call, n: ++trail.n, id: "", moves: true };
+  call.n = ++trail.n;
+  trail.first ??= call;
   trail.last = call;
-  if (call.moves) trail.moved = call;
+  if (call.moves) {
+    trail.moved = call;
+    delete trail.printed;
+  }
+  if (call.id && (call.moves || call.git)) trail.open.set(call.id, call);
 }
 
 function noteBranchResult(obj: any, trail: BranchTrail, headUnread: boolean): void {
   const content = obj?.message?.content;
   if (!Array.isArray(content)) return;
   for (const b of content) {
-    if (b?.type !== "tool_result" || !b.tool_use_id || b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
-    if (typeof obj.toolUseResult === "string" && /^Error\b/i.test(obj.toolUseResult)) continue;
-    const call = [trail.last, trail.moved].find((c) => c?.id === b.tool_use_id);
+    if (b?.type !== "tool_result" || !b.tool_use_id) continue;
+    const call = trail.open.get(b.tool_use_id);
     if (!call && !headUnread) continue;
+    trail.open.delete(b.tool_use_id);
+    if (b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
+    if (typeof obj.toolUseResult === "string" && /^Error\b/i.test(obj.toolUseResult)) continue;
     const text = messageContentText(b.content, false) ?? "";
-    const status = BRANCH_STATUS_RE.exec(text)?.[1];
-    const switched = [...text.matchAll(BRANCH_SWITCHED_RE)].at(-1)?.[1];
-    if (!status && !switched) continue;
     if (!call) {
-      trail.orphans.push(obj);
+      // Its call is in the head, read only if a one-name move asks for it.
+      if (printedBranch(text, true) || text.search(BRANCH_SWITCHED_RE) >= 0) trail.orphans.push(obj);
       continue;
     }
-    if (call.session !== (obj.sessionId ?? "") || call.cwd !== (obj.cwd ?? "")) continue;
+    if (trail.moved && trail.moved.n > call.n) continue;
     if (call.moves) {
-      if (call.target === undefined || call.target === switched) call.branch = switched;
-    } else if (call.plain && status) {
+      const switched = [...text.matchAll(BRANCH_SWITCHED_RE)].at(-1)?.[1];
+      if (call.once && (call.target === undefined || call.target === switched)) call.branch = switched;
+      continue;
+    }
+    const status = call.plain ? BRANCH_STATUS_RE.exec(text)?.[1] : undefined;
+    if (status) {
       call.branch = status;
       // It settles what an earlier move left open.
       trail.moved = call;
-    }
+      delete trail.printed;
+    } else trail.printed = printedBranch(text, call.shows) ?? trail.printed;
   }
 }
 
@@ -3257,9 +3304,9 @@ function branchTrail(state: PipelineScanState): BranchTrail {
   if (!state.seedBranch || trail.moved) return trail;
   const text = state.seedBranch();
   delete state.seedBranch;
-  const head: BranchTrail = { orphans: [] };
+  const head = newBranchTrail();
   for (const line of text.split("\n")) {
-    const mine = [head.last, head.moved].some((c) => c?.id && line.includes(c.id));
+    const mine = [...head.open.keys()].some((id) => line.includes(id));
     if ((!mine && !line.includes('"Bash"')) || isApiRequestLine(line)) continue;
     let obj: any;
     try {
@@ -3274,17 +3321,20 @@ function branchTrail(state: PipelineScanState): BranchTrail {
   }
   for (const obj of trail.orphans) noteBranchResult(obj, head, false);
   trail.orphans = [];
+  const moved = head.last && trail.first && !sameShell(head.last, trail.first);
   trail.last ??= head.last;
-  trail.moved = head.moved;
+  trail.moved = moved ? { ...trail.first!, id: "", branch: undefined } : head.moved;
+  trail.printed ??= head.printed;
   return trail;
 }
 
 function currentBranch(obj: any, state: PipelineScanState): string | null {
-  const { last, moved } = branchTrail(state);
+  const { last, moved, printed } = branchTrail(state);
+  if (last && !sameShell(last, { session: obj.sessionId ?? "", cwd: obj.cwd ?? "" })) return null;
   let branch = obj.gitBranch;
   if (branch === undefined || branch === null) {
-    branch = last?.plain && last.session === obj.sessionId && last.cwd === obj.cwd ? last.branch : undefined;
-  } else if (moved && moved.branch !== branch) return null;
+    branch = last?.plain ? last.branch : undefined;
+  } else if ((moved && moved.branch !== branch) || (printed !== undefined && printed !== branch)) return null;
   if (typeof branch !== "string") return null;
   if (branch === "HEAD" || branch.includes("..") || !/^\w[\w./-]*$/.test(branch)) return null;
   if (branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock") || part.endsWith("."))) return null;
@@ -4620,7 +4670,7 @@ export function newPipelineScanState(
     backgroundMerges,
     outputReads,
     repoHints: [],
-    branchTrail: { orphans: [] },
+    branchTrail: newBranchTrail(),
     ...(prior ? { priorText: prior, seedBranch: prior } : {}),
     createCalls: new Set(),
     orphanCreated: new Map(),
