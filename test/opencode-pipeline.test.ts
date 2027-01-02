@@ -170,11 +170,14 @@ describe("readOpencodePipeline: current branch moves", () => {
     }
   });
 
-  test("a status line that is not the first is read on neither scan", () => {
-    bash("ses_root", T0, "git status", { output: "warning: slow\nOn branch other" });
-    bash("ses_root", later, "git branch -m final");
-    expect(kinds(read().events)).toEqual([]);
-    expect(kinds(resumed().events)).toEqual([]);
+  test("...and so does --show-current, or a status after a warning", () => {
+    for (const [k, command, output] of [[0, "git branch --show-current", "topic/old\n"], [1, "git status", "warning: slow\nOn branch topic/old"]] as const) {
+      bash("ses_root", T0 + k * 60_000, command, { output });
+      if (!k) bash("ses_root", later, "git branch -m final");
+      for (const { events } of [read(), resumed()]) {
+        expect(events.find((e) => e.kind === "branch-rename")?.repo).toBe("topic/old:final /repo/app");
+      }
+    }
   });
 
   test("a failed status cannot identify a branch on either scan", () => {
