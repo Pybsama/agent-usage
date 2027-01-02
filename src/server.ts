@@ -1297,6 +1297,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     hiddenProviders: opts.hiddenProviders ?? [],
     // One streaming read per server, off the request path. Only the local date survives.
     firstClaudePrompt: opts.claudeHistoryPath ? firstPromptDay(opts.claudeHistoryPath) : undefined,
+    remoteHosts: remoteRoots.flatMap((r) => r.host ?? []),
     fableWeeklyBudgetUSD,
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,

@@ -1140,7 +1140,7 @@ describe("the client's entry seam", () => {
     const note = app.querySelector<HTMLAnchorElement>('a[href*="cross-machine.md#"]')!;
     expect(note).not.toBeNull();
     expect(note.parentElement!.textContent).toBe(
-      "This machine's transcripts start on 2026-07-02, but its prompt history goes back to 2025-12-18. " +
+      "This machine's recorded usage starts on 2026-07-02, but its prompt history goes back to 2025-12-18. " +
         "Its usage before 2026-07-02 is not included. Keep transcripts longer with cleanupPeriodDays",
     );
     expect([note.target, note.rel]).toEqual(["_blank", "noopener noreferrer"]);

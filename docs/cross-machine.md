@@ -779,8 +779,10 @@ sshd there to copy *into*) plus three `launchctl` lines, run locally on it. See
 When serving the local `~/.claude/projects` tree, the dashboard checks
 `~/.claude/history.jsonl` once at startup for the earliest prompt timestamp.
 If that local date is more than 7 days before this machine's first personal
-Claude usage in the database, the overview shows both dates. Rows from another
-machine do not count: their older usage would hide the gap. No prompt text is
+Claude usage in the database, the overview shows both dates. Rows under the host
+label of a configured remote do not count: their older usage would hide the gap.
+Every other label does, because a machine whose label changed keeps its older
+rows under the old one. No prompt text is
 kept or displayed for this check, and no usage is estimated for the missing
 days. The note stays for as long as the gap does: a longer `cleanupPeriodDays`
 keeps later transcripts, and brings none back.

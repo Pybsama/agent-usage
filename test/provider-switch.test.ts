@@ -707,7 +707,7 @@ test("All time explains an older local prompt history only on the Claude summary
       store,
       port: 0,
       host: "127.0.0.1",
-      roots: [],
+      roots: [{ dir: join(dir, "no-remote"), host: "other-host", remote: true }],
       rateLimitsDir: join(dir, "no-ratelimits"),
       claudeHistoryPath: history,
     });
@@ -753,18 +753,25 @@ test("All time explains an older local prompt history only on the Claude summary
     historyFrom: todayStr(daysBefore(8)),
   });
 
-  // Another machine's older rows do not fill this machine's gap.
-  const copied = store.db.query("SELECT * FROM messages WHERE message_id = 'cl-0'").get() as Record<string, unknown>;
-  const other = { ...copied, message_id: "cl-other-host", host: "other-host", timestamp: daysBefore(30).toISOString(), local_date: todayStr(daysBefore(30)) };
-  const cols = Object.keys(other);
-  store.db
-    .query(`INSERT INTO messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
-    .run(...(Object.values(other) as string[]));
-  try {
-    expect((await summary("claude")).claudeCoverage?.usageFrom).toBe(todayStr(first));
-  } finally {
-    store.db.query("DELETE FROM messages WHERE message_id = 'cl-other-host'").run();
-  }
+  // Whose older rows fill this machine's gap: its own, also under a label it had
+  // before. Not another machine's, and not the work subscription's.
+  const template = store.db.query("SELECT * FROM messages WHERE message_id = 'cl-0'").get() as Record<string, unknown>;
+  const withOlderRow = async (over: Record<string, string>) => {
+    const old = daysBefore(30);
+    const r = { ...template, message_id: "cl-older", timestamp: old.toISOString(), local_date: todayStr(old), ...over };
+    const cols = Object.keys(r);
+    store.db
+      .query(`INSERT INTO messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+      .run(...(Object.values(r) as string[]));
+    try {
+      return (await summary("claude")).claudeCoverage?.usageFrom;
+    } finally {
+      store.db.query("DELETE FROM messages WHERE message_id = 'cl-older'").run();
+    }
+  };
+  expect(await withOlderRow({ host: "other-host" })).toBe(todayStr(first));
+  expect(await withOlderRow({ corpus: "claude-work" })).toBe(todayStr(first));
+  expect(await withOlderRow({ host: "this-machine-before" })).toBeUndefined();
 
   rmSync(history);
   expect((await summary("claude")).claudeCoverage).toBeUndefined();

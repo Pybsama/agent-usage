@@ -637,7 +637,7 @@ function renderHeader(s: Summary): HTMLElement {
       el(
         "div",
         { class: "coverage-note" },
-        `This machine's transcripts start on ${usageFrom}, but its prompt history goes ` +
+        `This machine's recorded usage starts on ${usageFrom}, but its prompt history goes ` +
           `back to ${historyFrom}. Its usage before ${usageFrom} is not included. `,
         el(
           "a",

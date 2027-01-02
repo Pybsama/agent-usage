@@ -640,6 +640,8 @@ export interface ServerContext {
   readonly hiddenProviders?: readonly string[];
   /** Earliest local prompt day, if history.jsonl exists and has a usable timestamp. */
   readonly firstClaudePrompt?: Promise<string | null>;
+  /** The host labels of other machines' trees, whose rows are not this machine's. */
+  readonly remoteHosts?: readonly string[];
   /**
    * The opencode monthly allowance the budget gauge divides by, in list-price
    * dollars (`SyncConfig.opencodeMonthlyBudgetUSD`). Absent on every host but
@@ -969,6 +971,7 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     opencodeDbPath,
     hiddenProviders = [],
     firstClaudePrompt,
+    remoteHosts = [],
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,
     fableWeeklyBudgetUSD,
@@ -1197,11 +1200,11 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
-      // The stored floor can move earlier as transcripts are backfilled. This
-      // machine's rows only: the history file is its own, and another machine's
-      // older rows would hide the gap.
+      // The stored floor can move earlier as transcripts are backfilled. Not
+      // another machine's rows: the history file is this one's own, and their
+      // older usage would hide the gap.
       const historyFrom = provider === "claude" ? await firstClaudePrompt : null;
-      const first = historyFrom ? store.firstMessageIso(provider, store.host) : null;
+      const first = historyFrom ? store.firstLocalMessageIso(provider, remoteHosts) : null;
       const usageFrom = first && ymd(new Date(first));
       // The two whole-corpus scans, from one query and behind the fold cache.
       // Everything else on this payload is a windowed or metadata read that
