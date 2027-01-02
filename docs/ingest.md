@@ -2047,7 +2047,9 @@ URL target credits the URL only. The ledger places each ref of the target on
 days]`** (`PIPELINE_REVIEW_CROSS_SESSION_DAYS`) — landed means the row's first
 `merge-ok`, else its latest attempt or composition, since a row's own time is
 its first event — in whichever session: the earliest landed row, else the last
-attempt. Inside the target a slug that does not resolve reaches nothing and a
+attempt. With none, a ref of a declared, resolved or `PR`-marked target goes to
+the last composition BEFORE the launch whose confirmed merge is inside that
+reach (#14). Inside the target a slug that does not resolve reaches nothing and a
 bare word that does not resolve (`Code-review #5`) means no repo, which is the
 launching session's project or that number's merge in its own session. One
 number-only fallback remains: a resolved repo with no row of its (repo, PR) in

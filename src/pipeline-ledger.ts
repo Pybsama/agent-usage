@@ -6029,7 +6029,8 @@ function associateReviews(
 
   /**
    * Place one named ref; true when it reached a row, reported or not. `named`
-   * is the canonical repo it names, undefined for none.
+   * is the canonical repo it names, undefined for none. A `guess` (the weak
+   * target below) does not reach back to a PR composed before it.
    */
   const placeRef = (
     r: LedgerReview,
@@ -6037,6 +6038,7 @@ function associateReviews(
     at: number,
     group: string,
     how: ReviewPlacement,
+    guess = false,
   ): boolean => {
     const sessionKey = r.sessionId ?? "";
     const all = byNumber.get(r.prNumber!) ?? [];
@@ -6049,7 +6051,8 @@ function associateReviews(
         ? sameRepo(c.row.repo, named)
         : c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project));
     const pick = (means: (c: Candidate) => boolean) =>
-      choose(cands.filter(means)) ?? lastCompose(all.filter((c) => composedBefore(c, at) && means(c)));
+      choose(cands.filter(means)) ??
+      (guess ? null : lastCompose(all.filter((c) => composedBefore(c, at) && means(c))));
     let hit = pick(means);
     // The mis-keyed fallback: a resolved repo with NO row of that (repo, PR)
     // anywhere in reach reaches a same-numbered row of the launching session
@@ -6204,7 +6207,7 @@ function associateReviews(
       // Only a STRONG target's miss goes on to the landed-unledgered rows: a
       // weak one falls to the clock below, as a launch naming no PR does.
       if (strong) placeOrMiss(r, named, at, group, "ref", word);
-      else reached = placeRef(r, named, at, group, "ref") || reached;
+      else reached = placeRef(r, named, at, group, "ref", true) || reached;
     }
     // THE WEAK-TARGET FALLBACK (v22): a target that is only a guess — a bare
     // `#N` whose word resolves to no repo and that no `PR` mark backs — and

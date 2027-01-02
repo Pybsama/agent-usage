@@ -171,6 +171,8 @@ export interface PlanMerge {
   repo: string;
   prNumber: number | null;
   timestamp: string;
+  /** The compose of a row dated by its merge (`PipelineMerge.composedAt`). */
+  composedAt?: string;
   state: MergeState;
   mode: "campaign" | "ad-hoc";
   reviewed: boolean;
@@ -1628,6 +1630,9 @@ const LABEL_WINDOW_AFTER_MS = 600_000;
 const VERDICT_WINDOW_BEFORE_MS = 1_200_000;
 const VERDICT_WINDOW_AFTER_MS = 600_000;
 
+/** Where a merge sits among its session's events: its compose, when its `timestamp` is the later merge (#14). */
+const sessionTime = (m: PlanMerge): string => m.composedAt ?? m.timestamp;
+
 /**
  * Which merge each label belongs to — ONE owner per label, by nearest merge.
  *
@@ -1661,7 +1666,7 @@ function ownLabelsByMerge(
 ): Map<PlanMerge, DispatchLabel[]> {
   const out = new Map<PlanMerge, DispatchLabel[]>();
   const dated = merges
-    .map((m) => ({ m, at: Date.parse(m.timestamp) }))
+    .map((m) => ({ m, at: Date.parse(sessionTime(m)) }))
     .filter((x) => Number.isFinite(x.at))
     .sort((a, b) => a.at - b.at);
   if (!dated.length) return out;
@@ -1725,7 +1730,7 @@ export function buildPlanRows(input: PlanRowsInput): PlanRow[] {
       );
       const labelsByMerge = ownLabelsByMerge(facts.labels, sessionMerges);
       for (const m of sessionMerges) {
-        const at = Date.parse(m.timestamp);
+        const at = Date.parse(sessionTime(m));
         const near = verdicts.filter((v) => {
           const d = Date.parse(v) - at;
           return d >= -VERDICT_WINDOW_BEFORE_MS && d <= VERDICT_WINDOW_AFTER_MS;

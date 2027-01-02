@@ -801,6 +801,48 @@ describe("a renamed leg: the label is the display name, the join stays on the pr
         markersVersion: 5,
       });
     }
+    // A PR composed in this session, five minutes after a review's verdict, and merged the next day.
+    store.upsertPipelineEvent({
+      sessionId: MERGER,
+      uuid: "tu-78",
+      toolUseId: "tu-78",
+      seq: 0,
+      timestamp: "2026-08-14T12:05:00.000Z",
+      project: LINKED_REPO,
+      kind: "squash-composed",
+      prNumber: 78,
+      repo: LINKED_REPO,
+      quote: "Ship it (#78)",
+      markersVersion: 5,
+    });
+    store.upsertMergeConfirm({
+      project: LINKED_REPO,
+      prNumber: 78,
+      sha: "sha78",
+      subject: "Ship it (#78)",
+      confirmedAt: "2026-08-15T12:00:00.000Z",
+      mergedAt: "2026-08-15T11:00:00.000Z",
+    });
+    store.upsertReviewRun({
+      agentId: "rm-reviewer",
+      sessionId: MERGER,
+      timestamp: "2026-08-14T12:00:00.000Z",
+      findingsCount: 1,
+      empirical: true,
+      verdictQuote: "Verdict: 1 findings",
+      source: "text",
+      markersVersion: 5,
+    });
+  });
+
+  test("a PR merged the day after its compose is dated by the merge and keeps its review round", () => {
+    const planDir = writePlanDir(dir);
+    const index = new LivePlanIndex({ planDir, muninnUrl: null });
+    index.refresh(store);
+    const rollup = new PlanRollupIndex({ planDir, muninnUrl: null });
+    rollup.refresh(store, index.corpus());
+    const pr = rollup.payload().plans.flatMap((p) => p.prs).find((p) => p.prNumber === 78)!;
+    expect([pr.mergedAt, pr.rounds, pr.roundsSource]).toEqual(["2026-08-15T11:00:00.000Z", 1, "inferred"]);
   });
 
   afterAll(() => {

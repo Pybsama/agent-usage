@@ -613,6 +613,41 @@ describe("a compose confirmed later (#14)", () => {
     expect(merges.map((m) => [m.review.typed, m.review.typedDeltaSec])).toEqual([[true, -3600]]);
   });
 
+  test("a launch after the compose is credited the same whichever sessions are loaded", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "a", day(17), { prNumber: 40, quote: "Ship it (#40)" });
+      put("squash-composed", "z", day(18), { prNumber: 40, quote: "Ship it (#40)" });
+      put("review-launch", "r", day(20), { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: #40" });
+      put("merge-cmd", "r", day(20, 14), { prNumber: 41 });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(22)));
+      const credited = (l: LedgerInput) =>
+        buildPipelineLedger(l).merges.filter((m) => m.review.launchedNoVerdict).map((m) => m.sessionId);
+      for (const ids of [["a", "z"], ["z"], ["z", "r"]]) expect(credited(s.ledgerInputForSessions(ids))).toEqual(["z"]);
+      for (const ids of [["a"], ["r"], ["a", "r"]]) expect(credited(s.ledgerInputForSessions(ids))).toEqual([]);
+    } finally {
+      done();
+    }
+  });
+
+  test("a PR only mentioned after its compose, or another repo's of that number, takes nothing", () => {
+    const { s, put, done } = scratchStore();
+    const here = "/Users/me/acme/skatt";
+    const at = { repo: here, project: here };
+    try {
+      put("squash-composed", "author", day(19), { ...at, prNumber: 40, quote: "Ship it (#40)" });
+      put("review-launch", "author", day(20), { ...at, prNumber: 40, repo: null, quote: `Review the change in ${here}. It is stacked on #40.` });
+      put("merge-cmd", "author", day(20, 14), { ...at, prNumber: 41 });
+      put("review-launch", "reviewer", day(20), { ...at, prNumber: 40, repo: "=/acme/other", quote: "Review target: other #40" });
+      put("merge-cmd", "elsewhere", day(2), { prNumber: 7, repo: "/acme/other", project: "/acme/other" });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21), { project: here }));
+      const rows = win(s, day(18)).merges.map((m) => [m.prNumber, m.confirm !== null, m.review.launchedNoVerdict]);
+      expect(rows).toEqual([[40, true, 0], [41, false, 1]]);
+    } finally {
+      done();
+    }
+  });
+
   test("two sessions composing one PR: the first compose after the launch, else the last one before it", () => {
     for (const [first, second] of [["a", "z"], ["z", "a"]] as const) {
       const at = (when: string) => {

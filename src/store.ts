@@ -7140,10 +7140,10 @@ export class SqliteStore
       }
     }
     // ...and the REACH merges (fix round 1): every merge event of a PR any
-    // loaded launch or declared `/code-review` run names, from any session,
-    // inside the forward reach of the earliest such launch. The ledger chooses
-    // THE row of a (repo, PR) among them, so it has to see them all whichever
-    // sessions this caller loaded.
+    // loaded launch or declared `/code-review` run names, from any session, and
+    // from any time: a launch reaches a PR composed before it (#14). The ledger
+    // chooses THE row of a (repo, PR) among them, so it has to see them all
+    // whichever sessions this caller loaded.
     const named: { prNumber: number | null; timestamp: string }[] = [
       ...launches,
       ...reviewTyped.filter((e) => e.repo?.startsWith("=")),
@@ -7159,15 +7159,14 @@ export class SqliteStore
     const namedPrs = [...new Set(named.map((l) => l.prNumber!))];
     let reachMerges: LedgerEvent[] = [];
     if (namedPrs.length) {
-      const firstLaunch = named.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), named[0]!.timestamp);
       reachMerges = this.db
         .query(
           `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued FROM pipeline_merge_event
-            WHERE timestamp >= ? AND session_id IS NOT NULL
+            WHERE session_id IS NOT NULL
               AND pr_number IN (${namedPrs.map(() => "?").join(", ")})
             ORDER BY timestamp`,
         )
-        .all(...([firstLaunch, ...namedPrs] as never[])) as LedgerEvent[];
+        .all(...(namedPrs as never[])) as LedgerEvent[];
     }
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because

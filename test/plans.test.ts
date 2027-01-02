@@ -640,6 +640,28 @@ describe("one merge's rounds, and what `landed` counts", () => {
     expect(row.maxRounds).toBe(3);
   });
 
+  test("a composed PR keeps the rounds run before its compose, and is dated by its merge", () => {
+    const row = rowFor(
+      [
+        merge({ prNumber: 40, timestamp: "2026-08-07T12:00:00.000Z", composedAt: "2026-08-06T12:00:00.000Z" }),
+        merge({ prNumber: 41, timestamp: "2026-08-06T13:30:00.000Z", indexInSession: 2 }),
+      ],
+      [{ at: "2026-08-06T11:30:00.000Z", agentType: "opus-finder", description: "review round 2" }],
+      ["2026-08-06T11:45:00.000Z"],
+    );
+    expect(row.prs.map((p) => [p.prNumber, p.rounds, p.roundsSource, p.mergedAt])).toEqual([
+      [41, 1, "assumed", "2026-08-06T13:30:00.000Z"],
+      [40, 2, "labelled", "2026-08-07T12:00:00.000Z"],
+    ]);
+    // A verdict alone says the same, with no label to name the round.
+    const verdictOnly = rowFor(
+      [merge({ prNumber: 40, timestamp: "2026-08-07T12:00:00.000Z", composedAt: "2026-08-06T12:00:00.000Z" })],
+      [],
+      ["2026-08-06T11:45:00.000Z"],
+    );
+    expect(verdictOnly.prs.map((p) => [p.rounds, p.roundsSource])).toEqual([[1, "inferred"]]);
+  });
+
   test("a label has ONE owner: the nearest merge at or after it", () => {
     // Clamping the lower edge is not exclusivity. #104 merged 22:21 and #105 22:28,
     // seven minutes apart, so #104's ten-minute AFTER-window still overhung the
