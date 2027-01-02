@@ -3168,52 +3168,99 @@ function branchMoveArgs(rest: readonly string[], current?: () => string | null):
   return [names[0]!, names[1]!];
 }
 
-/** Only the last Bash call can tell us the branch. Any other shell command
- * could have changed it, including one we cannot parse. Never fold worktrees. */
-interface BranchProbe {
+/**
+ * One Bash call, as evidence of the branch the session stands on (v46).
+ * `branch` is what its result proved, and stays undefined until it does.
+ */
+interface BranchCall {
   id: string;
   session: string;
   cwd: string;
+  /** A whole `git status`, `git switch X` or `git checkout -b X`, run here. */
+  plain: boolean;
+  /** The branch a plain checkout asked for. */
   target?: string;
+  /** It may have changed the branch: a checkout in any form, a move, a rebase. */
+  moves: boolean;
   branch?: string;
 }
 
-function branchProbe(obj: any, block: any): BranchProbe | undefined {
-  const cmd = block.input?.command;
-  if (typeof cmd !== "string" || block.input.workdir || block.input.run_in_background) return;
-  if (!block.id || !obj.sessionId || !obj.cwd) return;
-  const checkout = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+)$/.exec(cmd.trim());
-  if (!checkout && !/^git[ \t]+status(?:[ \t]+(?:-sb|-bs|--short|--branch))*$/.test(cmd.trim())) return;
-  return { id: block.id, session: obj.sessionId, cwd: obj.cwd, target: checkout?.[1] };
+/** What a branch's name can be read from: the calls, and results whose call is in the unread head. */
+interface BranchTrail {
+  /** The last Bash call. Without a `gitBranch`, only it counts: any later command could have moved the branch. */
+  last?: BranchCall;
+  /** The last call that moved the branch or named it. An entry's `gitBranch` can lag behind it by several calls. */
+  moved?: BranchCall;
+  orphans: any[];
 }
 
-function noteBranchResult(obj: any, state: PipelineScanState): void {
+const GIT_MOVES_RE =
+  /\bgit(?:[\s\\]+(?:-[cC][\s\\]+(?:"[^"]*"|'[^']*'|\S+)|--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?))*[\s\\]+(?:(?:checkout|switch|co|rebase|bisect|stash[\s\\]+branch)(?![\w-])|branch\b[^\n;|&]*[ \t](?:-[a-z]*[mM]\b|--move\b))|\bgh[\s\\]+pr[\s\\]+(?:(?:checkout|co)\b|merge\b[^\n;|&]*[ \t](?:-[a-z]*d\b|--delete-branch\b))/;
+const BRANCH_STATUS_RE = /^(?:On branch |## )([\w./-]+?)(?:\.\.\.|\r?\n|$)/;
+const BRANCH_SWITCHED_RE = /^(?:Switched to (?:a new )?branch|Already on) '([^'\n]+)'\r?$/gm;
+
+/** The lines of a result that name a branch, as `noteBranchResult` reads them: a status on the first, a switch on any. */
+export function branchLines(text: string): string {
+  return text
+    .split("\n")
+    .filter((line, i) => (i === 0 && BRANCH_STATUS_RE.test(line)) || line.search(BRANCH_SWITCHED_RE) >= 0)
+    .join("\n");
+}
+
+function branchCall(obj: any, block: any): BranchCall {
+  const cmd = typeof block.input?.command === "string" ? block.input.command.trim() : "";
+  const here = block.id && obj.sessionId && obj.cwd && !block.input?.workdir && !block.input?.run_in_background;
+  const target = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+)$/.exec(cmd)?.[1];
+  const plain = !!here && (target !== undefined || /^git[ \t]+status(?:[ \t]+(?:-sb|-bs|--short|--branch))*$/.test(cmd));
+  return { id: block.id ?? "", session: obj.sessionId ?? "", cwd: obj.cwd ?? "", plain, target, moves: GIT_MOVES_RE.test(cmd) };
+}
+
+function noteBranchCall(obj: any, block: any, trail: BranchTrail): void {
+  const call = branchCall(obj, block);
+  trail.last = call;
+  if (call.moves) trail.moved = call;
+}
+
+function noteBranchResult(obj: any, trail: BranchTrail, headUnread: boolean): void {
   const content = obj?.message?.content;
-  if ((!state.branchProbe && !state.seedBranch) || !Array.isArray(content)) return;
+  if (!Array.isArray(content)) return;
   for (const b of content) {
-    if (b?.type !== "tool_result" || b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
+    if (b?.type !== "tool_result" || !b.tool_use_id || b.is_error || obj.toolUseResult?.interrupted || obj.opencodeExit) continue;
     if (typeof obj.toolUseResult === "string" && /^Error\b/i.test(obj.toolUseResult)) continue;
-    if (state.branchProbe && state.branchProbe.id !== b.tool_use_id) continue;
+    const call = [trail.last, trail.moved].find((c) => c?.id === b.tool_use_id);
+    if (!call && !headUnread) continue;
     const text = messageContentText(b.content, false) ?? "";
-    const status = /^(?:On branch |## )([\w./-]+?)(?:\.\.\.|\r?\n|$)/.exec(text)?.[1];
-    const switched = /^(?:Switched to (?:a new )?branch|Already on) '([\w./-]+)'(?:\r?\n|$)/.exec(text)?.[1];
+    const status = BRANCH_STATUS_RE.exec(text)?.[1];
+    const switched = [...text.matchAll(BRANCH_SWITCHED_RE)].at(-1)?.[1];
     if (!status && !switched) continue;
-    const probe = readBranchProbe(state);
-    if (!probe || probe.id !== b.tool_use_id || probe.session !== obj.sessionId || probe.cwd !== obj.cwd) continue;
-    if (probe.target !== undefined) {
-      if (probe.target === switched) probe.branch = switched;
-    } else if (status) probe.branch = status;
+    if (!call) {
+      trail.orphans.push(obj);
+      continue;
+    }
+    if (call.session !== (obj.sessionId ?? "") || call.cwd !== (obj.cwd ?? "")) continue;
+    if (call.moves) {
+      if (call.target === undefined || call.target === switched) call.branch = switched;
+    } else if (call.plain && status) {
+      call.branch = status;
+      // It settles what an earlier move left open.
+      trail.moved = call;
+    }
   }
 }
 
-// A call and its result can straddle an append. Replay just this evidence,
-// and only if the tail needs it before its first Bash call.
-function readBranchProbe(state: PipelineScanState): BranchProbe | undefined {
-  if (!state.seedBranch) return state.branchProbe;
-  const head = state.seedBranch();
+/**
+ * The trail with the head's part joined, read once and only for a one-name
+ * move whose own read does not settle it. A call in the tail outranks the head's.
+ */
+function branchTrail(state: PipelineScanState): BranchTrail {
+  const trail = state.branchTrail;
+  if (!state.seedBranch || trail.moved) return trail;
+  const text = state.seedBranch();
   delete state.seedBranch;
-  for (const line of head.split("\n")) {
-    if ((!line.includes('"Bash"') && !(state.branchProbe && line.includes(state.branchProbe.id))) || isApiRequestLine(line)) continue;
+  const head: BranchTrail = { orphans: [] };
+  for (const line of text.split("\n")) {
+    const mine = [head.last, head.moved].some((c) => c?.id && line.includes(c.id));
+    if ((!mine && !line.includes('"Bash"')) || isApiRequestLine(line)) continue;
     let obj: any;
     try {
       obj = JSON.parse(line);
@@ -3221,19 +3268,24 @@ function readBranchProbe(state: PipelineScanState): BranchProbe | undefined {
       continue;
     }
     if (!obj?.uuid || !obj.timestamp || !Array.isArray(obj.message?.content)) continue;
-    noteBranchResult(obj, state);
-    for (const b of obj.message.content) {
-      if (b?.type === "tool_use" && b.name === "Bash") state.branchProbe = branchProbe(obj, b);
-    }
+    noteBranchResult(obj, head, false);
+    if (!isAssistantProseEntry(obj)) continue;
+    for (const b of obj.message.content) if (b?.type === "tool_use" && b.name === "Bash") noteBranchCall(obj, b, head);
   }
-  return state.branchProbe;
+  for (const obj of trail.orphans) noteBranchResult(obj, head, false);
+  trail.orphans = [];
+  trail.last ??= head.last;
+  trail.moved = head.moved;
+  return trail;
 }
 
 function currentBranch(obj: any, state: PipelineScanState): string | null {
-  const probe = readBranchProbe(state);
-  const prior = probe && probe.session === obj.sessionId && probe.cwd === obj.cwd ? probe.branch : undefined;
-  const branch = obj.gitBranch ?? prior;
-  if (typeof branch !== "string" || (prior && branch !== prior)) return null;
+  const { last, moved } = branchTrail(state);
+  let branch = obj.gitBranch;
+  if (branch === undefined || branch === null) {
+    branch = last?.plain && last.session === obj.sessionId && last.cwd === obj.cwd ? last.branch : undefined;
+  } else if (moved && moved.branch !== branch) return null;
+  if (typeof branch !== "string") return null;
   if (branch === "HEAD" || branch.includes("..") || !/^\w[\w./-]*$/.test(branch)) return null;
   if (branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock") || part.endsWith("."))) return null;
   return branch;
@@ -4392,7 +4444,9 @@ export interface PipelineScanState {
    * rename in the call ran (`renameResultRan`, fix round 2).
    */
   pendingRenames: Map<string, PendingRename[]>;
-  branchProbe?: BranchProbe;
+  /** What a one-name `git branch -m` can read the old name from (v46, `currentBranch`). */
+  branchTrail: BranchTrail;
+  /** The text before an append-resume read, until a one-name move needs it (v46). */
   seedBranch?: () => string;
   /**
    * On an append-resume read whose head is still unread: `created` hints of
@@ -4566,6 +4620,7 @@ export function newPipelineScanState(
     backgroundMerges,
     outputReads,
     repoHints: [],
+    branchTrail: { orphans: [] },
     ...(prior ? { priorText: prior, seedBranch: prior } : {}),
     createCalls: new Set(),
     orphanCreated: new Map(),
@@ -6615,7 +6670,7 @@ export function pipelineEventsFromEntry(
   const content = obj?.message?.content;
   // A `gh pr create` result names the PR's repo (v38) — see `RepoHint`.
   noteCreatedHints(obj, state);
-  noteBranchResult(obj, state);
+  noteBranchResult(obj, state.branchTrail, state.seedBranch !== undefined);
   if (Array.isArray(content) && (state.pendingMerges.size || state.backgroundMerges.size)) {
     let seq = -1;
     for (const block of content) {
@@ -7060,8 +7115,7 @@ export function pipelineEventsFromEntry(
       });
     }
 
-    delete state.seedBranch;
-    state.branchProbe = branchProbe(obj, block);
+    noteBranchCall(obj, block, state.branchTrail);
 
     // A composed squash message: BOTH rules, and each rejects a different real
     // class. The SHAPE rejects the clipboard-handoff prompts this pipeline

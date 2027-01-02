@@ -272,6 +272,70 @@ describe("one-name branch moves", () => {
       expect(rows([{ ...move, gitBranch }])).toEqual([]);
     }
   });
+
+  // `gitBranch` can still name the old branch several calls after a checkout.
+  const stale = (id: string, command: string) => call(id, command, "a");
+  const everySplit = (entries: unknown[]) =>
+    entries.map((_, split) => rows(entries, split).filter((e) => e.toolUseId === "m" && e.kind === "branch-rename").map((e) => e.repo));
+  const all = (entries: unknown[], repo: string[]) =>
+    // The rename is always in the part read last, so each split must give the whole answer.
+    expect(everySplit(entries)).toEqual(entries.map(() => repo));
+
+  test("a checkout whose outcome is unread or differs makes the entry's branch no evidence", () => {
+    const said = "Switched to a new branch 'b'";
+    for (const before of [
+      [stale("c", "git checkout -b b && bun install"), result("c", said)],
+      [stale("c", "git checkout -b b origin/main"), result("c", said)],
+      [stale("c", "git checkout b"), result("c", "Switched to branch 'b'")],
+      [stale("c", "git checkout -q b"), result("c", "")],
+      [stale("c", "git switch b"), result("c", "M\tsrc/x.ts\nSwitched to branch 'b'")],
+      [stale("c", "cd x && git -C '../my repo' switch b"), result("c", "Switched to branch 'b'")],
+      [stale("c", "git checkout -b b"), result("c", said), stale("l", "ls"), result("l", "x")],
+      [stale("c", "gh pr checkout 12"), result("c", "Switched to branch 'b'")],
+      [stale("c", "gh pr merge 12 --squash --delete-branch"), result("c", "")],
+      [stale("c", "git branch -m a b"), result("c", "")],
+      [stale("c", "git rebase main b"), result("c", "Successfully rebased and updated refs/heads/b.")],
+      [stale("c", "git stash branch b"), result("c", "")],
+      [stale("c", "git switch a && git switch b"), result("c", "Switched to branch 'a'\nSwitched to branch 'b'")],
+      [stale("c", "git status"), result("c", "On branch b"), stale("l", "ls"), result("l", "x")],
+    ]) all([...before, stale("m", "git branch -m final")], []);
+  });
+
+  test("...and it is evidence again once a checkout or a status names it", () => {
+    const to = [`a:final ${ctx.fallbackProject}`];
+    const unread = [stale("q", "git checkout -q b"), result("q", "")];
+    for (const before of [
+      [stale("l", "ls"), result("l", "x")],
+      [stale("l", 'git commit -m "Let the user switch branch"'), result("l", "[a 1234567] Let")],
+      [...unread, stale("c", "git checkout a && bun install"), result("c", "M\tsrc/x.ts\nSwitched to branch 'a'")],
+      [...unread, stale("c", "git status"), result("c", "On branch a"), stale("l", "ls"), result("l", "x")],
+    ]) all([...before, stale("m", "git branch -m final")], to);
+  });
+
+  test("a checkout and a move sent together: the move cannot know the branch", () => {
+    const together = [stale("c", "git checkout -b b"), stale("m", "git branch -m final"), result("c", "Switched to a new branch 'b'")];
+    expect(rows(together)).toEqual([]);
+    expect(rows(together, 1)).toEqual([]);
+  });
+
+  test("a subagent's command in the same file changes nothing, on a full or a resumed read", () => {
+    const aside = { ...stale("s", "git checkout -q z"), isSidechain: true };
+    all([stale("l", "ls"), result("l", "x"), aside, stale("m", "git branch -m final")], [`a:final ${ctx.fallbackProject}`]);
+    const ls = { ...stale("s", "ls"), isSidechain: true };
+    all([call("c", "git switch b"), result("c", "Switched to branch 'b'"), ls, stale("m", "git branch -m final")], []);
+    all([call("c", "git switch b"), result("c", "Switched to branch 'b'"), ls, move], [`b:final ${ctx.fallbackProject}`]);
+  });
+
+  test("any other Bash call ends what a checkout or a status proved, when the entry names no branch", () => {
+    all([...checkedOut, call("x", "./deploy.sh"), result("x", "done"), move], []);
+    // Nor does a checkout followed by more in one call, or one that ran elsewhere or in the background.
+    all([call("c", "git switch b && ./deploy.sh"), result("c", "Switched to branch 'b'"), move], []);
+    for (const extra of [{ workdir: "../other" }, { run_in_background: true }]) {
+      const c = call("c", "git switch b");
+      Object.assign(c.message.content[0]!.input, extra);
+      all([c, result("c", "Switched to branch 'b'"), move], []);
+    }
+  });
 });
 
 describe("renamedBranches: the chain a reviewed branch was renamed through", () => {

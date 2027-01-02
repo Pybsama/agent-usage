@@ -978,9 +978,12 @@ as a paraphrase; a command is stored word for word.
   before this version (2027-01-02).
 
 46 — one-name branch moves (#11). A review can follow `git branch -m new`
-when the transcript identifies the current branch. Use the entry's `gitBranch`
-or the previous Bash call's confirmed checkout or status in the same session
-and directory. Skip conflicting names and commands that may run elsewhere.
-The rename still needs its own successful result. Append reads recover the
-same evidence from the head, including an opencode status before the window.
-Rebuild the pipeline to recover previously missed renames.
+when the transcript identifies the current branch. That is the entry's
+`gitBranch`, unless a checkout since then named another branch or its result
+could not be read: on real transcripts the field still held the old branch on
+the next Bash call after 21 of 864 checkouts. Without the field (opencode),
+only the Bash call just before counts, a confirmed checkout or status in the
+same session and directory. The rename still needs its own successful result.
+Append reads recover the same evidence from the head, including an opencode
+status before the window. Rebuild the pipeline to recover previously missed
+renames.

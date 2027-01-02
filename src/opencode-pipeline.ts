@@ -52,6 +52,7 @@ import { OPENCODE_PROVIDER, OPENCODE_UNATTRIBUTED_PROJECT, OPENCODE_WATERMARK_OV
 import type { AgentLink, ParseContext } from "./parse";
 import {
   addReviewerActivity,
+  branchLines,
   hasClosingVerdict,
   newPipelineScanState,
   pipelineEventsFromEntry,
@@ -288,11 +289,12 @@ function priorHintText(
       }),
     );
     // Results naming a PR (v38) or showing the branch before a one-name
-    // move (v46). Keep just the first line for the latter, as on a full scan.
+    // move (v46). For the latter keep only the lines that name a branch.
     const output = data?.state?.output;
     if (typeof output !== "string") continue;
     const created = output.includes("/pull/");
-    if (!created && !/^(?:On branch |## |Switched to |Already on )/.test(output)) continue;
+    const named = created ? output : branchLines(output);
+    if (!named) continue;
     lines.push(
       JSON.stringify({
         sessionId: sid,
@@ -305,7 +307,7 @@ function priorHintText(
           content: [{
             type: "tool_result",
             tool_use_id: r.id,
-            content: created ? output : output.split("\n", 1)[0],
+            content: named,
             is_error: data.state.status !== "completed" || bashFailed(data.state),
           }],
         },

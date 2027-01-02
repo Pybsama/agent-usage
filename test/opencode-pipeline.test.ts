@@ -162,6 +162,21 @@ describe("readOpencodePipeline: current branch moves", () => {
     }
   });
 
+  test("...and so does a checkout that lists changed files first", () => {
+    bash("ses_root", T0, "git switch topic/old", { output: "M\tsrc/x.ts\nSwitched to branch 'topic/old'\nYour branch is up to date" });
+    bash("ses_root", later, "git branch -m final");
+    for (const { events } of [read(), resumed()]) {
+      expect(events.find((e) => e.kind === "branch-rename")?.repo).toBe("topic/old:final /repo/app");
+    }
+  });
+
+  test("a status line that is not the first is read on neither scan", () => {
+    bash("ses_root", T0, "git status", { output: "warning: slow\nOn branch other" });
+    bash("ses_root", later, "git branch -m final");
+    expect(kinds(read().events)).toEqual([]);
+    expect(kinds(resumed().events)).toEqual([]);
+  });
+
   test("a failed status cannot identify a branch on either scan", () => {
     bash("ses_root", T0, "git status", { output: "On branch other", exit: 1 });
     bash("ses_root", later, "git branch -m final");
