@@ -434,6 +434,16 @@ describe("the money rail", () => {
 // --- the per-session collapse twisty -----------------------------------------
 
 describe("the per-session collapse twisty", () => {
+  test("drawing the other subscription's view keeps what was opened in this one", () => {
+    liveTreeOpen.set("mine", false);
+    const l = live([
+      session({ sessionId: "mine", corpus: "claude" }),
+      session({ sessionId: "work-1", corpus: "claude-work" }),
+    ]);
+    expect(renderLivePanel(l, null, false, "claude-work")).not.toBeNull();
+    expect(liveTreeOpen.get("mine")).toBe(false);
+  });
+
   const running = (id: string) => agent({ agentId: id, state: "running" });
   const finished = (id: string) => agent({ agentId: id, state: "just-finished" });
 
@@ -1247,6 +1257,465 @@ describe("the client's entry seam", () => {
     }
   });
 
+  // The two Claude subscriptions on one mounted page. Every payload that names an
+  // account differs by it: 22% and a 3-bucket week for the personal one, 77% and
+  // 7 buckets for the work one, so a mix is visible in what the page draws.
+  describe("the two subscriptions never mix on the page", () => {
+    const DAY = 86_400;
+    const PCT: Record<string, number> = { claude: 22, "claude-work": 77 };
+    const WEEK_BUCKETS: Record<string, number> = { claude: 3, "claude-work": 7 };
+    let present: string[];
+    /** Holds a response back; a rejected promise makes that request fail. */
+    let gate: (u: URL, method: string) => Promise<void> | undefined;
+    let asked: string[] = [];
+    /** What the personal payload suggests about a counter reset, when a test sets it. */
+    let reset: unknown = null;
+    let outerFetch: typeof globalThis.fetch;
+
+    const limitsOf = (p: string) => {
+      const now = Math.floor(Date.now() / 1000);
+      const w = {
+        usedPercentage: PCT[p], usedPercentageFine: null, resetsAt: now + DAY,
+        resetsInSeconds: DAY, windowStartSec: now - 6 * DAY, pace: null,
+        estimate: { costBudgetUSD: 10, costRemainingUSD: 5, tokenBudget: 100, tokenRemaining: 50 },
+      };
+      return {
+        ...(API["/api/limits"] as object),
+        codex: null, codexFiveHour: null, quietHours: [], opencodeBudget: null,
+        weeklyReset: p === "claude" ? reset : null,
+        snapshot: {
+          host: "macpro", capturedAt: new Date().toISOString(), ageSeconds: 1, stale: false,
+          modelId: "m", modelDisplay: "M", fiveHourReported: true, sevenDay: w,
+          fiveHour: { ...w, resetsAt: now + 3600, resetsInSeconds: 3600, windowStartSec: now - 4 * 3600 },
+        },
+      };
+    };
+    const seriesFor = (u: URL) => {
+      const five = u.searchParams.get("window") === "fivehour";
+      const start = Date.now() - (five ? 4 * 3_600_000 : 6 * DAY * 1000);
+      const n = WEEK_BUCKETS[u.searchParams.get("provider") ?? "claude"] ?? 1;
+      return {
+        ...(API["/api/recent-series"] as object),
+        window: u.searchParams.get("window"),
+        sinceIso: new Date(start).toISOString(),
+        buckets: Array.from({ length: n }, (_, i) => ({
+          start: new Date(start + i * (five ? 0.5 : 12) * 3_600_000).toISOString(),
+          models: { "claude-opus-5": { tokens: 10, costUSD: 1 } },
+          messages: 1, input: 1, output: 0, cacheRead: 0,
+        })),
+      };
+    };
+    const answer = (u: URL): unknown => {
+      if (u.pathname === "/api/summary")
+        return { ...(API["/api/summary"] as object), providersPresent: present };
+      if (u.pathname === "/api/limits") return limitsOf(u.searchParams.get("provider") ?? "claude");
+      // The two POSTs answer the personal payload, as the server does.
+      if (u.pathname === "/api/limits/calibrate" || u.pathname === "/api/limits/reset")
+        return limitsOf("claude");
+      if (u.pathname === "/api/recent-series") return seriesFor(u);
+      return API[u.pathname];
+    };
+
+    const deferred = () => {
+      let resolve!: () => void, reject!: (e: Error) => void;
+      const promise = new Promise<void>((a, b) => ((resolve = a), (reject = b)));
+      promise.catch(() => {});
+      return { promise, resolve, reject };
+    };
+    const viewButton = (label: string) =>
+      [...document.querySelectorAll<HTMLElement>("#hwindow .provider-seg button")].find(
+        (b) => b.textContent === label,
+      );
+    const activeView = () =>
+      document.querySelector("#hwindow .provider-seg button.active")?.textContent;
+    const heading = () => document.querySelector(".limits-panel h2")?.textContent;
+    const weeklyCard = () => document.querySelector(".limits-panel .limit-card:last-child")!;
+    /** Points in the weekly card's curve, which grow with the series' buckets. */
+    const pointsIn = (card: Element) =>
+      card.querySelector('path[fill="none"]')!.getAttribute("d")!.split(/[ML]/).length;
+    const curvePoints = () => pointsIn(weeklyCard());
+    const fiveHourPoints = () => pointsIn(document.querySelector(".limits-panel .limit-card")!);
+    const pause = () => new Promise((r) => setTimeout(r, 30));
+
+    async function showView(label: string, title: string): Promise<void> {
+      if (activeView() !== label) viewButton(label)!.click();
+      await settle(() => activeView() === label && heading() === title);
+      expect(heading()).toBe(title);
+    }
+    const showPersonal = () => showView("Claude Code", "Usage limits");
+    const showWork = () => showView("Claude work", "Usage limits · Claude work");
+
+    beforeEach(async () => {
+      outerFetch = globalThis.fetch;
+      present = ["claude", "claude-work"];
+      gate = () => undefined;
+      asked = [];
+      reset = null;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = new URL(String(input), "http://localhost:8787/");
+        asked.push(u.pathname + u.search);
+        const body = answer(u);
+        await gate(u, init?.method ?? "GET");
+        return body === undefined
+          ? new Response("not found", { status: 404 })
+          : new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+      }) as typeof globalThis.fetch;
+      await mounted();
+      // A refresh under THIS stub, so the page holds its payloads and its switch.
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("Claude work") !== undefined);
+      await showPersonal();
+    });
+    afterEach(async () => {
+      gate = () => undefined;
+      present = ["claude", "claude-work"];
+      if (viewButton("Claude Code")) await showPersonal();
+      globalThis.fetch = outerFetch;
+    });
+
+    /** Type a Desktop reading and press Save. */
+    function saveCalibration(): void {
+      click(document.querySelector(".cal-open")!);
+      const input = document.querySelector<HTMLInputElement>(".cal-input")!;
+      input.value = "30";
+      input.dispatchEvent(new Event("input"));
+      click(document.querySelector(".cal-save")!);
+    }
+
+    const metric = (label: string) =>
+      [...document.querySelectorAll<HTMLElement>("#hwindow button")].find((b) => b.textContent === label)!;
+    /** Repaint from what the page holds, so a payload stored but not drawn shows. */
+    async function repaint(): Promise<void> {
+      metric("Tokens").click();
+      await pause();
+      metric("Cost").click();
+      await pause();
+    }
+    const expectWork = (points: number) => {
+      expect(heading()).toBe("Usage limits · Claude work");
+      expect(weeklyCard().textContent).toContain("77%");
+      expect(curvePoints()).toBe(points);
+    };
+
+    test("each view asks for, and draws, its own percentages and curves", async () => {
+      expect(weeklyCard().textContent).toContain("22%");
+      const mine = curvePoints();
+      asked = [];
+      await showWork();
+      expect(weeklyCard().textContent).toContain("77%");
+      expect(curvePoints()).toBeGreaterThan(mine);
+      expect(asked).toContain("/api/limits?provider=claude-work");
+      expect(asked).toContain("/api/recent-series?window=weekly&bucket=60&provider=claude-work");
+      const five = asked.filter((u) => /window=(fivehour|300)&/.test(u));
+      expect(five).toHaveLength(1);
+      expect(five[0]).toEndWith("provider=claude-work");
+      // The by-model chart carries this subscription's own weekly share.
+      expect(document.querySelector(".layout")!.textContent).toContain("share of the weekly budget");
+      const history = [...document.querySelectorAll("details.panel")].map((d) => d.textContent).join();
+      expect(history).toContain("calibrate the personal subscription");
+    });
+
+    // LIVE ROWS. Each payload is stamped later than the last: the client refuses
+    // one older than what it holds.
+    const heldLive = API["/api/live"];
+    let liveAt = Date.now() + 60_000;
+    const serveLive = (...s: LiveSession[]) => {
+      API["/api/live"] = { ...live(s), generatedAt: new Date((liveAt += 1000)).toISOString() };
+    };
+    afterEach(() => {
+      API["/api/live"] = heldLive;
+    });
+    const row = (sessionId: string, corpus?: string) => session({ sessionId, corpus });
+    const liveRows = () =>
+      [...document.querySelectorAll<HTMLElement>(".live-row[data-session]")].map((r) => r.dataset.session).sort();
+    const liveTitle = () => document.querySelector(".live-panel h2")?.textContent;
+    /** Run one live poll to the end, whether or not it is allowed to fetch. */
+    async function pollLive(): Promise<void> {
+      tickFns.get(10_000)!();
+      await pause();
+    }
+
+    test("each view draws its own live sessions, and the poll keeps them apart", async () => {
+      serveLive(row("mine", "claude"), row("old-server"), row("work-1", "claude-work"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine", "old-server"]]);
+
+      await showWork();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
+
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"), row("work-2", "claude-work"));
+      await pollLive();
+      expect(liveRows()).toEqual(["work-1", "work-2"]);
+
+      // No work session left: the panel goes, though a personal one is running.
+      serveLive(row("mine", "claude"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+    });
+
+    test("opencode draws no live panel and does not poll for one", async () => {
+      present = ["claude", "claude-work", "opencode"];
+      // A row the opencode view would draw if nothing but the row filter stopped it.
+      serveLive(row("oc", "opencode"));
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("opencode") !== undefined);
+      viewButton("opencode")!.click();
+      await settle(() => activeView() === "opencode");
+      expect(activeView()).toBe("opencode");
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+      asked = [];
+      await pollLive();
+      expect(asked).toEqual([]);
+    });
+
+    test("a live poll during a switch leaves the panel on the view still drawn", async () => {
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/summary" ? slow.promise : undefined);
+      viewButton("Claude work")!.click();
+      await pause();
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      asked = [];
+      await pollLive();
+      expect(asked).toContain("/api/live");
+      expect(heading()).toBe("Usage limits");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine"]]);
+      slow.resolve();
+      await settle(() => heading() === "Usage limits · Claude work");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
+    });
+
+    test("the live rows keep moving while a switch to opencode loads", async () => {
+      present = ["claude", "claude-work", "opencode"];
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("opencode") !== undefined);
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/summary" ? slow.promise : undefined);
+      viewButton("opencode")!.click();
+      await pause();
+      serveLive(row("mine-3", "claude"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine-3"]]);
+      slow.resolve();
+      await settle(() => activeView() === "opencode");
+      expect([liveTitle(), liveRows()]).toEqual([undefined, []]);
+    });
+
+    test("after a switch that never loads, the drawn view's live rows keep moving", async () => {
+      serveLive(row("mine", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      // The minute refresh supersedes a slow switch and then fails, so nothing
+      // redraws the page: it still shows the personal view.
+      const slow = deferred();
+      let summaries = 0;
+      gate = (u) =>
+        u.pathname !== "/api/summary" ? undefined
+        : ++summaries === 1 ? slow.promise
+        : Promise.reject(new Error("down"));
+      viewButton("Claude work")!.click();
+      await pause();
+      tickFns.get(60_000)!();
+      await pause();
+      slow.resolve();
+      await pause();
+      expect(heading()).toBe("Usage limits");
+
+      serveLive(row("mine-2", "claude"), row("work-1", "claude-work"));
+      await pollLive();
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions", ["mine-2"]]);
+
+      gate = () => undefined;
+      tickFns.get(60_000)!();
+      await settle(() => heading() === "Usage limits · Claude work");
+      expect([liveTitle(), liveRows()]).toEqual(["Live sessions · Claude work", ["work-1"]]);
+    });
+
+    test("a host with all three kinds of rows offers all three views", async () => {
+      present = ["claude", "claude-work", "opencode"];
+      tickFns.get(60_000)!();
+      await settle(() => viewButton("opencode") !== undefined);
+      const labels = [...document.querySelectorAll("#hwindow .provider-seg button")].map((b) => b.textContent);
+      expect(labels).toEqual(["Claude Code", "Claude work", "opencode"]);
+    });
+
+    test("the switch keeps this host's views while the next one loads", async () => {
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/summary" ? slow.promise : undefined);
+      viewButton("Claude work")!.click();
+      await pause();
+      // A rotation repaints the bar from what is held, which has no summary now.
+      const dom = (window as unknown as { happyDOM: { setViewport(v: { width: number }): void } }).happyDOM;
+      const width = window.innerWidth;
+      try {
+        dom.setViewport({ width: 500 });
+        dom.setViewport({ width });
+        const labels = [...document.querySelectorAll("#hwindow .provider-seg button")].map((b) => b.textContent);
+        expect(labels).toEqual(["Claude Code", "Claude work"]);
+      } finally {
+        dom.setViewport({ width });
+        slow.resolve();
+      }
+      await settle(() => heading() === "Usage limits · Claude work");
+    });
+
+    /** Hold a submit at its POST, or at the personal curve it refetches after it. */
+    const holdSubmit = (held: "post" | "curve", until: Promise<void>) => {
+      gate = (u, method) =>
+        (held === "post" ? method === "POST" : u.search === "?window=weekly&bucket=60&provider=claude")
+          ? until
+          : undefined;
+    };
+
+    test("a calibration that lands on the work view does not replace its figures", async () => {
+      for (const held of ["post", "curve"] as const) {
+        const slow = deferred();
+        holdSubmit(held, slow.promise);
+        saveCalibration();
+        await pause();
+        await showWork();
+        const points = curvePoints();
+        slow.resolve();
+        await pause();
+        await repaint();
+        expectWork(points);
+        gate = () => undefined;
+        await showPersonal();
+      }
+    });
+
+    test("a calibration landing during a visit to the work view brings no work curve back", async () => {
+      const mine = curvePoints();
+      const post = deferred();
+      gate = (_u, method) => (method === "POST" ? post.promise : undefined);
+      saveCalibration();
+      await showWork();
+      // The POST lands here; any curve fetched for it now would be the work one,
+      // still loading when the reader is back on the personal view.
+      const curve = deferred();
+      gate = (u) => (u.search === "?window=weekly&bucket=60&provider=claude-work" ? curve.promise : undefined);
+      post.resolve();
+      await pause();
+      await showPersonal();
+      curve.resolve();
+      await pause();
+      await repaint();
+      expect(heading()).toBe("Usage limits");
+      expect(curvePoints()).toBe(mine);
+    });
+
+    test("a declared reset that lands on the work view does not replace its figures", async () => {
+      const at = new Date(Date.now() - 3_600_000).toISOString();
+      reset = { declared: null, suggested: { at, seenAt: at, fromPct: 60, toPct: 22 } };
+      tickFns.get(60_000)!();
+      const mark = () =>
+        [...document.querySelectorAll<HTMLElement>(".reset-note button")].find(
+          (b) => b.textContent === "Mark reset",
+        );
+      await settle(() => mark() !== undefined);
+      for (const held of ["post", "curve"] as const) {
+        const slow = deferred();
+        holdSubmit(held, slow.promise);
+        mark()!.click();
+        await pause();
+        await showWork();
+        const points = curvePoints();
+        slow.resolve();
+        await pause();
+        await repaint();
+        expectWork(points);
+        gate = () => undefined;
+        await showPersonal();
+        expect(points).toBeGreaterThan(curvePoints());
+      }
+    });
+
+    test("a batch issued for a view that fell back is dropped when it lands", async () => {
+      await showWork();
+      // The host stops offering the work view while a refresh for it is in flight.
+      const slow = deferred();
+      gate = (u) => (u.pathname === "/api/recent" ? slow.promise : undefined);
+      tickFns.get(60_000)!();
+      await pause();
+      present = ["claude"];
+      location.hash = `#/project/${encodeURIComponent(PROJECT)}`;
+      await settle(() => document.querySelector(".limits-panel") === null);
+      await pause();
+      gate = () => undefined;
+      slow.resolve();
+      await pause();
+      location.hash = "";
+      await settle(() => document.querySelector(".limits-panel") !== null);
+      expect(heading()).toBe("Usage limits");
+      expect(weeklyCard().textContent).toContain("22%");
+      expect(weeklyCard().textContent).not.toContain("77%");
+    });
+
+    test("a fallback whose own fetch fails leaves no work figure to repaint", async () => {
+      await showWork();
+      present = ["claude"];
+      // The tick's work batch lands and refutes the view; the personal batch it
+      // starts instead fails.
+      gate = (u) =>
+        u.pathname === "/api/limits" && u.searchParams.get("provider") === "claude"
+          ? Promise.reject(new Error("down"))
+          : undefined;
+      const logged = spyOn(console, "error").mockImplementation(() => {});
+      try {
+        tickFns.get(60_000)!();
+        await settle(() => logged.mock.calls.length > 0);
+      } finally {
+        logged.mockRestore();
+      }
+      gate = () => undefined;
+      await repaint();
+      expect(heading()).toBe("Usage limits");
+      expect(weeklyCard().textContent).toContain("22%");
+    });
+
+    test("a switch to a view the host no longer has goes back when it cannot load", async () => {
+      // The view on screen is personal, so the failure is an ordinary failed switch.
+      present = ["claude"];
+      gate = (u) => (u.search === "?provider=claude" && u.pathname === "/api/limits" ? Promise.reject(new Error("down")) : undefined);
+      viewButton("Claude work")!.click();
+      await settle(() => document.getElementById("app")!.textContent!.includes("down"));
+      expect(heading()).toBe("Usage limits");
+      expect(weeklyCard().textContent).toContain("22%");
+    });
+
+    test("a failed switch puts back the curves of the view it returns to", async () => {
+      const post = deferred();
+      gate = (_u, method) => (method === "POST" ? post.promise : undefined);
+      saveCalibration();
+      await showWork();
+      const workPoints = curvePoints();
+      const workFive = fiveHourPoints();
+      // Switch back, with the batch and the calibration history held; the saved
+      // calibration then lands and writes the personal curves; then the batch fails.
+      const summary = deferred();
+      const history = deferred();
+      gate = (u, method) =>
+        method === "POST" ? post.promise
+        : u.pathname === "/api/summary" ? summary.promise
+        : u.pathname === "/api/limits/calibration" ? history.promise
+        : undefined;
+      viewButton("Claude Code")!.click();
+      await pause();
+      post.resolve();
+      await pause();
+      summary.reject(new Error("down"));
+      await settle(() => activeView() === "Claude work");
+      await pause();
+      expect(heading()).toBe("Usage limits · Claude work");
+      expect(weeklyCard().textContent).toContain("77%");
+      expect(curvePoints()).toBe(workPoints);
+      expect(fiveHourPoints()).toBe(workFive);
+      history.resolve();
+      gate = () => undefined;
+      await showPersonal();
+      expect(fiveHourPoints()).toBeLessThan(workFive);
+    });
+  });
 });
 
 // --- the weekly gauge's burn-up chart ----------------------------------------
@@ -3236,6 +3705,73 @@ describe("the Handoff panel", () => {
     expect(body.querySelector("script")).toBeNull();
   });
 
+});
+
+// --- the work subscription's limits panel ------------------------------------
+
+describe("the work view's limits panel", () => {
+  let client: typeof import("../src/webclient");
+  let panel: typeof import("../src/limitspanel");
+  beforeAll(async () => {
+    client = await import("../src/webclient");
+    panel = await import("../src/limitspanel");
+  });
+
+  const now = Math.floor(Date.now() / 1000);
+  const win = (pct: number) => ({
+    usedPercentage: pct,
+    usedPercentageFine: null,
+    resetsAt: now + 7200,
+    resetsInSeconds: 7200,
+    windowStartSec: now - 7200,
+    estimate: null,
+    pace: null,
+  });
+  const l = {
+    codex: null,
+    quietHours: [],
+    snapshot: {
+      host: "macpro",
+      capturedAt: new Date().toISOString(),
+      ageSeconds: 1,
+      stale: false,
+      modelId: "m",
+      modelDisplay: "M",
+      fiveHourReported: true,
+      fiveHour: win(7),
+      sevenDay: win(10),
+    },
+    fable: {
+      windowStart: new Date().toISOString(), fableTokens: 5, fableCostUSD: 2, costShare: 0.5,
+      tokenShare: 0.5, estimate: null, calibration: null,
+    },
+  } as unknown as Limits;
+
+  test("draws its real cards, names the account and offers no calibration", () => {
+    const work = client.renderLimits(l, null, "claude-work") as HTMLElement;
+    expect(work.querySelector("h2")!.textContent).toBe("Usage limits · Claude work");
+    expect(work.textContent).toContain("10%");
+    expect(work.querySelectorAll(".limit-card-na")).toHaveLength(0);
+    expect(work.querySelector(".cal-wrap, .cal-link")).toBeNull();
+    // The same payload on the personal view has the control, so the null above
+    // is the view's doing and not a selector that matches nothing.
+    const personal = client.renderLimits(l, null, "claude") as HTMLElement;
+    expect(personal.querySelector("h2")!.textContent).toBe("Usage limits");
+    expect(personal.querySelector(".cal-wrap, .cal-link")).not.toBeNull();
+  });
+
+  test("with no snapshot it says where the work one comes from", () => {
+    const text = (p: "claude" | "claude-work") =>
+      (client.renderLimits({ ...l, snapshot: null } as Limits, null, p) as HTMLElement).textContent!;
+    expect(text("claude-work")).toContain("work profile");
+    expect(text("claude")).not.toContain("work profile");
+  });
+
+  test("the 5-hour curve is asked for under the card's own subscription", () => {
+    expect(panel.fiveHourSeriesUrl(null, "claude-work")).toContain("provider=claude-work");
+    expect(panel.fiveHourSeriesUrl(l, "claude-work")).toContain("provider=claude-work");
+    expect(panel.fiveHourSeriesUrl(l)).toEndWith("provider=claude");
+  });
 });
 
 // --- the opencode monthly budget card ----------------------------------------

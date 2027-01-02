@@ -26,6 +26,7 @@
 // this module's public surface: `src/main.ts` and three test files import them
 // from here, and this decomposition is meant to be invisible to them.
 
+import type { FormerRepos } from "./former-repos";
 import { join } from "node:path";
 import type { OpencodeReportedReading } from "./config";
 import type { AgentTypeRecord } from "./parse";
@@ -71,6 +72,7 @@ import { effectiveWindowStartISO, loadWeeklyResetHistory } from "./weeklyreset";
 import {
   emptyGaugeRecord,
   loadWeeklyGaugeRecord,
+  accountGaugePath,
   sampleWeeklyGauge,
   type WeeklyGaugeRecord,
 } from "./weeklygauge";
@@ -288,6 +290,8 @@ export interface StartServerOptions {
    * coordinate. See `SyncConfig.repoUrls`.
    */
   repoUrls?: Record<string, string>;
+  /** `config.formerRepos`, for the merge-confirm refresh. */
+  formerRepos?: FormerRepos;
   /**
    * `config.ghConfirmOwners` — the owners the merge-confirm `gh` path may
    * ask. Absent, any owner no pushed confirm export speaks for.
@@ -801,6 +805,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // unPARSEable one is), so boot starts on an empty cache and the first tick
   // re-reads. A blocked read must not cost the dashboard its startup.
   const weeklyGauge = weeklyGaugePath ? tryLoadWeeklyGauge(weeklyGaugePath) : null;
+  // The work subscription's own record, in its own file.
+  const workGaugePath = weeklyGaugePath ? accountGaugePath(weeklyGaugePath, "work") : undefined;
+  const workWeeklyGauge = workGaugePath ? tryLoadWeeklyGauge(workGaugePath) : null;
 
   // WHICH PLAN EACH LIVE SESSION IS EXECUTING, warmed on the ingest tick below.
   // Constructed unconditionally and INERT without a `planDir` (`configured` is
@@ -836,9 +843,16 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   const rateLimitsDirs = [
     localRateLimitsDir,
     ...roots
-      .filter((r): r is RootConfig => typeof r !== "string" && !!r.remote)
+      // Another subscription's snapshot must never compete here: the winner is
+      // the reading every quota card divides PERSONAL spend by.
+      .filter((r): r is RootConfig => typeof r !== "string" && !!r.remote && !r.account)
       .map((r) => join(r.dir, SYNCED_RATELIMITS_SUBDIR)),
   ];
+  // The work subscription's pool. No `remote` test, unlike the one above: an
+  // account root on this machine carries its captures the same way.
+  const workRateLimitsDirs = roots
+    .filter((r): r is RootConfig => typeof r !== "string" && r.account === "work")
+    .map((r) => join(r.dir, SYNCED_RATELIMITS_SUBDIR));
 
   // LIVE layer: what is running right now, fed by `POST /api/heartbeat` from
   // every machine's status line and read back by `GET /api/live`. Entirely
@@ -1236,7 +1250,8 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     },
   };
   const remoteRoots = roots.filter(
-    (r): r is RootConfig => typeof r !== "string" && !!r.remote,
+    // The confirm export rides the personal tree only (`confirm-export.ts`).
+    (r): r is RootConfig => typeof r !== "string" && !!r.remote && !r.account,
   );
 
   // The search index's own read-only connection on the store's file (see
@@ -1271,6 +1286,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     mainLoopByteBudget: opts.mainLoopByteBudget,
     opencodePartByteBudget: opts.opencodePartByteBudget,
     rateLimitsDirs,
+    workRateLimitsDirs,
     codexSessionsDir,
     // The same path the ingest tick reads, handed to the routes as the
     // drill-down's second transcript source (`ServerContext.opencodeDbPath`).
@@ -1286,6 +1302,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     calibrationPath,
     calibration,
     weeklyGauge,
+    workWeeklyGauge,
     heartbeats,
     hostResolver,
     reaperReports,
@@ -1309,7 +1326,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     lagFor,
     ingestStats,
     tickStats,
-    remoteRoots,
+    transportRoots: roots.filter((r): r is RootConfig => typeof r !== "string" && !!r.remote),
     searchIndex,
     indexHtml: INDEX_HTML,
     build: opts.build ?? null,
@@ -1446,6 +1463,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         store,
         repoPaths: opts.repoPaths,
         repoUrls: opts.repoUrls,
+        ...(opts.formerRepos ? { formerRepos: opts.formerRepos } : {}),
         // The confirm exports other machines push into their remote trees
         // (`confirm-export.ts`), read only when the refresh is due.
         loadRemoteExports: () =>
@@ -1624,6 +1642,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // nothing itself, which makes it the host most dependent on the sync job's
     // out-of-process writes — exactly the case that most needs a re-warm.
     warmWindowHourly(store, rateLimitsDirs, new Date(), weeklyWindowStart());
+    if (workRateLimitsDirs.length) {
+      warmWindowHourly(store, workRateLimitsDirs, new Date(), undefined, "claude-work");
+    }
     // ...and the plan join the live strip reads, on the same argument, in the
     // same place and OUTSIDE the roots guard for the same reason: the corpus
     // attribution costs ~45 ms incremental and ~780-880 ms on a full rescan
@@ -1701,6 +1722,22 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
         console.error("weekly-gauge record failed:", err);
       }
     }
+    // The work record, in a try of its own so neither failure costs the other.
+    if (workWeeklyGauge && workGaugePath && workRateLimitsDirs.length) {
+      try {
+        sampleWeeklyGauge(
+          store,
+          workRateLimitsDirs,
+          new Date(),
+          workWeeklyGauge,
+          workGaugePath,
+          undefined,
+          "claude-work",
+        );
+      } catch (err) {
+        console.error("work weekly-gauge record failed:", err);
+      }
+    }
     // THE END OF THE TICK, and therefore the end point of the whole-tick gauge:
     // every stage above plus the two gaps the stages leave, both of them here at
     // the bottom — the `[plans]` line and the weekly-gauge sample (measured 9 ms
@@ -1749,7 +1786,7 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
   // The boot tick's pre-pass is ~23 s cold over the macpro mirror, ~0.3 s warm:
   // seed the memo first, then persist it after ticks (throttled) and at stop.
   const memoSidecar = opts.startCwdMemoPath
-    ? startCwdMemoSidecar(opts.startCwdMemoPath, { roots: remoteRoots.map((r) => r.dir) })
+    ? startCwdMemoSidecar(opts.startCwdMemoPath, { roots: roots.flatMap((r) => (typeof r !== "string" && r.remote ? [r.dir] : [])) })
     : null;
   memoSidecar?.load();
   const tickThenPersist = () => {

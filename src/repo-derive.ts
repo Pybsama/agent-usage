@@ -11,7 +11,8 @@
 //
 // TWO SOURCES, and the config above both:
 //   1. This host's checkouts: the first `cwd` of one transcript per project
-//      directory of the local tree (`transcriptCwds`), folded to its git root,
+//      directory of each local tree, the personal one and any local `accountRoots`
+//      (`transcriptCwds`), folded to its git root,
 //      asked for its `origin`. A second checkout whose sessions share a
 //      project directory with another is not seen.
 //   2. The confirm exports pushed from other hosts: each lists `{slug, path}`
@@ -26,11 +27,12 @@
 
 import { closeSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { localRootDir, remoteRootDir, type SyncConfig } from "./config";
+import { remoteRootDir, rootsFromConfig, type SyncConfig } from "./config";
 import { readRemoteConfirmExports } from "./confirm-export";
 import { isApiRequestLine } from "./parse";
 import { normalizeProject } from "./project";
 import { gitProjectRoot } from "./projectroot";
+import { withoutFormerSlugs } from "./former-repos";
 
 const SLUG_RE = /^[\w.-]+\/[\w.-]+$/;
 
@@ -267,7 +269,7 @@ export function mergeRepoPaths(
 
 /**
  * `cfg` with `repoPaths` replaced by the configured map laid over the derived
- * one — this host's checkouts (`transcriptCwds` of the local tree) and the
+ * one — this host's checkouts (`transcriptCwds` of every local tree) and the
  * pairs of every confirm export pushed into a remote tree. Computed once per
  * process: a repo first seen after `serve` started is derived at its next
  * start. Null stays null (a configless run derives nothing).
@@ -277,10 +279,15 @@ export function withDerivedRepoPaths<T extends SyncConfig | null>(
   opts: { readOrigin?: OriginReader; cwds?: Iterable<string>; exported?: SlugPath[] } = {},
 ): T {
   if (!cfg) return cfg;
-  const local = localSlugPaths(opts.cwds ?? transcriptCwds(localRootDir(cfg)), opts.readOrigin);
+  const localRoots = rootsFromConfig(cfg).filter((r) => !r.remote);
+  const cwds = opts.cwds ?? localRoots.flatMap((r) => transcriptCwds(r.dir));
+  const local = localSlugPaths(cwds, opts.readOrigin);
   const exported =
     opts.exported ??
     readRemoteConfirmExports(cfg.remotes.map((r) => ({ host: r.host, dir: remoteRootDir(r) }))).paths ??
     [];
-  return { ...cfg, repoPaths: mergeRepoPaths(cfg.repoPaths, derivedRepoPaths(local, exported)) };
+  return {
+    ...cfg,
+    repoPaths: withoutFormerSlugs(mergeRepoPaths(cfg.repoPaths, derivedRepoPaths(local, exported)), cfg.formerRepos),
+  };
 }

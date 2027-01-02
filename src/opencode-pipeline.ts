@@ -288,7 +288,7 @@ function priorHintText(
       }),
     );
     // Results naming a PR (v38) or showing the branch before a one-name
-    // move (v45). Keep just the first line for the latter, as on a full scan.
+    // move (v46). Keep just the first line for the latter, as on a full scan.
     const output = data?.state?.output;
     if (typeof output !== "string") continue;
     const created = output.includes("/pull/");
