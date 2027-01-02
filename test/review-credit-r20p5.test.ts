@@ -258,7 +258,8 @@ describe("one-name branch moves", () => {
     for (const [command, output] of [
       ["git status", "On branch a\nnothing to commit"],
       ["git status -sb", "## a...origin/a [ahead 2]\n M x.ts"],
-      ["git status --short --branch", "## a"],
+      ["git status --short --branch 2>/dev/null | head -1", "## a...origin/a"],
+      ["git commit -qm x > /dev/null 2>&1; git status", "On branch a"],
       ["git branch --show-current", "a\n"],
       ["git switch a", "M\tsrc/x.ts\nSwitched to branch 'a'"],
       ["git switch -C a", "Switched to a new branch 'a'"],
@@ -332,6 +333,21 @@ describe("one-name branch moves", () => {
       "git status | xargs git checkout -q b",
       "git status && ./deploy.sh",
       "ls && git status",
+      // Text the shell runs, or a command behind a redirect.
+      "git status && cat <<EOF\n$(git checkout -q b)\nEOF",
+      "git status && git commit -F - <<EOF\n`git checkout -q b`\nEOF",
+      "git status && cat <<'EOF'\nx\nEOF",
+      "git status && git commit -m \"$(cat <<'EOF'\nx\nEOF\ngit checkout -q b\n)\"",
+      "git status && git commit -m \"$(cat <<'EOF' && git checkout -q b\nx\nEOF\n)\"",
+      "git status && git commit -m \"$(cat <<'EOF' | xargs git checkout\nb\nEOF\n)\"",
+      "git status; >/dev/null git checkout -q b",
+      "git status; 2>&1 git checkout -q b",
+      "git status; git log2>/dev/null b",
+      "git status; echo b > /dev/null/../x",
+      "git status && </dev/null git checkout -q b",
+      "git status; > /dev/null cd ../w",
+      "git status; echo 'ref: refs/heads/b' > .git/HEAD",
+      "git status && git() { command git checkout -q b; } && git log",
     ]) gives([said("c", command), result("c", "On branch a"), mv], null);
   });
 
@@ -347,11 +363,9 @@ describe("one-name branch moves", () => {
     gives([said("c", "git status"), { ...result("c", "On branch a"), toolUseResult: { interrupted: true } }, mv], null);
     gives([said("c", "git status"), { ...result("c", "On branch a"), toolUseResult: "Error: killed" }, mv], null);
     gives([said("c", "git status"), result("other", "On branch a"), mv], null);
-    for (const extra of [{ workdir: "../other" }, { run_in_background: true }]) {
-      const c = said("c", "git status");
-      Object.assign(c.message.content[0]!.input, extra);
-      gives([c, result("c", "On branch a"), mv], null);
-    }
+    const behind = said("c", "git status");
+    Object.assign(behind.message.content[0]!.input, { run_in_background: true });
+    gives([behind, result("c", "On branch a"), mv], null);
     for (const command of ["git -C ../other branch -m final", "cd ../other && git branch -m final", "git switch b && git branch -m final"])
       gives([...ok, said("m", command)], null);
     // Two sent together: the later one counts, whichever answered first.
@@ -368,21 +382,11 @@ describe("one-name branch moves", () => {
     gives([said("c", "git status"), result("c", "On branch a"), aside, mv], "a");
   });
 
-  test("an entry with no branch needs one whole command that names it", () => {
+  test("an entry with no branch (opencode) has nothing to agree with", () => {
     for (const [command, output] of [
-      ["git switch a", "Switched to branch 'a'"],
-      ["git checkout -b a", "Switched to a new branch 'a'"],
-      ["git status", "On branch a\nYour branch is up to date"],
-      ["git status -sb", "## a...origin/a [ahead 2]"],
+      ["git status", "On branch a"],
       ["git branch --show-current", "a"],
-    ] as const) gives([call("c", command), result("c", output), move], "a");
-    for (const [command, output] of [
-      ["git status && git diff", "On branch a"],
-      ["git commit -m x", "[a 1234567] x"],
-      ["git switch --detach", ""],
-      ["git switch a", "Switched to branch 'b'"],
-      ["git switch a && ./deploy.sh", "Switched to branch 'a'"],
-      ["echo 'On branch a'", "On branch a"],
+      ["git switch a", "Switched to branch 'a'"],
     ] as const) gives([call("c", command), result("c", output), move], null);
   });
 });

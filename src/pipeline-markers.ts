@@ -3177,28 +3177,29 @@ interface PriorCall {
   output?: string;
 }
 
-/** A call that is one command naming the branch: a status, `--show-current`, or a checkout with the branch it asks for. */
-const BRANCH_CALL_RE =
-  /^git[ \t]+(?:status(?:[ \t]+(?:-sb|-bs|--short|--branch))*|branch[ \t]+--show-current|(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+))$/;
-export const namesBranch = (command: string): boolean => BRANCH_CALL_RE.test(command.trim());
+/** A call that is one checkout. */
+const CHECKOUT_CALL_RE = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+[\w./-]+$/;
 /** The lines git itself names the branch in: a status, a checkout, a commit. */
 const BRANCH_LINE_RE =
-  /^(?:On branch (\S+)|(?:Switched to (?:a new )?branch|Already on) '([^'\n]+)'|\[(\S+)(?: \(root-commit\))? [0-9a-f]{7,}\] .*)\r?$/gm;
+  /^(?:On branch (\S+)|(?:Switched to (?:a new )?branch|Already on) '([^'\n]+)'|\[(\S+)(?: \(root-commit\))? [0-9a-f]{7,}\] .*|## (\S+?)\.\.\.\S+.*)\r?$/gm;
 
 /** Commands that leave the branch and the directory alone. `branch` only without a name or a move. */
 const GIT_HARMLESS = new Set(["add", "branch", "commit", "diff", "fetch", "log", "push", "show", "status"]);
 const HARMLESS = new Set(["cat", "echo", "grep", "head", "printf", "tail", "wc"]);
 
+/** A commit message, `"$(cat <<'EOF'`: a quoted heredoc and nothing else, so the shell runs none of it. */
+const MESSAGE_RE = /"\$\(cat <<'(\w+)'\n(?:[^]*?\n)?\1\n[ \t]*\)"/g;
+const MUTED_RE = /(?<=[\s;|&])[12]?>(?:&1|[ \t]*\/dev\/null)(?![^\s;|&)])/g;
+
 /**
- * Whether every command of a call is on the two lists above. A word that is
- * not literal, a prefix, an assignment or a substitution other than a message's
- * `$(cat <<'EOF'` is not, so an unknown command costs a credit and never gives one.
+ * Whether every command of a call is on the two lists above. Beyond a commit
+ * message and a muted output, no heredoc, substitution or redirect is read:
+ * each can run or hide a command, so a call with one is not harmless.
  */
-function isHarmless(block: any): boolean {
-  const raw: string = block.input.command;
+function isHarmless(raw: string): boolean {
   if (raw.length > MAX_MARKER_TEXT_LEN) return false;
-  const { code, view, quotedNl } = lexBashBlock(block, maskLeadingComments(raw).text);
-  if (/`|\$\(/.test(code.replace(/\$\(cat <<-?'\w+'/g, ""))) return false;
+  const { code, view, quotedNl } = lexCommand(raw.replace(MESSAGE_RE, '""').replace(MUTED_RE, " "));
+  if (/`|\$\(/.test(code) || /[<>]/.test(view)) return false;
   const text = new ShellWords(code);
   return commandStarts(view, text, quotedNl).every((p) => {
     const words = [code.slice(p, text.end(p)), ...codeWords(text, text.end(p))].map(literalWord);
@@ -3256,26 +3257,21 @@ function priorCall(state: PipelineScanState): PriorCall | undefined {
  * The branch a one-name move renames, or null when it is not certain. The
  * entry's `gitBranch` can lag behind a checkout or a `cd`, so the call just
  * before, in the same session and directory, must have named the same branch.
- * An entry without the field (opencode) has that call alone, so there it must
- * be one command that names the branch.
+ * An entry without the field (opencode) has nothing to agree with that call.
  */
 function currentBranch(obj: any, state: PipelineScanState): string | null {
+  const branch = obj.gitBranch;
+  if (typeof branch !== "string") return null;
   const call = priorCall(state);
   if (!call?.output || !call.session || !call.cwd || call.session !== obj.sessionId || call.cwd !== obj.cwd) return null;
-  const { command, workdir, run_in_background } = call.block.input ?? {};
-  if (typeof command !== "string" || workdir || run_in_background) return null;
-  const whole = BRANCH_CALL_RE.exec(command.trim());
-  const field = obj.gitBranch ?? undefined;
-  if (!whole && (field === undefined || !isHarmless(call.block))) return null;
-  const named = new Set([...call.output.matchAll(BRANCH_LINE_RE)].map((m) => m[1] ?? m[2] ?? m[3]!));
-  const short = whole && /^## (\S+?)(?:\.\.\.\S+.*|\r)?$/m.exec(call.output)?.[1];
-  if (short) named.add(short);
+  const { command, run_in_background } = call.block.input ?? {};
+  if (typeof command !== "string" || run_in_background) return null;
+  if (!CHECKOUT_CALL_RE.test(command.trim()) && !isHarmless(command)) return null;
+  const named = new Set([...call.output.matchAll(BRANCH_LINE_RE)].map((m) => m[1] ?? m[2] ?? m[3] ?? m[4]!));
   if (!named.size && command.includes("--show-current")) {
-    const alone = call.output.split(/\r?\n/).filter((line) => /^\S+$/.test(line));
-    if (alone.length === 1) named.add(alone[0]!);
+    for (const line of call.output.split(/\r?\n/)) if (/^\S+$/.test(line)) named.add(line);
   }
-  const branch = [...named][0];
-  if (named.size !== 1 || !branch || (field !== undefined && field !== branch) || (whole?.[1] && whole[1] !== branch)) return null;
+  if (named.size !== 1 || !named.has(branch)) return null;
   if (branch === "HEAD" || branch.includes("..") || !/^\w[\w./-]*$/.test(branch)) return null;
   if (branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock") || part.endsWith("."))) return null;
   return branch;
@@ -7093,7 +7089,7 @@ export function pipelineEventsFromEntry(
     // (fix round 1 F2, `renameRepo`); the command is remembered so its result
     // can say it ran (`branch-rename-ok`, fix round 1 F1).
     if (id) {
-      const current = block.input.workdir ? undefined : () => currentBranch(obj, state);
+      const current = () => currentBranch(obj, state);
       branchRenames(reading, current).forEach((r, k) => {
         const key = renameRepo(r, reading, ctx, obj.cwd, project());
         const rc = renameContext(reading, r.at);

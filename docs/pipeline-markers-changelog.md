@@ -980,10 +980,9 @@ as a paraphrase; a command is stored word for word.
 46 — one-name branch moves (#11). A review can follow `git branch -m new`
 when the Bash call just before it named the current branch and the entry's
 `gitBranch` agrees. The field alone is not enough: on real transcripts it still
-held the old branch on the next Bash call after 21 of 864 checkouts. Every
-command of that call must be one known to leave the branch alone. Without the
-field (opencode), the call must be a single checkout, status or
-`--show-current`. The rename still needs its own successful result.
-Append reads recover the same evidence from the head, including an opencode
-status before the window. Rebuild the pipeline to recover previously missed
+held the old branch on the next Bash call after 21 of 864 checkouts. That
+call must be one checkout, or hold only commands known to leave the branch
+alone. opencode records no branch, so its one-name moves are not followed.
+The rename still needs its own successful result. A resumed read takes the
+call before from the head. Rebuild the pipeline to recover previously missed
 renames.

@@ -53,7 +53,6 @@ import type { AgentLink, ParseContext } from "./parse";
 import {
   addReviewerActivity,
   hasClosingVerdict,
-  namesBranch,
   newPipelineScanState,
   pipelineEventsFromEntry,
   repoHintsFromEntry,
@@ -288,25 +287,16 @@ function priorHintText(
         },
       }),
     );
-    // Results naming a PR (v38) or the branch before a one-name move (v46).
+    // ...and a result that names a PR, for the `created` hint (markers v38).
     const output = data?.state?.output;
-    if (typeof output !== "string" || !(output.includes("/pull/") || namesBranch(command))) continue;
+    if (typeof output !== "string" || !output.includes("/pull/")) continue;
     lines.push(
       JSON.stringify({
         sessionId: sid,
-        ...(cwd ? { cwd } : {}),
         type: "user",
         uuid: `${r.id}/result`,
         timestamp: iso(timestampMs(data?.state?.time?.end) ?? start),
-        message: {
-          role: "user",
-          content: [{
-            type: "tool_result",
-            tool_use_id: r.id,
-            content: output,
-            is_error: data.state.status !== "completed" || bashFailed(data.state),
-          }],
-        },
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: r.id, content: output }] },
       }),
     );
   }
