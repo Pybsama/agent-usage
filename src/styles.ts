@@ -161,7 +161,9 @@ export const stylesheet = `
     background: var(--warn-bg); border: 1px solid var(--warn); color: var(--warn-fg);
     border-radius: 8px; padding: 10px 14px; margin: 12px 0; font-size: 13px;
   }
-  .coverage-advice { color: inherit; text-decoration: underline; }
+  /* A standing fact the reader cannot clear, so not the .warn box. */
+  .coverage-note { color: var(--muted); font-size: 12px; margin: 8px 0; }
+  .coverage-note a { color: inherit; text-decoration: underline; }
   table { width: 100%; border-collapse: collapse; margin-top: 8px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-size: 11px; text-transform: uppercase;

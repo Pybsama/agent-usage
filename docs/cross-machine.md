@@ -780,8 +780,10 @@ When serving the local `~/.claude/projects` tree, the dashboard checks
 `~/.claude/history.jsonl` once at startup for the earliest prompt timestamp.
 If that local date is more than 7 days before this machine's first personal
 Claude usage in the database, the overview shows both dates. Rows from another
-machine do not count: their older usage would hide the gap. No prompt text is kept or displayed for
-this check, and no usage is estimated for the missing days.
+machine do not count: their older usage would hide the gap. No prompt text is
+kept or displayed for this check, and no usage is estimated for the missing
+days. The note stays for as long as the gap does: a longer `cleanupPeriodDays`
+keeps later transcripts, and brings none back.
 
 ## Mac Pro (source machine) setup, end to end — push transport
 

@@ -623,7 +623,9 @@ function renderHeader(s: Summary): HTMLElement {
     stat(
       "All time",
       s.allTime,
-      s.claudeCoverage ? `Recorded Claude usage since ${s.claudeCoverage.usageFrom}` : "All recorded usage",
+      s.claudeCoverage
+        ? `All recorded usage, this machine's since ${s.claudeCoverage.usageFrom}`
+        : "All recorded usage",
       true,
     ),
   );
@@ -634,14 +636,15 @@ function renderHeader(s: Summary): HTMLElement {
     wrap.append(
       el(
         "div",
-        { class: "warn" },
-        `Local prompt history starts on ${historyFrom}. All time counts Claude usage ` +
-          `from ${usageFrom} onward. `,
+        { class: "coverage-note" },
+        `This machine's transcripts start on ${usageFrom}, but its prompt history goes ` +
+          `back to ${historyFrom}. Its usage before ${usageFrom} is not included. `,
         el(
           "a",
           {
-            class: "coverage-advice",
             href: "https://github.com/RuneLind/agent-usage/blob/main/docs/cross-machine.md#cleanup-period",
+            target: "_blank",
+            rel: "noopener noreferrer",
           },
           "Keep transcripts longer with cleanupPeriodDays",
         ),
