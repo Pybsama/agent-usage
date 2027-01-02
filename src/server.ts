@@ -28,6 +28,7 @@
 
 import type { FormerRepos } from "./former-repos";
 import { join } from "node:path";
+import { firstPromptDay } from "./claude-history";
 import type { OpencodeReportedReading } from "./config";
 import type { AgentTypeRecord } from "./parse";
 import { makeScanner, startCwdMemoSidecar, type RootConfig } from "./scan";
@@ -150,6 +151,8 @@ export interface StartServerOptions {
    * tests, which pre-populate the store).
    */
   roots?: Array<string | RootConfig>;
+  /** Local Claude prompt history. Omit for a dashboard without the local projects tree. */
+  claudeHistoryPath?: string;
   /**
    * Absolute base a RELATIVE `messages.source_file` resolves against — `SyncConfig.baseDir`,
    * i.e. the config file's own directory, and the same base `absolutizeConfig`
@@ -1292,6 +1295,9 @@ export async function startServer(opts: StartServerOptions): Promise<RunningServ
     // drill-down's second transcript source (`ServerContext.opencodeDbPath`).
     opencodeDbPath,
     hiddenProviders: opts.hiddenProviders ?? [],
+    // One streaming read per server, off the request path. Only the local date survives.
+    firstClaudePrompt: opts.claudeHistoryPath ? firstPromptDay(opts.claudeHistoryPath) : undefined,
+    remoteHosts: remoteRoots.flatMap((r) => r.host ?? []),
     fableWeeklyBudgetUSD,
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,

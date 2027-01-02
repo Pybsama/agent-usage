@@ -580,6 +580,19 @@ export function resolveRoots(
   return [`${homedir()}/.claude/projects`];
 }
 
+/** Don't compare a custom or remote-only import with this user's local prompts. */
+export function localClaudeHistoryPath(roots: Array<string | RootConfig>): string | undefined {
+  const dir = join(homedir(), ".claude");
+  const projects = join(dir, "projects");
+  for (const root of roots) {
+    if (typeof root !== "string" && root.remote) continue;
+    if (normalizePathSpelling(typeof root === "string" ? root : root.dir) === projects) {
+      return join(dir, "history.jsonl");
+    }
+  }
+  return undefined;
+}
+
 function describeRoots(roots: Array<string | RootConfig>): string {
   return roots
     .map((r) => (typeof r === "string" ? r : `${r.dir} [${r.host ?? "local"}]`))
@@ -1339,6 +1352,7 @@ export async function serve(argv: string[], deps: VerbDeps = {}): Promise<void> 
     port,
     host,
     roots,
+    claudeHistoryPath: localClaudeHistoryPath(roots),
     intervalMinutes: interval,
     // The base every stored `source_file` resolves against — see
     // `StartServerOptions.sourceBase`. Absent without a config, in which case a

@@ -100,7 +100,7 @@ import {
 } from "./providers";
 import type { RootConfig } from "./scan";
 import { jiraKeyPrefixesInUse } from "./session-files";
-import { monthStartStr, todayStr, weekStartStr } from "./format";
+import { monthStartStr, todayStr, weekStartStr, ymd } from "./format";
 import {
   type AgentTypeRecord,
   firstUserTitleFromEntry,
@@ -638,6 +638,10 @@ export interface ServerContext {
    * still answers.
    */
   readonly hiddenProviders?: readonly string[];
+  /** Earliest local prompt day, if history.jsonl exists and has a usable timestamp. */
+  readonly firstClaudePrompt?: Promise<string | null>;
+  /** The host labels of other machines' trees, whose rows are not this machine's. */
+  readonly remoteHosts?: readonly string[];
   /**
    * The opencode monthly allowance the budget gauge divides by, in list-price
    * dollars (`SyncConfig.opencodeMonthlyBudgetUSD`). Absent on every host but
@@ -939,6 +943,14 @@ export async function handleRequest(
 }
 
 /**
+ * How far this machine's prompt history must predate its usage before the
+ * overview says so. A few days is somebody trying Claude Code out, or the gap
+ * between a first prompt and the first reply; a deleted month is the finding.
+ */
+const COVERAGE_GAP_DAYS = 7;
+const daysBetween = (from: string, to: string) => (Date.parse(to) - Date.parse(from)) / 86_400_000;
+
+/**
  * Build the route table for one server.
  *
  * The context is destructured ONCE, here, and the handler bodies below are
@@ -958,6 +970,8 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
     codexSessionsDir,
     opencodeDbPath,
     hiddenProviders = [],
+    firstClaudePrompt,
+    remoteHosts = [],
     opencodeMonthlyBudgetUSD,
     opencodeReportedUSD,
     fableWeeklyBudgetUSD,
@@ -1186,6 +1200,12 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
       const provider = providerParam(q);
       if (provider === null) return json({ error: PROVIDER_ERROR }, 400);
       const now = new Date();
+      // The stored floor can move earlier as transcripts are backfilled. Not
+      // another machine's rows: the history file is this one's own, and their
+      // older usage would hide the gap.
+      const historyFrom = provider === "claude" ? await firstClaudePrompt : null;
+      const first = historyFrom ? store.firstLocalMessageIso(provider, remoteHosts) : null;
+      const usageFrom = first && ymd(new Date(first));
       // The two whole-corpus scans, from one query and behind the fold cache.
       // Everything else on this payload is a windowed or metadata read that
       // costs a few milliseconds, and stays live.
@@ -1196,6 +1216,9 @@ export function makeRoutes(ctx: ServerContext): RouteTable {
         host: store.host,
         generatedAt: now.toISOString(),
         allTime: allTime.totals,
+        ...(historyFrom && usageFrom && daysBetween(historyFrom, usageFrom) > COVERAGE_GAP_DAYS
+          ? { claudeCoverage: { historyFrom, usageFrom } }
+          : {}),
         today: store.totalsForDate(todayStr(now), provider),
         // CALENDAR week and CALENDAR month, under every provider. These two are
         // not the "Since reset" window — that one is `?window=weekly` on the

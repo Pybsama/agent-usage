@@ -8804,6 +8804,29 @@ export class SqliteStore
   }
 
   /**
+   * The oldest row this machine wrote itself, for the overview's coverage note:
+   * every row but those of `remoteHosts`, the labels of other machines' trees.
+   * Not "the rows under `this.host`": a machine whose label changed keeps its
+   * older rows under the old one.
+   *
+   * One step per host label off `idx_messages_host_timestamp`, never a scan of
+   * every row.
+   */
+  firstLocalMessageIso(provider: string, remoteHosts: readonly string[]): string | null {
+    const r = this.db
+      .query(
+        `WITH RECURSIVE h(host) AS (
+           SELECT MIN(host) FROM messages
+           UNION ALL
+           SELECT (SELECT MIN(host) FROM messages WHERE host > h.host) FROM h WHERE h.host IS NOT NULL)
+         SELECT MIN((SELECT MIN(timestamp) FROM messages WHERE host = h.host AND corpus = ?)) AS t
+           FROM h WHERE h.host NOT IN (SELECT value FROM json_each(?))`,
+      )
+      .get(provider, JSON.stringify(remoteHosts)) as { t: string | null } | null;
+    return r?.t ?? null;
+  }
+
+  /**
    * THE WRITE MARK: everything a cache needs to know about whether `messages`
    * moved under it, in one call and without touching the table.
    *
