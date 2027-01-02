@@ -3178,18 +3178,14 @@ interface BranchCall {
   id: string;
   session: string;
   cwd: string;
-  /** A whole `git status`, `git switch X` or `git checkout -b X`, run here. */
+  /** A whole `git status`, `git branch --show-current`, `git switch X` or `git checkout -b X`, run here. */
   plain: boolean;
   /** The branch a plain checkout asked for. */
   target?: string;
-  /** It may have changed the branch: a checkout in any form, a move, a rebase. */
+  /** It may have changed the branch (`branchMoves`). */
   moves: boolean;
-  /** It is the only such command in the call, so the branch its output names is the last one. */
-  once: boolean;
-  /** Another git command, whose output can name a branch (`printedBranch`). */
-  git: boolean;
-  /** It opens with a command that prints the branch alone on a line. */
-  shows: boolean;
+  /** The branch its output names is the one the shell now stands on: the only such command in the call, run here. */
+  tells: boolean;
   branch?: string;
 }
 
@@ -3202,18 +3198,53 @@ interface BranchTrail {
   last?: BranchCall;
   /** The last call that moved the branch, named it or changed directory. An entry's `gitBranch` can lag behind it by several calls. */
   moved?: BranchCall;
-  /** The branch some other git output named since. It can refute `gitBranch`, never stand for it: it may be another checkout's. */
-  printed?: string;
-  /** Git calls with no result yet. */
+  /** Calls that can name the branch and have no result yet. */
   open: Map<string, BranchCall>;
   orphans: any[];
 }
 
 const newBranchTrail = (): BranchTrail => ({ n: 0, open: new Map(), orphans: [] });
 
-const GIT_MOVES_RE =
-  /\bgit(?:[\s\\]+(?:-[cC][\s\\]+(?:"[^"]*"|'[^']*'|\S+)|--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?))*[\s\\]+(?:(?:checkout|switch|co|rebase|bisect|stash[\s\\]+branch)(?![\w-])|branch\b[^\n;|&]*[ \t](?:-[a-z]*[mM]\b|--move\b))|\bgh[\s\\]+pr[\s\\]+(?:(?:checkout|co)\b|merge\b[^\n;|&]*[ \t](?:-[a-z]*d\b|--delete-branch\b))/g;
+/**
+ * The git commands known to leave the branch alone. Any other word, an alias
+ * or a variable included, may move it. `branch` and `stash` have their own test.
+ */
+const GIT_STAYS = new Set(
+  ("add apply archive blame branch cat-file check-ignore cherry cherry-pick clean clone commit config describe diff " +
+    "diff-tree fetch for-each-ref format-patch grep hash-object help init log ls-files ls-remote ls-tree merge " +
+    "merge-base mv name-rev notes pull push range-diff reflog remote reset restore rev-list rev-parse revert rm " +
+    "shortlog show show-branch show-ref stash status submodule tag update-index version worktree --version --help").split(" "),
+);
+const SHELL_GAP = String.raw`(?:[ \t]|\\\r?\n)+`;
+const SHELL_ARG = String.raw`(?:"[^"]*"|'[^']*'|\$\([^)]{0,300}\)|\\.|[^\s\\"'])+`;
+const GIT_CALL_RE = new RegExp(
+  String.raw`(?<![\w.-])git(?:${SHELL_GAP}(?:-[cC]${SHELL_GAP}${SHELL_ARG}|--?(?![cC][\s\\])[\w-]+(?:=${SHELL_ARG})?))*${SHELL_GAP}([^\s;|&<>()#]+)`,
+  "g",
+);
+const GH_REPO = String.raw`(?:${SHELL_GAP}(?:-R|--repo)(?:${SHELL_GAP}|=)${SHELL_ARG})*`;
+const GH_CALL_RE = new RegExp(String.raw`(?<![\w.-])gh${GH_REPO}${SHELL_GAP}pr${GH_REPO}${SHELL_GAP}(checkout|co|merge)\b`, "g");
+const OTHER_MOVE_RE = new RegExp(String.raw`(?<![\w.-])gt${SHELL_GAP}\w|\$\{?\w+\}?${SHELL_GAP}(?:checkout|switch|rebase)\b`, "g");
+
+/** How many commands in `cmd` may move the branch. Read wide, since a miss can give a wrong credit. */
+function branchMoves(cmd: string): number {
+  let moves = cmd.match(OTHER_MOVE_RE)?.length ?? 0;
+  for (const m of cmd.matchAll(GIT_CALL_RE)) {
+    const args = /^(?:\\\r?\n|[^\n;|&])*/.exec(cmd.slice(m.index + m[0].length))![0];
+    if (!GIT_STAYS.has(m[1]!) || (m[1] === "branch" && /\s(?:-[a-z]*[mM]\b|--mo)/.test(args)) || (m[1] === "stash" && /^[\s\\]+branch\b/.test(args)))
+      moves++;
+  }
+  for (const m of cmd.matchAll(GH_CALL_RE)) {
+    // `--delete-branch` can stand after a body of several lines.
+    if (m[1] !== "merge" || /\s(?:-[a-z]*d\b|--delete-branch\b)/.test(cmd.slice(m.index))) moves++;
+  }
+  return moves;
+}
+
+/** A command that runs in, or moves to, another directory. */
+const ELSEWHERE_RE = /(?<![\w.-])(?:cd|pushd|popd)(?![\w-])|\s(?:-C|--git-dir|--work-tree)\b/;
 const BRANCH_STATUS_RE = /^(?:On branch |## )([\w./-]+?)(?:\.\.\.|\r?\n|$)/;
+/** `git branch --show-current`: the name alone. */
+const BRANCH_SHOWN_RE = /^([\w./-]+)\r?\n?$/;
 const BRANCH_SWITCHED_RE = /^(?:Switched to (?:a new )?branch|Already on) '([^'\n]+)'\r?$/gm;
 
 /** The lines of a result that name a branch, as `noteBranchResult` reads them: a status on the first, a switch on any. */
@@ -3228,24 +3259,15 @@ function branchCall(obj: any, block: any): BranchCall {
   const cmd = typeof block.input?.command === "string" ? block.input.command.trim() : "";
   const here = block.id && obj.sessionId && obj.cwd && !block.input?.workdir && !block.input?.run_in_background;
   const target = /^git[ \t]+(?:switch(?:[ \t]+-[cC])?|checkout[ \t]+-[bB])[ \t]+([\w./-]+)$/.exec(cmd)?.[1];
-  const plain = !!here && (target !== undefined || /^git[ \t]+status(?:[ \t]+(?:-sb|-bs|--short|--branch))*$/.test(cmd));
-  const moves = cmd.match(GIT_MOVES_RE)?.length ?? 0;
+  const plain = !!here && (target !== undefined || /^git[ \t]+(?:status(?:[ \t]+(?:-sb|-bs|--short|--branch))*|branch[ \t]+--show-current)$/.test(cmd));
+  const moves = branchMoves(cmd);
   return {
     n: 0, id: block.id ?? "", session: obj.sessionId ?? "", cwd: obj.cwd ?? "", plain, target,
-    moves: moves > 0, once: moves === 1, git: /\bgit\b/.test(cmd),
-    shows: /^git[ \t]+(?:branch[ \t]+--show-current|rev-parse[ \t]+--abbrev-ref[ \t]+HEAD)\b/.test(cmd),
+    moves: moves > 0, tells: moves === 1 && !ELSEWHERE_RE.test(cmd),
   };
 }
 
 const sameShell = (a: BranchCall, b: { session: string; cwd: string }) => a.session === b.session && a.cwd === b.cwd;
-
-/** The branch a git command's output names last, in any of git's own forms. */
-function printedBranch(text: string, shows: boolean): string | undefined {
-  const last = [
-    ...text.matchAll(/^(?:On branch (\S+)|(HEAD) detached |## (\S+?)(?:\.\.\.|[ \r]|$)|\[(\S+|detached HEAD)(?: \(root-commit\))? [0-9a-f]{7,}\])/gm),
-  ].at(-1);
-  return last?.slice(1).find(Boolean) ?? (shows ? /^(\S+)\r?$/m.exec(text.split("\n", 1)[0]!)?.[1] : undefined);
-}
 
 function noteBranchCall(obj: any, block: any, trail: BranchTrail): void {
   const call = branchCall(obj, block);
@@ -3256,11 +3278,8 @@ function noteBranchCall(obj: any, block: any, trail: BranchTrail): void {
   call.n = ++trail.n;
   trail.first ??= call;
   trail.last = call;
-  if (call.moves) {
-    trail.moved = call;
-    delete trail.printed;
-  }
-  if (call.id && (call.moves || call.git)) trail.open.set(call.id, call);
+  if (call.moves) trail.moved = call;
+  if (call.id && (call.moves || call.plain)) trail.open.set(call.id, call);
 }
 
 function noteBranchResult(obj: any, trail: BranchTrail, headUnread: boolean): void {
@@ -3276,22 +3295,21 @@ function noteBranchResult(obj: any, trail: BranchTrail, headUnread: boolean): vo
     const text = messageContentText(b.content, false) ?? "";
     if (!call) {
       // Its call is in the head, read only if a one-name move asks for it.
-      if (printedBranch(text, true) || text.search(BRANCH_SWITCHED_RE) >= 0) trail.orphans.push(obj);
+      if (BRANCH_STATUS_RE.test(text) || BRANCH_SHOWN_RE.test(text) || text.search(BRANCH_SWITCHED_RE) >= 0) trail.orphans.push(obj);
       continue;
     }
     if (trail.moved && trail.moved.n > call.n) continue;
     if (call.moves) {
       const switched = [...text.matchAll(BRANCH_SWITCHED_RE)].at(-1)?.[1];
-      if (call.once && (call.target === undefined || call.target === switched)) call.branch = switched;
+      if (call.tells && (call.target === undefined || call.target === switched)) call.branch = switched;
       continue;
     }
-    const status = call.plain ? BRANCH_STATUS_RE.exec(text)?.[1] : undefined;
+    const status = (BRANCH_STATUS_RE.exec(text) ?? BRANCH_SHOWN_RE.exec(text))?.[1];
     if (status) {
       call.branch = status;
       // It settles what an earlier move left open.
       trail.moved = call;
-      delete trail.printed;
-    } else trail.printed = printedBranch(text, call.shows) ?? trail.printed;
+    }
   }
 }
 
@@ -3324,17 +3342,16 @@ function branchTrail(state: PipelineScanState): BranchTrail {
   const moved = head.last && trail.first && !sameShell(head.last, trail.first);
   trail.last ??= head.last;
   trail.moved = moved ? { ...trail.first!, id: "", branch: undefined } : head.moved;
-  trail.printed ??= head.printed;
   return trail;
 }
 
 function currentBranch(obj: any, state: PipelineScanState): string | null {
-  const { last, moved, printed } = branchTrail(state);
+  const { last, moved } = branchTrail(state);
   if (last && !sameShell(last, { session: obj.sessionId ?? "", cwd: obj.cwd ?? "" })) return null;
   let branch = obj.gitBranch;
   if (branch === undefined || branch === null) {
     branch = last?.plain ? last.branch : undefined;
-  } else if ((moved && moved.branch !== branch) || (printed !== undefined && printed !== branch)) return null;
+  } else if (moved && moved.branch !== branch) return null;
   if (typeof branch !== "string") return null;
   if (branch === "HEAD" || branch.includes("..") || !/^\w[\w./-]*$/.test(branch)) return null;
   if (branch.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock") || part.endsWith("."))) return null;

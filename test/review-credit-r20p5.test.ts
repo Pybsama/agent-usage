@@ -301,6 +301,8 @@ describe("one-name branch moves", () => {
       // A status of another checkout, or one sent before the switch, does not settle it.
       [stale("c", "git checkout -q b"), result("c", ""), stale("s", "git -C ../w status"), result("s", "On branch a")],
       [stale("s", "git status"), stale("c", "git checkout -q b"), result("s", "On branch a"), result("c", "")],
+      // Nor does a call that failed somewhere after its checkout.
+      [stale("c", "git checkout -q b"), result("c", ""), stale("f", "git switch a && make"), result("f", "Switched to branch 'a'", true)],
     ]) all([...before, stale("m", "git branch -m final")], []);
   });
 
@@ -331,34 +333,76 @@ describe("one-name branch moves", () => {
     expect(at([...cd, there(stale("s", "git status")), there(result("s", "On branch b")), there(mv)])).toEqual([]);
   });
 
-  test("output that names another branch than the entry's makes that no evidence", () => {
+  test("a whole status or show-current names the branch; git's other output says nothing either way", () => {
     const mv = stale("m", "git branch -m final");
+    const shown = [stale("n", "git branch --show-current"), result("n", "b\n")];
     const ls = [stale("l", "ls"), result("l", "x")];
+    all([...shown, mv], []);
+    all([...shown, ...ls, mv], []);
+    all([...shown, stale("s", "git -C ../w status"), result("s", "On branch a"), mv], []);
+    all([...shown, stale("s", "git -C ../w switch a"), result("s", "Already on 'a'"), mv], []);
+    all([...shown, stale("s", "cd ../w && git switch a"), result("s", "Already on 'a'"), mv], []);
+    all([...shown, stale("s", "git status"), result("s", "On branch a"), mv], [`a:final ${ctx.fallbackProject}`]);
+    all([call("n", "git branch --show-current"), result("n", "b\n"), move], [`b:final ${ctx.fallbackProject}`]);
     for (const [command, output] of [
-      ["git branch --show-current", "b\n"],
-      ["git rev-parse --abbrev-ref HEAD", "b"],
-      ["git status && git log --oneline -3", "On branch b\nnothing to commit\n1234567 x"],
-      ["git fetch -q; git status -sb | head -3", "## b...origin/b"],
-      ["git log -1 --oneline && git status", "1234567 x\nOn branch b"],
-      ["git add -A && git commit -qm x && git commit --amend", "[b 1234567] x"],
-      ["git commit -m x", "[b (root-commit) 1234567] x"],
-      ["git status | head -2", "HEAD detached at 1234567"],
-    ] as const) {
-      const named = [stale("n", command), result("n", output)];
-      all([...named, mv], []);
-      all([...named, ...ls, mv], []);
-      // A later status that agrees with the entry settles it.
-      all([...named, stale("s", "git status"), result("s", "On branch a"), mv], [`a:final ${ctx.fallbackProject}`]);
-    }
-    // Text in some other command's output is no branch, and a name that agrees changes nothing.
-    for (const [command, output] of [
+      ["git log -1 --format=%B", "Fix\n\n## Summary\n\nx"],
+      ["git show HEAD:README.md", "On branch b\n## b"],
+      ["git rev-parse --abbrev-ref HEAD@{upstream}", "origin/a"],
+      ["git status -sb", "## No commits yet on a"],
+      ["git branch --show-current", ""],
       ["cat notes.txt", "On branch b"],
-      ["git branch --show-current", "a"],
-      ["git commit -m x", "[a 1234567] x"],
-      ["git log --format=%s", "b\n[wip 1] x"],
     ] as const) all([stale("n", command), result("n", output), mv], [`a:final ${ctx.fallbackProject}`]);
-    // Sent together, the answers come after both calls.
-    all([stale("n", "git branch --show-current"), stale("l", "ls"), result("n", "b"), result("l", "x"), mv], []);
+    // Two in one message, answered in the other order: the later call counts.
+    const two = (first: string, second: string) => [
+      stale("p", "git branch --show-current"), stale("q", "git status"), result("q", `On branch ${second}`), result("p", first), mv,
+    ];
+    all(two("b", "a"), [`a:final ${ctx.fallbackProject}`]);
+    all(two("a", "b"), []);
+  });
+
+  test("a status sent before the directory changed does not name the new one's branch", () => {
+    const there = <T,>(e: T) => ({ ...e, cwd: "/r/app-wt-b" });
+    all([stale("s", "git status"), there(stale("l", "ls")), result("s", "On branch a"), there(result("l", "x")), there(stale("m", "git branch -m final"))], []);
+  });
+
+  test("every spelling that can move the branch makes the entry's branch no evidence", () => {
+    const mv = stale("m", "git branch -m final");
+    for (const command of [
+      'gh pr merge 12 --squash --body "one\n\ntwo" --delete-branch',
+      'gh pr merge 12 --squash --subject "a; b & c (#12)" -d',
+      "gh pr merge 12 \\\n  --squash \\\n  --delete-branch",
+      "gh pr merge -sd 12",
+      "gh pr -R o/r checkout 12",
+      "gh -R o/r pr checkout 12",
+      "git branch \\\n -m a b",
+      "git branch --mov a b",
+      "git -C $(git rev-parse --show-toplevel) checkout -q b",
+      "git -C /a/My\\ Dir checkout -q b",
+      'G="git -C x"; $G checkout -q b',
+      "G=git; $G checkout -q b",
+      "git $SUB b",
+      "git symbolic-ref HEAD refs/heads/b",
+      "git flow feature start b",
+      "git sw b",
+      "gt checkout b",
+      "GIT_PAGER=cat command git -c a.b=c checkout -q b",
+      "/usr/bin/git checkout -q b",
+    ]) all([stale("c", command), result("c", ""), mv], []);
+  });
+
+  test("...and everyday git and gh commands leave it alone", () => {
+    const mv = stale("m", "git branch -m final");
+    for (const command of [
+      "git add -A && git commit -q -m 'x' && git push -q -u origin HEAD",
+      "git fetch origin && git merge origin/main && git pull --rebase",
+      "git -C . log --oneline -3 | head; git diff --stat; git show HEAD~1:a.ts",
+      "git branch -vv && git branch --merged main && git branch -d old",
+      "git stash && git stash pop; git worktree add -q ../w x; git restore a.ts; git reset -q",
+      'gh pr create --title "x" --body "y"; gh pr view 12; gh pr merge 12 --squash',
+      "git branch --show-current; python3 -m http.server",
+      "git -C /a/My\\ Dir log -1 && git \\\n  diff && cp -R .git /tmp/x",
+      "ls .git/hooks && cat .gitignore && echo github && git --version",
+    ]) all([stale("c", command), result("c", ""), mv], [`a:final ${ctx.fallbackProject}`]);
   });
 
   test("two checkouts in one call prove nothing: the last may be the quiet one", () => {
