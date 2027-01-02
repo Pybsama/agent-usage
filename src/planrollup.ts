@@ -1083,6 +1083,7 @@ function toPlanMerge(m: PipelineMerge): PlanMerge {
     repo: m.repo,
     prNumber: m.prNumber,
     timestamp: m.timestamp,
+    ...(m.composedAt ? { composedAt: m.composedAt } : {}),
     state: m.state,
     mode: m.mode,
     reviewed: m.reviewed,

@@ -684,3 +684,95 @@ test("`hiddenProviders` drops a provider from providersPresent and from nothing 
   }
 });
 
+test("All time explains an older local prompt history only on the Claude summary", async () => {
+  const history = join(dir, "history.jsonl");
+  const first = new Date(store.firstMessageIso()!);
+  const earlier = new Date(first);
+  earlier.setDate(earlier.getDate() - 20);
+  const row = (timestamp: number) =>
+    JSON.stringify({ display: "PRIVATE-PROMPT", timestamp });
+  writeFileSync(history, [
+    "malformed",
+    JSON.stringify({ timestamp: null }),
+    JSON.stringify({ display: { timestamp: 1700000000000 } }),
+    row(1700000000),
+    row(first.getTime() + 1),
+    row(earlier.getTime()),
+    '{"timestamp":',
+  ].join("\n"));
+
+  async function summary(provider: string) {
+    const server = await startServer({
+      heartbeatPath: null,
+      store,
+      port: 0,
+      host: "127.0.0.1",
+      roots: [{ dir: join(dir, "no-remote"), host: "other-host", remote: true }],
+      rateLimitsDir: join(dir, "no-ratelimits"),
+      claudeHistoryPath: history,
+    });
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${server.port}/api/summary?provider=${provider}`,
+      );
+      expect(response.status).toBe(200);
+      const body = await response.text();
+      expect(body).not.toContain("PRIVATE-PROMPT");
+      expect(body).not.toContain(history);
+      return JSON.parse(body);
+    } finally {
+      server.stop();
+    }
+  }
+
+  const claude = await summary("claude");
+  expect(claude.claudeCoverage).toEqual({
+    usageFrom: todayStr(first),
+    historyFrom: todayStr(earlier),
+  });
+  expect(claude.allTime).toEqual((await get("/api/summary")).body.allTime);
+  expect((await summary("claude-work")).claudeCoverage).toBeUndefined();
+  expect((await summary("opencode")).claudeCoverage).toBeUndefined();
+
+  // The first prompt normally precedes its reply by seconds on the same day.
+  const sameDay = new Date(first);
+  sameDay.setHours(0, 0, 0, 0);
+  writeFileSync(history, row(sameDay.getTime()));
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+  // Installing a few days after the first prompt is no lost history: over 7 days is.
+  const daysBefore = (n: number) => {
+    const d = new Date(first);
+    d.setDate(d.getDate() - n);
+    return d;
+  };
+  writeFileSync(history, row(daysBefore(7).getTime()));
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+  writeFileSync(history, row(daysBefore(8).getTime()));
+  expect((await summary("claude")).claudeCoverage).toEqual({
+    usageFrom: todayStr(first),
+    historyFrom: todayStr(daysBefore(8)),
+  });
+
+  // Whose older rows fill this machine's gap: its own, also under a label it had
+  // before. Not another machine's, and not the work subscription's.
+  const template = store.db.query("SELECT * FROM messages WHERE message_id = 'cl-0'").get() as Record<string, unknown>;
+  const withOlderRow = async (over: Record<string, string>) => {
+    const old = daysBefore(30);
+    const r = { ...template, message_id: "cl-older", timestamp: old.toISOString(), local_date: todayStr(old), ...over };
+    const cols = Object.keys(r);
+    store.db
+      .query(`INSERT INTO messages (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`)
+      .run(...(Object.values(r) as string[]));
+    try {
+      return (await summary("claude")).claudeCoverage?.usageFrom;
+    } finally {
+      store.db.query("DELETE FROM messages WHERE message_id = 'cl-older'").run();
+    }
+  };
+  expect(await withOlderRow({ host: "other-host" })).toBe(todayStr(first));
+  expect(await withOlderRow({ corpus: "claude-work" })).toBe(todayStr(first));
+  expect(await withOlderRow({ host: "this-machine-before" })).toBeUndefined();
+
+  rmSync(history);
+  expect((await summary("claude")).claudeCoverage).toBeUndefined();
+});

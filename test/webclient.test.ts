@@ -772,6 +772,7 @@ describe("the client's entry seam", () => {
       thisWeek: some,
       thisMonth: some,
       unknownModel: [],
+      claudeCoverage: { usageFrom: "2026-07-02", historyFrom: "2025-12-18" },
     },
     "/api/projects": {
       projects: [
@@ -1134,6 +1135,20 @@ describe("the client's entry seam", () => {
 
     expect(app.querySelector(".layout")).not.toBeNull();
     expect(app.textContent).toContain("claude-usage");
+    // The header says what this machine's part of the total leaves out. The total
+    // can hold another machine's older rows, so neither text dates the total.
+    const note = app.querySelector<HTMLAnchorElement>('a[href*="cross-machine.md#"]')!;
+    expect(note).not.toBeNull();
+    expect(note.parentElement!.textContent).toBe(
+      "This machine's recorded usage starts on 2026-07-02, but its prompt history goes back to 2025-12-18. " +
+        "Its usage before 2026-07-02 is not included. Keep transcripts longer with cleanupPeriodDays",
+    );
+    expect([note.target, note.rel]).toEqual(["_blank", "noopener noreferrer"]);
+    // A standing fact, not a warning.
+    expect(note.parentElement!.className).toBe("coverage-note");
+    const allTime = document.querySelector<HTMLElement>("#hstats .hstat.dim")!;
+    expect(allTime.textContent).toContain("All time");
+    expect(allTime.title).toContain("All recorded usage, this machine's since 2026-07-02");
     // The live panel came up too, from the payload that rides the overview.
     expect(app.querySelector('.live-row[data-session="s1"]')).not.toBeNull();
     // …and the preferences that could not be read fell back to their defaults:

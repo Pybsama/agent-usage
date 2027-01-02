@@ -7140,10 +7140,10 @@ export class SqliteStore
       }
     }
     // ...and the REACH merges (fix round 1): every merge event of a PR any
-    // loaded launch or declared `/code-review` run names, from any session,
-    // inside the forward reach of the earliest such launch. The ledger chooses
-    // THE row of a (repo, PR) among them, so it has to see them all whichever
-    // sessions this caller loaded.
+    // loaded launch or declared `/code-review` run names, from any session, and
+    // from any time: a launch reaches a PR composed before it (#14). The ledger
+    // chooses THE row of a (repo, PR) among them, so it has to see them all
+    // whichever sessions this caller loaded.
     const named: { prNumber: number | null; timestamp: string }[] = [
       ...launches,
       ...reviewTyped.filter((e) => e.repo?.startsWith("=")),
@@ -7159,15 +7159,14 @@ export class SqliteStore
     const namedPrs = [...new Set(named.map((l) => l.prNumber!))];
     let reachMerges: LedgerEvent[] = [];
     if (namedPrs.length) {
-      const firstLaunch = named.reduce((t, l) => (l.timestamp < t ? l.timestamp : t), named[0]!.timestamp);
       reachMerges = this.db
         .query(
           `SELECT ${evCols}, merge_ok AS mergeOk, merge_queued AS mergeQueued FROM pipeline_merge_event
-            WHERE timestamp >= ? AND session_id IS NOT NULL
+            WHERE session_id IS NOT NULL
               AND pr_number IN (${namedPrs.map(() => "?").join(", ")})
             ORDER BY timestamp`,
         )
-        .all(...([firstLaunch, ...namedPrs] as never[])) as LedgerEvent[];
+        .all(...(namedPrs as never[])) as LedgerEvent[];
     }
     // ...and the verdicts with NO linkable launch ("orphan reviews"), which
     // still count as reviews. Measured 0 in the current corpus; kept because
@@ -8800,6 +8799,29 @@ export class SqliteStore
       .get(provider) as {
       t: string | null;
     } | null;
+    return r?.t ?? null;
+  }
+
+  /**
+   * The oldest row this machine wrote itself, for the overview's coverage note:
+   * every row but those of `remoteHosts`, the labels of other machines' trees.
+   * Not "the rows under `this.host`": a machine whose label changed keeps its
+   * older rows under the old one.
+   *
+   * One step per host label off `idx_messages_host_timestamp`, never a scan of
+   * every row.
+   */
+  firstLocalMessageIso(provider: string, remoteHosts: readonly string[]): string | null {
+    const r = this.db
+      .query(
+        `WITH RECURSIVE h(host) AS (
+           SELECT MIN(host) FROM messages
+           UNION ALL
+           SELECT (SELECT MIN(host) FROM messages WHERE host > h.host) FROM h WHERE h.host IS NOT NULL)
+         SELECT MIN((SELECT MIN(timestamp) FROM messages WHERE host = h.host AND corpus = ?)) AS t
+           FROM h WHERE h.host NOT IN (SELECT value FROM json_each(?))`,
+      )
+      .get(provider, JSON.stringify(remoteHosts)) as { t: string | null } | null;
     return r?.t ?? null;
   }
 

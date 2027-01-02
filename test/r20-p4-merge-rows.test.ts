@@ -517,6 +517,170 @@ describe("finding 13: the backfill survives a missing gh", () => {
   });
 });
 
+describe("a compose confirmed later (#14)", () => {
+  test("the merge window credits a targeted launch after the compose, through the merge only", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "author", day(19), { prNumber: 40, quote: "Ship it (#40)" });
+      const target = { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: https://github.com/x/skatt/pull/40" };
+      put("review-launch", "reviewer", day(20), target);
+      put("review-launch", "reviewer", day(21), target);
+      put("review-launch", "reviewer", day(21, 12, 0, 1), target);
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21)));
+      const [row] = win(s, day(21, 0), day(22, 0)).merges;
+      expect(row!.review.launchedNoVerdict).toBe(2);
+      expect(row).toMatchObject({ timestamp: day(21), windowAt: day(21), composedAt: day(19) });
+      expect(win(s, day(19, 0), day(21, 0)).merges).toEqual([]);
+    } finally {
+      done();
+    }
+  });
+
+  test("an undated confirmation and a dated merge command keep their event times", () => {
+    const { merges } = ledger({
+      merges: [
+        ev("squash-composed", day(19), { prNumber: 40, quote: "First (#40)" }),
+        ev("merge-cmd", day(20), { prNumber: 41 }),
+      ],
+      confirms: [confirm(40, "First (#40)", null), confirm(41, "Second (#41)", day(21))],
+    });
+    expect(merges.map((m) => [m.timestamp, m.windowAt, m.composedAt])).toEqual([
+      [day(20), day(21), undefined],
+      [day(19), day(19), undefined],
+    ]);
+  });
+
+  test("a run that names no PR goes by the compose, whenever the PR merges", () => {
+    const compose = ev("squash-composed", day(19), { prNumber: 40, quote: "First (#40)" });
+    const typed = ev("review-typed", day(19, 11, 50), { quote: "/code-review" });
+    const late = confirm(40, "First (#40)", day(20));
+    const one = ledger({ merges: [compose], reviewTyped: [typed], confirms: [late] }).merges;
+    expect(one.map((m) => [m.prNumber, m.review.typedDeltaSec, m.silentUnreviewed])).toEqual([[40, -600, false]]);
+
+    // The session's next PR is merged before the first one: it takes nothing of the first one's.
+    const unread = { findingsCount: null, empirical: false, verdictQuote: "", hasVerdict: false, agentId: null };
+    const launch = { ...ev("review-launch", day(19, 11, 40), { quote: "Review this change" }), ...unread };
+    const two = ledger({
+      merges: [compose, ev("merge-cmd", day(19, 12, 30), { prNumber: 41 })],
+      reviewTyped: [typed],
+      reviews: [launch],
+      confirms: [late, confirm(41, "Second (#41)", day(19, 12, 30))],
+    }).merges;
+    expect(two.map((m) => [m.prNumber, m.review.typed, m.review.launchedNoVerdict])).toEqual([
+      [40, true, 1],
+      [41, false, 0],
+    ]);
+
+    // Between the compose and the merge, a launch that names no PR could be about anything.
+    const after = { ...ev("review-launch", day(19, 18), { quote: "Review this change" }), ...unread };
+    expect(ledger({ merges: [compose], reviews: [after], confirms: [late] }).merges[0]!.review.launchedNoVerdict).toBe(0);
+  });
+
+  test("a late merge takes no reach from a launch before the compose", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("review-launch", "reviewer", day(1), { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: #40" });
+      put("squash-composed", "author", day(14), { prNumber: 40, quote: "Ship it (#40)" });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(16)));
+      expect(win(s, day(13)).merges.map((m) => m.review.launchedNoVerdict)).toEqual([1]);
+    } finally {
+      done();
+    }
+  });
+
+  test("a launch after the compose: 14 days to the merge at most, in its own session under another repo key too", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "author", day(1), { prNumber: 40, quote: "Ship it (#40)" });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(20)));
+      const named = (repo: string) => ({ prNumber: 40, repo, quote: "Review target: #40" });
+      put("review-launch", "reviewer", day(5), named("=/acme/skatt"));
+      put("review-launch", "reviewer", day(7), named("=/acme/skatt"));
+      put("review-launch", "author", day(8), named("=/acme/other"));
+      put("merge-cmd", "elsewhere", day(2), { prNumber: 7, repo: "/acme/other", project: "/acme/other" });
+      expect(win(s, day(19)).merges.find((m) => m.prNumber === 40)!.review.launchedNoVerdict).toBe(2);
+    } finally {
+      done();
+    }
+  });
+
+  test("a /code-review that names the PR after the compose counts its distance to the merge", () => {
+    const { merges } = ledger({
+      merges: [ev("squash-composed", day(19), { prNumber: 40, quote: "First (#40)" })],
+      reviewTyped: [ev("review-typed", day(20, 11), { prNumber: 40, repo: "=/acme/skatt", quote: "/code-review high #40" })],
+      confirms: [confirm(40, "First (#40)", day(20))],
+    });
+    expect(merges.map((m) => [m.review.typed, m.review.typedDeltaSec])).toEqual([[true, -3600]]);
+  });
+
+  test("a launch after the compose is credited the same whichever sessions are loaded", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "a", day(17), { prNumber: 40, quote: "Ship it (#40)" });
+      put("squash-composed", "z", day(18), { prNumber: 40, quote: "Ship it (#40)" });
+      put("review-launch", "r", day(20), { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: #40" });
+      put("merge-cmd", "r", day(20, 14), { prNumber: 41 });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(22)));
+      const credited = (l: LedgerInput) =>
+        buildPipelineLedger(l).merges.filter((m) => m.review.launchedNoVerdict).map((m) => m.sessionId);
+      for (const ids of [["a", "z"], ["z"], ["z", "r"]]) expect(credited(s.ledgerInputForSessions(ids))).toEqual(["z"]);
+      for (const ids of [["a"], ["r"], ["a", "r"]]) expect(credited(s.ledgerInputForSessions(ids))).toEqual([]);
+    } finally {
+      done();
+    }
+  });
+
+  test("a PR only mentioned after its compose, or another repo's of that number, takes nothing", () => {
+    const { s, put, done } = scratchStore();
+    const here = "/Users/me/acme/skatt";
+    const at = { repo: here, project: here };
+    try {
+      put("squash-composed", "author", day(19), { ...at, prNumber: 40, quote: "Ship it (#40)" });
+      put("review-launch", "author", day(20), { ...at, prNumber: 40, repo: null, quote: `Review the change in ${here}. It is stacked on #40.` });
+      put("merge-cmd", "author", day(20, 14), { ...at, prNumber: 41 });
+      put("review-launch", "reviewer", day(20), { ...at, prNumber: 40, repo: "=/acme/other", quote: "Review target: other #40" });
+      put("merge-cmd", "elsewhere", day(2), { prNumber: 7, repo: "/acme/other", project: "/acme/other" });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21), { project: here }));
+      const rows = win(s, day(18)).merges.map((m) => [m.prNumber, m.confirm !== null, m.review.launchedNoVerdict]);
+      expect(rows).toEqual([[40, true, 0], [41, false, 1]]);
+    } finally {
+      done();
+    }
+  });
+
+  test("a PR marked, or named with a repo, after its compose takes the review", () => {
+    for (const repo of ["skatt PR", "skatt", "acme/skatt"]) {
+      const { s, put, done } = scratchStore();
+      try {
+        put("squash-composed", "author", day(19), { prNumber: 40, quote: "Ship it (#40)" });
+        put("review-launch", "reviewer", day(20), { prNumber: 40, repo, quote: "Review PR #40" });
+        s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(21)));
+        expect([repo, win(s, day(18)).merges[0]!.review.launchedNoVerdict]).toEqual([repo, 1]);
+      } finally {
+        done();
+      }
+    }
+  });
+
+  test("two sessions composing one PR: the first compose after the launch, else the last one before it", () => {
+    for (const [first, second] of [["a", "z"], ["z", "a"]] as const) {
+      const at = (when: string) => {
+        const { s, put, done } = scratchStore();
+        try {
+          put("squash-composed", first, day(18), { prNumber: 40, quote: "Ship it (#40)" });
+          put("squash-composed", second, day(20), { prNumber: 40, quote: "Ship it (#40)" });
+          put("review-launch", "reviewer", when, { prNumber: 40, repo: "=/acme/skatt", quote: "Review target: #40" });
+          s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(22)));
+          return win(s, day(17)).merges.filter((m) => m.review.launchedNoVerdict).map((m) => m.sessionId);
+        } finally {
+          done();
+        }
+      };
+      expect([at(day(17)), at(day(19)), at(day(21))]).toEqual([[first], [second], [second]]);
+    }
+  });
+});
+
 /** FINDING 2: a re-windowed row keeps its rebuild flag, in exactly one window. */
 describe("finding 2: a row moved to its merge's window keeps rebuild-check-missing", () => {
   test("a campaign compose on the 16th with a fix round on the 15th, merged on the 21st: flagged in the merge's window, nowhere else", () => {

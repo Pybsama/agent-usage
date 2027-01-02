@@ -516,6 +516,7 @@ interface Summary {
   host: string;
   generatedAt: string;
   allTime: Totals;
+  claudeCoverage?: { historyFrom: string; usageFrom: string };
   /** Served, and no longer read here — see `renderHeader` on the dropped stat. */
   today: Totals;
   thisWeek: Totals;
@@ -619,10 +620,37 @@ function renderHeader(s: Summary): HTMLElement {
   hstats.replaceChildren(
     stat("Week", s.thisWeek, "Calendar week: Monday to today"),
     stat("Month", s.thisMonth, "Calendar month: 1st to today"),
-    stat("All time", s.allTime, "All recorded usage", true),
+    stat(
+      "All time",
+      s.allTime,
+      s.claudeCoverage
+        ? `All recorded usage, this machine's since ${s.claudeCoverage.usageFrom}`
+        : "All recorded usage",
+      true,
+    ),
   );
 
   const wrap = el("div", {});
+  if (s.claudeCoverage) {
+    const { usageFrom, historyFrom } = s.claudeCoverage;
+    wrap.append(
+      el(
+        "div",
+        { class: "coverage-note" },
+        `This machine's recorded usage starts on ${usageFrom}, but its prompt history goes ` +
+          `back to ${historyFrom}. Its usage before ${usageFrom} is not included. `,
+        el(
+          "a",
+          {
+            href: "https://github.com/RuneLind/agent-usage/blob/main/docs/cross-machine.md#cleanup-period",
+            target: "_blank",
+            rel: "noopener noreferrer",
+          },
+          "Keep transcripts longer with cleanupPeriodDays",
+        ),
+      ),
+    );
+  }
   if (s.unknownModel.length) {
     const total = s.unknownModel.reduce((n, u) => n + u.tokens, 0);
     const names = s.unknownModel.map((u) => u.model).join(", ");

@@ -745,8 +745,8 @@ export interface LedgerInput {
    */
   untilIso?: string;
   /**
-   * Merge events of the PRs the loaded launches name, from ANY session within
-   * reach (markers v16, fix round 1) — association targets only, never
+   * Merge events of the PRs the loaded launches name, from ANY session and any
+   * time (markers v16, fix round 1) — association targets only, never
    * reported. What makes a row's review verdict independent of which sessions
    * the caller loaded: the rule picks THE row of a (repo, PR), and it has to
    * see the rows it is choosing between. See `associateReviews`.
@@ -1220,17 +1220,11 @@ export interface PipelineMerge {
    */
   provider: string;
   project: string;
+  /** A dated composition uses its confirmed merge time here. */
   timestamp: string;
-  /**
-   * The instant that places this row in a window (round-20 P4): its
-   * confirmation's `mergedAt` when it has one, else `timestamp`. A compose
-   * made on the 16th for a PR merged on the 21st is reported in the window
-   * holding the 21st. `timestamp` still orders the session (review reach,
-   * split counts, rebuild checks); this is window membership only. The
-   * display surfaces still read `timestamp` too: the newest-first sort of
-   * `merges`, the CLI table's date column, the `/pipeline` When column,
-   * campaign cards' `startedAt`/`endedAt`, and plans' `PlanPr.mergedAt`.
-   */
+  /** Original composition time when a confirmed merge dates the row (#14). */
+  composedAt?: string;
+  /** The confirmation's `mergedAt` when available, otherwise `timestamp` (round-20 P4). */
   windowAt: string;
   /** Which marker kind this row was built from (the precedence winner); `export` for `landed-unledgered`. */
   via: "merge-cmd" | "squash-composed" | "export";
@@ -2541,6 +2535,11 @@ interface MergeRow {
    * times before it ran is the first composition, not the merge.
    */
   landMs: number;
+  /**
+   * When a composed PR merged, by its confirmation (#14). A launch that names
+   * the PR can reach the row until then; everything else keeps the compose.
+   */
+  composedMergeAt?: string;
   /**
    * The landed PR a cwd-keyed composition was moved to (`moveToLandedPr`,
    * ruling E5), which confirms it.
@@ -5906,7 +5905,8 @@ function placeOnUnledgered(
  * A LAUNCH THAT NAMES A PR goes to THE merge row of that (repo, PR) within
  * reach — the row LANDED (`MergeRow.landMs`: its first `merge-ok`, else its
  * latest attempt or composition) inside `[launch, launch +
- * PIPELINE_REVIEW_CROSS_SESSION_DAYS]` — in whichever session it is: the
+ * PIPELINE_REVIEW_CROSS_SESSION_DAYS]`, or else (but for a weak ref, below) a
+ * composition before the launch whose confirmed merge is (#14) — in whichever session it is: the
  * earliest LANDED row (merge-ok or git-confirmed) if one exists, else the LAST
  * attempt. No session gets a preference, so a launch naming `huginn #5` in a
  * session that merged `muninn #5` still reaches huginn's row, and a failed
@@ -5986,12 +5986,13 @@ function associateReviews(
 
   // Every row a named PR can reach, by number. A reported session's rows are
   // its whole history; a reach session contributes only the named PRs' rows.
-  type Candidate = { key: string; i: number; row: MergeRow; ms: number };
+  // `mergedMs` is a composed PR's confirmed merge, NaN for every other row.
+  type Candidate = { key: string; i: number; row: MergeRow; ms: number; mergedMs: number };
   const byNumber = new Map<number, Candidate[]>();
   const index = (key: string, rows: MergeRow[], reported: boolean) =>
     rows.forEach((row, i) => {
       if (row.prNumber === null) return;
-      const c = { key, i: reported ? i : -1, row, ms: row.landMs };
+      const c = { key, i: reported ? i : -1, row, ms: row.landMs, mergedMs: row.composedMergeAt ? msOf(row.composedMergeAt) : NaN };
       const list = byNumber.get(row.prNumber);
       if (list) list.push(c);
       else byNumber.set(row.prNumber, [c]);
@@ -6009,6 +6010,12 @@ function associateReviews(
     return sorted.find((c) => landed(c.row)) ?? sorted[sorted.length - 1]!;
   };
   const inReach = (c: Candidate, at: number) => c.ms >= at && c.ms - at <= reachMs;
+  // A launch AFTER the compose reaches the row until the PR merged (#14). Of
+  // several composes of one PR it takes the last: no later one exists, or the
+  // launch would have reached that one by the rule above.
+  const composedBefore = (c: Candidate, at: number) =>
+    c.ms < at && c.mergedMs >= at && c.mergedMs - at <= reachMs;
+  const lastCompose = (cands: Candidate[]): Candidate | null => [...cands].sort(order).at(-1) ?? null;
 
   // One launch is one GROUP: `launchPrRefs` writes one event per named PR,
   // all under the launch's `tool_use_id`, the k-th at `seq + k * stride`.
@@ -6022,7 +6029,8 @@ function associateReviews(
 
   /**
    * Place one named ref; true when it reached a row, reported or not. `named`
-   * is the canonical repo it names, undefined for none.
+   * is the canonical repo it names, undefined for none. A `guess` (the weak
+   * target below) does not reach back to a PR composed before it.
    */
   const placeRef = (
     r: LedgerReview,
@@ -6030,22 +6038,27 @@ function associateReviews(
     at: number,
     group: string,
     how: ReviewPlacement,
+    guess = false,
   ): boolean => {
     const sessionKey = r.sessionId ?? "";
-    const cands = (byNumber.get(r.prNumber!) ?? []).filter((c) => inReach(c, at));
+    const all = byNumber.get(r.prNumber!) ?? [];
+    const cands = all.filter((c) => inReach(c, at));
     const project = r.project ? canon(r.project) : null;
     // A ref that names no repo means the one the launch works in: its
     // session's project, or a merge of that number in its own session.
-    let hit = choose(
+    const means = (c: Candidate) =>
       named !== undefined
-        ? cands.filter((c) => sameRepo(c.row.repo, named))
-        : cands.filter((c) => c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project))),
-    );
+        ? sameRepo(c.row.repo, named)
+        : c.key === sessionKey || (project !== null && sameRepo(c.row.repo, project));
+    const pick = (means: (c: Candidate) => boolean) =>
+      choose(cands.filter(means)) ??
+      (guess ? null : lastCompose(all.filter((c) => composedBefore(c, at) && means(c))));
+    let hit = pick(means);
     // The mis-keyed fallback: a resolved repo with NO row of that (repo, PR)
     // anywhere in reach reaches a same-numbered row of the launching session
     // under another key (`cd …/claude-usage-wt-r10 && gh pr merge 209`, keyed
     // muninn). A (repo, PR) row that exists elsewhere always wins.
-    if (!hit && named !== undefined) hit = choose(cands.filter((c) => c.key === sessionKey));
+    if (!hit && named !== undefined) hit = pick((c) => c.key === sessionKey);
     if (hit && hit.i >= 0) place(hit.key, hit.i, r, group, how);
     if (hit) track?.credited.add(group);
     return hit !== null;
@@ -6194,7 +6207,7 @@ function associateReviews(
       // Only a STRONG target's miss goes on to the landed-unledgered rows: a
       // weak one falls to the clock below, as a launch naming no PR does.
       if (strong) placeOrMiss(r, named, at, group, "ref", word);
-      else reached = placeRef(r, named, at, group, "ref") || reached;
+      else reached = placeRef(r, named, at, group, "ref", true) || reached;
     }
     // THE WEAK-TARGET FALLBACK (v22): a target that is only a guess — a bare
     // `#N` whose word resolves to no repo and that no `PR` mark backs — and
@@ -6897,11 +6910,24 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
   // closing-gate index below.
   const knownRepos = new Set<string>();
   for (const r of input.knownRepos ?? []) knownRepos.add(canon(r));
-  for (const rows of [...rowsBySession.values(), ...reachRows.values()]) {
+  const allRows = [...rowsBySession.values(), ...reachRows.values()];
+  for (const rows of allRows) {
     for (const r of rows) knownRepos.add(r.repo);
   }
   const resolveLaunchRepo = launchRepoResolver(knownRepos, canon, repoAliases, repoUrls);
   const landed = (row: MergeRow) => row.mergeOk || confirmOf(row) !== null;
+
+  // After reconciliation, which confirms the rows. A launch can also name a
+  // PR whose row is outside the report, so both indexes get the merge time.
+  for (const rows of allRows) {
+    for (const row of rows) {
+      if (row.via !== "squash-composed") continue;
+      const mergedAt = confirmOf(row)?.mergedAt;
+      const at = mergedAt && isoOrNull(mergedAt);
+      if (!at) continue;
+      row.composedMergeAt = at;
+    }
+  }
 
   // THE CLOCK POOLS' picks, per session, computed BEFORE the review join so a
   // forked run placed by the clock can hand its row to its finders (fix round
@@ -7601,11 +7627,14 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
       const typedPick = typedFor.get(i);
       const modelRunPick = modelRunFor.get(i);
       // A declared run's distance is its nearest one before the merge; reach
-      // puts each at or before the row's landing.
+      // puts each at or before the row's landing. One made after the compose
+      // counts from the confirmed merge, which is what it reached (#14).
+      const landedFor = (r: LedgerReview) =>
+        row.composedMergeAt && msOf(r.timestamp) > row.landMs ? row.composedMergeAt : row.ev.timestamp;
       const nearest = (pick: { deltaSec: number } | undefined, runs: LedgerReview[] | undefined) => {
         const ds = [
           ...(pick ? [pick.deltaSec] : []),
-          ...(runs ?? []).map((r) => (msOf(r.timestamp) - msOf(row.ev.timestamp)) / 1000),
+          ...(runs ?? []).map((r) => (msOf(r.timestamp) - msOf(landedFor(r))) / 1000),
         ];
         return ds.length ? Math.round(Math.max(...ds)) : null;
       };
@@ -7747,6 +7776,7 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
         provider: e.provider ?? "claude",
         project: e.project,
         timestamp: e.timestamp,
+        ...(row.composedMergeAt ? { composedAt: e.timestamp } : {}),
         windowAt: (confirm?.mergedAt && isoOrNull(confirm.mergedAt)) || e.timestamp,
         via: row.via,
         state,
@@ -7836,10 +7866,11 @@ export function buildPipelineLedger(input: LedgerInput): PipelineLedger {
     sinceIso,
     untilIso,
   );
+  // Session evidence (including rebuild flags and split counts) uses the
+  // event time above. Date the published rows and cards by the actual merge.
+  for (const m of reported) if (m.composedAt !== undefined) m.timestamp = m.windowAt;
   return {
-    merges: unledgered.length
-      ? [...reported, ...unledgered].sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-      : reported,
+    merges: [...reported, ...unledgered].sort((a, b) => b.timestamp.localeCompare(a.timestamp)),
     campaigns: campaignCards(reported, gates, sessionTitles),
     compliance,
     windowSec: PIPELINE_ASSOC_WINDOW_SEC,
