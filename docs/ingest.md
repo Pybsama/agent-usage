@@ -2047,7 +2047,9 @@ URL target credits the URL only. The ledger places each ref of the target on
 days]`** (`PIPELINE_REVIEW_CROSS_SESSION_DAYS`) — landed means the row's first
 `merge-ok`, else its latest attempt or composition, since a row's own time is
 its first event — in whichever session: the earliest landed row, else the last
-attempt. Inside the target a slug that does not resolve reaches nothing and a
+attempt. With none, a ref of a declared, resolved or `PR`-marked target goes to
+the last composition BEFORE the launch whose confirmed merge is inside that
+reach (#14). Inside the target a slug that does not resolve reaches nothing and a
 bare word that does not resolve (`Code-review #5`) means no repo, which is the
 launching session's project or that number's merge in its own session. One
 number-only fallback remains: a resolved repo with no row of its (repo, PR) in
@@ -2591,13 +2593,15 @@ What the events MEAN together is derived, not stored — see
 P4). `GET /api/pipeline?since=&until=` and `report --pipeline --since --until`
 report a row when its `windowAt` is in `[since, until)`: its confirmation's
 `merged_at` when it has one, else its own `timestamp`. A PR composed on the
-16th and merged on the 21st is in the window holding the 21st; the row's
-`timestamp` still orders its session (review reach, split counts, rebuild
-checks), and every display surface still reads it: the newest-first sort of
-`merges`, the CLI table's date column, the `/pipeline` When column, campaign
-cards' `startedAt`/`endedAt` and plans' `PlanPr.mergedAt`, so a row moved to
-its merge's window shows its compose time there. The CLI's `--until
-YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
+16th and merged on the 21st is in the window holding the 21st. A
+`squash-composed` row with a confirmed merge date uses that date for
+`timestamp`. Its `composedAt` retains the original time so a caller can compare
+it with the last commit on the PR. A review that names the PR reaches the row by
+its compose first, and after the compose until the merge (the last compose, when
+two sessions composed the PR). A review that names no PR, gates, split checks
+and rebuild checks use the compose only, and a flag in `silences[]` keeps the
+compose's `timestamp`, with the merge in its `windowAt`. An undated composition
+or a merge command keeps its event time. The CLI's `--until YYYY-MM-DD` is exclusive at LOCAL midnight of that day, while claude-skills'
 `review-findings.ts` and `escape-rate.ts` read `--until D` as including UTC
 day D: same flag name, different end. A closed window reports what the open-ended run reports for the
 rows and flags inside it: `SqliteStore.pipelineLedgerInput` loads the
