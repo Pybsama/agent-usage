@@ -588,6 +588,31 @@ describe("a compose confirmed later (#14)", () => {
     }
   });
 
+  test("a launch after the compose: 14 days to the merge at most, in its own session under another repo key too", () => {
+    const { s, put, done } = scratchStore();
+    try {
+      put("squash-composed", "author", day(1), { prNumber: 40, quote: "Ship it (#40)" });
+      s.upsertMergeConfirm(confirm(40, "Ship it (#40)", day(20)));
+      const named = (repo: string) => ({ prNumber: 40, repo, quote: "Review target: #40" });
+      put("review-launch", "reviewer", day(5), named("=/acme/skatt"));
+      put("review-launch", "reviewer", day(7), named("=/acme/skatt"));
+      put("review-launch", "author", day(8), named("=/acme/other"));
+      put("merge-cmd", "elsewhere", day(2), { prNumber: 7, repo: "/acme/other", project: "/acme/other" });
+      expect(win(s, day(19)).merges.find((m) => m.prNumber === 40)!.review.launchedNoVerdict).toBe(2);
+    } finally {
+      done();
+    }
+  });
+
+  test("a /code-review that names the PR after the compose counts its distance to the merge", () => {
+    const { merges } = ledger({
+      merges: [ev("squash-composed", day(19), { prNumber: 40, quote: "First (#40)" })],
+      reviewTyped: [ev("review-typed", day(20, 11), { prNumber: 40, repo: "=/acme/skatt", quote: "/code-review high #40" })],
+      confirms: [confirm(40, "First (#40)", day(20))],
+    });
+    expect(merges.map((m) => [m.review.typed, m.review.typedDeltaSec])).toEqual([[true, -3600]]);
+  });
+
   test("two sessions composing one PR: the first compose after the launch, else the last one before it", () => {
     for (const [first, second] of [["a", "z"], ["z", "a"]] as const) {
       const at = (when: string) => {
